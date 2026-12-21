@@ -273,7 +273,6 @@ class Harness(
                 }
                 if (calls.any { Tools.isBrowser(it.tool) }) browsing = true
                 val results = ArrayList<Pair<ai.koog.agents.core.environment.ReceivedToolResult, AssistAttachment?>>()
-                var transferred = false
                 // The call that is running (its index), if one is.
                 var running = -1
                 try {
@@ -290,10 +289,6 @@ class Harness(
                         results += result to output?.image
                         running = -1
                         emit(Event.ToolFinished(callId, call.tool, output?.text ?: why ?: result.output, output?.card, failed = output == null, ui = output?.ui))
-                        if (call.tool == Tools.ESCALATE_T3 && output != null) {
-                            transferred = true
-                            break
-                        }
                     }
                 } catch (e: CancellationException) {
                     // Stopped (the owner's stop, the overlay gone) amid the
@@ -319,21 +314,6 @@ class Harness(
                         remember()
                     }
                     throw e
-                }
-                if (transferred) {
-                    // Finish the tool exchange without draining more owner messages into Koog.
-                    llm.writeSession {
-                        appendPrompt {
-                            user {
-                                results.forEach { (result, _) -> toolResult(result.toMessagePart()) }
-                                calls.drop(results.size).forEach { call ->
-                                    toolResult(MessagePart.Tool.Result(call.id, call.tool, "Session transferred to T3 thread."))
-                                }
-                            }
-                        }
-                    }
-                    remember()
-                    break
                 }
                 val images = results.mapNotNull { it.second }.map(prepareImage)
                 rounds++

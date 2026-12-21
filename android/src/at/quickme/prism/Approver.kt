@@ -1,8 +1,7 @@
 // Approvals on the phone: the shared queue (shared/…/Approvals.kt) with its
 // history in the app's preferences, a notification for each pending approval
 // that brings up the approval screen (ApproveActivity), also over the lock
-// screen (one from a thread an assistant chat was handed to opens that chat
-// when tapped, where it shows inline: ThreadAsks.kt), and the answers: Approve signs with the device key after a
+// screen, and the answers: Approve signs with the device key after a
 // fingerprint, Deny just says no. Nothing feeds the queue yet: an integration
 // offers its approvals with its own ApprovalChannel (queue(c).offer).
 
@@ -164,19 +163,7 @@ object Approver {
             c, 0, open,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        // A thread an assistant chat currently follows: a tap opens that chat,
-        // which shows the approval inline (ThreadAsks.kt) and signs it the
-        // same way. If the chat later switches threads, is deleted, or fails
-        // to load, AssistHistoryActivity falls back to ApproveActivity. Over
-        // the lock screen (the full-screen intent) it is still ApproveActivity:
-        // the chat doesn't show there.
-        val threadId = a.thread?.threadId
-        val chat = threadId?.let { at.quickme.prism.assistant.ThreadChats.chatForAsk(c, it) }
-        val tap = if (chat == null) pi else PendingIntent.getActivity(
-            c, 0,
-            at.quickme.prism.assistant.AssistHistory.approvalIntent(c, chat, a.id, threadId),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
+        val tap = pi
         val builder = Notification.Builder(c, CHANNEL)
             .setSmallIcon(R.drawable.ic_prism)
             .setColor(0xFF4553C4.toInt())

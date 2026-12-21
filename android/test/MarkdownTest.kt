@@ -915,12 +915,10 @@ private fun autoFollowChecks() {
     val chatA = TranscriptConversationState(
         conversationKey = TranscriptAutoFollow.conversationKey("chat-a", "1"),
         lastUserEntryId = "3",
-        pendingCount = 0,
     )
     val chatBSameLocalIds = TranscriptConversationState(
         conversationKey = TranscriptAutoFollow.conversationKey("chat-b", "1"),
         lastUserEntryId = "3",
-        pendingCount = 0,
     )
     check(
         TranscriptAutoFollow.shouldResetOnChange(chatA, chatBSameLocalIds),
@@ -933,14 +931,6 @@ private fun autoFollowChecks() {
     check(
         TranscriptAutoFollow.shouldResetOnChange(chatA, chatA.copy(lastUserEntryId = "5")),
         "sending a new user message in the same conversation re-engages auto-follow",
-    )
-    check(
-        TranscriptAutoFollow.shouldResetOnChange(chatA, chatA.copy(pendingCount = 1)),
-        "sending a new pending thread message re-engages auto-follow",
-    )
-    check(
-        !TranscriptAutoFollow.shouldResetOnChange(chatA.copy(pendingCount = 1), chatA.copy(pendingCount = 0)),
-        "clearing delivered pending messages does not override paused auto-follow",
     )
 }
 

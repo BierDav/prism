@@ -152,8 +152,11 @@ data class EventEntry(
 )
 
 /**
- * A request handed to a T3 Code agent: its [agentId] once the leading worker
- * started it (empty until then: the overlay asks again with [requestId]).
+ * A new T3 thread a chat started, as the chat shows it (ADR 0007): its
+ * title, a line with its state and Open in T3. Its [agentId] once the
+ * leading worker started it (empty until then: the phone asks again with
+ * [requestId]). The chat stays the assistant's; the thread's live status
+ * shows in the chat's status pager when [status] (StatusThreads).
  */
 @Serializable
 @SerialName("handoff")
@@ -171,6 +174,10 @@ data class HandoffCard(
     val profile: String = "",
     /** Pictures from the initial request still need to be sent once [agentId] is bound. */
     val pendingPictures: Boolean = false,
+    /** Attach the thread's live status to the chat once it starts (the start tools' `status`). */
+    val status: Boolean = false,
+    /** The leader already has the request queued (start_t3_agent's answer): no need to wait to know it. */
+    val queued: Boolean = false,
 ) : Card
 
 /** T3 agents listed. */

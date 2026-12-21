@@ -65,6 +65,7 @@ import at.quickme.prism.assistant.core.HandoffCard
 import at.quickme.prism.assistant.core.Problems
 import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.SettingCard
+import at.quickme.prism.assistant.core.StatusThread
 import at.quickme.prism.assistant.core.SystemPrompt
 import at.quickme.prism.assistant.core.T3AssistantPrompt
 import at.quickme.prism.assistant.core.ScreenContext
@@ -133,10 +134,26 @@ class AssistantSession(
     private var turnRunning = false
     private var deciding = false
 
-    internal val handoff get() = transcript.t3Handoff()
-    internal val agentId: String? get() = handoff?.second?.agentId?.takeIf { it.isNotBlank() }
+    internal val canStartLive: Boolean get() = !running && configured
 
-    internal val canStartLive: Boolean get() = handoff == null && !running && configured
+    /**
+     * The T3 threads whose live status this chat shows (ADR 0007), in the
+     * order they were attached: the status pager's pages. Compose state.
+     */
+    val statusThreads: List<StatusThread> get() = StatusThreads.of(app, conversationId)
+
+    /** Shows thread [id]'s status in this chat. */
+    internal fun attachStatus(id: String, title: String = "") {
+        StatusThreads.attach(app, conversationId, id, title)
+    }
+
+    /** The owner dismissed thread [id]'s status page; the model hears of it in the next turn. */
+    fun dismissStatus(id: String) {
+        val thread = statusThreads.firstOrNull { it.id == id } ?: return
+        if (StatusThreads.detach(app, conversationId, id)) {
+            notes.add("The owner dismissed the live status of T3 thread $id" + thread.title.takeIf { it.isNotBlank() }?.let { " (\"$it\")" }.orEmpty() + " from the chat.")
+        }
+    }
 
     internal fun liveHistory(): List<Pair<String, String>> = transcript.entries.takeLast(24).mapNotNull { entry ->
         when (entry) {
@@ -147,19 +164,19 @@ class AssistantSession(
     }
 
     internal fun liveSaid(id: String, text: String) {
-        if (conversationId == id && handoff == null && text.isNotBlank()) apply(Event.Said(text))
+        if (conversationId == id && text.isNotBlank()) apply(Event.Said(text))
     }
 
     /** A note about the call itself (which model Live runs on), as a finished step in the chat. */
     internal fun liveNoted(id: String, text: String) {
-        if (conversationId != id || handoff != null || text.isBlank()) return
+        if (conversationId != id || text.isBlank()) return
         val callId = "live-note-" + System.currentTimeMillis()
         apply(Event.ToolStarted(callId, "live", text))
         apply(Event.ToolFinished(callId, "live", ""))
     }
 
     internal fun liveAnswered(id: String, text: String) {
-        if (conversationId != id || handoff != null || text.isBlank()) return
+        if (conversationId != id || text.isBlank()) return
         val said = liveHistory().lastOrNull()?.takeIf { it.first == "user" }?.second
         if (said != null) history = Harness.withLocalExchange(history, said, text)
         apply(Event.Answer(text))
@@ -188,14 +205,14 @@ class AssistantSession(
         progress: (String) -> Unit,
     ): LiveDelegation = withContext(Dispatchers.Main.immediate) {
         val start = memory ?: history
-        if (conversationId != id || handoff != null) return@withContext LiveDelegation("This chat has moved on; Prism didn't do it.", start, failed = true)
+        if (conversationId != id) return@withContext LiveDelegation("This chat has moved on; Prism didn't do it.", start, failed = true)
         val model = AssistantModel.forTurn(app) ?: return@withContext LiveDelegation(Problems.NO_MODEL, start, failed = true)
         val m = matrix.also { matrixClient = it }
         val phone = phoneTools(context, ScreenCapture.None, TurnGuard.turn(null)).filterNot { it.name == Tools.SCREENSHOT }
         val delegates = phone + homeTools(app) + matrixTools(m) +
-            t3Agents() + webTools(app) +
+            t3Agents { requestId, start -> coordinator.withLaunchFiles(id, requestId, coordinator.liveFiles(camera), start) } + webTools(app) +
             waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app)
-        val tools = listOf(prismRunTool(delegates)) + liveTools + browserTools(app) { context } +
+        val tools = listOf(prismRunTool(delegates), statusTool()) + liveTools + browserTools(app) { context } +
             uiTools({ ref -> transcript.modelSurface(ref) }, { ref -> transcript.surface(ref)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
         val harness = Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
@@ -296,7 +313,6 @@ class AssistantSession(
         },
         newHandoff = ::newHandoff,
         startThread = ::startThread,
-        sendToThread = ::sendToThread,
         sendPictures = ::sendPictures,
         runKoog = { turn, screen ->
             // take_screenshot: the screen as the owner sent the latest message, then a
@@ -347,15 +363,6 @@ class AssistantSession(
     private val matrix get() = PhoneIndex.matrixClient(app)
     private var matrixClient: MatrixClient? = null
 
-    /** Older overlay versions saved a direct T3 launch separately from the chat. */
-    internal fun restoreHandoff(card: HandoffCard) {
-        if (!transcript.isEmpty) return
-        if (card.request.isNotBlank()) apply(Event.Said(card.request))
-        transcript = transcript.beginTransfer(card)
-        save()
-        store(now = true)
-    }
-
     private fun harness(
         model: String,
         turn: Turns.Turn,
@@ -368,9 +375,12 @@ class AssistantSession(
         val home = homeTools(app)
         val chat = matrixTools(m)
         val tools = if (turn.background) {
-            val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + home + chat + t3Agents() + webTools(app) +
+            val launchFiles: LaunchFiles = { requestId, start ->
+                coordinator.withLaunchFiles(turn.conversation, requestId, coordinator.handoffFiles(turn), start)
+            }
+            val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + home + chat + t3Agents(launchFiles) + webTools(app) +
                 waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app)
-            listOf(prismRunTool(delegates)) + ThreadTools(app).chatTools() +
+            listOf(prismRunTool(delegates), statusTool()) + ThreadTools(app).chatTools() +
                 browserTools(app) { context } +
                 uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
         } else {
@@ -385,12 +395,14 @@ class AssistantSession(
                 // appointment and email Papa" is the quick tier's to do,
                 // not something to refuse as read-only.
                 gatewayTools(app)
-            // The owner's T3 threads (read, message, watch) are the quick
-            // tier's too: only new work on a computer goes on to T3.
+            // The owner's T3 threads (read, message, watch, their status
+            // in the chat) are the quick tier's too: only new work on a
+            // computer goes on to T3.
             listOfNotNull(
                 prismRunTool(delegates),
                 phone.firstOrNull { it.name == Tools.SCREENSHOT && turnCapture != ScreenCapture.None },
                 escalationTool(turn),
+                statusTool(),
             ) + ThreadTools(app).chatTools()
         }
         return Harness(
@@ -414,28 +426,73 @@ class AssistantSession(
     }
 
     /**
-     * The T3 tools for starting agents. Existing threads are the thread
-     * tools' (ThreadTools: list_threads, send_message, which reach every T3
-     * thread), so the narrower list_t3_threads and send_to_t3_thread stay out.
+     * The T3 tools for starting agents; a new thread gets [launchFiles]'
+     * files (AssistantLevelCoordinator.withLaunchFiles). Existing threads
+     * are the thread tools' (ThreadTools: list_threads, send_message, which
+     * reach every T3 thread), so the narrower list_t3_threads and
+     * send_to_t3_thread stay out.
      */
-    private fun t3Agents() = t3Tools(app).filterNot { it.name == Tools.LIST_T3 || it.name == Tools.SEND_T3 }
+    private fun t3Agents(launchFiles: LaunchFiles) =
+        t3Tools(app, launchFiles).filterNot { it.name == Tools.LIST_T3 || it.name == Tools.SEND_T3 }
 
     private fun prismRunTool(delegates: List<AssistantTool>): AssistantTool =
         buildPrismRunTool(delegates)
 
+    /**
+     * escalate_to_t3: a new T3 thread with the owner's task and the
+     * conversation's files. Its card goes into the chat as the call ends,
+     * and the thread starts then (AssistantLevelCoordinator.handoffShown)
+     * while the model says what it started; the chat stays the assistant's.
+     */
     private fun escalationTool(turn: Turns.Turn) = object : AssistantTool(
         Tools.ESCALATE_T3,
         SystemPrompt.ESCALATE_T3,
         required = listOf(stringParam("request", "The owner's task with relevant context, ready for T3 to continue")),
+        optional = listOf(boolParam("status", SystemPrompt.STATUS_PARAM)),
     ) {
         override suspend fun run(args: Args): ToolOutput {
             val message = turn.latestMessage
             val files = coordinator.handoffFiles(turn)
             val request = AssistantLevelCoordinator.formatForThread(args.string("request"), message.screen?.description.orEmpty(), files)
             val hasPictures = files.isNotEmpty()
-            if (hasPictures) coordinator.rememberEscalationPictures(turn, message.requestId, files)
-            // Recording the tool result commits the transfer before any remote launch.
-            return ToolOutput(Transcript.TRANSFER_NOTE, newHandoff(request, message.requestId, pendingPictures = hasPictures))
+            // Each call its own thread: a second escalation in a turn is another thread, not the same launch again.
+            val requestId = PrismClient.requestId()
+            coordinator.rememberLaunchFiles(turn.conversation, requestId, files)
+            val status = args.optBoolean("status") == true
+            return ToolOutput(
+                "A new T3 thread is starting with this request" + (if (status) "; its live status is attached to the chat." else ".") +
+                    " The chat stays yours.",
+                newHandoff(request, requestId, pendingPictures = hasPictures, status = status),
+            )
+        }
+    }
+
+    /**
+     * show_thread_status: attaches or detaches a thread's live status in
+     * this chat (ADR 0007), by an ID from list_threads. A thread Prism
+     * didn't start shows its state from T3's scans, its own status surface
+     * only once Prism knows it as an agent.
+     */
+    private fun statusTool() = object : AssistantTool(
+        Tools.SHOW_STATUS,
+        "Show or hide a T3 thread's live status in this chat: one page per thread, which the owner swipes through. " +
+            "show true attaches it, false detaches it.",
+        required = listOf(
+            stringParam("id", "The thread's ID, from list_threads or a thread you started"),
+            boolParam("show", "true to show its live status in the chat, false to stop showing it"),
+        ),
+    ) {
+        override suspend fun run(args: Args): ToolOutput {
+            val id = args.string("id").trim()
+            if (id.isEmpty()) return ToolOutput("Provide a thread ID.")
+            val mine = conversationId
+            if (!args.boolean("show")) {
+                val gone = StatusThreads.detach(app, mine, id)
+                return ToolOutput(if (gone) "The thread's status no longer shows in the chat." else "That thread's status wasn't shown in the chat.")
+            }
+            val title = ThreadStatuses.title(app, id) ?: return ToolOutput("Prism couldn't find that thread; use an ID from list_threads.")
+            StatusThreads.attach(app, mine, id, title)
+            return ToolOutput("The live status of \"${title.ifBlank { id }}\" shows in the chat now.")
         }
     }
 
@@ -492,26 +549,13 @@ class AssistantSession(
         sent.join()
     }
 
-    private suspend fun sendToThread(
-        agentId: String,
-        text: String,
-        screen: String,
-        files: List<AssistAttachment>,
-        requestId: String,
-        missingInitialPictures: Boolean,
-    ) {
-        val pictures = AgentPictures.stage(app, agentId, files, requestId)
-        val note = if (pictures.missing || missingInitialPictures) AgentPictures.MISSING else ""
-        val prompt = AssistantLevelCoordinator.formatForThread(text + note, screen, files)
-        PrismApi.call(app) { sendToAgent(agentId, T3AssistantPrompt.fit(prompt), requestId, pictures.attachments) }
-    }
-
-    private fun newHandoff(request: String, requestId: String, title: String = "", pendingPictures: Boolean = false) =
+    private fun newHandoff(request: String, requestId: String, title: String = "", pendingPictures: Boolean = false, status: Boolean = false) =
         HandoffCard(
             T3AssistantPrompt.fit(request),
             requestId,
             title = title,
             pendingPictures = pendingPictures,
+            status = status,
         )
 
     /**
@@ -535,30 +579,30 @@ class AssistantSession(
         }
     }
 
-    /** The same persisted request ID is retried when the leader is still launching the thread. */
-    private suspend fun startThread(mine: String, entryId: String, card: HandoffCard): String? {
+    /**
+     * Starts hand-off [entryId]'s thread; the same persisted request ID is
+     * retried while the leader is still launching it ([queued] hears that
+     * it is). Once it has an agent ID the card opens it, and its status
+     * shows in the chat when the card asks for that.
+     */
+    private suspend fun startThread(mine: String, entryId: String, card: HandoffCard, queued: () -> Unit): String? {
         if (card.agentId.isNotBlank()) return card.agentId
         storing?.cancel()
         if (!ConversationStore.saveBeforeLaunch(app, snapshot()) || conversationId != mine) return null
         val model = t3ProfileModel(card.profile)
-        val project = pickedProject(mine, entryId, card)
-        var wait = 1500L
-        while (conversationId == mine) {
-            val agent: Agent = PrismApi.call(app) {
+        // A request start_t3_agent already sent goes again as it was.
+        val project = if (card.queued) card.project else pickedProject(mine, entryId, card)
+        val agent: Agent = AssistantLevelCoordinator.launchUntilStarted({ conversationId == mine }, queued) { wait ->
+            PrismApi.call(app, wait) {
                 startAgent("do", AUTO, card.request, card.requestId, model, project)
-            }
-            if (conversationId != mine) return null
-            if (agent.id.isNotBlank()) {
-                transcript = transcript.bindThread(entryId, agent.id, agent.title)
-                save()
-                store(now = true)
-                PrismPush.changed()
-                return agentId
-            }
-            delay(wait)
-            wait = (wait * 2).coerceAtMost(5000L)
-        }
-        return null
+            }.takeIf { it.id.isNotBlank() }
+        } ?: return null
+        transcript = transcript.bindHandoff(entryId, agent.id, agent.title)
+        if (card.status) attachStatus(agent.id, agent.title.ifBlank { card.title })
+        save()
+        store(now = true)
+        PrismPush.changed()
+        return agent.id
     }
 
     /**
@@ -685,7 +729,7 @@ class AssistantSession(
 
     /** Warms the gateway and model selection while the owner speaks. */
     fun warm() {
-        if (!configured || handoff != null) return
+        if (!configured) return
         val url = Settings.assistantUrl(app)
         storeScope.launch(Dispatchers.IO) { Harness.warm(url) }
         storeScope.launch(Dispatchers.IO) {
@@ -725,19 +769,20 @@ class AssistantSession(
 
     /**
      * Debug builds in sample mode only (Sample.RENDER_COMMAND sent from the
-     * overlay): an answer and a hand-off to a sample thread that show what
-     * the assistant's Markdown renders (math, folds, alerts, a page).
+     * overlay): an answer and a sample thread's card and status that show
+     * what the assistant's Markdown renders (math, folds, alerts).
      */
     internal fun showSampleRender() {
         if (!at.quickme.prism.Sample.on(app)) return
         apply(Event.Said(at.quickme.prism.Sample.RENDER_COMMAND))
         apply(Event.Answer(at.quickme.prism.Sample.RENDER_MARKDOWN))
-        transcript = transcript.beginTransfer(
+        transcript = transcript.withHandoff(
             HandoffCard(
                 at.quickme.prism.Sample.RENDER_COMMAND, requestId = "sample-render",
-                agentId = at.quickme.prism.Sample.RENDER_AGENT, title = "Rendering sample",
+                agentId = at.quickme.prism.Sample.RENDER_AGENT, title = "Rendering sample", status = true,
             ),
         )
+        attachStatus(at.quickme.prism.Sample.RENDER_AGENT, "Rendering sample")
         save()
     }
 
@@ -747,6 +792,21 @@ class AssistantSession(
         // The owner said what it is about: the strip's label (once per chat).
         if (e is Event.Said) ChatLabeler.ensure(app, conversationId, transcript)
         save()
+        if (e is Event.ToolFinished) threadCard(Transcript.TOOL_SURFACE + e.callId)
+    }
+
+    /**
+     * A tool left a new T3 thread's card ([entryId]), in a turn or for
+     * Live: a thread started already shows its status when the card asks
+     * for that; one that hasn't started yet is started now (escalate_to_t3,
+     * a start still queued); either gets the files frozen for it as its
+     * tool ran (AssistantLevelCoordinator.handoffShown).
+     */
+    private fun threadCard(entryId: String) {
+        val card = transcript.card(entryId) as? HandoffCard ?: return
+        if (card.followUp) return
+        if (card.agentId.isNotBlank() && card.status) attachStatus(card.agentId, card.title)
+        coordinator.handoffShown(entryId)
     }
 
     /**
@@ -835,7 +895,7 @@ class AssistantSession(
         return when (val r = UiActions.route(entry.surface, action, entry.trusted)) {
             is UiActions.Route.Turn -> {
                 if (running) return "Prism is still answering; try again in a moment."
-                if (!configured && handoff == null) return "The assistant isn't set up on this phone."
+                if (!configured) return "The assistant isn't set up on this phone."
                 actionScope.launch { send(r.prompt, emptyList(), r.shown, background = false, tap = OwnerTap.of(action, trusted = entry.trusted)) }
                 null
             }
@@ -1059,7 +1119,6 @@ class AssistantSession(
         history = Harness.decodeEach(s.history)
         notes.clear()
         hold(old)
-        ThreadChats.sync(app, conversationId, agentId)
     }
 
     /**
@@ -1095,7 +1154,7 @@ class AssistantSession(
         storing?.cancel()
         turns.stop()
         ChatLabeler.forget(app, old)
-        ThreadChats.forget(app, old)
+        StatusThreads.forget(app, old)
         transcript = Transcript()
         history = emptyList()
         notes.clear()
@@ -1136,8 +1195,6 @@ class AssistantSession(
         storing?.cancel()
         if (transcript.isEmpty) return
         val id = conversationId
-        // Its thread's notifications open this chat from now on.
-        agentId?.let { ThreadChats.note(app, id, it) }
         if (now) {
             ConversationStore.save(app, snapshot())
             return

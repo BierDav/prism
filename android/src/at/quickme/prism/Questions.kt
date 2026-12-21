@@ -1,10 +1,10 @@
 // The questions of every T3 thread on every machine Prism reaches
 // (GET /v1/questions). Each open one is a sticky notification (ongoing, so it
 // can't be swiped away; it goes once the question is answered or closed,
-// here, in T3 or elsewhere). A thread an assistant chat was handed to opens
-// that chat (ThreadChats), which shows the question inline (ThreadAsks.kt);
-// any other opens it full screen (QuestionActivity). Either way it is
-// answered with an option or in your own words (POST /v1/questions/{id}/answer).
+// here, in T3 or elsewhere). A tap opens it full screen (QuestionActivity),
+// "Open in T3" the thread itself; it is answered with an option or in your
+// own words (POST /v1/questions/{id}/answer). A chat that started the
+// thread stays the assistant's and doesn't show it (ADR 0007).
 // Approvals are sticky notifications too (Approver), likewise.
 
 package at.quickme.prism
@@ -207,15 +207,9 @@ object QuestionNotifications {
         c: Context, id: String, agentId: String, threadId: String, host: String, environmentId: String,
         tag: String, title: String, text: String, quiet: Boolean,
     ) {
-        // A thread an assistant chat currently follows: that chat, which shows
-        // the question inline (falling back to QuestionActivity if the chat
-        // switches threads, is deleted, or fails to load); any other thread's
-        // on its own screen.
-        val chat = at.quickme.prism.assistant.ThreadChats.chatForAsk(c, agentId, threadId)
         val open = PendingIntent.getActivity(
             c, 0,
-            if (chat != null) at.quickme.prism.assistant.AssistHistory.questionIntent(c, chat, id, agentId, threadId)
-            else QuestionActivity.intent(c, id),
+            QuestionActivity.intent(c, id),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val builder = Notification.Builder(c, PrismPush.CHANNEL_AGENTS)

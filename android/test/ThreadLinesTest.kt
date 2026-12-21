@@ -1,6 +1,6 @@
-// A T3 thread after a hand-off, as the chat shows it (assistant/core/ThreadLines.kt):
-// the thread's items as transcript rows, follow-ups still sending, and the
-// overlay's status (the thread's surface, checked, or the fallback).
+// A T3 thread's status page, as the chat's status pager shows it
+// (assistant/core/ThreadLines.kt): the thread's surface, checked, or the
+// fallback (state, title and latest line).
 //
 //   ./kotlin test -m android
 
@@ -13,13 +13,13 @@ import at.quickme.prism.assistant.a2ui.TextUi
 import at.quickme.prism.assistant.a2ui.catalogComponents
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.PrismCatalog
-import at.quickme.prism.assistant.core.ThreadAskPoll
 import at.quickme.prism.assistant.core.ThreadLines
 import at.quickme.prism.assistant.core.ThreadStatus
 import at.quickme.prism.shared.ActivityItem
 import at.quickme.prism.shared.Agent
 import at.quickme.prism.shared.AgentActivity
 import at.quickme.prism.shared.HtmlEmbed
+import at.quickme.prism.shared.RunningThread
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlin.test.Test
@@ -35,59 +35,6 @@ class ThreadLinesTest {
         ActivityItem(id, type = type, status = status, title = title, text = text, truncated = truncated)
 
     @Test
-    fun itemsBecomeTheTranscriptsOwnRows() {
-        val rows = ThreadLines.entries(
-            listOf(
-                item("1", "user_message", "Fix the backup"),
-                item("2", "command_execution", "$ du -sh /var\n4G", title = ""),
-                item("3", "file_change", status = "running", title = "Edit backup.sh"),
-                item("4", "mcp_tool_call", "permission denied\nmore", status = "failed", title = "restic snapshots"),
-                item("5", "assistant_message", "**Done.** The lock was stale.", truncated = true),
-                item("6", "plan"),
-            ),
-        )
-        assertEquals(
-            listOf(
-                Entry.User("t3:1", "Fix the backup"),
-                Entry.Step("t3:2", "command_execution", "du -sh /var", running = false, failed = false),
-                Entry.Step("t3:3", "file_change", "Edit backup.sh", running = true, failed = false),
-                Entry.Step("t3:4", "mcp_tool_call", "restic snapshots", running = false, failed = true, detail = "permission denied"),
-                Entry.Answer("t3:5", "**Done.** The lock was stale.…"),
-                Entry.Step("t3:6", "plan", "plan", running = false, failed = false),
-            ),
-            rows,
-        )
-    }
-
-    /** A page a thread showed (html_render, worker/src/html_embeds.rs) is a card, bounded; any other step stays a line. */
-    @Test
-    fun aPageTheThreadShowedIsACard() {
-        val page = "<!doctype html><h1>Chart</h1>"
-        val rows = ThreadLines.entries(
-            listOf(
-                item("1", "dynamic_tool", "{\"toolName\": \"html_render\"", title = "Render HTML")
-                    .copy(embed = HtmlEmbed(title = " Sales ", height = 5000, state = HtmlEmbed.OK, html = page)),
-                item("2", "dynamic_tool", title = "Render HTML").copy(embed = HtmlEmbed(title = "Huge", height = 10, state = HtmlEmbed.TOO_LARGE)),
-                item("3", "dynamic_tool", title = "Render HTML").copy(embed = HtmlEmbed(title = "", state = "something new")),
-                item("4", "dynamic_tool", title = "Render HTML")
-                    .copy(embed = HtmlEmbed(title = "Over", height = 300, state = HtmlEmbed.OK, html = "x".repeat(ThreadLines.MAX_PAGE_CHARS + 1))),
-                item("5", "dynamic_tool", title = "Other tool"),
-            ),
-        )
-        assertEquals(
-            listOf(
-                Entry.Page("t3:1", "Sales", page, height = 2000, state = HtmlEmbed.OK),
-                Entry.Page("t3:2", "Huge", "", height = 80, state = HtmlEmbed.TOO_LARGE),
-                Entry.Page("t3:3", "HTML", "", height = 80, state = HtmlEmbed.UNAVAILABLE),
-                Entry.Page("t3:4", "Over", "", height = 300, state = HtmlEmbed.TOO_LARGE),
-                Entry.Step("t3:5", "dynamic_tool", "Other tool", running = false, failed = false),
-            ),
-            rows,
-        )
-    }
-
-    /** Old workers send no `embed`; an old app ignores it (ignoreUnknownKeys, as PrismClient reads). */
-    @Test
     fun theEmbedIsOptionalBothWays() {
         val json = Json { ignoreUnknownKeys = true }
         val old = json.decodeFromString(ActivityItem.serializer(), """{"id":"1","type":"dynamic_tool","status":"completed"}""")
@@ -98,142 +45,6 @@ class ThreadLinesTest {
         )
         assertEquals(HtmlEmbed("T", 300, "ok", "<p>x</p>"), new.embed)
         assertEquals(HtmlEmbed("T", 100, "too_large"), json.decodeFromString(HtmlEmbed.serializer(), """{"title":"T","height":100,"state":"too_large"}"""))
-    }
-
-    @Test
-    fun onlyTheLastAnswerOfARunningThreadStreams() {
-        val running = item("2", "assistant_message", "Half **an", status = "running")
-        assertEquals("t3:2", ThreadLines.streamingAnswer(listOf(item("1", "user_message", "Hi"), running), active = true))
-        assertEquals(null, ThreadLines.streamingAnswer(listOf(running), active = false), "not once the thread stopped")
-        assertEquals(null, ThreadLines.streamingAnswer(listOf(running, item("3", "command_execution", status = "running")), active = true), "not once a step follows it")
-        assertEquals(null, ThreadLines.streamingAnswer(listOf(item("2", "assistant_message", "Done.")), active = true), "not a finished answer")
-        assertEquals(null, ThreadLines.streamingAnswer(emptyList(), active = true))
-    }
-
-    @Test
-    fun theLaunchRequestIsLeftOutAndAppendedContextCut() {
-        val request = "Fix the backup\n\n[Earlier conversation]\nOwner: hi"
-        val rows = ThreadLines.entries(
-            listOf(
-                item("1", "user_message", request),
-                item("2", "assistant_message", "On it"),
-                item("3", "user_message", "and the logs too\n\n[Screen context]\nSettings app"),
-                item("4", "user_message", "   "),
-                item("5", "assistant_message", "  "),
-            ),
-            launch = request,
-        )
-        assertEquals(listOf(Entry.Answer("t3:2", "On it"), Entry.User("t3:3", "and the logs too")), rows)
-        // A request the server cut still counts as the launch.
-        assertTrue(ThreadLines.isLaunch(item("1", "user_message", "Fix the", truncated = true), "Fix the backup"))
-        assertTrue(!ThreadLines.isLaunch(item("1", "user_message", "Fix the"), "Fix the backup"))
-        // A follow-up thread (no launch given) shows every message.
-        assertEquals(2, ThreadLines.entries(listOf(item("1", "user_message", request), item("2", "user_message", "x"))).size)
-        assertEquals("", ThreadLines.ownerWords("[Attachments]\n- a.png"))
-    }
-
-    @Test
-    fun aFollowUpOfOnlyFilesStillShows() {
-        val onlyFiles = "[Screen context]\nHome screen\n\n[Attachments]\n- Screenshot.jpg (image/jpeg, 10 bytes, screenshot)\n" +
-            "- notes (draft).txt (text/plain, 12 bytes)\n```\n- not a file (x)\n```\n[not a block]\n```\n```\n- IMG_1.jpg (image/jpeg, 99 bytes)"
-        assertEquals(listOf("notes (draft).txt", "IMG_1.jpg"), ThreadLines.attachedNames(onlyFiles))
-        assertEquals(
-            listOf(Entry.User("t3:1", "", attachments = listOf("notes (draft).txt", "IMG_1.jpg"))),
-            ThreadLines.entries(listOf(item("1", "user_message", onlyFiles))),
-        )
-        // Only the screen as Prism sent it: no row.
-        assertEquals(emptyList(), ThreadLines.entries(listOf(item("1", "user_message", "[Attachments]\n- s.jpg (image/jpeg, 1 bytes, screenshot)"))))
-        // Words and files: the words, with the files' chips.
-        assertEquals(listOf("a.pdf"), (ThreadLines.entries(listOf(item("1", "user_message", "see\n\n[Attachments]\n- a.pdf (application/pdf, 5 bytes)"))).single() as Entry.User).attachments)
-    }
-
-    @Test
-    fun followUpsSendUntilTheThreadHasThem() {
-        val before = listOf(item("1", "user_message", "first"), item("2", "assistant_message", "ok"))
-        val known = ThreadLines.userMessages(before)
-        val a = ThreadLines.Pending("check the logs", 1_000, known)
-        val b = ThreadLines.Pending("and restart it", 2_000, known)
-        assertEquals(listOf(a, b), ThreadLines.unsent(listOf(a, b), before, 3_000))
-        // The thread has the second one first: it matches by its words.
-        val one = before + item("3", "user_message", "and restart it\n\n[Screen context]\nx")
-        assertEquals(listOf(a), ThreadLines.unsent(listOf(a, b), one, 3_000))
-        // Words it changed: the next new message counts for the oldest.
-        val two = one + item("4", "user_message", "Check the logs please")
-        assertEquals(emptyList(), ThreadLines.unsent(listOf(a, b), two, 3_000))
-        // One that never shows up goes after a while.
-        assertEquals(emptyList(), ThreadLines.unsent(listOf(a), before, 1_000 + ThreadLines.PENDING_MS + 1))
-    }
-
-    @Test
-    fun workingShowsOnlyWhenNothingElseRuns() {
-        val running = Agent("a", state = "running")
-        assertTrue(ThreadLines.working(null))
-        assertTrue(ThreadLines.working(AgentActivity(running, items = listOf(item("1", "assistant_message", "x")))))
-        assertTrue(!ThreadLines.working(AgentActivity(running, items = listOf(item("1", "command_execution", status = "running")))))
-        assertTrue(ThreadLines.working(AgentActivity(running, items = listOf(item("1", "command_execution", status = "running"))), pending = 1))
-        assertTrue(!ThreadLines.working(AgentActivity(Agent("a", state = "finished"))))
-        assertTrue(!ThreadLines.working(AgentActivity(Agent("a", questionPending = true))))
-        // Workers keep questionPending false: an open question still stops "Working…" and puts fallback into Waiting.
-        assertFalse(ThreadLines.working(AgentActivity(running, items = listOf(item("1", "assistant_message", "x"))), asking = true))
-        assertFalse(ThreadLines.working(null, asking = true))
-    }
-
-    @Test
-    fun openQuestionWithQuestionPendingFalseStaysWaitingAndPersistsAcrossPolls() {
-        val running = Agent("a", title = "Deploy", state = "running", questionPending = false)
-        val activity = AgentActivity(running, items = listOf(item("1", "assistant_message", "Which cluster?")))
-
-        // Waiting signal feeds both ThreadStatus.fallback and ThreadLines.working.
-        assertTrue(ThreadStatus.waiting(running, hasQuestions = true))
-        assertFalse(ThreadStatus.waiting(running, hasQuestions = false))
-        assertEquals(ThreadStatus.State.WAITING, ThreadStatus.state(running, asking = true))
-        assertEquals(ThreadStatus.State.WAITING, ThreadStatus.fallback(activity, "Deploy", asking = true).state)
-        assertEquals(ThreadStatus.State.WORKING, ThreadStatus.fallback(activity, "Deploy", asking = false).state)
-        assertFalse(ThreadLines.working(activity, asking = true))
-        assertTrue(ThreadLines.working(activity, asking = false))
-        // An ended agent stays Done/Failed even if an ask flag lags.
-        assertEquals(ThreadStatus.State.FAILED, ThreadStatus.state(Agent("a", state = "failed"), asking = true))
-        assertEquals(ThreadStatus.State.DONE, ThreadStatus.state(Agent("a", state = "finished"), asking = true))
-
-        // Polling with questionPending = false: fetch on read 1, keep the open question across 1.5 s polls,
-        // re-read after ASK_MS while active, and clear only when a fresh read no longer returns it.
-        val poll = ThreadAskPoll(askIntervalMs = 10_000L)
-        var openQuestions = emptyList<String>()
-
-        // t = 0: first read fetches questions and finds q1.
-        assertTrue(poll.shouldFetch(running, openQuestions.isNotEmpty(), nowMs = 0L))
-        openQuestions = listOf("q1")
-        poll.saw(running, openQuestions.isNotEmpty())
-
-        // t = 1500 ms .. 9000 ms: no re-fetch yet, and q1 is NOT cleared.
-        for (t in listOf(1_500L, 3_000L, 6_000L, 9_000L)) {
-            assertFalse(poll.shouldFetch(running, openQuestions.isNotEmpty(), nowMs = t))
-            assertEquals(listOf("q1"), openQuestions)
-        }
-
-        // t = 10_500 ms: ASK_MS elapsed while active -> fresh read runs; if still open, q1 stays.
-        assertTrue(poll.shouldFetch(running, openQuestions.isNotEmpty(), nowMs = 10_500L))
-        poll.saw(running, openQuestions.isNotEmpty())
-        assertEquals(listOf("q1"), openQuestions)
-
-        // t = 20_500 ms: fresh read returns empty -> q1 clears.
-        assertTrue(poll.shouldFetch(running, openQuestions.isNotEmpty(), nowMs = 20_500L))
-        openQuestions = emptyList()
-        poll.saw(running, openQuestions.isNotEmpty())
-        assertEquals(emptyList(), openQuestions)
-
-        // While active with no open questions, still re-reads every ASK_MS to pick up newly opened questions.
-        assertFalse(poll.shouldFetch(running, hasQuestions = false, nowMs = 25_000L))
-        assertTrue(poll.shouldFetch(running, hasQuestions = false, nowMs = 30_500L))
-        openQuestions = listOf("q2")
-        poll.saw(running, openQuestions.isNotEmpty())
-
-        // When the thread finishes while a question is still shown, trigger a fresh read immediately.
-        val finished = Agent("a", state = "finished", questionPending = false)
-        assertTrue(poll.shouldFetch(finished, openQuestions.isNotEmpty(), nowMs = 32_000L))
-        openQuestions = emptyList()
-        poll.saw(finished, openQuestions.isNotEmpty())
-        assertFalse(poll.shouldFetch(finished, hasQuestions = false, nowMs = 50_000L))
     }
 
     @Test
@@ -252,6 +63,24 @@ class ThreadLinesTest {
         assertEquals("T3 thread", ThreadStatus.fallback(AgentActivity(Agent("a", lastMessage = "Earlier answer")), "").title)
         assertEquals("Earlier answer", ThreadStatus.fallback(AgentActivity(Agent("a", lastMessage = "Earlier answer")), "").line)
         assertEquals("Edited backup_script.sh in docs", ThreadLines.plainLine("\n- Edited `backup_script.sh` in __[docs](https://x)__"))
+    }
+
+    /** A thread Prism didn't start: its state as T3's scans saw it, its project for a line. */
+    @Test
+    fun aScannedThreadsFallbackSaysItsStateFromTheScans() {
+        val waiting = RunningThread("t1", title = "Rotate keys", project = "fleet", status = "waiting")
+        assertEquals(ThreadStatus.Fallback(ThreadStatus.State.WAITING, "Rotate keys", "fleet"), ThreadStatus.scanned(waiting, "attached as"))
+        assertEquals(ThreadStatus.State.WORKING, ThreadStatus.scanned(waiting.copy(status = "starting"), "").state)
+        assertEquals("attached as", ThreadStatus.scanned(waiting.copy(title = ""), "attached as").title)
+        // Done only when a scan says so; listed by none after the page stopped asking: not found, never done.
+        assertEquals(ThreadStatus.State.DONE, ThreadStatus.scanned(waiting.copy(status = "idle"), "").state)
+        assertEquals(
+            ThreadStatus.Fallback(ThreadStatus.State.MISSING, "Rotate keys", "Prism can't find this thread now."),
+            ThreadStatus.scanned(null, "Rotate keys"),
+        )
+        assertEquals("T3 thread", ThreadStatus.scanned(null, "").title)
+        // Until then (a launch whose agent row hasn't come): starting, not done.
+        assertEquals(ThreadStatus.Fallback(ThreadStatus.State.WORKING, "Rotate keys", "Starting…"), ThreadStatus.fallback(null, "Rotate keys"))
     }
 
     private fun surface(components: String, catalog: String = PrismCatalog.ID) = Json.parseToJsonElement(

@@ -112,9 +112,12 @@ class PromptsTest {
                 "What Koog is told on every turn the owner starts (overlay, watch, buds): Level 1 didn't do it itself and " +
                     "didn't send it to a T3 thread. Its tools: `prism_run` (the phone's lookups and phone management, the " +
                     "smart home, the web, the owner's accounts), `take_screenshot` when the screen may be read, the T3 " +
-                    "thread tools (ThreadTools: read, message and watch the owner's threads), and `escalate_to_t3`. The last lines change with the phone (time, battery, screen, a call).",
+                    "thread tools (ThreadTools: read, message and watch the owner's threads), `escalate_to_t3` (a new thread, " +
+                    "the chat staying Koog's) and `show_thread_status` (a thread's live status in the chat, or not). " +
+                    "The last lines change with the phone (time, battery, screen, a call).",
                 "System prompt" to SystemPrompt.quickAnswer(sample),
                 "escalate_to_t3 (tool description)" to SystemPrompt.ESCALATE_T3,
+                "status (the start tools' parameter)" to SystemPrompt.STATUS_PARAM,
             ),
             "level2/background.md" to md(
                 "Level 2: Koog in the background",
@@ -126,8 +129,9 @@ class PromptsTest {
                 "Level 3: what a new T3 thread gets",
                 "A thread Level 1 starts (the owner named T3, or the router said `agent`) gets the owner's words, the " +
                     "screen under the overlay, the files (the screenshot, what was attached, what was attached earlier " +
-                    "in the conversation), and the conversation's last 8 lines. One Koog starts with `escalate_to_t3` " +
-                    "gets the request Koog wrote instead of the owner's words.",
+                    "in the conversation), and the conversation's last 8 lines; its live status is attached to the chat. " +
+                    "One Koog starts with `escalate_to_t3` gets the request Koog wrote instead of the owner's words. " +
+                    "Either way the chat stays the assistant's: the thread gets a card in it, nothing more is sent into it.",
                 "First message" to handoff,
             ),
             "chat-labels.md" to md(

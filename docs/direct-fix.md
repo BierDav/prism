@@ -72,12 +72,13 @@ machine (`host:<machine>/<id>`) makes target `auto` that machine
 pre-claimed for that machine's live host and the leader never sees it. A
 repository project or scratch still goes to the leader, which picks the
 machine (without a model call); so does `auto` when the phone's pick fails
-or takes too long. The picked project is kept on the chat's hand-off, so a
-retried start sends the same request.
+or takes too long. The picked project is kept on the thread's card in the
+chat, so a retried start sends the same request.
 
-While the request runs, the overlay already shows the hand-off as the
-thread starting (`assistant/ThreadFollow.kt`) and binds it to the thread
-once the start answers.
+While the request runs, the chat already shows the thread's card as
+starting and binds it to the thread once the start answers (Open in T3 then
+opens it). The chat stays the assistant's
+([ADR 0007](decisions/0007-chat-stays-the-assistants.md)).
 
 Anything else is written unclaimed, for the leader, which routes it by the
 same rules or runs it itself. The device checks the workers' health first

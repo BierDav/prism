@@ -1,9 +1,9 @@
-// A chat handed to a T3 thread (assistant/ThreadView.kt): full screen, the
-// thread's rows going on with the chat's own (Open in T3 and Stop in the
-// title bar, a follow-up still sending); in the overlay, only where the
-// thread is now (the fallback line, or the status surface the thread
-// composes: text, a progress bar, metric tiles, a checklist, or all of
-// them), and what it asks inline: its question and its approval.
+// A chat that started a T3 thread (ADR 0007): the thread's card where it
+// started (Open in T3), the chat going on with the assistant, and at its end
+// the live status of the threads attached to it (assistant/ThreadView.kt),
+// a page each that the owner swipes through: the fallback line, or the
+// status surface the thread composes (text, a progress bar, metric tiles,
+// a checklist, or all of them).
 
 package at.quickme.prism.previews
 
@@ -16,131 +16,104 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import at.quickme.prism.GeminiColors
-import at.quickme.prism.Sample
 import at.quickme.prism.assistant.AssistantTranscript
-import at.quickme.prism.assistant.FollowedAgent
 import at.quickme.prism.assistant.HistoryChat
-import at.quickme.prism.assistant.ThreadAsks
+import at.quickme.prism.assistant.ThreadPage
 import at.quickme.prism.assistant.core.Event
 import at.quickme.prism.assistant.core.HandoffCard
+import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.Transcript
 import at.quickme.prism.shared.ActivityItem
 import at.quickme.prism.shared.Agent
 import at.quickme.prism.shared.AgentActivity
 import at.quickme.prism.shared.AgentThread
-import at.quickme.prism.shared.Approval
-import at.quickme.prism.shared.Question
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 
 private const val REQUEST = "The Paperless backup on david-server hasn't run since Friday; find out why and fix it."
 
-/** The owner's words, then the hand-off to thread a7 (the escalation's record). */
-private fun handedOff(): Pair<Transcript, String> {
-    val t = Transcript()
-        .after(Event.Said("The paperless backup is stale again, can you get someone on it"))
-        .beginTransfer(HandoffCard(REQUEST, "r1", title = "Paperless backup"))
-    val entry = checkNotNull(t.t3Handoff()).first
-    return t.bindThread(entry, "a7", "Paperless backup") to entry
-}
+/** The owner's words, the thread the assistant started (its card) and its answer. */
+private fun started(): Transcript = Transcript()
+    .after(Event.Said("The paperless backup is stale again, can you get someone on it"))
+    .after(Event.ToolStarted("c1", Tools.ESCALATE_T3, "Starting a T3 thread"))
+    .after(Event.ToolFinished("c1", Tools.ESCALATE_T3, "", HandoffCard(REQUEST, "r1", "a7", title = "Paperless backup", status = true)))
+    .after(Event.Answer("I started a T3 thread to find out why the Paperless backup stopped and fix it. Its status shows below."))
 
 private fun item(n: Int, type: String, text: String, status: String = "completed", title: String = "") =
     ActivityItem("i$n", n.toLong(), "r1", type, status, title, text)
 
-private fun activity(state: String = "running", questionPending: Boolean = false, surface: JsonObject? = null) = AgentActivity(
+private fun activity(state: String = "running", questionPending: Boolean = false, surface: JsonObject? = null, id: String = "a7", title: String = "Fix the stale Paperless backup") = AgentActivity(
     Agent(
-        id = "a7", title = "Fix the stale Paperless backup", target = "david-server", state = state, questionPending = questionPending,
-        t3 = AgentThread("env", "a7", "david-server"),
+        id = id, title = title, target = "david-server", state = state, questionPending = questionPending,
+        t3 = AgentThread("env", id, "david-server"),
     ),
     state,
     listOf(
         item(1, "user_message", REQUEST),
-        item(2, "assistant_message", "Checking the backup job's **last runs** first."),
-        item(3, "command_execution", "$ kubectl -n paperless get cronjobs"),
-        item(4, "command_execution", "$ restic -r s3:backups/paperless snapshots", status = "failed", title = "restic snapshots"),
-        item(5, "assistant_message", "The repository is **locked** since Monday 03:00: a run was killed mid-backup and left its lock."),
-        item(6, "user_message", "Remove the lock and run it now\n\n[Screen context]\nPrism, Alerts tab"),
-        item(7, "file_change", "", status = "running", title = "Edit paperless/backup-cronjob.yaml"),
+        item(2, "command_execution", "$ restic -r s3:backups/paperless snapshots", status = "failed", title = "restic snapshots"),
+        item(3, "assistant_message", "The repository is **locked** since Monday 03:00: a run was killed mid-backup and left its lock."),
     ),
     statusSurface = surface,
 )
 
-private val noAsks = ThreadAsks(answer = { _, _ -> null }, deny = {}, approve = { _, _ -> })
+/** A status page of [activity]. */
+private fun page(activity: AgentActivity) =
+    ThreadPage(activity.agent.id, activity.agent.title, activity, null, null, onOpen = {}, onDismiss = {})
 
-private fun followed(
-    entry: String,
-    activity: AgentActivity?,
-    pending: List<String> = emptyList(),
-    question: Question? = null,
-    approval: Approval? = null,
-    onExpand: (() -> Unit)? = {},
-) = FollowedAgent(
-    "a7", "Paperless backup", activity, pending, null, onOpen = {}, onStop = {},
-    entryId = entry, launch = REQUEST, question = question, approval = approval, asks = noAsks, onExpand = onExpand,
-)
-
-/** Full screen: the thread's rows after the hand-off, a follow-up sending, Stop and Open in T3 in the title bar. */
+/** Full screen: the thread's card in the chat, and two attached threads' status pages at its end. */
 @ScreenPreviews
 @androidx.compose.runtime.Composable
-private fun ThreadRowsPreview() = Themed {
-    val (t, entry) = handedOff()
+private fun ThreadChatPreview() = Themed {
     HistoryChat(
-        transcript = t, running = false, loading = false, error = null, configured = true, canSend = true,
+        transcript = started(), running = false, loading = false, error = null, configured = true, canSend = true,
         text = "", onText = {}, onSend = {}, onAction = null, onNew = {}, onBack = {},
-        agent = followed(entry, activity(), pending = listOf("Tell me when the snapshot is there")),
+        statuses = listOf(page(activity()), page(activity(state = "finished", id = "a8", title = "Rotate the backup keys"))),
     )
 }
 
-/** The overlay's panel as it shows the thread: [agent]'s status only. */
+/** The overlay's panel with the status pager: [pages], a page each. */
 @Composable
-private fun OverlayThread(agent: (String) -> FollowedAgent) = Part {
+private fun OverlayThread(vararg pages: ThreadPage) = Part {
     GeminiColors {
         Box(Modifier.background(BottomSheetDefaults.ScrimColor).padding(12.dp)) {
-            val (t, entry) = handedOff()
-            AssistantTranscript(t, running = false, agent = agent(entry), onNew = {}, onAction = null, modifier = Modifier.fillMaxWidth())
+            AssistantTranscript(started(), running = false, statuses = pages.toList(), onNew = {}, onAction = null, modifier = Modifier.fillMaxWidth())
         }
     }
 }
 
-/** The overlay without a status surface: the thread's state, title and latest line. */
+/** One page without a status surface: the thread's state, title and latest line. */
 @PartPreviews
 @Composable
-private fun ThreadStatusPreview() = OverlayThread { followed(it, activity()) }
+private fun ThreadStatusPreview() = OverlayThread(page(activity()))
 
-/** The overlay with the status surface the thread composes (drawn display-only). */
+/** Two attached threads: the first page shows, a dot each below. */
 @PartPreviews
 @Composable
-private fun ThreadStatusSurfacePreview() = OverlayThread { followed(it, activity(surface = STATUS_SURFACE)) }
+private fun ThreadStatusPagerPreview() = OverlayThread(
+    page(activity(surface = STATUS_SURFACE)),
+    page(activity(state = "waiting", questionPending = true, id = "a8", title = "Rotate the backup keys")),
+)
 
-/** The thread's question inline in the overlay, answered by option or in the owner's words. */
+/** The page with the status surface the thread composes (drawn display-only). */
 @PartPreviews
 @Composable
-private fun ThreadQuestionPreview() = OverlayThread {
-    followed(it, activity(state = "waiting", questionPending = true), question = Sample.questions().first())
-}
-
-/** The thread's approval inline, signed with the fingerprint on Approve. */
-@PartPreviews
-@Composable
-private fun ThreadApprovalPreview() = OverlayThread {
-    followed(it, activity(state = "waiting"), approval = Sample.approval())
-}
+private fun ThreadStatusSurfacePreview() = OverlayThread(page(activity(surface = STATUS_SURFACE)))
 
 /** A status as a progress bar: how far the backup is, and a step that can't tell (it moves on its own). */
 @PartPreviews
 @Composable
-private fun ThreadStatusProgressPreview() = OverlayThread { followed(it, activity(surface = status(
+private fun ThreadStatusProgressPreview() = OverlayThread(page(activity(surface = status(
     """{"id": "root", "component": "Column", "children": ["title", "bar", "verify"]},
        {"id": "title", "component": "Text", "text": "Backing up Paperless", "variant": "h4"},
        {"id": "bar", "component": "Progress", "value": {"@path": "/done"}, "label": "2 of 3 snapshots written"},
        {"id": "verify", "component": "Progress", "label": "Checking the repository"}""",
     """{"done": 0.66}""",
-))) }
+))))
 
 /** A status as a metrics dashboard: four tiles in two rows, each in its tone. */
 @PartPreviews
 @Composable
-private fun ThreadStatusMetricsPreview() = OverlayThread { followed(it, activity(surface = status(
+private fun ThreadStatusMetricsPreview() = OverlayThread(page(activity(surface = status(
     """{"id": "root", "component": "Column", "children": ["title", "top", "bottom"]},
        {"id": "title", "component": "Text", "text": "Upload test benchmark", "variant": "h4"},
        {"id": "top", "component": "Row", "children": ["tests", "p95"]},
@@ -150,24 +123,24 @@ private fun ThreadStatusMetricsPreview() = OverlayThread { followed(it, activity
        {"id": "flaky", "component": "Metric", "label": "Flaky runs", "value": 2, "caption": "of 50", "tone": "bad"},
        {"id": "cost", "component": "Metric", "label": "Spent", "value": {"@path": "/cost"}, "unit": "USD"}""",
     """{"cost": 1.84}""",
-))) }
+))))
 
 /** A status as a checklist: done, failed, skipped, the active step spinning, pending; "n of m" at the top. */
 @PartPreviews
 @Composable
-private fun ThreadStatusChecklistPreview() = OverlayThread { followed(it, activity(surface = status(
+private fun ThreadStatusChecklistPreview() = OverlayThread(page(activity(surface = status(
     """{"id": "root", "component": "Checklist", "title": "Fix the stale backup", "items": [
          {"label": "Find why the job stopped", "state": "done"},
          {"label": "Read the restic logs", "state": "failed"},
          {"label": "Notify on Matrix", "state": "skipped"},
          {"label": "Remove the stale lock", "state": "active"},
          {"label": "Run the backup and verify it", "state": "pending"}]}""",
-))) }
+))))
 
 /** A status that mixes them all: heading and detail, progress, two tiles and a long checklist (only where it stands). */
 @PartPreviews
 @Composable
-private fun ThreadStatusMixedPreview() = OverlayThread { followed(it, activity(surface = status(
+private fun ThreadStatusMixedPreview() = OverlayThread(page(activity(surface = status(
     """{"id": "root", "component": "Column", "children": ["title", "detail", "bar", "tiles", "steps"]},
        {"id": "title", "component": "Text", "text": "Fixing the flaky upload test", "variant": "h3"},
        {"id": "detail", "component": "Text", "text": "Bisecting the retry change on david-tp", "variant": "caption"},
@@ -179,19 +152,16 @@ private fun ThreadStatusMixedPreview() = OverlayThread { followed(it, activity(s
          {"label": "Reproduce", "state": "done"}, {"label": "Write a failing test", "state": "done"},
          {"label": "Bisect", "state": "active"}, {"label": "Fix the race", "state": "pending"},
          {"label": "Run 50 times", "state": "pending"}, {"label": "Open the PR", "state": "pending"}]}""",
-))) }
+))))
 
 /** Status text with an inline Markdown link and a URL, both displayed as plain text. */
 @PartPreviews
 @Composable
-private fun ThreadStatusLinkPreview() = OverlayThread {
-    val surface = status(
-        """{"id": "root", "component": "Column", "children": ["title", "body"]},
-           {"id": "title", "component": "Text", "text": "CI is red on main", "variant": "h4"},
-           {"id": "body", "component": "Text", "text": "See [the failing run](https://ci.example/run/9) and https://ci.example/logs. **3 tests** time out."}""",
-    )
-    followed(it, activity(surface = surface), onExpand = null)
-}
+private fun ThreadStatusLinkPreview() = OverlayThread(page(activity(surface = status(
+    """{"id": "root", "component": "Column", "children": ["title", "body"]},
+       {"id": "title", "component": "Text", "text": "CI is red on main", "variant": "h4"},
+       {"id": "body", "component": "Text", "text": "See [the failing run](https://ci.example/run/9) and https://ci.example/logs. **3 tests** time out."}""",
+))))
 
 /** A status surface of [components] (A2UI v1.0, Prism's catalog) and [data]. */
 private fun status(components: String, data: String = "{}") = Json.parseToJsonElement(

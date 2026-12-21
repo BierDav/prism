@@ -33,7 +33,10 @@ the chat shows up in Live and the other way round. In the chat,
 the model is marked read as the call returns. Only Live speaks reports. Here
 too `list_threads` and `send_message` replace `list_t3_threads` and
 `send_to_t3_thread`. `start_t3_agent` and `escalate_to_t3` stay for new
-work.
+work. The chat stays the assistant's when they start a thread
+([ADR 0007](decisions/0007-chat-stays-the-assistants.md)): the thread gets a
+card in it, and `show_thread_status` attaches or detaches any thread's live
+status, a page each in the chat's status pager.
 
 ## Flow
 

@@ -1,6 +1,7 @@
-// Shared Level 1 / Koog / T3-thread turn routing and handoff picture lifecycle
-// for [AssistantSession]. Kept free of Android imports so JVM tests
-// (AssistantLevelsTest) exercise the exact production routing logic.
+// Shared Level 1 / Koog / new-T3-thread turn routing and the new threads'
+// launches (their pictures included) for [AssistantSession]. Kept free of
+// Android imports so JVM tests (AssistantLevelsTest) exercise the exact
+// production routing logic.
 
 package at.quickme.prism.assistant
 
@@ -13,24 +14,31 @@ import at.quickme.prism.assistant.core.Level1Context
 import at.quickme.prism.assistant.core.LocalRouteResult
 import at.quickme.prism.assistant.core.SentFile
 import at.quickme.prism.assistant.core.T3AssistantPrompt
-import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.ToolCard
 import at.quickme.prism.assistant.core.Transcript
 import at.quickme.prism.assistant.core.assistantRoute
 import at.quickme.prism.assistant.core.localCardEvents
+import at.quickme.prism.shared.PrismError
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Coordinates message preparation (Level 1), turn routing (Level 1 local,
- * Koog, StartThread, or follow-up Thread), and preserving pending pictures
- * across a failed initial thread launch until `startThread` binds an agent ID.
+ * Koog, or a new T3 thread) and the launches of the threads a chat starts.
+ * A chat never becomes a T3 chat (ADR 0007): a new thread gets its card in
+ * the chat (HandoffCard) and every later message goes through Level 1 again.
+ * A thread's files are frozen as its start tool runs ([rememberLaunchFiles])
+ * and kept across a failed launch until `startThread` binds an agent ID.
  */
 internal class AssistantLevelCoordinator(
-    scope: CoroutineScope,
-    main: CoroutineDispatcher,
+    private val scope: CoroutineScope,
+    private val main: CoroutineDispatcher,
     private val conversationId: () -> String,
     private val transcript: () -> Transcript,
     private val setTranscript: (Transcript) -> Unit,
@@ -53,16 +61,14 @@ internal class AssistantLevelCoordinator(
         conversation: String,
         attachments: Int,
     ) -> LocalRouteResult,
-    private val newHandoff: (request: String, requestId: String, title: String, pendingPictures: Boolean) -> HandoffCard,
-    private val startThread: suspend (conversation: String, entryId: String, card: HandoffCard) -> String?,
-    private val sendToThread: suspend (
-        agentId: String,
-        text: String,
-        screen: String,
-        files: List<AssistAttachment>,
-        requestId: String,
-        missingInitialPictures: Boolean,
-    ) -> Unit,
+    private val newHandoff: (request: String, requestId: String, title: String, pendingPictures: Boolean, status: Boolean) -> HandoffCard,
+    /**
+     * Starts hand-off [entryId]'s thread (or finds it started) and binds it
+     * to the card: its agent ID, or null when the chat moved on. It calls
+     * [queued] once the leader has the request but hasn't launched it yet
+     * (it goes on asking until it has).
+     */
+    private val startThread: suspend (conversation: String, entryId: String, card: HandoffCard, queued: () -> Unit) -> String?,
     /** Sends a new thread's pictures; false when they didn't get there (nothing was sent). */
     private val sendPictures: suspend (agentId: String, files: List<AssistAttachment>, requestId: String) -> Boolean,
     private val runKoog: suspend (turn: Turns.Turn, screen: String) -> Unit,
@@ -72,24 +78,29 @@ internal class AssistantLevelCoordinator(
     private val onLocalAnswer: (said: String, answer: String) -> Unit = { _, _ -> },
     /**
      * A file the owner sent earlier in the conversation (Entry.User.files),
-     * as a hand-off sends it: its original kept in AttachmentStore, or null
+     * as a new thread gets it: its original kept in AttachmentStore, or null
      * when the phone no longer has it.
      */
     private val keptFile: suspend (SentFile) -> AssistAttachment? = { null },
 ) {
-    /**
-     * A turn is handing this conversation to a new T3 thread (its transfer
-     * not recorded yet): Level 1 no longer looks at what follows.
-     */
-    private var handingOff: String? = null
     private var turnRunning = false
 
     /**
-     * Pictures waiting for a new thread's launch to bind an agent ID, keyed by
-     * `HandoffCard.requestId`. Kept across failed initial launches and sent once
-     * `startThread` returns an agent ID.
+     * The files of each new thread, keyed by `HandoffCard.requestId`, as they
+     * were when its start tool ran: kept across failed initial launches and
+     * sent once `startThread` returns an agent ID.
      */
     private val pendingHandoffPictures = HashMap<String, List<AssistAttachment>>()
+
+    /**
+     * A hand-off card's launch under way ([job]); [settled] completes once
+     * the thread started (and got its files), the leader queued it (the job
+     * goes on until it starts) or the launch ended.
+     */
+    private class Launch(val job: Job, val settled: CompletableDeferred<Unit>)
+
+    /** The launch of each hand-off card's thread under way, by its entry. */
+    private val launches = HashMap<String, Launch>()
 
     val turns = Turns(
         scope,
@@ -106,35 +117,150 @@ internal class AssistantLevelCoordinator(
         koogConfigured = configured,
     )
 
-    /** Remembers the files (the screen, what the owner attached) of an in-turn escalation (`escalate_to_t3`). */
-    fun rememberEscalationPictures(turn: Turns.Turn, requestId: String, files: List<AssistAttachment>) {
-        if (conversationId() == turn.conversation && files.isNotEmpty()) pendingHandoffPictures[requestId] = files
+    /**
+     * A start tool (escalate_to_t3, start_t3_agent, in a turn or for Live)
+     * is starting the thread of [requestId] in [conversation]: it gets
+     * [files], as they are now, and nothing sent after (an empty list stays
+     * empty). They go once its card is in the chat ([handoffShown]) and the
+     * thread has an ID. Returns whether there are any (the card's
+     * `pendingPictures`).
+     */
+    fun rememberLaunchFiles(conversation: String, requestId: String, files: List<AssistAttachment>): Boolean {
+        if (conversationId() != conversation || files.isEmpty()) return false
+        pendingHandoffPictures[requestId] = files
+        return true
     }
 
     /**
-     * What a hand-off in [turn] sends the new thread: the turn's files (the
-     * screen, what the owner attached to its messages), then what the owner
-     * attached earlier in the conversation ([conversationFiles]).
+     * A start tool's [start] for [requestId], with [files] frozen for it
+     * ([rememberLaunchFiles]; [start] hears whether there are any). A start
+     * that fails or is cancelled leaves no card to send them, so they are
+     * let go (a camera frame included).
+     */
+    internal suspend fun <T> withLaunchFiles(
+        conversation: String,
+        requestId: String,
+        files: List<AssistAttachment>,
+        start: suspend (pictures: Boolean) -> T,
+    ): T {
+        val pictures = rememberLaunchFiles(conversation, requestId, files)
+        try {
+            return start(pictures)
+        } catch (e: Throwable) {
+            pendingHandoffPictures.remove(requestId)
+            throw e
+        }
+    }
+
+    /**
+     * What a new thread started in [turn] gets: the turn's files (the
+     * screen, what the owner attached to its messages so far), then what
+     * the owner attached earlier in the conversation ([conversationFiles]).
      */
     internal suspend fun handoffFiles(turn: Turns.Turn): List<AssistAttachment> =
         conversationFiles(turnFiles(turn), transcript(), keptFile)
 
-    /** Clears in-memory pending handoff pictures when leaving a conversation. */
+    /** What a thread Live starts gets: the camera's view while it is on, then the conversation's files. */
+    internal suspend fun liveFiles(camera: AssistAttachment?): List<AssistAttachment> =
+        conversationFiles(listOfNotNull(camera), transcript(), keptFile)
+
+    /** Clears in-memory pending handoff pictures and launches when leaving a conversation. */
     fun clearPendingPictures() {
         pendingHandoffPictures.clear()
+        launches.clear()
     }
 
     /**
-     * Level 1 (System One) looks at a message of [conversation] as it is
-     * prepared (Turns.decide), steer or not, until the conversation is handed
-     * off to a T3 thread: it may answer it itself ([answeredLocally]), hand
-     * it to Koog (which it then steers, when a turn runs) or to a new thread.
-     * It reads what the owner wrote or said and how many photos or files
-     * came with it: with them it only picks between Koog and a thread
-     * ("Exam t3" and a photo goes to a thread; LocalRouter).
+     * Hand-off card [entryId] is in the chat (a start tool's, as its call
+     * finished, in a turn or for Live): a thread not started yet is started
+     * now, while the model goes on with its answer, and a started one gets
+     * the files frozen for it ([rememberLaunchFiles]). A turn waits until
+     * the launch is settled (started, or queued at the leader), not longer.
+     */
+    fun handoffShown(entryId: String) {
+        val card = transcript().card(entryId) as? HandoffCard ?: return
+        if (card.followUp || card.requestId.isBlank() || card.failed.isNotBlank()) return
+        if (card.agentId.isNotBlank() && card.requestId !in pendingHandoffPictures) return
+        val mine = conversationId()
+        if (launches[entryId]?.job?.isActive == true) return
+        val settled = CompletableDeferred<Unit>()
+        val job = scope.launch(main) {
+            try {
+                startHandoff(mine, entryId) { settled.complete(Unit) }
+            } finally {
+                settled.complete(Unit)
+            }
+        }
+        launches[entryId] = Launch(job, settled)
+    }
+
+    /** Waits until hand-off [entryId]'s launch is settled: its thread started, the leader queued it, or it ended. */
+    private suspend fun settled(entryId: String) {
+        launches[entryId]?.settled?.await()
+    }
+
+    /**
+     * Starts hand-off [entryId]'s thread and gives it its pictures. A launch
+     * that fails says why in the chat. A failure the leader recorded for
+     * the request (asking again gives the same: [definitive]) marks the card
+     * failed; any other leaves it unstarted, and the chat's next turn tries
+     * again with the same request ID (and pictures). Returns the thread's
+     * agent ID, or null.
+     */
+    private suspend fun startHandoff(mine: String, entryId: String, queued: () -> Unit = {}): String? {
+        val card = transcript().card(entryId) as? HandoffCard ?: return null
+        // start_t3_agent's answer said so already: the turn needn't wait for another.
+        if (card.queued) queued()
+        return try {
+            val agent = startThread(mine, entryId, card, queued) ?: return null
+            deliverPendingPictures(mine, entryId, agent, (transcript().card(entryId) as? HandoffCard) ?: card)
+            onActivity()
+            agent
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (definitive(e) && conversationId() == mine) {
+                (transcript().card(entryId) as? HandoffCard)?.takeIf { it.agentId.isBlank() }?.let {
+                    pendingHandoffPictures.remove(it.requestId)
+                    setTranscript(transcript().withCard(entryId, it.copy(failed = e.message ?: "The launch failed.", pendingPictures = false)))
+                    save()
+                }
+            }
+            onTurnError(mine, e)
+            null
+        }
+    }
+
+    /**
+     * At a turn's start: threads the chat asked for that didn't start (a
+     * failed launch, the app stopped meanwhile) are started now; a started
+     * thread whose pictures didn't get there gets them once more, and
+     * failing again, they are dropped (the owner can send them again).
+     */
+    private suspend fun catchUp(mine: String) {
+        transcript().unstarted().forEach { (id, _) -> handoffShown(id) }
+        for ((id, card) in transcript().handoffs()) {
+            if (card.agentId.isBlank() || !card.pendingPictures || launches[id]?.job?.isActive == true) continue
+            if (deliverPendingPictures(mine, id, card.agentId, card)) forgetPendingPictures(mine, id, card.requestId)
+        }
+    }
+
+    private fun forgetPendingPictures(mine: String, entryId: String, requestId: String) {
+        pendingHandoffPictures.remove(requestId)
+        markPendingPictures(mine, entryId, false)
+    }
+
+    /**
+     * Level 1 (System One) looks at every message of [conversation] as it
+     * is prepared (Turns.decide), steer or not: it may answer it itself
+     * ([answeredLocally]), hand it to Koog (which it then steers, when a
+     * turn runs) or to a new thread. It reads what the owner wrote or said
+     * and how many photos or files came with it: with them it only picks
+     * between Koog and a thread ("Exam t3" and a photo goes to a thread;
+     * LocalRouter). A chat that started a thread is no different.
      */
     internal suspend fun levelOne(conversation: String, m: Steering): LocalRouteResult? {
-        if (conversation != conversationId() || transcript().t3Handoff() != null || handingOff == conversation) return null
+        if (conversation != conversationId()) return null
         val source = m.source ?: return null
         if (m.text.isBlank()) return null
         return try {
@@ -173,20 +299,10 @@ internal class AssistantLevelCoordinator(
         val sent = t.message.screen?.takeIf { !t.background }
         val screen = sent?.description.orEmpty()
         // Level 1 looked at the message as it was prepared (levelOne).
-        val route = assistantRoute(transcript(), configured(), t.message.level1)
-        // Decided before anything suspends: Level 1 doesn't look at what follows a hand-off.
-        if (route == AssistantRoute.StartThread) handingOff = mine
+        val route = assistantRoute(configured(), t.message.level1)
         try {
+            catchUp(mine)
             when (route) {
-                is AssistantRoute.Thread -> {
-                    val id = startThread(mine, route.entryId, route.handoff) ?: return
-                    val missingInitial = deliverPendingPictures(mine, route.entryId, id, route.handoff)
-                    val files = withScreenshot(t.message)
-                    sendToThread(id, text, screen, files, t.message.requestId, missingInitial)
-                    // The thread was told they are missing: they aren't tried again.
-                    if (missingInitial) forgetPendingPictures(mine, route.entryId, route.handoff.requestId)
-                    onActivity()
-                }
                 is AssistantRoute.Local -> {
                     applyEvent(Event.Said(shown ?: text))
                     showLocalCards(route.cards)
@@ -196,20 +312,7 @@ internal class AssistantLevelCoordinator(
                     val before = transcript().entries.mapTo(HashSet()) { it.id }
                     runKoog(t, screen)
                     if (conversationId() != mine) return
-                    startedThread(mine, t, before)
-                    if (conversationId() != mine) return
-                    transcript().t3Handoff()?.takeIf { (_, card) -> card.agentId.isBlank() }?.let { (id, card) ->
-                        val files = pendingHandoffPictures[card.requestId] ?: handoffFiles(t)
-                        if (conversationId() != mine) return
-                        if (files.isNotEmpty()) {
-                            pendingHandoffPictures[card.requestId] = files
-                            if (!card.pendingPictures) markPendingPictures(mine, id, true)
-                        }
-                        val currentCard = (transcript().card(id) as? HandoffCard) ?: card
-                        startThread(mine, id, currentCard)?.let { agent ->
-                            deliverPendingPictures(mine, id, agent, currentCard)
-                        }
-                    }
+                    startedThreads(before)
                 }
                 AssistantRoute.StartThread -> {
                     val previous = earlierConversation(transcript())
@@ -218,14 +321,25 @@ internal class AssistantLevelCoordinator(
                     val prompt = formatForThread(text, screen, files) + previous
                     applyEvent(Event.Said(shown ?: text, attachments.map { it.name }, attachments.mapNotNull { it.sentFile() }))
                     val hasPictures = files.isNotEmpty()
-                    val card = newHandoff(prompt, t.message.requestId, text, hasPictures)
-                    if (hasPictures) pendingHandoffPictures[card.requestId] = files
-                    setTranscript(transcript().beginTransfer(card))
+                    // No model decides here: the owner asked for T3 by name, so its status is attached.
+                    val card = newHandoff(prompt, t.message.requestId, text, hasPictures, true)
+                    rememberLaunchFiles(mine, card.requestId, files)
+                    setTranscript(transcript().withHandoff(card))
                     save()
-                    val (id, transfer) = checkNotNull(transcript().t3Handoff())
-                    startThread(mine, id, transfer)?.let { agent ->
-                        deliverPendingPictures(mine, id, agent, transfer)
+                    val id = transcript().entries.last().id
+                    handoffShown(id)
+                    // Started, or queued at the leader: the launch goes on by itself, and the turn ends.
+                    settled(id)
+                    if (conversationId() != mine) return
+                    val now = transcript().card(id) as? HandoffCard ?: return
+                    val (answer, detail) = when {
+                        now.agentId.isNotBlank() -> startedAnswer(now.agentId, now.title)
+                        launches[id]?.job?.isActive == true -> queuedAnswer(now.title)
+                        // It failed, and the chat says why.
+                        else -> return
                     }
+                    applyEvent(Event.Answer(answer))
+                    onLocalAnswer(text, detail)
                 }
             }
         } catch (e: CancellationException) {
@@ -233,7 +347,6 @@ internal class AssistantLevelCoordinator(
         } catch (e: Exception) {
             onTurnError(mine, e)
         } finally {
-            if (handingOff == mine) handingOff = null
             if (conversationId() == mine) {
                 setTranscript(transcript().settled())
                 save()
@@ -246,7 +359,7 @@ internal class AssistantLevelCoordinator(
      * Delivers any pictures held for a new thread whose launch just bound [agentId].
      * Returns true when the thread still lacks them: their bytes are no longer in
      * memory (a process restart), or sending them failed. A failed send keeps them
-     * pending, so the next follow-up tries again or, failing that, says `MISSING`.
+     * pending, so the chat's next turn tries once more ([catchUp]).
      */
     private suspend fun deliverPendingPictures(
         mine: String,
@@ -271,30 +384,13 @@ internal class AssistantLevelCoordinator(
     }
 
     /**
-     * The turn's model started a thread itself (`start_t3_agent`, which
-     * launches it at once) and so handed the conversation to it: the
-     * conversation's files follow, as with any other hand-off. [before] holds
-     * the entry IDs that existed before the model ran.
+     * The turn's model started threads (escalate_to_t3, start_t3_agent):
+     * the turn ends once each launch it began is settled (started with its
+     * files, or queued at the leader, which then goes on by itself). [before]
+     * holds the entry IDs that existed before the model ran.
      */
-    private suspend fun startedThread(mine: String, t: Turns.Turn, before: Set<String>) {
-        val current = transcript()
-        val (id, card) = current.entries.asReversed().firstNotNullOfOrNull { entry ->
-            val ui = entry as? Entry.Ui ?: return@firstNotNullOfOrNull null
-            if (ui.id in before || (ui.tool != Tools.START_T3 && ui.tool != Tools.PRISM_RUN)) return@firstNotNullOfOrNull null
-            (current.card(ui.id) as? HandoffCard)
-                ?.takeIf { it.agentId.isNotBlank() && !it.followUp && it.requestId.isNotBlank() }
-                ?.let { ui.id to it }
-        } ?: return
-        val files = handoffFiles(t)
-        if (files.isEmpty() || conversationId() != mine) return
-        pendingHandoffPictures[card.requestId] = files
-        markPendingPictures(mine, id, true)
-        deliverPendingPictures(mine, id, card.agentId, (transcript().card(id) as? HandoffCard) ?: card)
-    }
-
-    private fun forgetPendingPictures(mine: String, entryId: String, requestId: String) {
-        pendingHandoffPictures.remove(requestId)
-        markPendingPictures(mine, entryId, false)
+    private suspend fun startedThreads(before: Set<String>) {
+        for ((id, _) in transcript().handoffs()) if (id !in before) settled(id)
     }
 
     private fun markPendingPictures(mine: String, entryId: String, pending: Boolean) {
@@ -307,9 +403,61 @@ internal class AssistantLevelCoordinator(
 
     companion object {
         /**
+         * What the chat answers when Level 1 started thread [agentId] (its
+         * [title]), and what the model's history keeps of it: the thread's
+         * ID, for show_thread_status.
+         */
+        internal fun startedAnswer(agentId: String, title: String): Pair<String, String> {
+            val named = title.trim().takeIf { it.isNotEmpty() }?.let { " “$it”" }.orEmpty()
+            val answer = "Started a T3 thread$named. Its status shows here while it works."
+            return answer to "Started T3 thread $agentId$named; its live status is attached to this chat."
+        }
+
+        /**
+         * What the chat answers when Level 1's new thread ([title]) is queued
+         * at the leader, not started yet: its card shows it when it starts.
+         */
+        internal fun queuedAnswer(title: String): Pair<String, String> {
+            val named = title.trim().takeIf { it.isNotEmpty() }?.let { " “$it”" }.orEmpty()
+            val answer = "Starting a T3 thread$named; its card and status show it once it runs."
+            return answer to "Starting a T3 thread$named: the leader has it queued, with no ID yet. Its card and live status in this chat show it once it runs."
+        }
+
+        /** How long each launch request lets the leader wait for the thread before it answers "queued", s (PrismApi's waitSeconds). */
+        internal const val LAUNCH_WAIT_SECONDS = 1
+
+        /**
+         * Asks the leader for a thread ([ask], each with [LAUNCH_WAIT_SECONDS]:
+         * the thread, or null while it is queued) until it has one or [mine]
+         * no longer holds (null then). [queued] hears of the first queued
+         * answer at once; asking goes on, more slowly.
+         */
+        internal suspend fun <T : Any> launchUntilStarted(mine: () -> Boolean, queued: () -> Unit, ask: suspend (waitSeconds: Int) -> T?): T? {
+            var pause = 1500L
+            while (mine()) {
+                val started = ask(LAUNCH_WAIT_SECONDS)
+                if (!mine()) return null
+                if (started != null) return started
+                queued()
+                delay(pause)
+                pause = (pause * 2).coerceAtMost(5000L)
+            }
+            return null
+        }
+
+        /**
+         * Whether a launch's failure is for good: the leader recorded it for
+         * the request ID (an invalid request, a project it can't find, a
+         * conflict, or "failed": it ran and failed), so asking again gives
+         * the same. Anything else (offline, busy, unavailable) may yet go.
+         */
+        internal fun definitive(e: Throwable): Boolean =
+            e is PrismError && (e.status == 400 || e.status == 404 || e.status == 409 || e.code == "failed")
+
+        /**
          * What a new thread Level 1 starts gets of the conversation before
          * the message (its last 8 lines, after the request): "T3" alone
-         * hands over what was said before it.
+         * takes what was said before it to the thread.
          */
         internal fun earlierConversation(transcript: Transcript): String {
             val previous = transcript.entries.takeLast(8).mapNotNull { entry ->
@@ -349,9 +497,9 @@ internal class AssistantLevelCoordinator(
         /**
          * [files] and, after them, every file the owner attached earlier in
          * [transcript] (its messages' Entry.User.files, newest message first)
-         * whose original the phone still keeps ([kept]): a hand-off takes the
-         * whole conversation to its thread, so the thread gets what the
-         * owner showed in it, not only what came with the last message. Each
+         * whose original the phone still keeps ([kept]): a new thread gets
+         * what the owner showed in the conversation, not only what came
+         * with the last message. Each
          * goes once (by its AttachmentStore ID), and no more than a thread
          * takes with one message (ThreadFiles.MAX_FILES).
          */

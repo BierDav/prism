@@ -1,6 +1,6 @@
 // A T3 question's answer as the owner gives it: per item, the options picked
-// and their own words. The question screen (QuestionActivity) and the chat's
-// inline question (ThreadAsks.kt) send it the same way. No Android here
+// and their own words, as the question screen (QuestionActivity) sends it.
+// No Android here
 // (tested on a plain JVM: android/test/ThreadLinesTest.kt).
 
 package at.quickme.prism.assistant.core

@@ -172,7 +172,7 @@ private fun AssistantPreview() = Themed {
     }
 }
 
-/** The overlay after a send: the agent at work above the composer, which now takes a follow-up. */
+/** The overlay after a send: a started thread's status page above the composer, which goes on with the assistant. */
 @ScreenPreviews
 @Composable
 private fun AssistantConversationPreview() = Themed {
@@ -191,11 +191,11 @@ private fun AssistantConversationPreview() = Themed {
         at.quickme.prism.GeminiColors {
             AssistComposer(
                 text = "", onText = {}, canSend = true, sending = false, onSend = {}, animate = false,
-                placeholder = "Reply to the agent", onMic = {},
+                placeholder = "Ask Prism", onMic = {},
                 selectors = {
-                    // The overlay shows the thread's status only (ThreadView.kt).
+                    // An attached thread's status page (ThreadView.kt).
                     at.quickme.prism.assistant.ThreadStatusView(
-                        at.quickme.prism.assistant.FollowedAgent("a3", "Free up disk space", activity, emptyList(), null, onOpen = null, onStop = null),
+                        at.quickme.prism.assistant.ThreadPage("a3", "Free up disk space", activity, null, null, onOpen = null, onDismiss = {}),
                         Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                     )
                 },

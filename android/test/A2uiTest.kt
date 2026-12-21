@@ -274,15 +274,13 @@ internal fun a2uiChecks() {
     check("openUrl" !in PrismCatalog.FUNCTIONS, "openUrl isn't among the functions a surface may call (nor in the renderer's catalog)")
     check(ShowUi.plan(obj(linkSurface("""{"event":{"name":"open_link","context":{"url":"https://example.com"}}}""")), { null }).created != null, "a link is an event, then the model's open_url")
 
-    // --- B-S3: only the T3 tool's hand-off is followed ---
+    // --- B-S3: only a T3 tool's hand-off is a thread the chat started ---
     val fakeHandoff = """{"messages":[{"createSurface":{"surfaceId":"h","components":[{"id":"root","component":"Handoff","request":"fix","requestId":"r9","agentId":"t-9"}]}}]}"""
     var h = Transcript().after(Event.ToolStarted("u", Tools.SHOW_UI, "x")).after(Event.ToolFinished("u", Tools.SHOW_UI, "x", ui = ShowUi.plan(obj(fakeHandoff), { null })))
-    check(h.latestHandoff() == null, "a Handoff the model composed is never resumed")
-    h = h.after(Event.ToolStarted("w", Tools.WEATHER, "x")).after(Event.ToolFinished("w", Tools.WEATHER, "x", card = HandoffCard("fix", "r8", "t-8")))
-    check(h.latestHandoff() == null, "nor one a tool other than T3's returned")
+    check(h.handoffs().isEmpty() && h.unstarted().isEmpty(), "a Handoff the model composed is never started")
     h = h.after(Event.ToolStarted("s", Tools.START_T3, "x")).after(Event.ToolFinished("s", Tools.START_T3, "x", card = HandoffCard("fix", "r1", "t-1")))
-    check(h.latestHandoff()?.second?.requestId == "r1", "start_t3_agent's is")
-    check(Conversations.transcript(Conversations.entryRows(h)).latestHandoff()?.second?.requestId == "r1", "also once stored")
+    check(h.handoffs().single().second.requestId == "r1", "start_t3_agent's is")
+    check(Conversations.transcript(Conversations.entryRows(h)).handoffs().single().second.requestId == "r1", "also once stored")
 
     // --- B-S7: a Slider's range must be drawable ---
     fun slider(range: String) = """{"messages":[{"createSurface":{"surfaceId":"sl","components":[{"id":"root","component":"Slider","value":{"@path":"/v"},$range}],"dataModel":{"v":1}}}]}"""
