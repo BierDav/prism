@@ -111,15 +111,15 @@ class PromptsTest {
                 "Level 2: Koog, the quick tier",
                 "What Koog is told on every turn the owner starts (overlay, watch, buds): Level 1 didn't do it itself and " +
                     "didn't send it to a T3 thread. Its tools: `prism_run` (the phone's lookups and phone management, the " +
-                    "smart home, the web, the owner's accounts), `take_screenshot` when the screen may be read, and " +
-                    "`escalate_to_t3`. The last lines change with the phone (time, battery, screen, a call).",
+                    "smart home, the web, the owner's accounts), `take_screenshot` when the screen may be read, the T3 " +
+                    "thread tools (ThreadTools: read, message and watch the owner's threads), and `escalate_to_t3`. The last lines change with the phone (time, battery, screen, a call).",
                 "System prompt" to SystemPrompt.quickAnswer(sample),
                 "escalate_to_t3 (tool description)" to SystemPrompt.ESCALATE_T3,
             ),
             "level2/background.md" to md(
                 "Level 2: Koog in the background",
                 "What Koog is told when a wait it set is met (Waiter) and it runs with no one looking, with every phone, " +
-                    "Matrix, T3, browser, wait and subscription tool.",
+                    "Matrix, T3 (the thread tools among them), browser, wait and subscription tool.",
                 "System prompt" to SystemPrompt.build(sample.copy(background = true)),
             ),
             "level3/t3-thread.md" to md(
