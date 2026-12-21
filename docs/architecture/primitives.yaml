@@ -162,7 +162,7 @@ primitives:
       - worker/src/live_watch.rs
       - worker/src/mcp.rs
       - rocky-prism-ffi/src/api.rs
-      - android/src/at/quickme/prism/assistant/LiveThreadTools.kt
+      - android/src/at/quickme/prism/assistant/ThreadTools.kt
       - android/src/at/quickme/prism/assistant/LiveInbox.kt
       - android/src/at/quickme/prism/assistant/LiveAttention.kt
       - android/src/at/quickme/prism/assistant/LiveConversation.kt

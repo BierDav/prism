@@ -37,7 +37,7 @@ internal class LiveInbox(
     private val floor: () -> LiveAttention.Floor,
     /** Speaks [text] locally, then calls back whether it played to its end. */
     private val announce: (text: String, done: (Boolean) -> Unit) -> Unit,
-) {
+) : ThreadInbox {
     /** Unread updates, for the silent indicator. */
     var unread by mutableIntStateOf(0)
         private set
@@ -107,7 +107,7 @@ internal class LiveInbox(
     }
 
     /** For `check_inbox`: the unread items now (the caller acks them once delivered). */
-    suspend fun unreadNow(limit: Int = 10, skip: (LiveInboxItem) -> Boolean = { false }): Pair<List<LiveInboxItem>, Int> {
+    override suspend fun unreadNow(limit: Int, skip: (LiveInboxItem) -> Boolean): Pair<List<LiveInboxItem>, Int> {
         loadInbox()
         return items.filterNot(skip).take(limit) to unread
     }

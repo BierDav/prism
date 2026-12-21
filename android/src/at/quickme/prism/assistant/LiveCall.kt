@@ -64,7 +64,7 @@ internal object LiveCall {
         lateinit var conversation: LiveConversation
         // The delegate's memory across this call's tasks (they run one after another).
         var memory: List<ai.koog.prompt.message.Message>? = null
-        val tools = LiveThreadTools(app)
+        val tools = ThreadTools(app)
         conversation = LiveConversation(app, scope, tools,
             onUser = { target.liveSaid(id, it) },
             onAnswer = { target.liveAnswered(id, it) },

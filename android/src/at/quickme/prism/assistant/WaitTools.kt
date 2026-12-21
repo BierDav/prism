@@ -19,7 +19,7 @@ internal fun waitTools(app: Context, conversation: () -> String): List<Assistant
         "Wait in the background for a T3 agent to finish or ask a question, then continue this conversation. " +
             "When it comes you get a new turn with what arrived and `then`, and your answer reaches the owner as a notification.",
         required = listOf(
-            stringParam("agent", "The agent's ID (from start_t3_agent or list_t3_threads)"),
+            stringParam("agent", "The agent's ID (from start_t3_agent or list_threads)"),
             stringParam("then", "What to do when it comes, standing alone: the owner's goal and every detail you will need (you get only this and the conversation)"),
         ),
         optional = listOf(

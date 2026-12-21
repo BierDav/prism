@@ -170,9 +170,9 @@ class AssistantSession(
 
     /**
      * Does a task GPT-Live handed on (LiveConversation.runDelegation) on the
-     * assistant model, with all of Prism's tools and Live's thread tools
-     * ([liveTools], which find and send to every T3 thread, so the narrower
-     * list_t3_threads and send_to_t3_thread stay out). Its tool calls show in
+     * assistant model, with all of Prism's tools and the thread tools, as
+     * Live's ([liveTools]: what check_inbox hands it is read once Live has
+     * the result). Its tool calls show in
      * the chat as work steps ([progress] hears each), and its answer goes back
      * for Live to say, so Live's words are the chat's answer. The delegate
      * keeps its own [memory] for the call (the chat's history the first time):
@@ -193,7 +193,7 @@ class AssistantSession(
         val m = matrix.also { matrixClient = it }
         val phone = phoneTools(context, ScreenCapture.None, TurnGuard.turn(null)).filterNot { it.name == Tools.SCREENSHOT }
         val delegates = phone + homeTools(app) + matrixTools(m) +
-            t3Tools(app).filterNot { it.name == Tools.LIST_T3 || it.name == Tools.SEND_T3 } + webTools(app) +
+            t3Agents() + webTools(app) +
             waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app)
         val tools = listOf(prismRunTool(delegates)) + liveTools + browserTools(app) { context } +
             uiTools({ ref -> transcript.modelSurface(ref) }, { ref -> transcript.surface(ref)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
@@ -368,9 +368,9 @@ class AssistantSession(
         val home = homeTools(app)
         val chat = matrixTools(m)
         val tools = if (turn.background) {
-            val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + home + chat + t3Tools(app) + webTools(app) +
+            val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + home + chat + t3Agents() + webTools(app) +
                 waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app)
-            listOf(prismRunTool(delegates)) +
+            listOf(prismRunTool(delegates)) + ThreadTools(app).chatTools() +
                 browserTools(app) { context } +
                 uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
         } else {
@@ -385,11 +385,13 @@ class AssistantSession(
                 // appointment and email Papa" is the quick tier's to do,
                 // not something to refuse as read-only.
                 gatewayTools(app)
+            // The owner's T3 threads (read, message, watch) are the quick
+            // tier's too: only new work on a computer goes on to T3.
             listOfNotNull(
                 prismRunTool(delegates),
                 phone.firstOrNull { it.name == Tools.SCREENSHOT && turnCapture != ScreenCapture.None },
                 escalationTool(turn),
-            )
+            ) + ThreadTools(app).chatTools()
         }
         return Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
@@ -410,6 +412,13 @@ class AssistantSession(
             prepareImage = ::scaleImage,
         )
     }
+
+    /**
+     * The T3 tools for starting agents. Existing threads are the thread
+     * tools' (ThreadTools: list_threads, send_message, which reach every T3
+     * thread), so the narrower list_t3_threads and send_to_t3_thread stay out.
+     */
+    private fun t3Agents() = t3Tools(app).filterNot { it.name == Tools.LIST_T3 || it.name == Tools.SEND_T3 }
 
     private fun prismRunTool(delegates: List<AssistantTool>): AssistantTool =
         buildPrismRunTool(delegates)
