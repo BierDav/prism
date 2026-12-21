@@ -14,8 +14,11 @@ PRISM_WRITE_PROMPTS=1 ./kotlin test -m android --include-classes='*PromptsTest'
 ## How a message is routed
 
 Each message the owner says or types (overlay, watch, buds) goes through up
-to three levels, until the conversation is handed to a T3 thread. After that,
-every message goes to that thread.
+to three levels. A chat that starts a T3 thread stays the assistant's
+([ADR 0007](../../docs/decisions/0007-chat-stays-the-assistants.md)): the
+thread gets a card in the chat, its live status a page in the chat's status
+pager when the assistant attaches it, and every later message goes through
+the levels again.
 
 1. **Level 1** (`LocalRouter`), on the phone, in about 200 ms. It decides in
    this order:
@@ -46,10 +49,13 @@ every message goes to that thread.
 2. **Level 2: Koog**, the quick tier: general knowledge, cooking, lookups
    and managing the phone (calls, timers, alarms, apps, flashlight, volume,
    the smart home, the owner's accounts). [`level2/quick.md`](level2/quick.md)
-   is its prompt; it hands work for a computer on with `escalate_to_t3`.
+   is its prompt; it starts a T3 thread for work that needs a computer with
+   `escalate_to_t3`, and decides whether the owner needs its live status
+   (`status`, `show_thread_status`).
    [`level2/background.md`](level2/background.md) is the prompt of a turn
    run in the background when a wait it set is met.
-3. **Level 3: a T3 thread** on one of the owner's machines.
+3. **Level 3: a new T3 thread** on one of the owner's machines, with its
+   live status attached when Level 1 starts it (no model to decide).
    [`level3/project-pick.md`](level3/project-pick.md) picks its project;
    [`level3/t3-thread.md`](level3/t3-thread.md) is what it gets first.
 

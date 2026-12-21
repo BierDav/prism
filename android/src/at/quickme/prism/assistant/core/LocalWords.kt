@@ -9,8 +9,9 @@ package at.quickme.prism.assistant.core
  * "Hand to t3 thread and …", "Ich starte einen T3-Thread"): the message
  * goes to a new thread at once, photos or not, without asking System One,
  * which took a bare "T3" for chit-chat (0.68 to 0.92) and Koog then had to
- * be asked again. A follow-up in a conversation hands the whole
- * conversation over (AssistantLevelCoordinator's StartThread).
+ * be asked again. The thread gets the conversation so far with it and
+ * its live status attached, and the chat stays the assistant's
+ * (AssistantLevelCoordinator's StartThread, ADR 0007).
  */
 object ExplicitThread {
     /** "T3" as a word of its own, also "T-3", "t 3", "T three", "T drei". */

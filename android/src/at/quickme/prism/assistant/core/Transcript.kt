@@ -205,35 +205,31 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
     /** A line saying what the owner did on a card ("Calling Anna"), done. */
     fun did(tool: String, label: String): Transcript = add { Entry.Step(it, tool, label, running = false) }
 
-    /** The transfer record also supplies the divider and is saved with the transcript. */
-    fun beginTransfer(card: HandoffCard): Transcript {
-        if (t3Handoff() != null) return this
-        return add { Entry.Ui(it, Tools.ESCALATE_T3, CardSurfaces.surface(card, it), trusted = true) }
+    /**
+     * The card of a T3 thread a message started without a model (Level 1's
+     * new thread: AssistantLevelCoordinator's StartThread), as
+     * escalate_to_t3's: the chat stays the assistant's, the thread gets this
+     * card (Open in T3) and, when [HandoffCard.status], a status page.
+     */
+    fun withHandoff(card: HandoffCard): Transcript =
+        add { Entry.Ui(it, Tools.ESCALATE_T3, CardSurfaces.surface(card, it), trusted = true) }
+
+    /** Hand-off [entryId]'s thread started as [agentId]: its card can open it now. */
+    fun bindHandoff(entryId: String, agentId: String, title: String): Transcript {
+        val card = card(entryId) as? HandoffCard ?: return this
+        if (card.agentId.isNotEmpty() || agentId.isBlank()) return this
+        return withCard(entryId, card.copy(agentId = agentId, title = title.ifBlank { card.title }))
     }
 
-    fun bindThread(entryId: String, agentId: String, title: String): Transcript {
-        val (id, card) = t3Handoff() ?: return this
-        if (id != entryId || card.agentId.isNotEmpty() || agentId.isBlank()) return this
-        return withCard(id, card.copy(agentId = agentId, title = title.ifBlank { card.title }))
+    /** Every new T3 thread this chat started (each hand-off card, not a follow-up), oldest first, with its entry's ID. */
+    fun handoffs(): List<Pair<String, HandoffCard>> = entries.mapNotNull { e ->
+        (e as? Entry.Ui)?.takeIf { it.trusted }?.let { CardSurfaces.card(it.surface) as? HandoffCard }
+            ?.takeIf { !it.followUp }?.let { e.id to it }
     }
 
-    /** Older conversations can already have a saved hand-off card. */
-    fun t3Handoff(): Pair<String, HandoffCard>? {
-        val handoffs = entries.asReversed().mapNotNull { e ->
-            (e as? Entry.Ui)?.takeIf { it.trusted && it.tool in HANDOFF_TOOLS }
-                ?.let { CardSurfaces.card(it.surface) as? HandoffCard }?.let { e to it }
-        }
-        return (handoffs.lastOrNull { (e, _) -> e.tool == Tools.ESCALATE_T3 }
-            ?: handoffs.firstOrNull { (_, card) -> card.agentId.isNotBlank() }
-            ?: handoffs.firstOrNull { (_, card) -> card.requestId.isNotBlank() && card.failed.isBlank() })
-            ?.let { (e, card) -> e.id to card }
-    }
-
-    /** The newest hand-off to a T3 agent that the T3 tools made, with its entry's ID. */
-    fun latestHandoff(): Pair<String, HandoffCard>? =
-        entries.asReversed().firstNotNullOfOrNull { e ->
-            (e as? Entry.Ui)?.takeIf { it.trusted && it.tool in HANDOFF_TOOLS }?.let { CardSurfaces.card(it.surface) as? HandoffCard }?.let { e.id to it }
-        }
+    /** The hand-offs whose thread hasn't started yet and may still: no agent ID, a request ID to start it with, no failure. */
+    fun unstarted(): List<Pair<String, HandoffCard>> =
+        handoffs().filter { (_, card) -> card.agentId.isBlank() && card.requestId.isNotBlank() && card.failed.isBlank() }
 
     /** Typed cards stored before A2UI as surfaces (their entry's ID the surface's). */
     fun migrated(): Transcript =
@@ -250,7 +246,6 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
     companion object {
         /** How a tool's card's surfaceId starts (its tool call's): never one show_ui may use. */
         const val TOOL_SURFACE = "tool:"
-        const val TRANSFER_NOTE = "Session transferred to T3 thread"
 
         /**
          * The short name of the card of entry [entryId] ("tool:" and its call),
@@ -261,25 +256,26 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
 
         /**
          * Whether a tool's [card] is shown as it comes, without the model
-         * putting it in a surface: a hand-off, and every smart-home change's
-         * card (the owner always sees what changed, to adjust or undo it).
+         * putting it in a surface: a new T3 thread's (each started thread
+         * has its card in the chat, Open in T3 on it), and every smart-home
+         * change's card (the owner always sees what changed, to adjust or undo it).
          */
-        fun shownAlways(tool: String, card: Card?): Boolean = tool == Tools.ESCALATE_T3 || card is HomeCard
+        fun shownAlways(tool: String, card: Card?): Boolean =
+            tool == Tools.ESCALATE_T3 || (card is HandoffCard && !card.followUp) || card is HomeCard
 
         /** What the model is told about a tool's [card] (of entry [entryId]), after the tool's result. */
         fun cardNote(entryId: String, card: Card? = null): String =
             if (card is HomeCard) {
                 "[The owner sees this change's card: each device's state now, its switch, a brightness slider and Undo. " +
                     "Don't show it again; answer in a short sentence, and say which devices didn't change.]"
+            } else if (card is HandoffCard && !card.followUp) {
+                "[The owner sees this thread's card in the chat, with Open in T3. Don't show it again; say in a sentence what you started.]"
             } else {
                 "[Its card \"${cardRef(entryId)}\" is ready but not shown. To show it, put {\"id\": \"…\", \"component\": \"ToolResult\", " +
                     "\"call\": \"${cardRef(entryId)}\"} in a show_ui surface.]"
             }
     }
 }
-
-/** The tools whose cards are hand-offs the overlay follows (and resumes starting). */
-private val HANDOFF_TOOLS = setOf(Tools.START_T3, Tools.SEND_T3, Tools.ESCALATE_T3)
 
 /** How much of a failed tool's message its line keeps. */
 private const val DETAIL_CHARS = 300
