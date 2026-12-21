@@ -99,6 +99,8 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.isOutOfBounds
+import androidx.compose.ui.input.pointer.positionChangedIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -553,6 +555,9 @@ private fun Assist(
     var sending by remember { mutableStateOf(false) }
     // A Live send waiting for its attachments (send()).
     var liveSending by remember { mutableStateOf(false) }
+    // Live asked for and on its way (the unlock, the microphone's permission,
+    // the call starting): the field is Live's from the tap.
+    var liveStarting by remember { mutableStateOf(false) }
     val voice = remember { VoiceInput(context) }
     DisposableEffect(voice) { onDispose { voice.cancel() } }
     // On a call, or while one rings, the overlay doesn't listen as it opens
@@ -1136,18 +1141,24 @@ private fun Assist(
     }
 
     fun startLive(target: AssistantSession) {
+        liveStarting = true
         scope.launch {
-            if (!unlock()) {
-                sendError = "Unlock the phone to go Live."
-                return@launch
+            try {
+                if (!unlock()) {
+                    sendError = "Unlock the phone to go Live."
+                    return@launch
+                }
+                if (session !== target || !target.canStartLive || sending || leaving || LiveCall.current != null) return@launch
+                setAttachMenuOpen(false)
+                keyboard?.hide()
+                voice.cancel()
+                Speaker.stop()
+                sendError = null
+                LiveCall.start(context, target, at.quickme.prism.assistant.ThreadTools.INSTRUCTIONS)
+            } finally {
+                // Started, Live itself shows from here; else the field goes back.
+                liveStarting = false
             }
-            if (session !== target || !target.canStartLive || sending || leaving || LiveCall.current != null) return@launch
-            setAttachMenuOpen(false)
-            keyboard?.hide()
-            voice.cancel()
-            Speaker.stop()
-            sendError = null
-            LiveCall.start(context, target, at.quickme.prism.assistant.ThreadTools.INSTRUCTIONS)
         }
     }
 
@@ -1155,11 +1166,14 @@ private fun Assist(
     val livePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val target = livePermissionTarget
         livePermissionTarget = null
+        liveStarting = false
         if (granted && target != null) startLive(target)
         if (!granted) sendError = "Prism needs microphone access to go Live."
     }
     fun goLive() {
         if (voice.permitted()) startLive(session) else {
+            // Its field stays Live's while Android asks for the microphone.
+            liveStarting = true
             livePermissionTarget = session
             livePermission.launch(Manifest.permission.RECORD_AUDIO)
         }
@@ -1499,6 +1513,7 @@ private fun Assist(
             onMic = ::listen,
             onLive = if (!ghost && session.canStartLive && !sending) ::goLive else null,
             live = live.takeUnless { ghost },
+            liveStarting = liveStarting && !ghost,
             attachments = attached,
             // The outgoing row keeps its offset while the visible row measures the new scroll range.
             attachmentScroll = if (ghost || flat != full) remember { ScrollState(attachmentScroll.value) } else attachmentScroll,
@@ -1746,6 +1761,7 @@ private fun Assist(
                     send = part("prism-send"),
                     attachments = part("prism-attachments"),
                     live = part("prism-live"),
+                    camera = part("prism-camera"),
                 )
                 // The panel and the chips leave as the card grows and come back
                 // as the chat has shrunk; already there when the gesture that
@@ -1820,6 +1836,8 @@ private fun Assist(
                         },
                         onCollapse = { showFull(false) },
                         collapseOnBack = !menuOpen && live == null,
+                        // The camera's picture fills the screen: no handle to pull it down by.
+                        pullDown = live?.videoOn != true,
                         statuses = statuses,
                         composer = {
                             InputCard(Modifier, null, {}, Modifier.atMargin(FullFieldMargin - margin).fillMaxWidth().widthIn(max = 696.dp),
@@ -2002,6 +2020,8 @@ internal class ComposerParts(
     val attachments: Modifier = Modifier,
     /** Live's slot: its button, or × (end Live) while it runs. */
     val live: Modifier = Modifier,
+    /** Live's camera button (and, while the camera is on, which camera), beside the +. */
+    val camera: Modifier = Modifier,
 ) {
     companion object {
         val None = ComposerParts()
@@ -2056,6 +2076,8 @@ internal fun AssistComposer(
     onMic: (() -> Unit)? = null,
     onLive: (() -> Unit)? = null,
     live: LiveConversation? = null,
+    /** Live was asked for and is on its way (unlock, permission, the call starting): the field looks Live already. */
+    liveStarting: Boolean = false,
     /** What is attached, shown at the top of the card. */
     attachments: List<Attached> = emptyList(),
     attachmentScroll: ScrollState? = null,
@@ -2139,6 +2161,7 @@ internal fun AssistComposer(
             onMic = onMic,
             onLive = onLive,
             live = live,
+            liveStarting = liveStarting,
             attachments = attachments,
             attachmentScroll = attachmentScroll,
             onRemove = onRemove,
@@ -2213,6 +2236,7 @@ private fun Composer(
     onMic: (() -> Unit)?,
     onLive: (() -> Unit)?,
     live: LiveConversation?,
+    liveStarting: Boolean,
     attachments: List<Attached>,
     attachmentScroll: ScrollState?,
     onRemove: (Attached) -> Unit,
@@ -2236,6 +2260,12 @@ private fun Composer(
     var focused by remember { mutableStateOf(false) }
     val liveReady = live != null && live.phase != LiveConversation.Phase.Connecting &&
         live.phase != LiveConversation.Phase.Reconnecting
+    // Live's button held down: the field turns Live as the finger lands, not
+    // once the call has started (a finger that slides off takes it back).
+    var livePressed by remember { mutableStateOf(false) }
+    val liveComing = live == null && (livePressed || liveStarting)
+    // With the camera on, its picture is the screen: no handle, no drag.
+    val videoOn = live?.videoOn == true
     // Two rows for what is in the card (text, attachments): animated on its
     // own. And for the keyboard: frame by frame with its own animation, both
     // as it rises and as it goes, so the text moves up as the keyboard does.
@@ -2268,7 +2298,7 @@ private fun Composer(
     )
     // In Live the slot is ×, end Live, until there is something to send:
     // then send, in its place.
-    val sendShown = if (live != null) (if (something) 1f else 0f) else maxOf(sendWanted, keyboard)
+    val sendShown = if (live != null || liveComing) (if (something) 1f else 0f) else maxOf(sendWanted, keyboard)
     // Only the keyboard this field raised; an app's under the overlay doesn't count.
     // (A floating keyboard can show with no bottom inset.) Read whatever the
     // focus: a composable read only once the field has it shifts what comes
@@ -2290,7 +2320,7 @@ private fun Composer(
         label = "mic",
     )
     // In Live the mic's slot holds the mute toggle: always there, still.
-    val micShown = if (live != null) 1f else if (micWanted) micAnimated else minOf(micAnimated, 1f - keyboard)
+    val micShown = if (live != null || liveComing) 1f else if (micWanted) micAnimated else minOf(micAnimated, 1f - keyboard)
     LaunchedEffect(text.isNotEmpty(), imeVisible) {
         if ((text.isNotEmpty() || imeVisible) && voice?.active == true) voice.cancel()
     }
@@ -2332,9 +2362,14 @@ private fun Composer(
     val borealis = remember(dark, colors.primary) { LiveBorealis(dark, colors.primary) }
     var borealisOn by remember { mutableStateOf(false) }
     var borealisDrawn by remember { mutableStateOf(false) }
-    if (live != null) borealisOn = true
+    val liveLook = live != null || liveComing
+    if (liveLook) borealisOn = true
     if (!borealisOn) borealisDrawn = false
-    val liveOn = live != null && (borealisDrawn || !animate)
+    // A field that appears while Live runs (the card grown full screen, or
+    // back) is Live's from its first frame: nothing in it fades in or moves
+    // over, so the parts the two share go straight from one to the other.
+    val liveAtStart = remember { live != null }
+    val liveOn = liveLook && (borealisDrawn || !animate || (liveAtStart && live != null))
     val liveShown by animateFloatAsState(
         if (liveOn) 1f else 0f,
         if (animate) LiveFade else snap(),
@@ -2342,8 +2377,9 @@ private fun Composer(
     )
     // The conversation Live's controls show, kept while they fade out.
     var liveShownFor by remember { mutableStateOf(live) }
-    if (live != null) liveShownFor = live
-    val borealisFrames = if (borealisOn) rememberBorealisFrames(borealis, live) { borealisOn = false } else null
+    // A new press forgets the last call's (its mute shows no more as it fades).
+    if (live != null) liveShownFor = live else if (liveComing) liveShownFor = null
+    val borealisFrames = if (borealisOn) rememberBorealisFrames(borealis, live, starting = liveComing) { borealisOn = false } else null
     // Gemini's card's field: 20 sp without letter spacing (its text styles
     // have none), Google Sans at that optical size. The same in the card and
     // full screen, so the text doesn't change as one grows into the other.
@@ -2405,7 +2441,7 @@ private fun Composer(
             .draggable(
                 drag,
                 Orientation.Vertical,
-                enabled = onExpand != null,
+                enabled = onExpand != null && !videoOn,
                 onDragStarted = { settling?.cancel() },
                 onDragStopped = { velocity ->
                     settling = coroutineContext[kotlinx.coroutines.Job]
@@ -2470,7 +2506,7 @@ private fun Composer(
         // Gemini's handle: inside the card, 6 dp below its top edge, over the
         // plate and under what is in it. Full screen it is at the top (one
         // element with this one).
-        if (!flat) Box(Modifier.matchParentSize()) {
+        if (!flat && !videoOn) Box(Modifier.matchParentSize()) {
             // On Live's plate a lighter handle (onSurfaceVariant: light grey
             // in dark theme, still dark in light) keeps its contrast.
             at.quickme.prism.assistant.DragHandle(
@@ -2522,6 +2558,8 @@ private fun Composer(
                         )
                     }
                     val l = cameraFor
+                    // One element with the other field's camera (ComposerParts.camera).
+                    Row(Modifier.then(parts.camera), verticalAlignment = Alignment.CenterVertically) {
                     if (l != null && cameraShown > 0f) Layout(
                         modifier = Modifier.clipToBounds(),
                         content = {
@@ -2544,6 +2582,7 @@ private fun Composer(
                     }
                     if (camera != null && camera.videoOn) IconButton(onClick = { camera.flipCamera() }) {
                         Icon(GeminiIcons.FlipCamera, "Switch camera", Modifier.size(26.dp))
+                    }
                     }
                 }
                 Box(Modifier.then(parts.field), contentAlignment = Alignment.CenterStart) {
@@ -2642,7 +2681,14 @@ private fun Composer(
                                     val outgoing = Modifier.clearAndSetSemantics {}
                                     val muteButton = @Composable {
                                         val l = liveShownFor
-                                        if (l != null && (live != null || liveShown > 0f)) Box(
+                                        // Live on its way: its mic, unmuted, until the call is there to take the
+                                        // taps (and, the press let go, as it fades back into the mic).
+                                        if (live == null && liveShown > 0f && (liveComing || l == null)) Box(
+                                            Modifier.size(48.dp).graphicsLayer { alpha = liveShown }.clearAndSetSemantics {},
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(GeminiIcons.Mic, null, Modifier.size(28.dp), tint = colors.onSurface)
+                                        } else if (l != null && (live != null || liveShown > 0f)) Box(
                                             Modifier.graphicsLayer { alpha = liveShown }.then(if (live == null) outgoing else Modifier),
                                         ) {
                                             IconButton(
@@ -2671,13 +2717,13 @@ private fun Composer(
                                         }
                                     }
                                     val micButton = @Composable {
-                                        if (mic != null && (live == null || liveShown < 1f)) Box(
-                                            Modifier.graphicsLayer { alpha = 1f - liveShown }.then(if (live != null) outgoing else Modifier),
+                                        if (mic != null && (!liveLook || liveShown < 1f)) Box(
+                                            Modifier.graphicsLayer { alpha = 1f - liveShown }.then(if (liveLook) outgoing else Modifier),
                                         ) {
-                                            MicButton(onClick = { if (live == null) mic() }, pulsing = voiceActive, animate = animate, sends = speaking, enabled = micWanted)
+                                            MicButton(onClick = { if (!liveLook) mic() }, pulsing = voiceActive, animate = animate, sends = speaking, enabled = micWanted)
                                         }
                                     }
-                                    if (live != null) {
+                                    if (liveLook) {
                                         key("mic") { micButton() }
                                         key("mute") { muteButton() }
                                     } else {
@@ -2696,13 +2742,33 @@ private fun Composer(
                     // goes. It is the send button's place too: send takes it
                     // once something is typed.
                     val liveStart = live == null && onLive != null && !something && !sending && !imeVisible
-                    if ((live != null && !something) || liveStart) {
+                    if ((live != null && !something) || liveStart || (liveComing && !something)) {
                         IconButton(onClick = {
                             if (live != null) {
                                 focusManager.clearFocus()
                                 live.end()
-                            } else onLive?.invoke()
-                        }, modifier = parts.live.size(48.dp)) {
+                            } else if (!liveStarting) onLive?.invoke()
+                        }, modifier = parts.live.size(48.dp).pointerInput(live == null) {
+                            if (live != null) return@pointerInput
+                            // Watched, not taken: the button still gets its tap.
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                livePressed = true
+                                try {
+                                    // Until the finger is up (the tap: Live starts), slides
+                                    // off, or a drag (the card's) takes it. Seen after the
+                                    // button: its own taking of the down and up is no drag.
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Final)
+                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!change.pressed || change.isOutOfBounds(size, extendedTouchPadding)) break
+                                        if (change.isConsumed && change.positionChangedIgnoreConsumed()) break
+                                    }
+                                } finally {
+                                    livePressed = false
+                                }
+                            }
+                        }) {
                             Box(contentAlignment = Alignment.Center) {
                                 if (live == null || liveShown < 1f) LiveWave(
                                     Modifier.size(28.dp).graphicsLayer { alpha = 1f - liveShown }, colors.onSurface,
