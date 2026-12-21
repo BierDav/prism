@@ -66,6 +66,12 @@ object AudioContext {
     // Audio service snapshots can still contain released streams. Long.MAX_VALUE means active.
     @Volatile private var liveRecordings = emptyMap<Int, Long>()
     @Volatile internal var liveCommunication = false
+    /**
+     * Live's own call is in Telecom (assistant/LiveTelecom.kt): Telecom's
+     * isInCall then counts it, so only a managed call (the phone's) is
+     * another call.
+     */
+    @Volatile internal var liveTelecomCall = false
 
     /**
      * Until when GPT-Live's WebRTC records (Long.MAX_VALUE while it does): one
@@ -208,7 +214,10 @@ object AudioContext {
 
     @SuppressLint("MissingPermission")
     private fun telecomInCall(a: Context): Boolean = try {
-        a.getSystemService(TelecomManager::class.java)?.isInCall == true
+        val telecom = a.getSystemService(TelecomManager::class.java)
+        // Another VoIP app's call beside Live's still shows in its voice
+        // streams and call notification (AudioState.of).
+        if (liveTelecomCall) telecom?.isInManagedCall == true else telecom?.isInCall == true
     } catch (e: SecurityException) {
         false
     }

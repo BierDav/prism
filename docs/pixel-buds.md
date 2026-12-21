@@ -63,3 +63,36 @@ Prism stayed the assistant: every hold arrived, with the green chime.
 Still open: the buds' voice stream (16 kHz, an unknown codec) could give
 Prism the buds' microphone; other GSound headphones (Bose, Sony) may expect
 another opening.
+
+## Tap to mute in Live
+
+The Pixel Buds app's "Tap to mute and unmute" (Pixel Buds Pro 2: during a
+call, a single tap on either bud mutes or unmutes) works in Live too, because
+Live is a call Android knows (`assistant/LiveTelecom.kt`): a self-managed,
+transactional call in Telecom (Android 14 and later) for as long as Live
+runs. Live's audio, notification and foreground service stay its own
+(`LiveConversation.kt`, `LiveCall.kt`); the call carries its state.
+
+How the tap gets there, as found on the Pixel 11 Pro with Pixel Buds Pro 2
+over LE Audio (2026-12-21, logcat and the apps' code):
+
+- Pixel's `com.google.android.apps.pixel.dcservice` has an InCallService
+  (`DcInCallService`) that includes self-managed calls. While a call is on,
+  the Pixel Buds app (`maestro.companion`) asks it to observe the call's mute
+  and keeps the buds' microphone mute in step with it.
+- A tap mutes the buds, and dcservice mutes the call: with androidx
+  core-telecom's local call silence extension if the app offers it, else
+  with `InCallService.setMuted`. Live gets that as
+  `CallEventCallback.onMuteStateChanged` and mutes (and, quiet for 10 s,
+  closes its session: docs/assistant-audio.md). Live's own mute (its button,
+  the notification) goes to Telecom with `CallControl.requestMuteState`, so
+  the buds follow it.
+- Without a call (Live before this, MODE_IN_COMMUNICATION alone), the tap is
+  LE Audio's media play/pause: it resumed the last player (Quay), whose audio
+  focus ended Live.
+
+The setting says it is limited to the Phone and Google Meet apps; dcservice
+has no allowlist for calls, only for apps that bind its SDK. While Live's
+call is up, Telecom holds the call's audio focus (Live's own focus hold
+gives way to it), and `AudioContext` counts only managed calls as another
+call. Another call, or a hang up from a car or watch, ends Live.
