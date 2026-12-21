@@ -274,8 +274,7 @@ object PrismPush {
             // may have replaced it before this arrived).
             "thread.cleared" -> {
                 val shown = nm.activeNotifications.firstOrNull { it.tag == tag && it.id == 0 }
-                val turn = shown?.notification?.extras?.getString(EXTRA_TURN)
-                if (shown != null && (turn == m.turn || turn == null && shown.notification.`when` <= m.time * 1000)) {
+                if (shown != null && m.clears(shown.notification.extras?.getString(EXTRA_TURN), shown.notification.`when`)) {
                     nm.cancel(tag, 0)
                 }
             }

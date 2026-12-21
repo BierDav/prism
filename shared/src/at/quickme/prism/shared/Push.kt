@@ -78,6 +78,14 @@ data class PushMessage(
     val turn: String
         get() = key.removePrefix("$type:")
 
+    /**
+     * thread.cleared: whether it takes back the thread's notification showing
+     * [shownTurn] (null: posted by an app too old to record it), posted at
+     * [shownAt] (milliseconds). A later turn's notification stays.
+     */
+    fun clears(shownTurn: String?, shownAt: Long): Boolean =
+        if (shownTurn != null) shownTurn == turn else shownAt <= time * 1000
+
     companion object {
         /** The message in an ntfy message's body, or null when it is not one of version 1. */
         fun parse(body: String): PushMessage? = try {
