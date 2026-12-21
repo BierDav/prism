@@ -312,7 +312,7 @@ internal class ThreadTools(private val context: Context) {
             directAnswer("POST", "/v1/live/watches", body, watchId)
         }
         val w = answer.second["watch"] as? JsonObject ?: return "Prism didn't confirm the watch."
-        val heard = if (announce) "I'll say briefly when it reports." else "Updates will wait silently in the inbox."
+        val heard = if (announce) "During a Live call, Live says briefly when it reports; otherwise it waits in the inbox." else "Updates will wait silently in the inbox."
         return when (w.string("state")) {
             "active" -> "Watch ${w.string("watchId")}: ${w.string("detail")} $heard"
             "pending" -> "Watch ${w.string("watchId")} is saved, but T3 hasn't confirmed it yet; Prism keeps trying."
