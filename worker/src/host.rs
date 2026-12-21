@@ -584,6 +584,40 @@ pub struct DrainState {
     pub left: usize,
 }
 
+/// `prism host create`: creates a new Prism database in `data_dir`, which
+/// must be absent or empty, for a Rocky format break that no peer can sync
+/// across (docs/rocky-v74-migration.md). The host that runs it next opens it
+/// in place as the database's owner. Never run while `prism host` runs on
+/// `data_dir`. The root key phrase stays in `prism-root.key` beside the
+/// replica until the operator moves it to fleet's sops.
+pub async fn create_command(data_dir: &Path) -> Result<(), Failure> {
+    if !is_empty_or_absent(data_dir)? {
+        return Err(format!(
+            "{} is not empty: set the old replica aside first; `prism host create` \
+             never replaces a replica",
+            data_dir.display()
+        )
+        .into());
+    }
+    let client = PrismClient::open_or_create(data_dir.display().to_string(), None).await?;
+    let node = client.node().await?;
+    client.close().await?;
+    println!(
+        "created a new Prism database in {} as owner node {node}; its root key phrase is in {}",
+        data_dir.display(),
+        data_dir.join("prism-root.key").display()
+    );
+    Ok(())
+}
+
+fn is_empty_or_absent(path: &Path) -> std::io::Result<bool> {
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => Ok(entries.next().transpose()?.is_none()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
 /// `prism host drain`: asks the running host to drain ([`DRAIN_FILE`]), or
 /// says how far it got. Succeeds once the host holds no recorded launch:
 /// only then may an older binary run on this machine.
@@ -3144,6 +3178,50 @@ mod tests {
         assert!(err.to_string().contains("PRISM_HOST_INVITATION"), "{err}");
         assert_eq!(std::fs::read_dir(dir.path()).expect("ls").count(), 0);
         attachment.close().await;
+    }
+
+    /// `prism host create` makes the owner's replica for a format break: the
+    /// host then opens it in place even with the invitation it joined the
+    /// old database with still configured, and it issues invitations. A
+    /// directory that holds anything is never replaced.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_created_database_opens_in_place_and_create_never_replaces_a_replica() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let replica = dir.path().join("replica");
+        create_command(&replica).await.expect("create");
+        assert!(replica.join("prism-root.key").is_file());
+
+        let old_net = loopback().await;
+        let old = PrismClient::open_or_create(
+            dir.path().join("old").display().to_string(),
+            Some(rocky_sdk::Network::Borrowed(old_net.transport())),
+        )
+        .await
+        .expect("old database");
+        let stale = old
+            .invite(Some("prism-host-david-server"))
+            .await
+            .expect("invite");
+        old.close().await.expect("close");
+        old_net.close().await;
+
+        let attachment = loopback().await;
+        let host = open_replica(
+            &replica.display().to_string(),
+            rocky_sdk::Network::Borrowed(attachment.transport()),
+            env(&[("PRISM_HOST_INVITATION", stale.as_str())]),
+        )
+        .await
+        .expect("opened in place");
+        host.invite(Some("prism-host-david-tp"))
+            .await
+            .expect("the owner invites");
+        host.close().await.expect("close");
+        attachment.close().await;
+        assert!(!rocky_prism::enroll::joined_by_invitation(&replica));
+
+        let err = create_command(&replica).await.expect_err("refused");
+        assert!(err.to_string().contains("not empty"), "{err}");
     }
 
     async fn loopback() -> rocky_tcp::Attachment {
