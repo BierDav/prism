@@ -43,7 +43,7 @@ class LocalWordsTest {
             assertEquals(RouteDecision.Fallback(JevProtocol.THREAD_STATUS), JevProtocol.preRoute(said), said)
         }
         // No status to show or hide: still a new thread at once.
-        for (said in listOf("T3", "T3 what's the status of the build", "Hand it off to T3")) {
+        for (said in listOf("T3", "T3 what's the status of the build", "Hand it off to T3", "T3, repariere die Status-Anzeige im Dashboard")) {
             assertFalse(ExplicitThread.managesStatus(said), said)
             assertEquals(RouteDecision.Fallback(JevProtocol.EXPLICIT_T3, needsAgent = true), JevProtocol.preRoute(said), said)
         }

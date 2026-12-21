@@ -25,7 +25,7 @@ object ExplicitThread {
 
     /** Showing or hiding something in the chat: "show", "hide", "stop showing", "zeig", "anzeigen", "ausblenden". */
     private val SHOW_HIDE = Regex(
-        """(?<![\p{L}\p{N}])(?:show\p{L}*|hide|hiding|unhide|remove|dismiss|attach|detach|pin|unpin|(?:an)?zeig\p{L}*|versteck\p{L}*|entfern\p{L}*|""" +
+        """(?<![\p{L}\p{N}])(?:show\p{L}*|hide|hiding|unhide|remove|dismiss|attach|detach|pin|unpin|zeig\p{L}*|anzeigen|versteck\p{L}*|entfern\p{L}*|""" +
             """(?:aus|ein)?blend\p{L}*|anheft\p{L}*)(?![\p{L}\p{N}])""",
         RegexOption.IGNORE_CASE,
     )
