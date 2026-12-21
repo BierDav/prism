@@ -9,7 +9,7 @@ package at.quickme.prism.assistant.core
 
 object SystemPrompt {
     /** The description of the quick tier's `escalate_to_t3` tool. */
-    const val ESCALATE_T3 = "Hand this conversation to a T3 agent on a computer: when the owner asks for T3, a thread or a hand-off, " +
+    const val ESCALATE_T3 = "Hand this conversation to a T3 agent on a computer: when the owner asks for new work on T3, a new thread or a hand-off (an existing thread: the thread tools), " +
         "and for work that needs a computer (coding, changing an app or Prism itself, repositories, servers, the fleet, files on a machine, " +
         "research over many steps, an exam or homework to solve). This ends your turn."
 
