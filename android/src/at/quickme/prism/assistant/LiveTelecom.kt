@@ -137,6 +137,10 @@ internal class LiveTelecom(
                     Log.i(TAG, "call silence=$silenced")
                     muted = silenced
                     onMute(silenced)
+                    // A remote surface's request is only a request: the call's silence changes,
+                    // for dcservice and the buds, when Live reports it. Without this the buds
+                    // still saw Live unmuted, and every tap asked to mute again.
+                    this@LiveTelecom.silence?.updateIsLocallySilenced(silenced)
                 }
             }
             onCall {
