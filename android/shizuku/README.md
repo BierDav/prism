@@ -284,6 +284,9 @@ the TV, not `adb tcpip`), so a host uses that to start the server (fleet's
 device entry `"start": 5555`) and disconnects again once 15555 answers; while
 15555 doesn't (no `adb_keys` yet), it keeps 5555 so adb keeps working. The TV
 sends no signals (no relay token): the hosts check it every few minutes.
+Prism never turns Wireless debugging on there: nothing uses it, and Android
+would ask on the screen ("Allow wireless debugging on this network?") at
+every keepalive while the server is down.
 
 ## Shizuku's API for other apps
 

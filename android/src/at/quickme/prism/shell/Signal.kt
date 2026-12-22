@@ -18,9 +18,12 @@
 // a Wi-Fi network. Like Shizuku's start on boot, Prism turns it back on when
 // it is down and on Wi-Fi, with WRITE_SECURE_SETTINGS, which enrollment
 // grants (enroll.py, `pm grant`; the network must have been allowed once with
-// "Always allow on this network"). adb authorizations expire as Android
-// sets them (7 days without a connection by default): earlier versions
-// turned the expiry off, and Prism undoes that once (restoreAuthorizationTimeout).
+// "Always allow on this network"). Never on a TV: the hosts reach its adbd over
+// its own network debugging (port 5555), and each try would put Android's
+// "Allow wireless debugging on this network?" on the screen. adb
+// authorizations expire as Android sets them (7 days without a connection
+// by default): earlier versions turned the expiry off, and Prism undoes that
+// once (restoreAuthorizationTimeout).
 //
 // Each message also says whether adbd listens on TCP 5555 (`adb_tcp`), which
 // it shouldn't: the cluster reaches the running server on its own NetBird
@@ -324,8 +327,13 @@ internal object Signal {
         }
     }
 
-    /** Wireless debugging on, if it is off, we are on Wi-Fi and may. */
+    /**
+     * Wireless debugging on, if it is off, we are on Wi-Fi and may. Not on a
+     * TV, which doesn't need it: on a network that isn't allowed, Android asks
+     * on the screen and turns it off again, so every keepalive would ask anew.
+     */
     private fun ensureWirelessDebugging() {
+        if (at.quickme.prism.DeviceKey.tv(app)) return
         if (!hasWifi() || !maySetSecureSettings()) return
         try {
             if (Settings.Global.getInt(app.contentResolver, "adb_wifi_enabled", 0) != 1) {
