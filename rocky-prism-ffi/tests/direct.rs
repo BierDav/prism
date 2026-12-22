@@ -607,20 +607,22 @@ async fn a_fix_waits_for_no_dead_host_when_another_can_take_it() {
         )
         .await
         .expect("host");
-    worker
-        .replace_machine_projects(
-            "david-tp",
-            &[rocky_prism::ProjectRow {
-                project_id: "host:david-tp/p1".into(),
-                name: "selfhosted-platform".into(),
-                icon_json: String::new(),
-                machines_json: "[]".into(),
-                repository: false,
-                updated_at: now(),
-            }],
-        )
-        .await
-        .expect("project");
+    for machine in ["david-server", "david-tp"] {
+        worker
+            .replace_machine_projects(
+                machine,
+                &[rocky_prism::ProjectRow {
+                    project_id: format!("host:{machine}/p1"),
+                    name: "selfhosted-platform".into(),
+                    icon_json: String::new(),
+                    machines_json: "[]".into(),
+                    repository: false,
+                    updated_at: now(),
+                }],
+            )
+            .await
+            .expect("project");
+    }
     worker.close().await.expect("close");
     let phone = Phone {
         replica: open_replica(path, false).await.expect("replica"),
