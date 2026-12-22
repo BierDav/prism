@@ -33,6 +33,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -107,11 +108,7 @@ internal class LiveRtc(
     /** The shared factory, once [open] has it (made off the main thread). */
     private var factory: PeerConnectionFactory? = null
 
-    // Its microphone is Live's: not another app's call (AudioContext), and
-    // the wake word's recorder pauses meanwhile. Taken once WebRTC is up.
-    init {
-        at.quickme.prism.AudioContext.liveWebRtcRecording(context, active = true)
-    }
+    // The wake word's recorder pauses while this one runs.
     private val wakeHold = at.quickme.prism.wake.WakeWord.audio.hold()
     private var peer: PeerConnection? = null
     private var channel: DataChannel? = null
@@ -174,11 +171,16 @@ internal class LiveRtc(
         fun at() = android.os.SystemClock.elapsedRealtime() - startedAt
         // Its connection to the gateway opens meanwhile (DNS, TCP, TLS), for the POST below.
         warmGateway(base)
-        val factory = withContext(Dispatchers.Default) { shared().factory }
+        // After the last session's teardown (on [closer] too): they share one
+        // audio device, and its capture and what it reports are this one's from here.
+        val shared = withContext(closer.asCoroutineDispatcher()) { shared() }
         stillOpen()
+        val factory = shared.factory
         this.factory = factory
-        // Frames from here on are this session's (the last one's teardown may still run).
         capture = this
+        shared.adm.setMicrophoneMute(false)
+        // WebRTC's microphone is Live's: not another app's call (AudioContext).
+        at.quickme.prism.AudioContext.liveWebRtcRecording(context, active = true)
         // No ICE servers: ChatGPT's media server is ICE-lite on public
         // addresses; it answers this phone's checks from wherever they come.
         val config = PeerConnection.RTCConfiguration(emptyList()).apply {
@@ -442,8 +444,14 @@ internal class LiveRtc(
         connecting?.cancel()
         connecting = null
         stats?.cancel()
-        preroll?.stop()
-        if (capture === this) capture = null
+        val heard = preroll
+        heard?.stop()
+        // Whatever still records until the teardown is through, silence goes out (this only sets a flag).
+        val captured = capture === this
+        if (captured) {
+            shared?.adm?.setMicrophoneMute(true)
+            capture = null
+        }
         if (levels === this) levels = null
         val cam = capturer
         capturer = null
@@ -484,7 +492,8 @@ internal class LiveRtc(
             micTrack?.dispose()
             audio?.dispose()
             wakeHold.close()
-            at.quickme.prism.AudioContext.liveWebRtcRecording(context, active = false)
+            heard?.captureEnded()
+            if (captured) at.quickme.prism.AudioContext.liveWebRtcRecording(context, active = false)
         }
     }
 
@@ -610,21 +619,23 @@ internal class LiveRtc(
                 .createPeerConnectionFactory()
 
             /** The session's preroll recorder in place of the one WebRTC made, if there is one. */
-            fun handOver() {
+            private fun handOver() {
                 val preroll = capture?.preroll ?: return
-                try {
+                val taken = try {
                     val input = JavaAudioDeviceModule::class.java.getDeclaredField("audioInput").apply { isAccessible = true }.get(adm)
-                        ?: return preroll.stop()
-                    val field = input.javaClass.getDeclaredField("audioRecord").apply { isAccessible = true }
-                    val record = field.get(input) as? android.media.AudioRecord ?: return preroll.stop()
-                    preroll.takeOver(input, field, record)
+                    val field = input?.javaClass?.getDeclaredField("audioRecord")?.apply { isAccessible = true }
+                    val record = field?.get(input) as? android.media.AudioRecord
+                    record != null && preroll.takeOver(input, field, record)
                 } catch (e: ReflectiveOperationException) {
                     Log.w(TAG, "preroll not handed over", e)
-                    preroll.stop()
+                    false
                 } catch (e: RuntimeException) {
                     Log.w(TAG, "preroll not handed over", e)
-                    preroll.stop()
+                    false
                 }
+                if (!taken) preroll.stop()
+                // AudioContext knows the preroll's recorder by its session: WebRTC has none of its own then.
+                at.quickme.prism.AudioContext.liveWebRtcRecording(appContext!!, active = !taken)
             }
         }
 

@@ -1947,6 +1947,18 @@ private val LiveFade = tween<Float>(250, easing = CubicBezierEasing(0.42f, 0f, 0
 /** Live's camera button's place beside the + (an IconButton's 48 dp). */
 private val LiveCameraWidth = 48.dp
 
+/**
+ * A button's place that only Live's field has. [placed]: laid out at once
+ * (the button fades in there). Otherwise it fades out, and takes no room:
+ * drawn where it was, [x] from the first of them.
+ */
+@Composable
+private fun LivePlace(placed: Boolean, x: androidx.compose.ui.unit.Dp, content: @Composable () -> Unit) =
+    Layout(content = content) { measurables, _ ->
+        val button = measurables[0].measure(Constraints())
+        layout(if (placed) button.width else 0, button.height) { button.placeRelative(if (placed) 0 else x.roundToPx(), 0) }
+    }
+
 /** How long after the field appears Live's look is drawn once ahead (its shaders) and WebRTC loads. */
 private const val LIVE_WARM_DELAY_MS = 1_000L
 
@@ -2401,11 +2413,19 @@ private fun Composer(
     val borealisFrames = if (borealisOn) rememberBorealisFrames(borealis, live, starting = liveComing) { if (!warming) borealisOn = false } else null
     // Live's field and the plain one crossfade, and nothing in them moves:
     // laid out at once as the one to come (Live's has the camera's place
-    // beside the +, the plain one hasn't), each part of the one going is
-    // drawn where it was, fading out, as the other fades in over it.
+    // beside the +, and which camera's while it is on; the plain one has
+    // neither), each part of the one going is drawn where it was, fading out,
+    // as the other fades in over it.
     val cameraPlace = liveLook && (live == null || live.cameraPlace)
+    val flipPlace = cameraPlace && live?.videoOn == true
+    // Live's as it last was, for as long as it fades out.
     var hadCameraPlace by remember { mutableStateOf(cameraPlace) }
-    if (liveLook) hadCameraPlace = cameraPlace
+    var hadFlipPlace by remember { mutableStateOf(flipPlace) }
+    if (liveLook) {
+        hadCameraPlace = cameraPlace
+        hadFlipPlace = flipPlace
+    }
+    val livePlaces = LiveCameraWidth * ((if (hadCameraPlace) 1 else 0) + (if (hadFlipPlace) 1 else 0))
     // Gemini's card's field: 20 sp without letter spacing (its text styles
     // have none), Google Sans at that optical size. The same in the card and
     // full screen, so the text doesn't change as one grows into the other.
@@ -2582,28 +2602,27 @@ private fun Composer(
                     val l = cameraFor?.takeIf { live == null || it === live }
                     // One element with the other field's camera (ComposerParts.camera).
                     Row(Modifier.then(parts.camera), verticalAlignment = Alignment.CenterVertically) {
-                    if (cameraPlace || (hadCameraPlace && liveShown > 0f)) Layout(
-                        content = {
-                            IconButton(
-                                onClick = { if (camera != null && camera === l) toggleVideo(camera) },
-                                colors = IconButtonDefaults.iconButtonColors(
-                                    containerColor = if (l?.videoOn == true) colors.onSurface.copy(alpha = 0.12f) else Color.Transparent,
-                                    contentColor = colors.onSurface,
-                                ),
-                                modifier = Modifier.graphicsLayer { alpha = liveShown }
-                                    .then(if (camera == null) Modifier.clearAndSetSemantics {} else Modifier.semantics { selected = camera.videoOn }),
-                            ) {
-                                Icon(GeminiIcons.Videocam, if (l?.videoOn == true) "Turn camera off" else "Turn camera on", Modifier.size(28.dp))
-                            }
-                        },
-                    ) { measurables, _ ->
-                        // Its place is Live's field's, at once (it fades in
-                        // there); fading out, it takes no room, drawn where it was.
-                        val button = measurables[0].measure(Constraints())
-                        layout(if (cameraPlace) button.width else 0, button.height) { button.placeRelative(0, 0) }
+                    if (cameraPlace || (hadCameraPlace && liveShown > 0f)) LivePlace(cameraPlace, 0.dp) {
+                        IconButton(
+                            onClick = { if (camera != null && camera === l) toggleVideo(camera) },
+                            colors = IconButtonDefaults.iconButtonColors(
+                                containerColor = if (if (liveLook) l?.videoOn == true else hadFlipPlace) colors.onSurface.copy(alpha = 0.12f) else Color.Transparent,
+                                contentColor = colors.onSurface,
+                            ),
+                            modifier = Modifier.graphicsLayer { alpha = liveShown }
+                                .then(if (camera == null) Modifier.clearAndSetSemantics {} else Modifier.semantics { selected = camera.videoOn }),
+                        ) {
+                            Icon(GeminiIcons.Videocam, if (l?.videoOn == true) "Turn camera off" else "Turn camera on", Modifier.size(28.dp))
+                        }
                     }
-                    if (camera != null && camera.videoOn) IconButton(onClick = { camera.flipCamera() }) {
-                        Icon(GeminiIcons.FlipCamera, "Switch camera", Modifier.size(26.dp))
+                    if (flipPlace || (hadFlipPlace && liveShown > 0f)) LivePlace(flipPlace, LiveCameraWidth) {
+                        IconButton(
+                            onClick = { if (camera?.videoOn == true) camera.flipCamera() },
+                            modifier = Modifier.graphicsLayer { alpha = liveShown }
+                                .then(if (camera == null) Modifier.clearAndSetSemantics {} else Modifier),
+                        ) {
+                            Icon(GeminiIcons.FlipCamera, "Switch camera", Modifier.size(26.dp))
+                        }
                     }
                     }
                 }
@@ -2648,11 +2667,11 @@ private fun Composer(
                                         val hint = if (heard) voice.heard else placeholder
                                         val hintColor0 = if (heard) heardColor else hintColor
                                         // The plain field's hint, where it is in the plain
-                                        // field (this one starts a camera's width further
+                                        // field (this one starts Live's camera's width further
                                         // in while Live's place is laid out).
                                         if (liveShown < 1f) Text(hint, style = textStyle, color = hintColor0, maxLines = 1,
                                             overflow = TextOverflow.Ellipsis, softWrap = false,
-                                            modifier = Modifier.offset(x = if (cameraPlace) -LiveCameraWidth else 0.dp)
+                                            modifier = Modifier.offset(x = if (liveLook) -livePlaces else 0.dp)
                                                 .graphicsLayer { alpha = 1f - liveShown })
                                         // Live's, untouched: in the middle of Live's field, as
                                         // Gemini Live's. Its field is a camera's width narrower.
@@ -2660,7 +2679,7 @@ private fun Composer(
                                             overflow = TextOverflow.Ellipsis,
                                             textAlign = if (!focused) androidx.compose.ui.text.style.TextAlign.Center else null,
                                             modifier = Modifier.fillMaxWidth()
-                                                .padding(start = if (!cameraPlace && hadCameraPlace) LiveCameraWidth else 0.dp)
+                                                .padding(start = if (liveLook) 0.dp else livePlaces)
                                                 .graphicsLayer { alpha = liveShown })
                                     }
                                     inner()

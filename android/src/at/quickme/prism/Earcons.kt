@@ -53,10 +53,10 @@ import java.util.concurrent.atomic.AtomicInteger
 private const val GOOGLE = "com.google.android.googlequicksearchbox"
 
 internal class Earcons(private val context: Context) {
-    /** One sound asked for: [stop] stops it, also before it has begun. Its fields are [worker]'s. */
+    /** One sound asked for: [stop] stops it, also before it has begun. Its other fields are [worker]'s. */
     class Sound internal constructor() {
+        @Volatile internal var stopped = false
         internal var player: MediaPlayer? = null
-        internal var stopped = false
         internal var finished = false
     }
 
@@ -104,8 +104,9 @@ internal class Earcons(private val context: Context) {
     /** Stops [sound] mid-sound (a waiting sound once the answer comes). */
     fun stop(sound: Sound?) {
         if (sound == null) return
+        // At once: a sound still waiting for its turn, or being made, never starts.
+        sound.stopped = true
         worker.post {
-            sound.stopped = true
             sound.player?.let { runCatching { it.stop() } }
             finish(sound)
         }
@@ -127,8 +128,9 @@ internal class Earcons(private val context: Context) {
                 null
             }
             sound.player = player
-            if (player == null) return@post finish(sound)
+            if (player == null || sound.stopped) return@post finish(sound)
             // Held until it ends: a player nothing refers to is released when it is collected, mid-sound.
+            playing += sound
             player.setOnCompletionListener { finish(sound) }
             player.setOnErrorListener { _, _, _ -> finish(sound); true }
             try {
@@ -155,6 +157,7 @@ internal class Earcons(private val context: Context) {
         sound.finished = true
         sound.player?.release()
         sound.player = null
+        playing -= sound
         lastStoppedAt = SystemClock.elapsedRealtime()
         active.decrementAndGet()
     }
@@ -164,6 +167,8 @@ internal class Earcons(private val context: Context) {
         val worker: Handler by lazy { Handler(HandlerThread("prism-earcons").apply { start() }.looper) }
         /** Sounds asked for and not yet finished. */
         val active = AtomicInteger()
+        /** The sounds playing. [worker] only. */
+        val playing = mutableSetOf<Sound>()
         @Volatile var lastStoppedAt = Long.MIN_VALUE
         const val LIVE_WAITING = 4
     }

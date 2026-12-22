@@ -16,8 +16,9 @@
 // (WebRTC's capture post-processing hook would be the tidier place, but the
 // WebRTC build Prism uses (stream-webrtc-android) has no native code for it.)
 //
-// The frames that can carry Live's own chime (Earcons) are dropped, and
-// nothing is kept while Live is muted.
+// Live's own start sound plays meanwhile and is no reason to drop anything:
+// the owner may talk over it, and the echo canceller takes it out. Nothing is
+// kept while Live is muted.
 
 package at.quickme.prism.assistant
 
@@ -28,14 +29,11 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Process
-import android.os.SystemClock
 import android.util.Log
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 internal class LivePreroll(
-    /** Whether a frame that began then may carry a chime (Earcons.mayBeAudible). Any thread. */
-    private val chime: (frameStartedAt: Long) -> Boolean = { false },
     /** This microphone's recording (its audio session) starts or stops: it is Live's own (AudioContext). */
     private val onRecording: (session: Int, active: Boolean) -> Unit = { _, _ -> },
 ) {
@@ -60,6 +58,8 @@ internal class LivePreroll(
     @Volatile private var sent = false
 
     private val queue = SampleQueue(RATE * MAX_SECONDS)
+    /** Guards who the recorder belongs to: [recorder], [webRtc] and [stopped] change together under it. Held briefly. */
+    private val owner = Any()
     /** This recorder is WebRTC's now: only WebRTC reads it (and stops and releases it). */
     @Volatile private var webRtc = false
     @Volatile private var stopped = false
@@ -116,27 +116,30 @@ internal class LivePreroll(
             val pcm = ShortArray(FRAME)
             val samples = FloatArray(FRAME)
             while (true) {
-                val startedAt = SystemClock.elapsedRealtime()
-                val n = synchronized(reading) {
+                // Queued before WebRTC can read the next frame: they stay in order.
+                synchronized(reading) {
                     if (stopped || webRtc) return
-                    mic.own(pcm)
+                    val n = mic.own(pcm)
+                    if (n <= 0) return
+                    if (!muted) {
+                        for (i in 0 until n) samples[i] = pcm[i].toFloat()
+                        synchronized(queue) { queue.write(samples, n) }
+                        prerolledMs += n * 1000L / RATE
+                    }
                 }
-                if (n <= 0) break
-                if (muted || chime(startedAt)) continue
-                for (i in 0 until n) samples[i] = pcm[i].toFloat()
-                synchronized(queue) { queue.write(samples, n) }
-                prerolledMs += n * 1000L / RATE
             }
         } catch (e: RuntimeException) {
             Log.w(TAG, "preroll microphone failed", e)
         } finally {
-            // WebRTC's now: it stops and releases it, and stop() tells AudioContext.
-            if (!webRtc) {
+            // WebRTC's now: it stops and releases it, then captureEnded().
+            val mine = synchronized(owner) {
+                if (!webRtc) recorder = null
+                !webRtc
+            }
+            if (mine) {
                 runCatching { mic.stop() }
                 mic.release()
-                recorder = null
-                effects.forEach { runCatching { it.release() } }
-                onRecording(id, false)
+                finished(id)
             }
         }
     }
@@ -144,37 +147,52 @@ internal class LivePreroll(
     /**
      * WebRTC's capture has started (its audio device's state callback, on its
      * recording thread, before its first read): this recorder takes the place
-     * of [record] in [owner] (WebRTC's WebRtcAudioRecord), which reads it from
+     * of [record] in [input] (WebRTC's WebRtcAudioRecord), which reads it from
      * then on, and that one stops. Not if they differ in format, or this one
-     * doesn't record: then WebRTC keeps its own, and this one stops.
+     * doesn't record: then WebRTC keeps its own, and this one stops. Returns
+     * whether it took over.
      */
-    fun takeOver(owner: Any, field: java.lang.reflect.Field, record: AudioRecord) {
-        val mine = recorder
-        val fits = mine != null && !stopped && mine.recordingState == AudioRecord.RECORDSTATE_RECORDING &&
-            record.sampleRate == RATE && record.channelCount == 1 && record.audioFormat == AudioFormat.ENCODING_PCM_16BIT
-        if (!fits) {
-            Log.w(TAG, "preroll not handed over: rate=${record.sampleRate} channels=${record.channelCount} recording=${mine?.recordingState}")
-            stop()
-            return
+    fun takeOver(input: Any, field: java.lang.reflect.Field, record: AudioRecord): Boolean {
+        val taken = synchronized(owner) {
+            val mine = recorder
+            val fits = mine != null && !stopped && mine.recordingState == AudioRecord.RECORDSTATE_RECORDING &&
+                record.sampleRate == RATE && record.channelCount == 1 && record.audioFormat == AudioFormat.ENCODING_PCM_16BIT
+            if (fits) {
+                field.set(input, mine)
+                webRtc = true
+            } else {
+                Log.w(TAG, "preroll not handed over: rate=${record.sampleRate} channels=${record.channelCount} recording=${mine?.recordingState} stopped=$stopped")
+            }
+            fits
         }
-        synchronized(reading) {
-            webRtc = true
-            field.set(owner, mine)
+        if (!taken) {
+            stop()
+            return false
         }
         runCatching { record.stop() }
         record.release()
+        return true
     }
 
-    /** Stops the microphone and forgets what waits (the call ended, or its session). Any thread. */
+    /**
+     * Stops the microphone and forgets what waits (the call ended, or its
+     * session). Any thread. A recorder WebRTC took over, WebRTC stops with its
+     * capture; [captureEnded] says so.
+     */
     fun stop() {
-        stopped = true
+        synchronized(owner) { stopped = true }
         sending = false
         synchronized(queue) { queue.clear() }
-        // WebRTC stops and releases a recorder it took over as its capture stops.
-        if (webRtc) {
-            effects.forEach { runCatching { it.release() } }
-            onRecording(session, false)
-        }
+    }
+
+    /** WebRTC's capture has ended (LiveRtc.close, once its teardown is through), and with it a recorder it took over. */
+    fun captureEnded() {
+        if (webRtc) finished(session)
+    }
+
+    private fun finished(id: Int) {
+        effects.forEach { runCatching { it.release() } }
+        onRecording(id, false)
     }
 
     /**
