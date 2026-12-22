@@ -85,8 +85,9 @@ internal fun cleanupChecks() {
     // 24 s of talking in a -55 dBFS room, its syllables from -30 down to -45 dBFS: the soft ones lifted the floor into the voice and cut it off after 4 s.
     val hall = List(5) { -55.0 }
     val talk = List(60) { listOf(-30.0, -35.0, -40.0, -45.0) }.flatten()
-    check(run(ClaudeSpeech.Endpointer(), hall + talk) == listOf(ClaudeSpeech.Endpointer.Event.Speech), "long talking with soft syllables isn't cut off")
-    check(run(ClaudeSpeech.Endpointer(), hall + talk + List(15) { -55.0 }).take(2) == listOf(ClaudeSpeech.Endpointer.Event.Speech, ClaudeSpeech.Endpointer.Event.End), "the room's quiet after it ends it")
+    val talking = ClaudeSpeech.Endpointer()
+    check(run(talking, hall + talk) == listOf(ClaudeSpeech.Endpointer.Event.Speech), "long talking with soft syllables isn't cut off")
+    check(run(talking, List(15) { -55.0 }).firstOrNull() == ClaudeSpeech.Endpointer.Event.End, "the room's quiet after it ends it")
     // After "Sarah" the audio starts mid-speech ("…weather tomorrow", at -38 dBFS in a -65 dBFS room).
     val afterWord = List(8) { -38.0 } + List(80) { -65.0 }
     check(run(ClaudeSpeech.Endpointer(), afterWord).firstOrNull() == ClaudeSpeech.Endpointer.Event.NothingSaid, "mid-speech, the first frame taken for the room hides the speech")
