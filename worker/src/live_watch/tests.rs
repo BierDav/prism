@@ -497,7 +497,12 @@ async fn a_host_serves_the_threads_on_other_machines_through_their_paired_t3() {
         );
     }
     let cfg = Config::parse(
-        &json!({"cluster_machine": "david-server", "devices": {"david-pixel": {"key": "k"}}}).to_string(),
+        &json!({
+            "cluster_machine": "david-server",
+            "machines": {"david-server": {"t3_url": "http://127.0.0.1:1"}},
+            "devices": {"david-pixel": {"key": "k"}},
+        })
+        .to_string(),
     )
     .unwrap();
     let mut state = AppState::new(Arc::clone(&client), Some(KEY.to_vec()))
