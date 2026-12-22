@@ -48,15 +48,37 @@ class LivePrerollTest {
     }
 
     @Test
-    fun softSpeechIsNoSilence() {
+    fun softSpeechIsNoSilenceHoweverLoudTheRest() {
         val preroll = LivePreroll()
         preroll.inject(ShortArray(frame * 30) { 200 })
-        preroll.inject(ShortArray(frame) { 5_000 })
+        preroll.inject(ShortArray(frame * 15) { 0 })
+        preroll.inject(ShortArray(frame) { 8_000 })
         preroll.sending = true
         val out = preroll.drain(hears = 0, reads = 100)
         // Faster, not cut: at least half of it goes out, before the loud frame (a level tone gives up the most).
         assertTrue(out.takeWhile { it == 200.toShort() }.size >= frame * 15)
-        assertTrue(out.any { it > 4_000 })
+        assertTrue(out.any { it > 7_000 })
+    }
+
+    @Test
+    fun aLongSilenceGoesAtOnce() {
+        val preroll = LivePreroll()
+        preroll.inject(ShortArray(frame * 900) { 0 })
+        preroll.inject(ShortArray(frame) { 5_000 })
+        preroll.sending = true
+        // But for the 100 ms before what is said.
+        assertTrue(preroll.drain(hears = 0, reads = 12).any { it > 4_000 })
+    }
+
+    @Test
+    fun whatNoSessionTookIsThereForTheNext() {
+        val preroll = LivePreroll()
+        preroll.inject(ShortArray(frame * 2) { 5_000 })
+        val next = LivePreroll().apply { inject(preroll.unsent()) }
+        assertEquals(20L, next.backlogMs)
+        // Once the stream carried the microphone, what waits is that session's.
+        preroll.sending = true
+        assertEquals(0, preroll.unsent().size)
     }
 
     @Test

@@ -87,8 +87,13 @@ class RtcDemo : Activity() {
     private suspend fun room() {
         val preroll = LivePreroll()
         preroll.start()
-        delay(8_000)
-        val pcm = preroll.take()
+        val pcm = try {
+            delay(8_000)
+            preroll.take()
+        } finally {
+            preroll.stop()
+        }
+        if (pcm.size < LivePreroll.RATE / 2) return say("DONE: the microphone heard nothing")
         fun levels(ms: Int) = pcm.asList().chunked(LivePreroll.RATE / 2 * ms / 1_000)
             .map { frame -> kotlin.math.sqrt(frame.sumOf { it.toDouble() * it } / frame.size).toInt() }.sorted()
         for (ms in listOf(10, 100)) levels(ms).let { l ->
@@ -123,6 +128,7 @@ class RtcDemo : Activity() {
             onLost = { say("lost: $it") },
         )
         rtc.preroll = preroll
+        var catchingUp: kotlinx.coroutines.Job? = null
         return try {
             rtc.connect(url, key, LiveConversationProtocol.liveSession(
                 "You are a test. Answer what you are asked in a few words.", emptyList()))
@@ -131,8 +137,9 @@ class RtcDemo : Activity() {
             rtc.voiceEnabled(false)
             rtc.micEnabled(true)
             val sending = SystemClock.elapsedRealtime()
-            scope.launch {
-                while (preroll.backlogMs > 0) delay(20)
+            // To what the last squeeze leaves: only silence takes that.
+            catchingUp = scope.launch {
+                while (preroll.backlogMs > 40) delay(20)
                 say("$asset: caught up ${SystemClock.elapsedRealtime() - sending} ms after the stream opened")
             }
             val text = withTimeoutOrNull(if (noise != null) 8_000 else 25_000) { heard.await() }
@@ -144,6 +151,7 @@ class RtcDemo : Activity() {
             say("$asset: failed $e")
             "failed"
         } finally {
+            catchingUp?.cancel()
             val closing = SystemClock.elapsedRealtime()
             rtc.close()
             say("close took ${SystemClock.elapsedRealtime() - closing} ms on the main thread")

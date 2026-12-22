@@ -205,6 +205,8 @@ internal class LiveConversation(
     @Volatile private var output: LiveOutput? = null
     /** What the microphone hears from Live's start until GPT-Live's stream carries it (LivePreroll.kt). */
     private var preroll: LivePreroll? = null
+    /** What the preroll heard and gpt-realtime hasn't got yet, at its rate: a session that is ready gets it first ([sendHeard]). */
+    private var unheard = ShortArray(0)
     private var outputJob: Job? = null
     @Volatile private var renderReference: LiveRenderReference? = null
     /** Resumes a reply paused for speech the gateway didn't confirm (pauseForSpeech). */
@@ -303,6 +305,7 @@ internal class LiveConversation(
     private fun sendMicrophone() {
         val open = !muted && !held && announcing == null
         preroll?.muted = !open
+        if (!open) unheard = ShortArray(0)
         rtc?.micEnabled(ready && open)
     }
 
@@ -401,9 +404,7 @@ internal class LiveConversation(
                 session.close()
                 throw e
             } catch (e: Exception) {
-                // gpt-realtime gets what was said meanwhile (unless WebRTC had the microphone already).
-                if (rtc === session && !ended && preroll?.keep() == true) session.preroll = null
-                session.close()
+                if (rtc === session && !ended) closeKeepingHeard(session) else session.close()
                 if (rtc !== session || ended) return@launch
                 rtc = null
                 log("gpt-live unavailable " + ((e as? LiveRtc.Refused)?.let { "code=${it.code} ${it.body.take(300)}" } ?: e.toString()), warning = true)
@@ -426,13 +427,34 @@ internal class LiveConversation(
         }
     }
 
-    /** The microphone records from now on, until the session (GPT-Live's or gpt-realtime's) is there to take over. */
-    private fun startPreroll() {
+    /**
+     * Closes [session], which won't be GPT-Live's any more; what the owner
+     * said meanwhile, and goes on saying, is kept for gpt-realtime. Where
+     * WebRTC had the microphone already it ends with the session: a new one goes on.
+     */
+    private fun closeKeepingHeard(session: LiveRtc) {
+        val heard = preroll
+        if (heard?.keep() == true) {
+            session.preroll = null
+            session.close()
+            return
+        }
+        val unsent = heard?.unsent() ?: ShortArray(0)
+        session.close()
+        startPreroll(unsent)
+    }
+
+    /**
+     * The microphone records from now on, after what was [heard] before,
+     * until the session (GPT-Live's or gpt-realtime's) is there to take over.
+     */
+    private fun startPreroll(heard: ShortArray = ShortArray(0)) {
         preroll?.stop()
         preroll = if (held) null else LivePreroll(
             onRecording = { id, on -> AudioContext.liveRecording(context, id, on) },
         ).also {
             it.muted = muted || announcing != null
+            if (!it.muted) it.inject(heard)
             it.start()
         }
     }
@@ -519,9 +541,10 @@ internal class LiveConversation(
         liveLevels?.cancel()
         // A task under way goes on: its result goes to the next session (runDelegation).
         finishLiveLine()
-        session.close()
-        if (ended) return
-        if (!started || liveDrops >= 2) {
+        if (ended) return session.close()
+        val realtime = !started || liveDrops >= 2
+        if (realtime) closeKeepingHeard(session) else session.close()
+        if (realtime) {
             useRealtime(
                 if (started) "GPT-Live dropped: Live goes on with gpt-realtime, without video."
                 else "GPT-Live couldn't connect: Live uses gpt-realtime, without video.",
@@ -667,6 +690,8 @@ internal class LiveConversation(
                             retry = 0
                             ready = true
                             captureSocket = webSocket
+                            // From a session that was gone before it could take it.
+                            sendHeard()
                             val delayMs = LiveConversationProtocol.renewalDelayMs(session, System.currentTimeMillis() / 1000)
                             val now = SystemClock.elapsedRealtime()
                             log("gateway ready setupMs=" + (now - connectingAt) +
@@ -1295,7 +1320,11 @@ internal class LiveConversation(
                         mic.addOnRoutingChangedListener(micRoute, Handler(Looper.getMainLooper()))
                         mic.startRecording()
                         // This one hears the owner now: what the preroll heard goes out first.
-                        if (before != null) sendHeard(before.take())
+                        if (before != null) withContext(Dispatchers.Main) {
+                            unheard = before.take()
+                            if (preroll === before) preroll = null
+                            sendHeard()
+                        }
                         val bytes = ByteArray(FRAME_BYTES)
                         val reference = ByteArray(FRAME_BYTES)
                         val interruption = LiveInterruption()
@@ -1414,10 +1443,12 @@ internal class LiveConversation(
         }
     }
 
-    /** What the owner said before gpt-realtime's session was ready ([pcm] at its rate), ahead of the microphone. */
-    private suspend fun sendHeard(pcm: ShortArray) = withContext(Dispatchers.Main) {
-        preroll = null
-        if (pcm.isEmpty() || held || muted) return@withContext
+    /** What the owner said before gpt-realtime's session was ready, ahead of the microphone; it waits for one that is. */
+    private fun sendHeard() {
+        if (ended || held || muted) unheard = ShortArray(0)
+        val pcm = unheard
+        if (pcm.isEmpty() || captureSocket == null || socket !== captureSocket) return
+        unheard = ShortArray(0)
         log("preroll heardMs=${pcm.size * 1_000L / LiveConversationProtocol.SAMPLE_RATE} to gpt-realtime")
         val bytes = java.nio.ByteBuffer.allocate(pcm.size * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply { asShortBuffer().put(pcm) }.array()
         for (from in bytes.indices step HEARD_CHUNK_BYTES) {
@@ -1618,6 +1649,7 @@ internal class LiveConversation(
         rtc = null
         preroll?.stop()
         preroll = null
+        unheard = ShortArray(0)
         videoOn = false
         inbox.stop()
         finishAnnouncement(false)

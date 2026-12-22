@@ -76,8 +76,8 @@ takes that out). The stream then catches up with you within a few seconds:
 what waits plays out about 1.4 times as fast at the same pitch, and silence
 is skipped. The recorder that heard it becomes WebRTC's own as WebRTC's
 capture starts, so nothing is lost between the two. Where Live runs on
-gpt-realtime instead, that gets what was said first, all at once. The session opens fast
-because the offer goes out with the phone's host candidates at once
+gpt-realtime instead, or changes to it before GPT-Live was ready, that gets
+what was said first, all at once. The session opens fast because the offer goes out with the phone's host candidates at once
 (ChatGPT's media server is ICE-lite on public addresses: no STUN, no waiting
 for a gathering that took its full 3 s through the phone's VPN), the gateway's
 connection opens as the finger lands, and WebRTC's factory is made ahead,
