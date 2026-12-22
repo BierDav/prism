@@ -209,8 +209,9 @@ object ClaudeSpeech {
             // The floor follows quiet frames quickly and loud ones hardly. Once
             // speech began it only falls: soft syllables and the dips between
             // words lifted it into the voice, which then counted as quiet and
-            // cut the owner off mid-sentence after a few seconds. A room that
-            // got louder meanwhile ends at [maxMs], or with a tap.
+            // cut the owner off mid-sentence after a few seconds. A room loud
+            // enough to count as speech (from the start, or louder since)
+            // ends at [maxMs], or with a tap.
             if (!speaking || db < floor) floor = if (voiced) floor + (db - floor) * 0.01 else floor + (db - floor) * 0.2
             if (!speaking) {
                 loud = if (voiced) loud + 1 else 0
