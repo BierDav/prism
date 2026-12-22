@@ -35,6 +35,8 @@ adaptive-navigation3 = { module = "androidx.compose.material3.adaptive:adaptive-
 material-icons-core = { module = "androidx.compose.material:material-icons-core", version = "1.7.8" }
 lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version = "2.11.0" }
 androidx-core = { module = "androidx.core:core", version = "1.19.1" }
+# Live as a call with the local call silence extension (assistant/LiveTelecom.kt).
+androidx-core-telecom = { module = "androidx.core:core-telecom", version = "1.1.0" }
 # ExploreByTouchHelper, for vendor/enriched-markdown's TalkBack support.
 androidx-customview = { module = "androidx.customview:customview", version = "1.1.0" }
 # LaTeX for vendor/enriched-markdown's math plugin (its src/.../math/): a

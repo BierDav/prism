@@ -49,6 +49,9 @@ dependencies:
   - $libs.material.icons.core
   - $libs.lifecycle.runtime.compose
   - $libs.androidx.core
+  # Live as a call Telecom knows, its mute controllable from the Pixel Buds
+  # (assistant/LiveTelecom.kt).
+  - $libs.androidx.core.telecom
   # The assistant's browser (assistant/Browser.kt): no X-Requested-With
   # header, as Chrome sends none.
   - $libs.androidx.webkit
