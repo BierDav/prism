@@ -1,0 +1,431 @@
+// Downloads for Ferry that only a person's browser gets (Ferry's README,
+// "Browser downloads"; docs/click-n-load.md). Some file servers ask for a
+// browser check (Cloudflare) and let in the browser that passed it. Ferry
+// queues such a file; Prism long-polls GET /api/browser-downloads and opens
+// the address in a web view of its own:
+//
+// - A file that comes right away (the check was passed before) needs nobody:
+//   no window opens.
+// - Else the check runs in a window in front of the owner, who answers it if
+//   it asks something. The window opens at once for a package just added or
+//   resumed on Ferry's page; later a notification comes first. Prism never
+//   answers a check itself.
+// - The download then goes to Ferry in pieces while it arrives here. The copy
+//   on this Mac is deleted at the end. Ferry says from which byte it wants the
+//   file, so a restart of Ferry costs nothing that was sent.
+//
+// The web view's cookies are its own (a separate data store), stay on this
+// Mac and are kept, so the next file usually needs no check.
+
+import AppKit
+import Foundation
+import UserNotifications
+import WebKit
+
+struct FerryDownload: Decodable, Equatable {
+    let id: String
+    let url: String
+    let referer: String?
+    /// Where the file may come from.
+    let hosts: [String]
+    let filename: String
+    let interactive: Bool
+}
+
+@MainActor
+final class FerryDownloads {
+    private let client: FerryClient?
+    /// This run of Prism, for Ferry: one Mac at a time sends a file.
+    private let name = UUID().uuidString
+    private var known: [String] = []
+    private var jobs: [String: BrowserDownload] = [:]
+    private var task: Task<Void, Never>?
+
+    init(config: FerryConfig?) {
+        client = FerryClient(config)
+    }
+
+    private struct List: Decodable { let downloads: [FerryDownload] }
+
+    func start() {
+        guard let client else { return }
+        // What an earlier run left behind.
+        try? FileManager.default.removeItem(at: BrowserDownload.directory)
+        FerryClient.log("ferry downloads: watching \(client.base)")
+        task = Task { [weak self] in
+            await client.poll("api/browser-downloads", what: "ferry downloads", known: { self?.known ?? [] }) { (list: List) in
+                self?.update(list.downloads)
+            }
+        }
+    }
+
+    private func update(_ list: [FerryDownload]) {
+        guard let client else { return }
+        let ids = list.map(\.id)
+        // Another Mac has it, or it was paused or deleted. One that downloads
+        // here is off the list too, and goes on.
+        for (id, job) in jobs where !ids.contains(id) && !job.downloading { job.dismiss() }
+        let new = list.filter { !known.contains($0.id) && jobs[$0.id] == nil }
+        known = ids
+        for ask in new {
+            jobs[ask.id] = BrowserDownload(ask, client: client, name: name) { [weak self] again in
+                self?.jobs[ask.id] = nil
+                // Given up while Ferry may still wait for it.
+                if again { self?.known.removeAll { $0 == ask.id } }
+            }
+        }
+    }
+
+    /// From the notification.
+    func open(id: String) {
+        jobs[id]?.show()
+    }
+}
+
+/// One file: its web view and window, the download, and its way to Ferry.
+@MainActor
+final class BrowserDownload: NSObject, NSWindowDelegate, WKNavigationDelegate, WKDownloadDelegate {
+    static let directory = FileManager.default.temporaryDirectory.appendingPathComponent("prism-ferry-downloads")
+    /// The web view's own cookies, kept between downloads.
+    private static let store = UUID(uuidString: "6E0C1B0A-6A0B-4B0E-9C53-0F2B7D4A91E6")!
+    private static let piece = 8 << 20
+
+    private let ask: FerryDownload
+    private let client: FerryClient
+    private let name: String
+    private let ended: (_ again: Bool) -> Void
+    private let window: NSWindow
+    private let web: WKWebView
+    private let file: URL
+    private(set) var downloading = false
+    private var visible = false
+    private var over = false
+    private var download: WKDownload?
+    private var arrived = false
+    private var sender: Task<Void, Never>?
+    private var activity: NSObjectProtocol?
+
+    init(_ ask: FerryDownload, client: FerryClient, name: String, ended: @escaping (_ again: Bool) -> Void) {
+        self.ask = ask
+        self.client = client
+        self.name = name
+        self.ended = ended
+        file = Self.directory.appendingPathComponent(UUID().uuidString)
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: Self.store)
+        let frame = NSRect(x: 0, y: 0, width: 560, height: 620)
+        web = WKWebView(frame: frame, configuration: configuration)
+        window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        super.init()
+        web.navigationDelegate = self
+        window.title = "Ferry · \(ask.filename)"
+        window.subtitle = "Pass the check if it asks. The file then goes to Ferry and this window closes."
+        window.contentView = web
+        window.delegate = self
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.center()
+        load()
+    }
+
+    private func load() {
+        guard let url = Self.address(ask.url), allowed(url) else {
+            fail("a bad address")
+            return
+        }
+        var request = URLRequest(url: url)
+        if let referer = ask.referer { request.setValue(referer, forHTTPHeaderField: "Referer") }
+        web.load(request)
+    }
+
+    private func allowed(_ url: URL?) -> Bool { Self.allowed(url, hosts: ask.hosts) }
+
+    /// The address as Ferry wrote it, with what `URL` does not take ("[720p]")
+    /// escaped. `URL(string:)` alone would then escape every "%" again.
+    nonisolated static func address(_ text: String) -> URL? {
+        let legal = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#@!$&'()*+,;=%")
+        return text.addingPercentEncoding(withAllowedCharacters: legal).flatMap { URL(string: $0) }
+    }
+
+    /// https on one of the site's domains, or below one.
+    nonisolated static func allowed(_ url: URL?, hosts: [String]) -> Bool {
+        guard let url, url.scheme == "https", let host = url.host?.lowercased() else { return false }
+        return hosts.contains { host == $0 || host.hasSuffix(".\($0)") }
+    }
+
+    // MARK: - The person
+
+    /// The server wants a person: loads the page again where one can see it.
+    private func needPerson() {
+        FerryClient.log("ferry downloads: \(ask.filename) needs a browser check")
+        if ask.interactive {
+            show()
+        } else {
+            let content = UNMutableNotificationContent()
+            content.title = "Ferry needs a browser check"
+            content.body = "\(ask.filename): click to pass it, then it downloads to Ferry."
+            content.sound = .default
+            // AppDelegate opens the window when the notification is clicked.
+            content.userInfo = ["ferryDownload": ask.id]
+            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: notification, content: content, trigger: nil))
+        }
+    }
+
+    private var notification: String { "ferry-download-\(ask.id)" }
+
+    func show() {
+        guard !over, !downloading else { return }
+        if !visible {
+            visible = true
+            load()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard !over, !downloading else { return }
+        FerryClient.log("ferry downloads: \(ask.filename): window closed")
+        tellFerry(reason: nil)
+        end()
+    }
+
+    // MARK: - Ending
+
+    /// Gone from Ferry's list: nothing to tell it.
+    func dismiss() { end() }
+
+    private func fail(_ reason: String) {
+        guard !over else { return }
+        FerryClient.log("ferry downloads: \(ask.filename): \(reason)")
+        tellFerry(reason: reason)
+        // Not while init runs: the owner has no job to forget yet.
+        DispatchQueue.main.async { self.end() }
+    }
+
+    private func tellFerry(reason: String?) {
+        var query = ["client": name]
+        if let reason { query["reason"] = reason }
+        let (client, path) = (client, path)
+        Task { _ = try? await client.send("DELETE", path, query: query) }
+    }
+
+    private func end(again: Bool = false) {
+        guard !over else { return }
+        over = true
+        sender?.cancel()
+        download?.cancel { _ in }
+        web.stopLoading()
+        window.close()
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [notification])
+        try? FileManager.default.removeItem(at: file)
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        activity = nil
+        ended(again)
+    }
+
+    // MARK: - The page
+
+    func webView(
+        _ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
+        // The page stays on the site; its links to elsewhere open in the browser.
+        if action.targetFrame?.isMainFrame != false, let url = action.request.url, !allowed(url), url.scheme != "about" {
+            if action.navigationType == .linkActivated, url.scheme == "https" { NSWorkspace.shared.open(url) }
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(
+        _ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+        decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void
+    ) {
+        guard response.isForMainFrame, let http = response.response as? HTTPURLResponse else {
+            decisionHandler(.allow)
+            return
+        }
+        switch Self.kind(status: http.statusCode, type: http.mimeType, challenge: http.value(forHTTPHeaderField: "cf-mitigated")) {
+        case .file:
+            decisionHandler(.download)
+        case .page where visible:
+            decisionHandler(.allow)
+        case .page:
+            // Nobody sees it: it waits, unloaded, until someone does.
+            decisionHandler(.cancel)
+            needPerson()
+        case .error:
+            decisionHandler(.cancel)
+            fail("HTTP \(http.statusCode)")
+        }
+    }
+
+    enum Kind { case file, page, error }
+
+    /// What the server answered: the file, a page for a person, or neither.
+    nonisolated static func kind(status: Int, type: String?, challenge: String?) -> Kind {
+        if challenge == "challenge" { return .page }
+        guard (200..<300).contains(status) else { return .error }
+        return type == "text/html" || type == "application/xhtml+xml" ? .page : .file
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let error = error as NSError
+        // Cancelled above, or the page became a download.
+        if error.code == NSURLErrorCancelled || (error.domain == "WebKitErrorDomain" && error.code == 102) { return }
+        fail(error.localizedDescription)
+    }
+
+    // MARK: - The download
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        self.download = download
+        download.delegate = self
+        downloading = true
+        window.orderOut(nil)
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [notification])
+        activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .automaticTerminationDisabled], reason: "Downloading for Ferry")
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String) async -> URL? {
+        guard !over else { return nil }
+        let size = response.expectedContentLength
+        do {
+            try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
+            let free = try Self.directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage ?? .max
+            guard free > max(size, 0) + 2_000_000_000 else {
+                fail("not enough free space on the Mac")
+                return nil
+            }
+        } catch {
+            fail(error.localizedDescription)
+            return nil
+        }
+        FerryClient.log("ferry downloads: \(ask.filename): downloading \(size) bytes")
+        sender = Task { [weak self] in await self?.send(size: size > 0 ? size : nil) }
+        return file
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        arrived = true
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        // Ferry keeps what it has and asks again.
+        fail(error.localizedDescription)
+    }
+
+    // MARK: - To Ferry
+
+    private var path: String { "api/browser-downloads/\(ask.id)" }
+    private struct Answer: Decodable { let offset: Int64?; let done: Bool? }
+
+    /// Sends the file as it arrives. Without a size from the server, once it
+    /// is complete.
+    private func send(size: Int64?) async {
+        var size = size
+        var offset: Int64?
+        var lastSent = Date.distantPast
+        var lost: Date?
+        while !Task.isCancelled {
+            let complete = arrived
+            let here = Self.length(file)
+            if complete, let size, here != size {
+                fail("the download ended at \(here) of \(size) bytes")
+                return
+            }
+            if complete, size == nil { size = here }
+            guard let size else {
+                try? await Task.sleep(for: .seconds(1))
+                continue
+            }
+            do {
+                guard let from = offset else {
+                    let (status, data) = try await client.send(
+                        "POST", path, query: ["client": name], body: try JSONEncoder().encode(["size": size]))
+                    if Task.isCancelled { return }
+                    if status == 409 {
+                        FerryClient.log("ferry downloads: \(ask.filename): another Mac downloads it")
+                        end()
+                        return
+                    }
+                    guard status == 200 else { throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "HTTP \(status)"]) }
+                    let answer = try JSONDecoder().decode(Answer.self, from: data)
+                    if answer.done == true { return finish() }
+                    offset = answer.offset ?? 0
+                    lost = nil
+                    continue
+                }
+                // Ferry may be ahead of a download that started over.
+                let ready = max(0, here - from)
+                let quiet = Date().timeIntervalSince(lastSent)
+                guard ready >= Self.piece || (ready > 0 && (complete || quiet > 5)) || quiet > 20 else {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    continue
+                }
+                let bytes = try await Self.read(file, from: from, count: Int(min(ready, Int64(Self.piece))))
+                let (status, data) = try await client.send(
+                    "PUT", path, query: ["client": name, "offset": String(from)], body: bytes, type: "application/octet-stream", timeout: 120)
+                if Task.isCancelled { return }
+                lastSent = Date()
+                let answer = try? JSONDecoder().decode(Answer.self, from: data)
+                if status == 200, answer?.done == true { return finish() }
+                // Where Ferry says to go on; nil: it has to be asked.
+                offset = status == 200 || status == 409 ? answer?.offset : nil
+                if offset == nil { throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "HTTP \(status)"]) }
+                lost = nil
+            } catch {
+                if Task.isCancelled { return }
+                offset = nil
+                let since = lost ?? Date()
+                if lost == nil { FerryClient.log("ferry downloads: \(ask.filename): Ferry does not take it (\(error.localizedDescription)); trying again") }
+                lost = since
+                // Ferry restarts, or the file was paused or deleted there.
+                if Date().timeIntervalSince(since) > 300 {
+                    FerryClient.log("ferry downloads: \(ask.filename): given up")
+                    end(again: true)
+                    return
+                }
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+    }
+
+    private func finish() {
+        FerryClient.log("ferry downloads: \(ask.filename): Ferry has it")
+        end()
+    }
+
+    /// The rules above, on addresses and answers as AnimeOut's server has them.
+    nonisolated static func selfTest() -> Bool {
+        let hosts = ["animeout.xyz"]
+        let file = address("https://public.animeout.xyz/A%20Show/A.Show.S01E01[720p][x265].mkv?a=1&b=%5B")
+        let checks: [(String, Bool)] = [
+            ("address", file?.absoluteString == "https://public.animeout.xyz/A%20Show/A.Show.S01E01%5B720p%5D%5Bx265%5D.mkv?a=1&b=%5B"),
+            ("host", allowed(file, hosts: hosts) && allowed(URL(string: "https://animeout.xyz/"), hosts: hosts)),
+            ("other host", !allowed(URL(string: "https://notanimeout.xyz/"), hosts: hosts) && !allowed(URL(string: "https://animeout.xyz.test/"), hosts: hosts)),
+            ("plain http", !allowed(URL(string: "http://animeout.xyz/"), hosts: hosts)),
+            ("check", kind(status: 403, type: "text/html", challenge: "challenge") == .page),
+            ("file", kind(status: 200, type: "application/octet-stream", challenge: nil) == .file),
+            ("page", kind(status: 200, type: "text/html", challenge: nil) == .page),
+            ("missing", kind(status: 404, type: "text/html", challenge: nil) == .error),
+        ]
+        let failures = checks.filter { !$0.1 }.map(\.0)
+        print(failures.isEmpty ? "self-test passed: Ferry's browser downloads" : "self-test FAILED: Ferry's browser downloads: \(failures.joined(separator: ", "))")
+        return failures.isEmpty
+    }
+
+    private nonisolated static func length(_ file: URL) -> Int64 {
+        ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.size] as? NSNumber)?.int64Value ?? 0
+    }
+
+    private nonisolated static func read(_ file: URL, from: Int64, count: Int) async throws -> Data {
+        guard count > 0 else { return Data() }
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: UInt64(from))
+        return try handle.read(upToCount: count) ?? Data()
+    }
+}
