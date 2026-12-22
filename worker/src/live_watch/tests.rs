@@ -455,6 +455,89 @@ async fn a_thread_reads_a_page_at_a_time_and_changes_alone() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// The public API runs on one `prism host`; the threads run on every dev host.
+#[tokio::test]
+async fn a_host_serves_the_threads_on_other_machines_through_their_paired_t3() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Arc::new(
+        PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .unwrap(),
+    );
+    let (own, mac) = (FakeT3::default(), FakeT3::default());
+    client
+        .upsert_t3_session(&rocky_prism::T3SessionRow {
+            machine: "david-mb".into(),
+            origin: serve(mac.router()).await,
+            token: "t3-token".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for (t3, thread, host) in [(&own, "thread-own", "david-server"), (&mac, "thread-mac", "david-mb")] {
+        client
+            .apply_running_threads(
+                &[RunningThreadRow {
+                    thread_id: thread.into(),
+                    host: host.into(),
+                    client: host.into(),
+                    title: thread.into(),
+                    status: "waiting".into(),
+                    seen_at: NOW,
+                    ..Default::default()
+                }],
+                &[],
+            )
+            .await
+            .unwrap();
+        t3.reads.lock().unwrap().insert(
+            thread.into(),
+            json!({"thread": {"title": thread, "status": "waiting"},
+                   "items": [{"type": "assistant_message", "text": format!("on {host}"), "position": 1}]}),
+        );
+    }
+    let cfg = Config::parse(
+        &json!({"cluster_machine": "david-server", "devices": {"david-pixel": {"key": "k"}}}).to_string(),
+    )
+    .unwrap();
+    let mut state = AppState::new(Arc::clone(&client), Some(KEY.to_vec()))
+        .with_node("david-server")
+        .with_config(Arc::new(cfg))
+        .with_local_t3(
+            "david-server",
+            crate::host::HostT3 {
+                origin: serve(own.router()).await,
+                mcp_token: Some("t3-token".into()),
+                ..Default::default()
+            },
+        );
+    state.now_fn = Arc::new(|| NOW);
+    let r = Rig {
+        router: crate::http::router(state),
+        client,
+        hub: T3Hub::new(Arc::new(Config::default()), Arc::new(|_| None)),
+        t3: mac,
+        now: Arc::new(AtomicI64::new(NOW)),
+        _dir: dir,
+    };
+    let phone = r.phone();
+    for (thread, text) in [("thread-own", "on david-server"), ("thread-mac", "on david-mb")] {
+        let (status, page) = r.call("GET", &format!("/v1/threads/{thread}/read"), &phone, None).await;
+        assert_eq!(status, StatusCode::OK, "{thread}: {page}");
+        assert_eq!(page["items"][0]["text"], text);
+        let (status, page) = r.call("GET", &format!("/v1/threads/{thread}/conversation"), &phone, None).await;
+        assert_eq!(status, StatusCode::OK, "{thread}: {page}");
+        assert_eq!(page["items"][0]["text"], text);
+    }
+    let send = json!({"text": "go on", "requestId": "r1", "mode": "queue"});
+    let (status, out) = r.call("POST", "/v1/threads/thread-mac/conversation", &phone, Some(send)).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let (status, out) = r.watch("lw-mac", "thread-mac", false).await;
+    assert_eq!((status, &out["watch"]["state"]), (StatusCode::OK, &json!(WATCH_ACTIVE)), "{out}");
+    assert_eq!(r.sends().len(), 2, "both went to david-mb's T3");
+    assert!(own.sends.lock().unwrap().is_empty());
+}
+
 /// The real wire, against a real T3 and a disposable thread (opt-in):
 ///
 /// ```sh
