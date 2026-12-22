@@ -44,10 +44,18 @@ speak, runs a wave with a rainbow rim while the model thinks, and follows the
 voice while it answers. Muted, the band sinks and the glow dims, and the mic
 shows in a filled circle. The older "gel" (`assistant/LiveGel.kt`) is kept
 for reference and deprecated. The plate and its glow fade in and out
-over 250 ms, as Gemini's do, over Borealis's own slower fade; the field's
-content crossfades with them (the hint moves to the middle, the mic turns
-into the mute toggle, the waveform into ×). The fade starts once Borealis has
-drawn a first, invisible frame, so compiling its shaders doesn't skip it. In Live, ×
+over 250 ms, as Gemini's do, over Borealis's own slower fade, starting as
+the finger lands on Live's button. The whole field crossfades with them, and
+nothing in it moves: the plain field's hint fades out where it is while Live's
+fades in, centred in Live's field, the camera button fades in where the hint
+began, the mic turns into the mute toggle and the waveform into × in their
+places. Borealis draws a first, invisible frame a second after the field
+appears (WebRTC loads then too, off the main thread), so its shaders are
+compiled before the press and the fade runs whole. Nothing Live does as it
+starts or ends runs on the main thread (the audio mode and route, Android's
+audio state, the sounds, WebRTC's set-up and teardown): while Live's call
+changes the audio mode, Android's audio service holds its locks for up to a
+second, and every call into it waits for them. In Live, ×
 (end Live) takes the slot of the waveform and the send button; once
 something is typed, send takes it. Its buttons, × included, move between the
 overlay and the full-screen chat as one element each.
@@ -55,8 +63,23 @@ overlay and the full-screen chat as one element each.
 Live plays Gemini Live's phone sounds from the Google app (`Earcons.kt`):
 its start and end sounds, its mute and unmute sounds, an error sound when Live
 ends on an error, and its processing sounds when an answer takes more than
-3 s (a T3 thread's tool call, say). Gemini's sounds for glasses and cars and
+3 s (a T3 thread's tool call, say). The start and end sounds go with what you
+see, not with the session: the start as Live's button is tapped, the end as
+× is. Gemini's sounds for glasses and cars and
 for its proactive sessions have no counterpart in Prism.
+
+The microphone records from the tap (`assistant/LivePreroll.kt`). GPT-Live's
+session opens about a second and a half later; what was said meanwhile goes
+out first, and the stream catches up with you by skipping quiet frames while
+more waits. The recorder that heard it becomes WebRTC's own as WebRTC's
+capture starts, so nothing is lost between the two. The session opens fast
+because the offer goes out with the phone's host candidates at once
+(ChatGPT's media server is ICE-lite on public addresses: no STUN, no waiting
+for a gathering that took its full 3 s through the phone's VPN), the gateway's
+connection opens as the finger lands, and WebRTC's factory is made ahead,
+once per process. `sh android/live/rtc-demo/build.sh` builds a test app that
+opens two sessions on the phone with Live's own code, each with a spoken
+question in its preroll, and checks that GPT-Live heard it.
 
 Live runs as a call (`assistant/LiveCall.kt`). Closing the overlay keeps it
 listening behind a call-style notification with a timer, its state, Hang up
@@ -83,8 +106,9 @@ Live keeps its call and chat open with the screen locked or when the gateway
 connection drops. The call
 notification shows reconnecting while Prism opens a fresh session and restores
 recent messages from the chat. Near session expiry Prism renews the connection
-between turns when it can. Speech during a disconnected interval is dropped,
-and interrupted tool calls are never automatically retried.
+between turns when it can. Speech during a disconnected interval is dropped
+(on GPT-Live, from the moment a new session is asked for it waits for it, as
+at the start), and interrupted tool calls are never automatically retried.
 
 Reply audio plays on a background worker. It keeps unplayed audio until Android
 reports playback progress, so a stalled output track can be rebuilt and resume
