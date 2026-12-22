@@ -68,7 +68,8 @@ Without both, port 9666 stays closed; when they come or go, the listener
 follows at once. Ferry's route admits only the owner's NetBird devices, so
 the phone's requests have to reach Ferry through NetBird, as the Macs' do.
 
-The phone doesn't solve Ferry's captchas: that stays on the Macs.
+The phone doesn't solve Ferry's captchas or download for it: that stays on
+the Macs.
 
 Its log is in logcat, tag `PrismClickNLoad` (`adb logcat -s
 PrismClickNLoad`). To try it from a computer, forward a free port to the
@@ -108,6 +109,38 @@ Ferry ◄────────────── POST /api/captchas/<id> {tok
 The same `ferry` configuration and token as Click'n'Load; the route skips
 oauth2-proxy the same way.
 
+## Downloads that need a browser
+
+Some file servers ask for a browser check (Cloudflare's) and give the file only
+to the browser that passed it. Ferry doesn't get around that: it queues the
+file, and Prism downloads it (`macos/FerryDownload.swift`; Ferry's README,
+"Browser downloads"):
+
+```
+Ferry ◄── GET /api/browser-downloads?wait=50&known=… (long poll) ── Prism
+                                                                     │ web view: the check, then
+                                                                     │ the file, to a temporary copy
+Ferry ◄── POST …/<id> {size}, PUT …/<id>?offset=… (8 MB pieces) ────┘  (closed: DELETE)
+```
+
+- Prism opens the address without showing it. The check usually passes by
+  itself within seconds, or an earlier one still counts: the file comes and
+  nobody notices.
+- A check still there after 20 seconds needs the owner. For a package just
+  added or resumed on Ferry's page the window then opens; later a notification
+  ("Ferry needs a browser check") comes first. Prism never answers a check.
+- The window closes when the download starts. The file goes to Ferry while it
+  arrives, and the copy on the Mac is deleted at the end. It needs as much free
+  space as the file, plus 2 GB, and keeps the Mac from idle sleep.
+- Ferry says from which byte it wants the file. When Ferry restarts, Prism
+  goes on there; when the download on the Mac breaks off, it starts over here
+  but not in Ferry. A file paused, skipped or deleted in Ferry stops here too.
+- With Prism on several Macs, the first one whose download starts sends it.
+- The web view keeps its cookies in a data store of its own, on the Mac.
+  They never go to Ferry.
+- Only https addresses on the site's domains, as Ferry names them, load in the
+  window or count as the file.
+
 ## Setup
 
 fleet's `fleet.prism.clickNLoad` (traits/prism/services/prism.nix) adds this to
@@ -140,6 +173,7 @@ curl -X POST http://127.0.0.1:9666/flash/add --data-urlencode 'urls=https://…'
 
 `Prism ferry-captchas --config FILE` runs only the captcha solver, in the
 foreground; it opens a window for each captcha Ferry queues.
+`Prism ferry-downloads --config FILE` does the same for the browser downloads.
 
 The log is on standard error (the app: `~/Library/Logs/Prism.log`, lines
-`click'n'load: …`).
+`click'n'load: …`, `ferry captchas: …` and `ferry downloads: …`).
