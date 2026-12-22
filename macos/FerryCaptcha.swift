@@ -33,7 +33,7 @@ struct FerryCaptcha: Decodable, Equatable {
 
 @MainActor
 final class FerryCaptchas {
-    private let config: FerryConfig?
+    private let client: FerryClient?
     private var known: [FerryCaptcha] = []
     private var windows: [String: CaptchaWindow] = [:]
     /// Shown once each: a closed window doesn't come back.
@@ -41,53 +41,20 @@ final class FerryCaptchas {
     private var task: Task<Void, Never>?
 
     init(config: FerryConfig?) {
-        self.config = config
-    }
-
-    func start() {
-        guard let config, let base = URL(string: config.url) else {
-            Self.log("ferry captchas: not set up (no ferry in the configuration)")
-            return
-        }
-        Self.log("ferry captchas: watching \(config.url)")
-        task = Task { [weak self] in await self?.poll(base: base, tokenFile: config.tokenFile) }
-    }
-
-    private static func token(_ file: String) -> String? {
-        let text = try? String(contentsOfFile: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-        return text?.isEmpty == false ? text : nil
+        client = FerryClient(config)
     }
 
     private struct List: Decodable { let captchas: [FerryCaptcha] }
 
-    private func poll(base: URL, tokenFile: String) async {
-        var failures = 0
-        while !Task.isCancelled {
-            guard let token = Self.token(tokenFile) else {
-                Self.log("ferry captchas: can't read \(tokenFile)")
-                try? await Task.sleep(for: .seconds(300))
-                continue
-            }
-            var components = URLComponents(url: base.appendingPathComponent("api/captchas"), resolvingAgainstBaseURL: false)!
-            components.queryItems = [
-                URLQueryItem(name: "wait", value: "50"),
-                URLQueryItem(name: "known", value: known.map(\.id).joined(separator: ",")),
-            ]
-            var request = URLRequest(url: components.url!, timeoutInterval: 75)
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            do {
-                let (data, response) = try await URLSession.shared.data(for: request)
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                guard status == 200 else { throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "HTTP \(status)"]) }
-                update(try JSONDecoder().decode(List.self, from: data).captchas)
-                failures = 0
-            } catch {
-                failures += 1
-                // Ferry restarts, the Mac sleeps or changes networks.
-                if failures == 1 || failures % 30 == 0 {
-                    Self.log("ferry captchas: Ferry unreachable (\(failures)×): \(error.localizedDescription)")
-                }
-                try? await Task.sleep(for: .seconds(min(60, 3 * failures)))
+    func start() {
+        guard let client else {
+            FerryClient.log("ferry captchas: not set up (no ferry in the configuration)")
+            return
+        }
+        FerryClient.log("ferry captchas: watching \(client.base)")
+        task = Task { [weak self] in
+            await client.poll("api/captchas", what: "ferry captchas", known: { self?.known.map(\.id) ?? [] }) { (list: List) in
+                self?.update(list.captchas)
             }
         }
     }
@@ -124,7 +91,7 @@ final class FerryCaptchas {
             window.show()
             return
         }
-        Self.log("ferry captchas: \(captcha.title)")
+        FerryClient.log("ferry captchas: \(captcha.title)")
         let window = CaptchaWindow(captcha: captcha) { [weak self] token in
             self?.windows[captcha.id] = nil
             Task { await self?.answer(captcha, token: token) }
@@ -134,25 +101,20 @@ final class FerryCaptchas {
     }
 
     private func answer(_ captcha: FerryCaptcha, token: String?) async {
-        guard let config, let base = URL(string: config.url), let bearer = Self.token(config.tokenFile) else { return }
-        var request = URLRequest(url: base.appendingPathComponent("api/captchas/\(captcha.id)"), timeoutInterval: 30)
-        request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
-        if let token {
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try? JSONEncoder().encode(["token": token])
-        } else {
-            request.httpMethod = "DELETE"
-        }
+        guard let client else { return }
         do {
-            let (_, response) = try await URLSession.shared.data(for: request)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            Self.log("ferry captchas: \(token == nil ? "closed" : "solved") \(captcha.title): HTTP \(status)")
+            let path = "api/captchas/\(captcha.id)"
+            let (status, _) = if let token {
+                try await client.send("POST", path, body: JSONEncoder().encode(["token": token]))
+            } else {
+                try await client.send("DELETE", path)
+            }
+            FerryClient.log("ferry captchas: \(token == nil ? "closed" : "solved") \(captcha.title): HTTP \(status)")
             if token != nil && status == 409 {
                 Self.notify(title: "Ferry: captcha too late", body: "\(captcha.title) had already timed out. Sign in again on Ferry's Accounts page.", id: captcha.id)
             }
         } catch {
-            Self.log("ferry captchas: can't reach Ferry: \(error.localizedDescription)")
+            FerryClient.log("ferry captchas: can't reach Ferry: \(error.localizedDescription)")
         }
     }
 
@@ -169,10 +131,6 @@ final class FerryCaptchas {
         if open { content.userInfo = ["ferryCaptcha": id] }
         UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: open ? "ferry-captcha-\(id)" : "ferry-\(UUID().uuidString)", content: content, trigger: nil))
-    }
-
-    nonisolated static func log(_ text: String) {
-        FileHandle.standardError.write(Data("\(Date()) prism: \(text)\n".utf8))
     }
 }
 
@@ -296,7 +254,7 @@ final class CaptchaWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
         if let token = message["token"] as? String, !token.isEmpty, token.count < 8192 {
             finish(token)
         } else if let error = message["error"] {
-            FerryCaptchas.log("ferry captchas: the widget failed (\(error)); loading \(captcha.pageUrl)")
+            FerryClient.log("ferry captchas: the widget failed (\(error)); loading \(captcha.pageUrl)")
             if !onPage { loadPage() }
         }
     }
