@@ -174,8 +174,9 @@ object ClaudeSpeech {
     /**
      * Where an utterance starts and ends, from each frame's loudness: speech
      * is a few frames well above the room's noise floor, which it follows
-     * slowly; the utterance ends after [silenceMs] of quiet once speech was
-     * heard, or gives up after [waitMs] without any.
+     * slowly (once speech began, only down); the utterance ends after
+     * [silenceMs] of quiet once speech was heard, or gives up after [waitMs]
+     * without any.
      *
      * [floor]: the room's noise, when known from before the audio starts
      * (the wake word's recording, [floorOf]); else the first frame's. Audio
@@ -205,8 +206,12 @@ object ClaudeSpeech {
             // noise is learnt at once, and talking straight away still counts.
             if (floor.isNaN()) floor = minOf(db, -45.0)
             val voiced = db > maxOf(floor + 12, -48.0)
-            // The floor follows quiet frames quickly and loud ones hardly.
-            floor = if (voiced) floor + (db - floor) * 0.01 else floor + (db - floor) * 0.2
+            // The floor follows quiet frames quickly and loud ones hardly. Once
+            // speech began it only falls: soft syllables and the dips between
+            // words lifted it into the voice, which then counted as quiet and
+            // cut the owner off mid-sentence after a few seconds. A room that
+            // got louder meanwhile ends at [maxMs], or with a tap.
+            if (!speaking || db < floor) floor = if (voiced) floor + (db - floor) * 0.01 else floor + (db - floor) * 0.2
             if (!speaking) {
                 loud = if (voiced) loud + 1 else 0
                 if (loud >= 2) {
