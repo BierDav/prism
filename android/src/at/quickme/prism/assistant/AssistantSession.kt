@@ -206,7 +206,11 @@ class AssistantSession(
     ): LiveDelegation = withContext(Dispatchers.Main.immediate) {
         val start = memory ?: history
         if (conversationId != id) return@withContext LiveDelegation("This chat has moved on; Prism didn't do it.", start, failed = true)
-        val model = AssistantModel.forTurn(app) ?: return@withContext LiveDelegation(Problems.NO_MODEL, start, failed = true)
+        val model = AssistantModel.forTurn(app) ?: return@withContext LiveDelegation(
+            Problems.NO_MODEL,
+            Harness.withFailure(start, Problems.NO_MODEL, saved = false, task, listOfNotNull(camera).map { it.name }),
+            failed = true,
+        )
         val m = matrix.also { matrixClient = it }
         val phone = phoneTools(context, ScreenCapture.None, TurnGuard.turn(null)).filterNot { it.name == Tools.SCREENSHOT }
         val delegates = phone + homeTools(app) + matrixTools(m) +
@@ -233,6 +237,8 @@ class AssistantSession(
         )
         var answer = ""
         var kept = start
+        // Whether the run kept any of the task in [kept] (Harness.run's saved).
+        var saved = false
         try {
             kept = harness.run(
                 start, task, listOfNotNull(camera),
@@ -247,16 +253,17 @@ class AssistantSession(
                         }
                     }
                 },
-                saved = { kept = it },
+                saved = { kept = it; saved = true },
             )
             LiveDelegation(answer.ifBlank { "Done." }, Harness.withoutFiles(kept))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Live's task failed (${e.javaClass.simpleName})")
+            val problem = Problems.of(e.message.orEmpty(), model, connection = e is java.io.IOException || e.cause is java.io.IOException)
             LiveDelegation(
-                Problems.of(e.message.orEmpty(), model, connection = e is java.io.IOException || e.cause is java.io.IOException),
-                Harness.withoutFiles(kept),
+                problem,
+                Harness.withoutFiles(Harness.withFailure(kept, problem, saved, task, listOfNotNull(camera).map { it.name })),
                 failed = true,
             )
         } finally {
@@ -692,15 +699,18 @@ class AssistantSession(
         if (model == null) {
             apply(Event.Said(shown ?: text, attachments.map { it.name }, attachments.mapNotNull { it.sentFile() }))
             apply(Event.Failed(Problems.NO_MODEL))
+            failed(Problems.NO_MODEL, saved = false, shown ?: text, attachments)
             return
         }
         val timing = TurnTiming()
         val harness = harness(model, t, screen, turnCapture)
+        // Whether the run kept any of this turn in [history] (Harness.run's saved).
+        var kept = false
         try {
             val result = harness.run(
                 history, text, attachments,
                 emit = { e -> timing.saw(e); withContext(Dispatchers.Main) { if (conversationId == mine) apply(e) } },
-                saved = { if (conversationId == mine) { history = it; save() } },
+                saved = { if (conversationId == mine) { kept = true; history = it; save() } },
                 note = notes.take(),
                 shown = shown,
                 found = t.message.found,
@@ -717,11 +727,24 @@ class AssistantSession(
                 connection = e is java.io.IOException || e.cause is java.io.IOException,
             )
             Log.w(TAG, "assistant turn failed (${e.javaClass.simpleName}): $problem")
-            if (conversationId == mine) apply(Event.Failed(problem))
+            if (conversationId == mine) {
+                apply(Event.Failed(problem))
+                failed(problem, kept, shown ?: text, attachments)
+            }
         } finally {
             timing.done()
             harness.close()
         }
+    }
+
+    /**
+     * The model's history after a turn that failed with [problem]: what the
+     * owner asked (unless the run [saved] it already) and the error they saw,
+     * so a later turn can tell them what happened (Harness.withFailure).
+     */
+    private fun failed(problem: String, saved: Boolean, said: String, attachments: List<AssistAttachment>) {
+        history = Harness.withFailure(history, problem, saved, said, attachments.map { it.name })
+        save()
     }
 
     /** Stops the active turn; the queue still belongs to this conversation. */
