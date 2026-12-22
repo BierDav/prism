@@ -41,6 +41,7 @@ class AppTest {
     @Test fun markdown() = markdownChecks()
     @Test fun adbWire() = adbWireChecks()
     @Test fun micShare() = micShareChecks()
+    @Test fun remoteButtonMap() = remoteButtonMapChecks()
     @Test fun wakeModel() = wakeModelChecks()
 
     /** The remote-write body, decoded by the reference snappy too (remote_write_decode.py) where python3 has it. */

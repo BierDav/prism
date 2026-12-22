@@ -98,6 +98,11 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <!-- The apps a TV's remote buttons open (remote/RemoteButtons.kt). -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.SET_ALARM" />
         </intent>
@@ -384,6 +389,20 @@
             <meta-data
                 android:name="android.accessibilityservice"
                 android:resource="@xml/mic_access_service" />
+        </service>
+        <!-- A TV's remote buttons open other apps (remote/RemoteButtons.kt,
+             which switches it on while the setting remote_buttons names one). -->
+        <service
+            android:name=".remote.RemoteButtonsService"
+            android:exported="true"
+            android:label="Prism remote buttons"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/remote_buttons_service" />
         </service>
 
         <!-- The watch (watch/): Play services' callbacks on both ends, the
