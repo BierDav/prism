@@ -2790,7 +2790,7 @@ private fun Composer(
                                         }
                                     }
                                     val micButton = @Composable {
-                                        if (mic != null && (!liveLook || liveShown < 1f) && (!liveLeaves || micWanted)) Box(
+                                        if (mic != null && (!liveLook || liveShown < 1f) && (!liveKeeps || micWanted)) Box(
                                             // Over the mute button, or under it once that takes the taps: one
                                             // element all along, so its light fades on from where it was.
                                             Modifier.zIndex(if (liveLook) -1f else 1f)
@@ -2844,7 +2844,7 @@ private fun Composer(
                         }) {
                             Box(contentAlignment = Alignment.Center) {
                                 if (liveLeaves && focused && imeVisible) Box(Modifier.graphicsLayer { alpha = 1f - liveShown }.clearAndSetSemantics {}) {
-                                    SendSlot(shown = 1f, sending = false, canSend = false, onSend = {}, onStop = null)
+                                    SendSlot(shown = maxOf(sendWanted, keyboard), sending = false, canSend = false, onSend = {}, onStop = null)
                                 } else if (live == null || liveShown < 1f) LiveWave(
                                     Modifier.size(28.dp).graphicsLayer { alpha = 1f - liveShown }, colors.onSurface,
                                     description = if (live == null) "Start Live" else null,

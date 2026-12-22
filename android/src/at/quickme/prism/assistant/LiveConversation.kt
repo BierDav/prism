@@ -428,8 +428,8 @@ internal class LiveConversation(
     }
 
     /**
-     * Closes [session], which won't be GPT-Live's any more; what the owner
-     * said meanwhile, and goes on saying, is kept for gpt-realtime. Where
+     * Closes [session], which failed or dropped; what the owner said that it
+     * didn't take, and goes on saying, is kept for the next, or gpt-realtime. Where
      * WebRTC had the microphone already it ends with the session: a new one goes on.
      */
     private fun closeKeepingHeard(session: LiveRtc) {
@@ -445,10 +445,10 @@ internal class LiveConversation(
     }
 
     /**
-     * The microphone records from now on, after what was [heard] before,
-     * until the session (GPT-Live's or gpt-realtime's) is there to take over.
+     * The microphone records from now on, after what was [heard] before and
+     * no session took, until one (GPT-Live's or gpt-realtime's) is there to take over.
      */
-    private fun startPreroll(heard: ShortArray = ShortArray(0)) {
+    private fun startPreroll(heard: ShortArray = preroll?.unsent() ?: ShortArray(0)) {
         preroll?.stop()
         preroll = if (held) null else LivePreroll(
             onRecording = { id, on -> AudioContext.liveRecording(context, id, on) },
@@ -542,9 +542,8 @@ internal class LiveConversation(
         // A task under way goes on: its result goes to the next session (runDelegation).
         finishLiveLine()
         if (ended) return session.close()
-        val realtime = !started || liveDrops >= 2
-        if (realtime) closeKeepingHeard(session) else session.close()
-        if (realtime) {
+        closeKeepingHeard(session)
+        if (!started || liveDrops >= 2) {
             useRealtime(
                 if (started) "GPT-Live dropped: Live goes on with gpt-realtime, without video."
                 else "GPT-Live couldn't connect: Live uses gpt-realtime, without video.",
@@ -1448,13 +1447,17 @@ internal class LiveConversation(
         if (ended || held || muted) unheard = ShortArray(0)
         val pcm = unheard
         if (pcm.isEmpty() || captureSocket == null || socket !== captureSocket) return
-        unheard = ShortArray(0)
         log("preroll heardMs=${pcm.size * 1_000L / LiveConversationProtocol.SAMPLE_RATE} to gpt-realtime")
         val bytes = java.nio.ByteBuffer.allocate(pcm.size * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply { asShortBuffer().put(pcm) }.array()
         for (from in bytes.indices step HEARD_CHUNK_BYTES) {
             val audio = Base64.encodeToString(bytes, from, minOf(HEARD_CHUNK_BYTES, bytes.size - from), Base64.NO_WRAP)
-            if (!send(LiveConversationProtocol.event("input_audio_buffer.append") { put("audio", audio) })) break
+            if (!send(LiveConversationProtocol.event("input_audio_buffer.append") { put("audio", audio) })) {
+                // The socket was gone: the next one gets the rest.
+                unheard = if (ended) ShortArray(0) else pcm.copyOfRange(from / 2, pcm.size)
+                return
+            }
         }
+        unheard = ShortArray(0)
     }
 
     /** What the echo canceller left of the last speaker reply (speech over it included), for the call log. Recorder thread. */

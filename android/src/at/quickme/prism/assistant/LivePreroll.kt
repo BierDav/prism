@@ -320,9 +320,9 @@ internal class LivePreroll(
         }
     }
 
-    /** Samples at [RATE], oldest first, at most [capacity] (older ones go). */
-    internal class SampleQueue(private val capacity: Int) {
-        private val ring = FloatArray(capacity)
+    /** 16-bit samples at [RATE], oldest first, at most [most] (older ones go). Takes the room it needs. */
+    internal class SampleQueue(private val most: Int) {
+        private var ring = ShortArray(minOf(most, RATE * 4))
         private var head = 0
         var size = 0
             private set
@@ -332,17 +332,23 @@ internal class LivePreroll(
             size = 0
         }
 
-        operator fun get(i: Int) = ring[(head + i) % capacity]
+        operator fun get(i: Int): Float = ring[(head + i) % ring.size].toFloat()
 
         fun write(from: FloatArray, n: Int) {
             for (i in 0 until n) {
-                if (size == capacity) {
-                    head = (head + 1) % capacity
-                    size--
+                if (size == ring.size) {
+                    if (size < most) grow() else skip(1)
                 }
-                ring[(head + size) % capacity] = from[i]
+                ring[(head + size) % ring.size] = from[i].toInt().toShort()
                 size++
             }
+        }
+
+        private fun grow() {
+            val larger = ShortArray(minOf(most, ring.size * 2))
+            for (i in 0 until size) larger[i] = ring[(head + i) % ring.size]
+            ring = larger
+            head = 0
         }
 
         /** Takes [n] samples into [to]; silence past the end. */
@@ -353,7 +359,7 @@ internal class LivePreroll(
 
         fun skip(n: Int) {
             val k = minOf(n, size)
-            head = (head + k) % capacity
+            head = (head + k) % ring.size
             size -= k
         }
 
@@ -405,8 +411,8 @@ internal class LivePreroll(
         const val RATE = 48_000
         /** 10 ms, WebRTC's frame. */
         private const val FRAME = RATE / 100
-        /** At most this much waits; older audio goes. */
-        private const val MAX_SECONDS = 10
+        /** At most this much waits; older audio goes. Longer than a session can take to open, or to fail (its POST 30 s, its channel 10). */
+        private const val MAX_SECONDS = 45
         /** Below this RMS (16-bit units) a frame is silence: LiveInterruption's floor for speech. */
         private const val SILENT_RMS = 60f
         /** The frames kept on each side of what is said: 100 ms. */

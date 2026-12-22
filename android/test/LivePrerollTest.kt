@@ -61,6 +61,22 @@ class LivePrerollTest {
     }
 
     @Test
+    fun theFirstWordsWaitForAsLongAsASessionCanTakeToFail() {
+        val preroll = LivePreroll()
+        preroll.inject(ShortArray(frame) { 5_000 })
+        preroll.inject(ShortArray(frame * 4_000) { 100 })
+        assertEquals(40_010L, preroll.backlogMs)
+        val heard = preroll.unsent()
+        assertTrue(heard.take(frame).all { it == 5_000.toShort() })
+        assertTrue(heard.drop(frame).all { it == 100.toShort() })
+        // Longer still, the oldest goes.
+        preroll.inject(ShortArray(frame * 1_000) { 200 })
+        assertEquals(45_000L, preroll.backlogMs)
+        assertEquals(100.toShort(), preroll.unsent().first())
+        assertEquals(200.toShort(), preroll.unsent().last())
+    }
+
+    @Test
     fun aLongSilenceGoesAtOnce() {
         val preroll = LivePreroll()
         preroll.inject(ShortArray(frame * 900) { 0 })
