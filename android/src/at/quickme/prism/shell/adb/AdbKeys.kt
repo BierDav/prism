@@ -110,7 +110,8 @@ internal object AdbKeys {
         val kp = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
         val ecdsaSha256 = seq(byteArrayOf(0x06, 0x08, 0x2a, 0x86.toByte(), 0x48, 0xce.toByte(), 0x3d, 0x04, 0x03, 0x02))
         val name = seq(set(seq(byteArrayOf(0x06, 0x03, 0x55, 0x04, 0x03) + tlv(0x0c, "prism_shell".toByteArray()))))
-        val serial = ByteArray(9).also { SecureRandom().nextBytes(it); it[0] = 0 }
+        // DER allows the leading 0 only before a set high bit; adb's TLS refuses the certificate otherwise.
+        val serial = ByteArray(9).also { SecureRandom().nextBytes(it); it[0] = 0; it[1] = (it[1].toInt() or 0x80).toByte() }
         val day = 24 * 3600_000L
         val tbs = seq(
             tlv(0xa0, tlv(0x02, byteArrayOf(2))),

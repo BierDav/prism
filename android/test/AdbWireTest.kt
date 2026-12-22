@@ -211,6 +211,13 @@ internal fun adbWireChecks() {
     val (kp, cert) = AdbKeys.serverIdentity()
     check(runCatching { cert.verify(kp.public) }.isSuccess && cert.publicKey == kp.public, "a self-signed P-256 certificate")
     check(runCatching { cert.checkValidity() }.isSuccess, "valid now")
+    // The certificate's serial as encoded: SEQUENCE, SEQUENCE (long lengths), [0] version, INTEGER of 9 bytes.
+    val serials = List(32) {
+        val tbs = AdbKeys.serverIdentity().second.tbsCertificate
+        val at = tbs.indexOfFirst { b -> b == 0xa0.toByte() } + 5
+        tbs.copyOfRange(at, at + 4)
+    }
+    check(serials.all { it[0] == 2.toByte() && it[1] == 9.toByte() && it[2] == 0.toByte() && it[3] < 0 }, "the serial is minimal DER, every time")
 
     // The banner.
     val banner = AdbWire.banner("oriole", "Pixel 6", "oriole;features=root")
