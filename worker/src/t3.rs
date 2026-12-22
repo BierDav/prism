@@ -496,7 +496,8 @@ pub struct Target {
     pub environment_id: String,
     /// The machine the thread runs on.
     pub host: String,
-    /// The target has no T3: the thread runs on `host` and works over SSH.
+    /// The thread runs on `host`, not on the target, and works on it over
+    /// SSH.
     pub ssh: bool,
     /// The project root on `host`, or "" for a scratch folder.
     pub workspace: String,
@@ -1049,13 +1050,47 @@ impl T3Hub {
         }
     }
 
-    /// Where agents for an alert run: the machine of its `machine` label, or
-    /// the cluster.
+    /// Where agents for an alert run. A `prism host` runs what it was given
+    /// on its own T3, whatever the alert is about
+    /// (`rocky_prism::PrismClient::alert_action_host` picked it); the leader
+    /// on the machine of its `machine` label, or the cluster's.
     pub async fn alert_target(&self, row: &AlertRow) -> Result<Target, T3Error> {
+        if let Some(local) = &self.local_machine {
+            return self.alert_target_on(local, row.alert().label("machine"));
+        }
         match row.alert().label("machine") {
             "" => Ok(self.cluster_target()),
             machine => self.resolve_target(machine).await,
         }
+    }
+
+    /// The target of an alert about `machine` (the cluster when empty) whose
+    /// agent runs on `host`'s own T3. It asks T3 nothing: the project lookup
+    /// that follows shows whether T3 answers.
+    fn alert_target_on(&self, host: &str, machine: &str) -> Result<Target, T3Error> {
+        let machine = rocky_prism::normalize_target(machine);
+        let mut target = self.cluster_target();
+        target.client = host.into();
+        target.host = host.into();
+        if machine.is_empty() || machine == CLUSTER_TARGET {
+            return Ok(target);
+        }
+        (target.name, target.machine) = match self.cfg.machine_by_name(&machine) {
+            Some(known) => known,
+            None if crate::auth::is_valid_machine_name(&machine) => {
+                (machine, MachineConfig::default())
+            }
+            None => return Err(T3Error::user(format!("Unknown machine {machine}."))),
+        };
+        target.ssh = target.name != host;
+        // This host's own path to the project, where it names one.
+        let workspaces = self
+            .cfg
+            .machines
+            .iter()
+            .map(|(name, m)| (name.as_str(), m.workspace.as_str()));
+        target.workspace = rocky_prism::fix_workspace("", host, workspaces).to_string();
+        Ok(target)
     }
 
     /// Turns a machine name into a target that can launch now.
@@ -1226,11 +1261,27 @@ impl T3Hub {
         names
     }
 
+    fn ssh_login(&self, machine: &str) -> String {
+        if self.cfg.ssh_user.is_empty() {
+            machine.to_string()
+        } else {
+            format!("{}@{machine}", self.cfg.ssh_user)
+        }
+    }
+
     /// Tells the agent what it works on and where it runs.
     fn target_line(&self, t: &Target) -> String {
         if t.is_cluster() {
             return if t.host.is_empty() {
                 "the cluster (selfhosted-platform). You run on the cluster machine.".into()
+            } else if !self.cfg.cluster_machine.is_empty() && t.host != self.cfg.cluster_machine {
+                format!(
+                    "the cluster (selfhosted-platform on {c}). You run on {h}, not on {c}: work on the cluster \
+                     from here, and on {c} itself over SSH (`ssh {login}`).",
+                    c = self.cfg.cluster_machine,
+                    h = t.host,
+                    login = self.ssh_login(&self.cfg.cluster_machine)
+                )
             } else {
                 format!(
                     "the cluster (selfhosted-platform on {h}). You run on {h}.",
@@ -1239,11 +1290,14 @@ impl T3Hub {
             };
         }
         if t.ssh {
-            let login = if self.cfg.ssh_user.is_empty() {
-                t.name.clone()
-            } else {
-                format!("{}@{}", self.cfg.ssh_user, t.name)
-            };
+            let login = self.ssh_login(&t.name);
+            if t.machine.has_t3() {
+                return format!(
+                    "the machine {n}. You do NOT run on {n}: you run on {h} and work on {n} over SSH (`ssh {login}`).",
+                    n = t.name,
+                    h = t.host
+                );
+            }
             return format!(
                 "the machine {n}, which has no T3. You do NOT run on {n}: you run on {h}, its SSH runner, \
                  and work on {n} over SSH (`ssh {login}`).",
@@ -1561,9 +1615,18 @@ impl T3Hub {
                 .get("projects")
                 .and_then(Value::as_array)
                 .and_then(|ps| {
-                    ps.iter().find(|p| {
-                        p.get("workspaceRoot").and_then(Value::as_str) == Some(t.workspace.as_str())
-                    })
+                    // Its path on this host, else the project of that name:
+                    // the hosts keep it in different places.
+                    let root = |p: &Value| p["workspaceRoot"].as_str().map(str::to_owned);
+                    let name = rocky_prism::folder_name(&t.workspace);
+                    ps.iter()
+                        .find(|p| root(p).as_deref() == Some(t.workspace.as_str()))
+                        .or_else(|| {
+                            ps.iter().find(|p| {
+                                root(p).is_some_and(|r| rocky_prism::folder_name(&r) == name)
+                            })
+                        })
+                        .or_else(|| ps.iter().find(|p| p["title"].as_str() == Some(name)))
                 })
                 .cloned();
             let Some(project) = project else {

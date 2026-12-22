@@ -334,7 +334,7 @@ async fn host_health(machine: &'static str) -> String {
         "/health",
         get(move || async move {
             Json(json!({"machine": machine, "scans": ["t3", "approvals"],
-                "runs": ["fixes", "questions", "approvals"]}))
+                "runs": ["fixes", "fixes-anywhere", "questions", "approvals"]}))
         }),
     ))
     .await;
@@ -559,6 +559,82 @@ async fn with_the_cluster_down_a_cold_phone_hands_fixes_and_answers_to_the_live_
         assert_eq!(held.len(), 1, "{case}");
         client.close().await.expect("close");
     }
+}
+
+/// A server that takes connections and never answers.
+async fn silent() -> String {
+    serve(Router::new().fallback(|| std::future::pending::<StatusCode>())).await
+}
+
+/// The alert's own host doesn't answer (a closed laptop) and neither do the
+/// workers: the fix goes to another live host, waiting out neither the dead
+/// host's probe (two seconds) nor the workers' health check (five).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fix_waits_for_no_dead_host_when_another_can_take_it() {
+    let phone = phone_with_host(false, Some(format!("{}/health", silent().await))).await;
+    let workers = silent().await;
+    phone.replica.shutdown().await.expect("shutdown");
+    let path = phone.dir.path().display().to_string();
+    let worker = PrismClient::open_or_create(path.clone(), None)
+        .await
+        .expect("open");
+    let entry = rocky_prism::HostEntry {
+        machine: "david-tp".into(),
+        contact: "rocky://peer/test".into(),
+        health: host_health("david-tp").await,
+        runs_requests: true,
+        ..rocky_prism::HostEntry::default()
+    };
+    worker
+        .set_setting(
+            &format!("{}david-tp", rocky_prism::HOST_SETTING_PREFIX),
+            &serde_json::to_string(&entry).expect("json"),
+            now(),
+        )
+        .await
+        .expect("host");
+    worker
+        .replace_machine_projects(
+            "david-tp",
+            &[rocky_prism::ProjectRow {
+                project_id: "host:david-tp/p1".into(),
+                name: "selfhosted-platform".into(),
+                icon_json: String::new(),
+                machines_json: "[]".into(),
+                repository: false,
+                updated_at: now(),
+            }],
+        )
+        .await
+        .expect("project");
+    worker.close().await.expect("close");
+    let phone = Phone {
+        replica: open_replica(path, false).await.expect("replica"),
+        ..phone
+    };
+    let started = Instant::now();
+    let (status, body) = phone
+        .call(
+            &workers,
+            "POST",
+            "/v1/alerts/1/fix",
+            json!({"requestId": "fix-any"}),
+            0,
+        )
+        .await;
+    let took = started.elapsed();
+    assert_eq!(status, 202, "{body}");
+    assert!(took < Duration::from_millis(1500), "took {took:?}");
+    phone.replica.shutdown().await.expect("shutdown");
+    let client = PrismClient::open_or_create(phone.dir.path().display().to_string(), None)
+        .await
+        .expect("open");
+    let fix = client.alert_action("fix-any").await.expect("read");
+    assert_eq!(
+        fix.expect("fix").claimed_by.as_deref(),
+        Some("host:david-tp")
+    );
+    client.close().await.expect("close");
 }
 
 fn encode(s: &str) -> String {

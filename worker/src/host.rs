@@ -1146,7 +1146,7 @@ impl HostWork {
             .map(|t| serde_json::from_str::<DrainState>(&t).unwrap_or_default());
         let mut runs = HealthAnswer::new(&self.machine, &self.t3).runs;
         if state.is_some() {
-            runs.retain(|r| r != "launches" && r != "fixes");
+            runs.retain(|r| r != "launches" && !r.starts_with("fixes"));
         }
         {
             let mut advertised = self
@@ -2057,7 +2057,7 @@ impl HealthAnswer {
         // This binary reads launch records before it launches.
         let mut runs = vec!["launches".to_string()];
         if t3.mcp_token.is_some() {
-            runs.extend(["fixes".to_string(), "questions".to_string()]);
+            runs.extend(["fixes", "fixes-anywhere", "questions"].map(String::from));
         }
         if t3.client_token.is_some() {
             runs.push("approvals".to_string());
@@ -2162,6 +2162,11 @@ async fn reach_host(http: &reqwest::Client, host: &HostEntry) -> (Reach, Option<
     if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
         return (Reach::Probe(Probe::Unknown), None);
     }
+    let url = if cfg!(target_os = "macos") {
+        own_over_loopback(url, netbird_address())
+    } else {
+        url
+    };
     let netbird = matches!(url.host(), Some(url::Host::Ipv4(ip)) if in_netbird_range(ip));
     if let Some(url::Host::Domain(name)) = url.host() {
         let port = url.port_or_known_default().unwrap_or(80);
@@ -2191,6 +2196,19 @@ async fn reach_host(http: &reqwest::Client, host: &HostEntry) -> (Reach, Option<
         }
         _ => (Reach::Probe(Probe::Failed), None),
     }
+}
+
+/// `url` over loopback when it names this machine's `own` NetBird address: a
+/// Mac can't reach its own (the connection times out), so the app beside a
+/// `prism host` would never find that host live. Hosts serve `/health` on
+/// loopback too.
+fn own_over_loopback(mut url: url::Url, own: Option<Ipv4Addr>) -> url::Url {
+    if let (Some(url::Host::Ipv4(ip)), Some(own)) = (url.host(), own)
+        && ip == own
+    {
+        let _ = url.set_ip_host(Ipv4Addr::LOCALHOST.into());
+    }
+    url
 }
 
 /// Keeps what an answered probe of `machine` said, in memory: what it
@@ -2381,6 +2399,44 @@ pub async fn probe_hosts_now(
     futures_util::future::join_all(probes).await;
 }
 
+/// How long the probes of a fix's hosts go on once one of them can take it:
+/// enough for the others that are up to answer with their load, not for one
+/// that is off to time out ([`HOST_PROBE_TIMEOUT`]).
+const FIX_PROBE_GRACE: Duration = Duration::from_millis(300);
+
+/// Probes, all at once, the hosts a fix of `row` may run on that this
+/// process has no live answer from, before a device writes the fix
+/// ([`probe_hosts_now`]). Any of them will do, so it ends
+/// [`FIX_PROBE_GRACE`] after one can take it. Writes nothing.
+pub async fn probe_fix_hosts(
+    client: &PrismClient,
+    http: &reqwest::Client,
+    row: &rocky_prism::AlertRow,
+    now: i64,
+) -> Result<(), rocky_prism::PrismError> {
+    use futures_util::StreamExt;
+    let hosts = client.alert_action_candidates(row).await?;
+    let mut probes: futures_util::stream::FuturesUnordered<_> = hosts
+        .iter()
+        .filter(|h| client.host_state(&h.machine, now) != HostState::Live)
+        .map(|h| probe_judged(client, http, h, NetbirdRoute::Interface, now))
+        .collect();
+    let mut ends = None;
+    loop {
+        if ends.is_none() && client.alert_action_host(row, now).await?.is_some() {
+            ends = Some(tokio::time::Instant::now() + FIX_PROBE_GRACE);
+        }
+        let next = probes.next();
+        let probed = match ends {
+            Some(at) => tokio::time::timeout_at(at, next).await.unwrap_or(None),
+            None => next.await,
+        };
+        if probed.is_none() {
+            return Ok(());
+        }
+    }
+}
+
 /// Probes the host `target` names when this process can't tell whether it
 /// is live yet (a device about to write a request for it, so the request is
 /// pre-claimed for a live host). One probe, at most [`HOST_PROBE_TIMEOUT`];
@@ -2395,12 +2451,30 @@ pub async fn probe_target(client: &PrismClient, http: &reqwest::Client, target: 
     probe_judged(client, http, &host, NetbirdRoute::Interface, now).await;
 }
 
+/// Notes this host's own `/health` answer ([`PrismClient::note_own_host`]);
+/// returns its machine.
+fn note_own(client: &PrismClient, own: &SharedHealth, now: i64) -> String {
+    let answer = own
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let (machine, load) = (answer.machine.clone(), answer.load.clone());
+    client.note_own_host(&machine, &answer.capabilities(), load.as_ref(), now);
+    machine
+}
+
 /// The mesh as every worker and every host keeps it, in its own task:
-/// every [`HOST_PROBE_EVERY_SECS`] it probes every registered host but
-/// `own` ([`probe_hosts`], reaching NetBird by `route`), and every
+/// every [`HOST_PROBE_EVERY_SECS`] it probes every registered host but its
+/// `own` ([`probe_hosts`], reaching NetBird by `route`), whose `/health`
+/// answer it notes as it is ([`PrismClient::note_own_host`]), and every
 /// [`MESH_EVERY`] it adds their contacts as peers ([`keep_mesh`]). Neither
 /// writes to the replica.
-pub async fn watch_hosts(client: Arc<PrismClient>, own: String, route: NetbirdRoute, now: Clock) {
+pub async fn watch_hosts(
+    client: Arc<PrismClient>,
+    own: Option<SharedHealth>,
+    route: NetbirdRoute,
+    now: Clock,
+) {
     let http = probe_client().expect("reqwest client");
     let mut known = BTreeSet::new();
     let mut probes = tokio::time::interval(Duration::from_secs(HOST_PROBE_EVERY_SECS as u64));
@@ -2411,7 +2485,8 @@ pub async fn watch_hosts(client: Arc<PrismClient>, own: String, route: NetbirdRo
     loop {
         tokio::select! {
             _ = probes.tick() => {
-                probe_hosts(&client, &http, &own, route, now()).await;
+                let machine = own.as_ref().map(|own| note_own(&client, own, now()));
+                probe_hosts(&client, &http, machine.as_deref().unwrap_or_default(), route, now()).await;
             }
             _ = mesh.tick() => {
                 let added = keep_mesh(&client, &mut known).await;
@@ -2726,7 +2801,7 @@ async fn run(
         tokio::spawn(crate::live_watch::run_host(Arc::clone(&work))),
         tokio::spawn(watch_hosts(
             Arc::clone(&work.client),
-            work.machine.clone(),
+            Some(Arc::clone(&work.advertised)),
             NetbirdRoute::Interface,
             Arc::clone(&work.now),
         )),
@@ -4317,6 +4392,181 @@ mod tests {
         );
         assert_eq!(client.hosts().await.expect("hosts"), hosts);
         drop(leader);
+        close_arc(client).await;
+    }
+
+    /// A host that leads the mesh notes its own health, so once the others
+    /// are probed it routes unclaimed requests; it waited forever for a
+    /// probe of itself, and a fix written unclaimed was never run. Its own
+    /// answer says nothing about NetBird.
+    #[tokio::test]
+    async fn a_leading_host_judges_itself_and_routes_unclaimed_requests() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = chrono::Utc::now().timestamp();
+        let client = replica_with_host(dir.path(), "http://127.0.0.1:9/health", now).await;
+        assert!(client.hosts_unjudged().await.expect("hosts"));
+        let own = Arc::new(std::sync::Mutex::new(HealthAnswer {
+            scans: vec![rocky_prism::SCAN_T3.into()],
+            ..HealthAnswer::new(
+                "david-tp",
+                &HostT3 {
+                    mcp_token: Some("t".into()),
+                    ..HostT3::default()
+                },
+            )
+        }));
+        let watching = tokio::spawn(watch_hosts(
+            Arc::clone(&client),
+            Some(own),
+            NetbirdRoute::Interface,
+            Arc::new(move || now),
+        ));
+        wait_until("the host judges itself", || async {
+            !client.hosts_unjudged().await.expect("hosts")
+        })
+        .await;
+        watching.abort();
+        let host = client.hosts().await.expect("hosts").remove(0);
+        assert!(client.host_runs_fixes(&host, now));
+        assert!(client.host_runs_launches(&host, now));
+        assert!(!client.other_host_answered_since("david-mb", 0));
+        close_arc(client).await;
+    }
+
+    #[test]
+    fn a_machines_own_netbird_address_is_probed_over_loopback() {
+        let own = Some(Ipv4Addr::new(100, 64, 0, 9));
+        let probed = |url: &str| own_over_loopback(url.parse().expect("url"), own).to_string();
+        assert_eq!(
+            probed("http://100.64.0.9:7412/health"),
+            "http://127.0.0.1:7412/health"
+        );
+        for other in [
+            "http://100.64.0.8:7412/health",
+            "http://mb.example:7412/health",
+        ] {
+            assert_eq!(probed(other), other);
+        }
+    }
+
+    /// A host runs a fix for another machine, or for the cluster, on its own
+    /// T3: in the project of the same name, wherever that lies here, and the
+    /// agent is told where it runs and how to reach the machine. It is two
+    /// calls to T3, with no lookup of the T3 links.
+    #[tokio::test]
+    async fn a_host_runs_other_machines_fixes_on_its_own_t3() {
+        use crate::testutil::{FakeT3, serve};
+        use rocky_prism::{ACTION_FIX, AlertActionRequest};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = chrono::Utc::now().timestamp();
+        let client = replica_with_host(dir.path(), "", now).await;
+        let cfg = Config::parse(
+            &serde_json::json!({
+                "cluster_machine": "david-server",
+                "t3_workspace": "/elsewhere/selfhosted-platform",
+                "machines": {
+                    "david-server": {},
+                    "david-mb": {"workspace": "/Users/d/selfhosted-platform"},
+                }
+            })
+            .to_string(),
+        )
+        .expect("config");
+        client
+            .set_setting(
+                crate::direct::CONFIG_SETTING,
+                &crate::direct::device_config(&cfg),
+                now,
+            )
+            .await
+            .expect("config");
+        client
+            .replace_machine_projects(
+                "david-tp",
+                &[rocky_prism::ProjectRow {
+                    project_id: "host:david-tp/project-platform".into(),
+                    name: "selfhosted-platform".into(),
+                    icon_json: String::new(),
+                    machines_json: "[]".into(),
+                    repository: false,
+                    updated_at: now,
+                }],
+            )
+            .await
+            .expect("projects");
+        let t3 = FakeT3::default();
+        t3.failing_tools.lock().expect("tools").insert(
+            "t3_environment_links".into(),
+            ("orchestration_error".into(), "not asked".into()),
+        );
+        let work = HostWork::new(
+            Arc::clone(&client),
+            "david-tp",
+            HostT3 {
+                origin: serve(t3.router()).await,
+                mcp_token: Some("t3-token".into()),
+                ..HostT3::default()
+            },
+        );
+        let mut scans = HealthAnswer::new("david-tp", &work.t3).capabilities();
+        scans.push(rocky_prism::SCAN_T3.into());
+        client.note_host_probe("david-tp", true, now);
+        client.note_host_scans("david-tp", &scans);
+        let at = chrono::DateTime::from_timestamp(now, 0)
+            .expect("time")
+            .to_rfc3339();
+        client
+            .record_alert_webhook(
+                serde_json::json!({"status": "firing", "alerts": [
+                    {"labels": {"alertname": "DiskFull", "machine": "david-mb"}, "startsAt": at},
+                    {"labels": {"alertname": "NodeNotReady"}, "startsAt": at},
+                ]})
+                .to_string()
+                .as_bytes(),
+                now,
+            )
+            .await
+            .expect("alert");
+        for row in client.alert_rows().await.expect("rows") {
+            let id = row.alert().name().to_string();
+            let written = client
+                .request_alert_action(
+                    AlertActionRequest {
+                        request_id: id.clone(),
+                        alert: row.key.clone(),
+                        kind: ACTION_FIX.into(),
+                        requested_by: "david-pixel".into(),
+                        instruction: String::new(),
+                    },
+                    now,
+                )
+                .await
+                .expect("fix");
+            assert_eq!(written.claimed_by.as_deref(), Some("host:david-tp"));
+            work.run_held().await.expect("run");
+            let done = client.alert_action(&id).await.expect("read").expect("fix");
+            assert_eq!((done.error.as_str(), done.done_at.is_some()), ("", true));
+            let agent = client
+                .get_agent(&done.thread_id)
+                .await
+                .expect("read")
+                .expect("agent");
+            assert_eq!(agent.host, "david-tp");
+            let sent = t3.launches.lock().expect("launches").pop().expect("launch");
+            assert_eq!(sent["projectId"], "project-platform");
+            let message = sent["message"].as_str().expect("message");
+            let (target, says) = if id == "DiskFull" {
+                (
+                    "david-mb",
+                    "You do NOT run on david-mb: you run on david-tp and work on david-mb over SSH",
+                )
+            } else {
+                ("cluster", "You run on david-tp, not on david-server")
+            };
+            assert_eq!(agent.target, target);
+            assert!(message.contains(says), "{message}");
+        }
+        drop(work);
         close_arc(client).await;
     }
 
@@ -6257,7 +6507,7 @@ mod tests {
             .collect();
         let mut tasks = vec![tokio::spawn(watch_hosts(
             Arc::clone(&pod0),
-            String::new(),
+            None,
             NetbirdRoute::Node,
             Arc::clone(&now),
         ))];
