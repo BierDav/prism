@@ -438,8 +438,23 @@ async fn probe_host_for(client: &PrismClient, target: &str) {
     }
 }
 
-/// Probes the hosts a fix or an answer may go to ([`probe_host_for`]'s
-/// probe, all at once): the writer pre-claims it only for one live to it.
+/// Probes the hosts a fix of `row` may run on ([`probe_host_for`]'s probe,
+/// all at once) until one can take it: the writer pre-claims it for the
+/// least busy one live to it.
+async fn probe_fix_hosts(
+    client: &PrismClient,
+    row: &rocky_prism::AlertRow,
+) -> Result<(), PrismError> {
+    static HTTP: std::sync::LazyLock<Option<reqwest::Client>> =
+        std::sync::LazyLock::new(|| prism_worker::host::probe_client().ok());
+    match HTTP.as_ref() {
+        Some(http) => prism_worker::host::probe_fix_hosts(client, http, row, now_unix()).await,
+        None => Ok(()),
+    }
+}
+
+/// Probes the hosts an answer may go to ([`probe_host_for`]'s probe, all at
+/// once): the writer pre-claims it only for one live to it.
 async fn probe_hosts(client: &PrismClient, hosts: &[rocky_prism::HostEntry]) {
     static HTTP: std::sync::LazyLock<Option<reqwest::Client>> =
         std::sync::LazyLock::new(|| prism_worker::host::probe_client().ok());
@@ -719,16 +734,20 @@ impl Api {
         table: RequestTable,
         id: &str,
     ) -> Result<Option<String>, ApiError> {
-        if workers_reachable(&self.prism_url).await {
-            return Ok(None);
-        }
+        // A host that holds it runs it whether the workers answer or not:
+        // no need to ask them first (up to five seconds on a bad network).
         let held_by_host = self
             .client
             .request_outcome(table, id)
             .await?
             .and_then(|o| o.claimed_by)
             .is_some_and(|c| c.starts_with(rocky_prism::HOST_CLAIM_PREFIX));
-        Ok((!held_by_host).then(|| "Prism is unreachable; the request waits for it.".into()))
+        if held_by_host || workers_reachable(&self.prism_url).await {
+            return Ok(None);
+        }
+        Ok(Some(
+            "Prism is unreachable; the request waits for it.".into(),
+        ))
     }
 
     /// Waits for a request's outcome, unless nobody runs it now.
@@ -885,7 +904,7 @@ impl Api {
         let request_id = self.request_id(body, &format!("{ACTION_FIX}:{}", alert.key))?;
         let c = &self.client;
         if let Some(row) = c.alert_by_key(&alert.key).await? {
-            probe_hosts(c, &c.alert_action_candidates(&row).await?).await;
+            probe_fix_hosts(c, &row).await?;
         }
         let req = AlertActionRequest {
             request_id: request_id.clone(),

@@ -5,7 +5,7 @@
 use crate::config::{CLUSTER_TARGET, Config};
 use crate::metrics::{HostMetrics, fetch_host_metrics};
 use crate::t3::Secrets;
-use rocky_prism::{PrismClient, ProjectRow};
+use rocky_prism::{MachineLoad, PrismClient, ProjectRow};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,44 +24,14 @@ pub fn host_project(id: &str) -> Option<(&str, &str)> {
 #[derive(Clone, Debug)]
 pub struct HostLoad {
     pub name: String,
-    pub cores: i64,
-    pub mem_gib: f64,
-    pub cpu: f64,
-    pub mem: f64,
+    pub load: MachineLoad,
 }
 
-impl HostLoad {
-    fn tier(&self) -> i32 {
-        let p = (self.cores as f64) * self.mem_gib;
-        if p < 2.0 { 0 } else { p.log2() as i32 }
-    }
-
-    fn light(&self) -> bool {
-        self.cpu < 0.6 && self.mem < 0.85
-    }
-
-    fn load(&self) -> f64 {
-        self.cpu + self.mem / 2.0
-    }
-}
-
-/// Picks the strongest tier with a lightly used machine and, in it, the least
-/// used one; when every machine is busy, the least used.
+/// The best of `hosts` ([`MachineLoad::better_than`]).
 pub fn pick_by_load(hosts: &[HostLoad]) -> Option<String> {
     let mut best: Option<&HostLoad> = None;
     for h in hosts {
-        let Some(b) = best else {
-            best = Some(h);
-            continue;
-        };
-        let better = if h.light() != b.light() {
-            h.light()
-        } else if h.light() && h.tier() != b.tier() {
-            h.tier() > b.tier()
-        } else {
-            h.load() < b.load()
-        };
-        if better {
+        if best.is_none_or(|b| h.load.better_than(&b.load)) {
             best = Some(h);
         }
     }
@@ -129,10 +99,12 @@ pub async fn pick_machine(
         }
         hosts.push(HostLoad {
             name: m.name,
-            cores: hm.cores,
-            mem_gib: (mem.total as f64) / ((1_i64 << 30) as f64),
-            cpu,
-            mem: (mem.used as f64) / (mem.total as f64),
+            load: MachineLoad {
+                cores: hm.cores as f64,
+                mem_gib: (mem.total as f64) / ((1_i64 << 30) as f64),
+                cpu,
+                mem: (mem.used as f64) / (mem.total as f64),
+            },
         });
     }
     match pick_by_load(&hosts) {
@@ -280,24 +252,30 @@ mod tests {
         let hosts = vec![
             HostLoad {
                 name: "small".into(),
-                cores: 4,
-                mem_gib: 8.0,
-                cpu: 0.05,
-                mem: 0.10,
+                load: MachineLoad {
+                    cores: 4.0,
+                    mem_gib: 8.0,
+                    cpu: 0.05,
+                    mem: 0.10,
+                },
             },
             HostLoad {
                 name: "big-busy".into(),
-                cores: 16,
-                mem_gib: 64.0,
-                cpu: 0.90,
-                mem: 0.50,
+                load: MachineLoad {
+                    cores: 16.0,
+                    mem_gib: 64.0,
+                    cpu: 0.90,
+                    mem: 0.50,
+                },
             },
             HostLoad {
                 name: "big-light".into(),
-                cores: 16,
-                mem_gib: 64.0,
-                cpu: 0.20,
-                mem: 0.30,
+                load: MachineLoad {
+                    cores: 16.0,
+                    mem_gib: 64.0,
+                    cpu: 0.20,
+                    mem: 0.30,
+                },
             },
         ];
         assert_eq!(pick_by_load(&hosts).as_deref(), Some("big-light"));
