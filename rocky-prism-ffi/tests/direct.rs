@@ -334,7 +334,7 @@ async fn host_health(machine: &'static str) -> String {
         "/health",
         get(move || async move {
             Json(json!({"machine": machine, "scans": ["t3", "approvals"],
-                "runs": ["fixes", "fixes-anywhere", "questions", "approvals"]}))
+                "runs": ["fixes", "questions", "approvals"]}))
         }),
     ))
     .await;
@@ -572,6 +572,20 @@ async fn silent() -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fix_waits_for_no_dead_host_when_another_can_take_it() {
     let phone = phone_with_host(false, Some(format!("{}/health", silent().await))).await;
+    let asleep = Arc::new(AtomicBool::new(false));
+    let tp = Arc::clone(&asleep);
+    let health = serve(Router::new().route(
+        "/health",
+        get(move || async move {
+            if tp.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            Json(json!({"machine": "david-tp", "scans": ["t3"],
+                "runs": ["fixes", "fixes-anywhere"]}))
+        }),
+    ))
+    .await;
+    let health = format!("{health}/health");
     let workers = silent().await;
     phone.replica.shutdown().await.expect("shutdown");
     let path = phone.dir.path().display().to_string();
@@ -581,7 +595,7 @@ async fn a_fix_waits_for_no_dead_host_when_another_can_take_it() {
     let entry = rocky_prism::HostEntry {
         machine: "david-tp".into(),
         contact: "rocky://peer/test".into(),
-        health: host_health("david-tp").await,
+        health,
         runs_requests: true,
         ..rocky_prism::HostEntry::default()
     };
@@ -625,6 +639,18 @@ async fn a_fix_waits_for_no_dead_host_when_another_can_take_it() {
     let took = started.elapsed();
     assert_eq!(status, 202, "{body}");
     assert!(took < Duration::from_millis(1500), "took {took:?}");
+    // It falls asleep: the next fix goes by its answer now, not the last.
+    asleep.store(true, Ordering::SeqCst);
+    let (status, body) = phone
+        .call(
+            &nobody().await,
+            "POST",
+            "/v1/alerts/1/fix",
+            json!({"requestId": "fix-asleep"}),
+            0,
+        )
+        .await;
+    assert_eq!(status, 202, "{body}");
     phone.replica.shutdown().await.expect("shutdown");
     let client = PrismClient::open_or_create(phone.dir.path().display().to_string(), None)
         .await
@@ -634,6 +660,8 @@ async fn a_fix_waits_for_no_dead_host_when_another_can_take_it() {
         fix.expect("fix").claimed_by.as_deref(),
         Some("host:david-tp")
     );
+    let fix = client.alert_action("fix-asleep").await.expect("read");
+    assert_eq!(fix.expect("fix").claimed_by, None);
     client.close().await.expect("close");
 }
 

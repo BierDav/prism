@@ -1707,11 +1707,6 @@ pub async fn lead_hosts(client: &PrismClient, now: i64) {
             return;
         }
     };
-    let live: BTreeSet<&str> = hosts
-        .iter()
-        .filter(|h| client.host_state(&h.machine, now) == HostState::Live)
-        .map(|h| h.machine.as_str())
-        .collect();
     // Read Rocky's view once per tick when a host may be down or due for
     // retirement.
     let mut view: Option<Option<rocky_prism::RockyView>> = None;
@@ -1787,7 +1782,7 @@ pub async fn lead_hosts(client: &PrismClient, now: i64) {
                 if marked.is_some_and(|since| now - since >= HOST_FORGET_SECS)
                     && !view.seen_since(&host.node, now - HOST_FORGET_SECS)
                     && !view.broken()
-                    && live.iter().any(|m| *m != host.machine)
+                    && client.other_host_answered_since(&host.machine, now - HOST_STALE_SECS)
                     && forget_host(client, host, now).await
                 {
                     down.insert(host.machine.clone(), "its registration was retired".into());
@@ -2404,9 +2399,9 @@ pub async fn probe_hosts_now(
 /// that is off to time out ([`HOST_PROBE_TIMEOUT`]).
 const FIX_PROBE_GRACE: Duration = Duration::from_millis(300);
 
-/// Probes, all at once, the hosts a fix of `row` may run on that this
-/// process has no live answer from, before a device writes the fix
-/// ([`probe_hosts_now`]). Any of them will do, so it ends
+/// Probes, all at once, the hosts a fix of `row` may run on, before a
+/// device writes the fix for the best of those that answer now
+/// ([`PrismClient::forget_host_answer`]). Any of them will do, so it ends
 /// [`FIX_PROBE_GRACE`] after one can take it. Writes nothing.
 pub async fn probe_fix_hosts(
     client: &PrismClient,
@@ -2416,9 +2411,11 @@ pub async fn probe_fix_hosts(
 ) -> Result<(), rocky_prism::PrismError> {
     use futures_util::StreamExt;
     let hosts = client.alert_action_candidates(row).await?;
+    for host in &hosts {
+        client.forget_host_answer(&host.machine);
+    }
     let mut probes: futures_util::stream::FuturesUnordered<_> = hosts
         .iter()
-        .filter(|h| client.host_state(&h.machine, now) != HostState::Live)
         .map(|h| probe_judged(client, http, h, NetbirdRoute::Interface, now))
         .collect();
     let mut ends = None;
@@ -4467,6 +4464,7 @@ mod tests {
                 "machines": {
                     "david-server": {},
                     "david-mb": {"workspace": "/Users/d/selfhosted-platform"},
+                    "david-tp": {"workspace": "/home/d/fleet"},
                 }
             })
             .to_string(),

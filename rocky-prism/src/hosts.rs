@@ -820,6 +820,17 @@ impl PrismClient {
             .note(machine, probe.into(), now);
     }
 
+    /// Forgets when `machine` last answered: a device about to choose among
+    /// hosts goes by what they answer now, not by an answer up to
+    /// [`HOST_STALE_SECS`] old (a laptop closed since).
+    pub fn forget_host_answer(&self, machine: &str) {
+        self.liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .answered
+            .remove(machine);
+    }
+
     /// What this replica's Rocky has heard from the other nodes as of
     /// `now` ([`RockyView`]). Reads Rocky's status; writes nothing.
     pub async fn rocky_view(&self, now: i64) -> Result<RockyView, PrismError> {
@@ -1127,12 +1138,14 @@ impl PrismClient {
                 Some(host.to_string())
             })
             .collect();
-        let any = hosts
+        let any: Vec<HostEntry> = hosts
             .iter()
             .filter(|h| h.runs_requests && with_project.contains(&h.machine))
             .filter(|h| own.as_ref().is_none_or(|o| o.machine != h.machine))
             .cloned()
             .collect();
+        // Its own host needs the project too, once another is known to have it.
+        let own = own.filter(|o| any.is_empty() || with_project.contains(&o.machine));
         Ok((own.into_iter().collect(), any))
     }
 
