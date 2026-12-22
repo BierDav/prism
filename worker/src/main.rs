@@ -145,7 +145,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // NetBird through its node, not an interface of its own.
     tokio::spawn(prism_worker::host::watch_hosts(
         Arc::clone(&client),
-        String::new(),
+        None,
         prism_worker::host::NetbirdRoute::Node,
         Arc::new(|| chrono::Utc::now().timestamp()),
     ));
