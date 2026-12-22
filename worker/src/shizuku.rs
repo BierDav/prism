@@ -383,9 +383,18 @@ impl AdbOps for Adb {
     }
 
     async fn connect(&self, serial: &str) -> Result<(), String> {
-        let out = self.run(&["connect", serial], None, ADB_TIMEOUT).await?;
-        if !out.contains("connected to") {
-            return Err(out.trim().to_string());
+        // A connect that fails can still leave an `offline` transport, which
+        // the adb server then reconnects several times a second for as long
+        // as it is listed: each try wakes the device's radio. So every
+        // failure drops it.
+        let refused = match self.run(&["connect", serial], None, ADB_TIMEOUT).await {
+            Ok(out) if out.contains("connected to") => None,
+            Ok(out) => Some(out.trim().to_string()),
+            Err(err) => Some(err),
+        };
+        if let Some(err) = refused {
+            self.disconnect(serial).await;
+            return Err(err);
         }
         // The TLS handshake and CNXN follow the TCP connection.
         let mut last = None;
@@ -1753,6 +1762,38 @@ mod tests {
         assert_eq!(k.status.transport, Some(Transport::Adbd));
         assert!(fake.log().contains(&"start over p:5557".to_string()));
         assert_eq!(k.failures, 0);
+    }
+
+    /// `adb connect` that fails, by its exit code or only in its output,
+    /// leaves no transport for the adb server to keep reconnecting.
+    #[tokio::test]
+    async fn a_failed_connect_drops_its_transport() {
+        use std::os::unix::fs::PermissionsExt;
+        for exit in [1, 0] {
+            let dir = tempfile::tempdir().unwrap();
+            let (bin, log) = (dir.path().join("adb"), dir.path().join("log"));
+            std::fs::write(
+                &bin,
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> '{}'\n[ \"$1\" = connect ] || exit 0\necho \"failed to connect to $2\"\nexit {exit}\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let adb = Adb {
+                bin: bin.display().to_string(),
+                home: None,
+                port: 1,
+                pair_home: None,
+            };
+            let err = adb.connect("p:5557").await.unwrap_err();
+            assert!(err.contains("failed to connect to p:5557"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                "connect p:5557\ndisconnect p:5557\n"
+            );
+        }
     }
 
     #[tokio::test]
