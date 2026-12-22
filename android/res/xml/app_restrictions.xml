@@ -65,4 +65,6 @@
         android:title="@string/ferry_url" android:description="@string/ferry_url_about" />
     <restriction android:key="ferry_token" android:restrictionType="string"
         android:title="@string/ferry_token" android:description="@string/ferry_token_about" />
+    <restriction android:key="remote_buttons" android:restrictionType="string"
+        android:title="@string/remote_buttons" android:description="@string/remote_buttons_about" />
 </restrictions>
