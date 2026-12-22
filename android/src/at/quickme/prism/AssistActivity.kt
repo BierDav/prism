@@ -1944,6 +1944,12 @@ private const val HintAlpha = 0.8f
 /** What is in the field as Live comes and goes: Gemini's plate fade (250 ms ease-in-out). */
 private val LiveFade = tween<Float>(250, easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f))
 
+/** Live's camera button's place beside the + (an IconButton's 48 dp). */
+private val LiveCameraWidth = 48.dp
+
+/** How long after the field appears Live's look is drawn once ahead (its shaders) and WebRTC loads. */
+private const val LIVE_WARM_DELAY_MS = 1_000L
+
 /** Turns GPT-Live's camera on or off, asking for the camera first if need be. */
 internal val LocalLiveVideo = androidx.compose.runtime.staticCompositionLocalOf<(LiveConversation) -> Unit> { { it.toggleVideo() } }
 
@@ -2362,9 +2368,22 @@ private fun Composer(
     val borealis = remember(dark, colors.primary) { LiveBorealis(dark, colors.primary) }
     var borealisOn by remember { mutableStateOf(false) }
     var borealisDrawn by remember { mutableStateOf(false) }
+    // Drawn once, all but invisibly, a moment after the field appears: its
+    // shaders are then compiled before Live's button is ever pressed, and the
+    // press's fade starts on the next frame (LiveBorealis.kt's warm draw).
+    // WebRTC loads meanwhile too, off the main thread (LiveRtc.prewarm).
+    var warming by remember { mutableStateOf(false) }
+    val appContext = LocalContext.current.applicationContext
+    LaunchedEffect(onLive != null) {
+        if (onLive == null) return@LaunchedEffect
+        kotlinx.coroutines.delay(LIVE_WARM_DELAY_MS)
+        at.quickme.prism.assistant.LiveRtc.prewarm(appContext)
+        if (!borealisDrawn) warming = true
+    }
     val liveLook = live != null || liveComing
-    if (liveLook) borealisOn = true
+    if (liveLook || warming) borealisOn = true
     if (!borealisOn) borealisDrawn = false
+    if (warming && borealisDrawn) warming = false
     // A field that appears while Live runs (the card grown full screen, or
     // back) is Live's from its first frame: nothing in it fades in or moves
     // over, so the parts the two share go straight from one to the other.
@@ -2379,7 +2398,14 @@ private fun Composer(
     var liveShownFor by remember { mutableStateOf(live) }
     // A new press forgets the last call's (its mute shows no more as it fades).
     if (live != null) liveShownFor = live else if (liveComing) liveShownFor = null
-    val borealisFrames = if (borealisOn) rememberBorealisFrames(borealis, live, starting = liveComing) { borealisOn = false } else null
+    val borealisFrames = if (borealisOn) rememberBorealisFrames(borealis, live, starting = liveComing) { if (!warming) borealisOn = false } else null
+    // Live's field and the plain one crossfade, and nothing in them moves:
+    // laid out at once as the one to come (Live's has the camera's place
+    // beside the +, the plain one hasn't), each part of the one going is
+    // drawn where it was, fading out, as the other fades in over it.
+    val cameraPlace = liveLook && (live == null || live.cameraPlace)
+    var hadCameraPlace by remember { mutableStateOf(cameraPlace) }
+    if (liveLook) hadCameraPlace = cameraPlace
     // Gemini's card's field: 20 sp without letter spacing (its text styles
     // have none), Google Sans at that optical size. The same in the card and
     // full screen, so the text doesn't change as one grows into the other.
@@ -2536,14 +2562,10 @@ private fun Composer(
                 // in and faded in as Live's controls come, out as they go;
                 // while it is on, which camera, beside it.
                 val toggleVideo = LocalLiveVideo.current
+                // Tappable once the session can carry video (as it connects).
                 val camera = live?.takeIf { liveOn && it.rtc?.canSendVideo == true }
                 var cameraFor by remember { mutableStateOf(camera) }
                 if (camera != null) cameraFor = camera
-                val cameraShown by animateFloatAsState(
-                    if (camera != null) 1f else 0f,
-                    if (animate) LiveFade else snap(),
-                    label = "Live camera",
-                )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
                         onClick = { onPlus?.invoke() },
@@ -2557,28 +2579,28 @@ private fun Composer(
                             Modifier.size(28.dp).graphicsLayer { rotationZ = turn },
                         )
                     }
-                    val l = cameraFor
+                    val l = cameraFor?.takeIf { live == null || it === live }
                     // One element with the other field's camera (ComposerParts.camera).
                     Row(Modifier.then(parts.camera), verticalAlignment = Alignment.CenterVertically) {
-                    if (l != null && cameraShown > 0f) Layout(
-                        modifier = Modifier.clipToBounds(),
+                    if (cameraPlace || (hadCameraPlace && liveShown > 0f)) Layout(
                         content = {
                             IconButton(
-                                onClick = { if (camera === l) toggleVideo(l) },
+                                onClick = { if (camera != null && camera === l) toggleVideo(camera) },
                                 colors = IconButtonDefaults.iconButtonColors(
-                                    containerColor = if (l.videoOn) colors.onSurface.copy(alpha = 0.12f) else Color.Transparent,
+                                    containerColor = if (l?.videoOn == true) colors.onSurface.copy(alpha = 0.12f) else Color.Transparent,
                                     contentColor = colors.onSurface,
                                 ),
-                                modifier = Modifier.graphicsLayer { alpha = cameraShown }
-                                    .then(if (camera == null) Modifier.clearAndSetSemantics {} else Modifier.semantics { selected = l.videoOn }),
+                                modifier = Modifier.graphicsLayer { alpha = liveShown }
+                                    .then(if (camera == null) Modifier.clearAndSetSemantics {} else Modifier.semantics { selected = camera.videoOn }),
                             ) {
-                                Icon(GeminiIcons.Videocam, if (l.videoOn) "Turn camera off" else "Turn camera on", Modifier.size(28.dp))
+                                Icon(GeminiIcons.Videocam, if (l?.videoOn == true) "Turn camera off" else "Turn camera on", Modifier.size(28.dp))
                             }
                         },
                     ) { measurables, _ ->
-                        // As wide as it is shown: the text makes room as it comes.
+                        // Its place is Live's field's, at once (it fades in
+                        // there); fading out, it takes no room, drawn where it was.
                         val button = measurables[0].measure(Constraints())
-                        layout((button.width * cameraShown.coerceAtMost(1f)).roundToInt(), button.height) { button.placeRelative(0, 0) }
+                        layout(if (cameraPlace) button.width else 0, button.height) { button.placeRelative(0, 0) }
                     }
                     if (camera != null && camera.videoOn) IconButton(onClick = { camera.flipCamera() }) {
                         Icon(GeminiIcons.FlipCamera, "Switch camera", Modifier.size(26.dp))
@@ -2622,19 +2644,24 @@ private fun Composer(
                                 }
                                 Box(contentAlignment = Alignment.CenterStart) {
                                     if (text.isEmpty()) {
-                                        // Live, untouched: the hint in the middle, as Gemini
-                                        // Live's field; crossfaded as Live comes and goes.
-                                        androidx.compose.animation.Crossfade(
-                                            liveOn && !focused,
-                                            animationSpec = if (animate) LiveFade else snap(),
-                                            label = "hint",
-                                        ) { centred ->
-                                            val heard = voiceActive && voice.heard.isNotBlank()
-                                            Text(if (heard) voice.heard else placeholder, style = textStyle,
-                                                color = if (heard) heardColor else hintColor, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                                textAlign = if (centred) androidx.compose.ui.text.style.TextAlign.Center else null,
-                                                modifier = if (centred) Modifier.fillMaxWidth() else Modifier)
-                                        }
+                                        val heard = voiceActive && voice.heard.isNotBlank()
+                                        val hint = if (heard) voice.heard else placeholder
+                                        val hintColor0 = if (heard) heardColor else hintColor
+                                        // The plain field's hint, where it is in the plain
+                                        // field (this one starts a camera's width further
+                                        // in while Live's place is laid out).
+                                        if (liveShown < 1f) Text(hint, style = textStyle, color = hintColor0, maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis, softWrap = false,
+                                            modifier = Modifier.offset(x = if (cameraPlace) -LiveCameraWidth else 0.dp)
+                                                .graphicsLayer { alpha = 1f - liveShown })
+                                        // Live's, untouched: in the middle of Live's field, as
+                                        // Gemini Live's. Its field is a camera's width narrower.
+                                        if (liveShown > 0f) Text(hint, style = textStyle, color = hintColor0, maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = if (!focused) androidx.compose.ui.text.style.TextAlign.Center else null,
+                                            modifier = Modifier.fillMaxWidth()
+                                                .padding(start = if (!cameraPlace && hadCameraPlace) LiveCameraWidth else 0.dp)
+                                                .graphicsLayer { alpha = liveShown })
                                     }
                                     inner()
                                 }
@@ -2754,6 +2781,8 @@ private fun Composer(
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                                 livePressed = true
+                                // Its session is asked for at the tap: the gateway's connection opens now.
+                                at.quickme.prism.assistant.LiveCall.warm(appContext)
                                 try {
                                     // Until the finger is up (the tap: Live starts), slides
                                     // off, or a drag (the card's) takes it. Seen after the
