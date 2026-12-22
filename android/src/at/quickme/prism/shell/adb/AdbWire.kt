@@ -254,7 +254,8 @@ internal sealed class AdbService {
                     arg == "raw" -> pty = false
                     arg == "pty" -> pty = true
                     arg == "v2" -> v2 = true
-                    arg.startsWith("TERM=") -> term = arg.substring(5)
+                    // Empty when the host's TERM is set but empty (a script over ssh).
+                    arg.startsWith("TERM=") -> term = arg.substring(5).ifEmpty { "dumb" }
                     // adbd ignores what it doesn't know, for later arguments.
                 }
             }
