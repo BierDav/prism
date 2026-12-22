@@ -222,6 +222,27 @@ class SteeringTest {
     }
 
     @Test
+    fun failedTurnKeepsItsPhotoOnlyByName() = runBlocking {
+        val executor = FakeExecutor { _, _, _ -> throw RuntimeException("gateway 400: unsupported image") }
+        val harness = Harness(
+            Gateway("https://example.invalid", "k", "m", "test"),
+            tools = emptyList(),
+            systemPrompt = { "sys" },
+            customExecutor = executor,
+        )
+        val photo = AssistAttachment(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte()), "image/jpeg", "photo.jpg")
+        var savedHistory: List<Message> = emptyList()
+        runCatching {
+            harness.run(history = emptyList(), text = "what is this", attachments = listOf(photo), emit = {}, saved = { savedHistory = it })
+        }
+        assertTrue(savedHistory.any { m -> m is Message.User && m.parts.any { it is MessagePart.Attachment } }, "the run saved the photo")
+        val after = Harness.withFailure(savedHistory, "The gateway refused the request (HTTP 400).", saved = true, said = "what is this")
+        assertTrue(after.none { m -> m is Message.User && m.parts.any { it is MessagePart.Attachment } }, "a refused photo must not go to the model again")
+        val asked = (after.first() as Message.User).parts.filterIsInstance<MessagePart.Text>().map { it.text }
+        assertTrue("what is this" in asked && asked.any { "photo.jpg" in it }, asked.toString())
+    }
+
+    @Test
     fun failureWithNothingSavedAddsTheOwnersMessageFirst() {
         val after = Harness.withFailure(emptyList(), "No model is set.", saved = false, said = "send Anna an email", attached = listOf("photo.jpg"))
         assertEquals(2, after.size)

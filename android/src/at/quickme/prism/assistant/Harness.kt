@@ -572,7 +572,9 @@ class Harness(
          * what was asked and why nothing came. When [saved] is false the run
          * kept nothing of the turn (it failed before its first request), so
          * the owner's [said] (with the names of what they [attached]) goes
-         * in first.
+         * in first. Its images and files go by their names, as a stored
+         * conversation keeps them ([light]): one the gateway refused would
+         * fail every later turn again.
          */
         fun withFailure(
             history: List<Message>,
@@ -589,7 +591,8 @@ class Harness(
                     RequestMetaInfo.Empty,
                 ),
             )
-            return sanitize(history + asked + Message.Assistant("$FAILED $problem]", ResponseMetaInfo.Empty))
+            // Sanitized first: a call left without results would drop the failure with it.
+            return light(sanitize(history) + asked + Message.Assistant("$FAILED $problem]", ResponseMetaInfo.Empty))
         }
 
         fun decode(text: String): List<Message> =

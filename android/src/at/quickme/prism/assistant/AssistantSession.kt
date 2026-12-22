@@ -206,7 +206,11 @@ class AssistantSession(
     ): LiveDelegation = withContext(Dispatchers.Main.immediate) {
         val start = memory ?: history
         if (conversationId != id) return@withContext LiveDelegation("This chat has moved on; Prism didn't do it.", start, failed = true)
-        val model = AssistantModel.forTurn(app) ?: return@withContext LiveDelegation(Problems.NO_MODEL, start, failed = true)
+        val model = AssistantModel.forTurn(app) ?: return@withContext LiveDelegation(
+            Problems.NO_MODEL,
+            Harness.withFailure(start, Problems.NO_MODEL, saved = false, task, listOfNotNull(camera).map { it.name }),
+            failed = true,
+        )
         val m = matrix.also { matrixClient = it }
         val phone = phoneTools(context, ScreenCapture.None, TurnGuard.turn(null)).filterNot { it.name == Tools.SCREENSHOT }
         val delegates = phone + homeTools(app) + matrixTools(m) +
