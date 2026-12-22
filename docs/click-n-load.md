@@ -123,18 +123,18 @@ Ferry ◄── GET /api/browser-downloads?wait=50&known=… (long poll) ── 
 Ferry ◄── POST …/<id> {size}, PUT …/<id>?offset=… (8 MB pieces) ────┘  (closed: DELETE)
 ```
 
-- Prism first asks for the file without a window. If it comes, because an
-  earlier check still counts, nobody notices.
-- Otherwise the page needs someone in front of it. For a package just added or
-  resumed on Ferry's page the window opens at once; later a notification
-  ("Ferry needs a browser check") comes first. The check may pass by itself or
-  ask for a click; Prism never answers it.
+- Prism opens the address without showing it. The check usually passes by
+  itself within seconds, or an earlier one still counts: the file comes and
+  nobody notices.
+- A check still there after 20 seconds needs the owner. For a package just
+  added or resumed on Ferry's page the window then opens; later a notification
+  ("Ferry needs a browser check") comes first. Prism never answers a check.
 - The window closes when the download starts. The file goes to Ferry while it
   arrives, and the copy on the Mac is deleted at the end. It needs as much free
   space as the file, plus 2 GB, and keeps the Mac from idle sleep.
 - Ferry says from which byte it wants the file. When Ferry restarts, Prism
   goes on there; when the download on the Mac breaks off, it starts over here
-  but not in Ferry.
+  but not in Ferry. A file paused, skipped or deleted in Ferry stops here too.
 - With Prism on several Macs, the first one whose download starts sends it.
 - The web view keeps its cookies in a data store of its own, on the Mac.
   They never go to Ferry.

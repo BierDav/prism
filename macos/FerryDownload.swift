@@ -4,12 +4,12 @@
 // queues such a file; Prism long-polls GET /api/browser-downloads and opens
 // the address in a web view of its own:
 //
-// - A file that comes right away (the check was passed before) needs nobody:
-//   no window opens.
-// - Else the check runs in a window in front of the owner, who answers it if
-//   it asks something. The window opens at once for a package just added or
-//   resumed on Ferry's page; later a notification comes first. Prism never
-//   answers a check itself.
+// - The check usually passes by itself, as in any browser, or was passed
+//   before: the file then comes and no window opens.
+// - A check still there after 20 s wants the owner, who answers it in the
+//   window. The window opens by itself for a package just added or resumed on
+//   Ferry's page; later a notification comes first. Prism never answers a
+//   check.
 // - The download then goes to Ferry in pieces while it arrives here. The copy
 //   on this Mac is deleted at the end. Ferry says from which byte it wants the
 //   file, so a restart of Ferry costs nothing that was sent.
@@ -49,8 +49,7 @@ final class FerryDownloads {
 
     func start() {
         guard let client else { return }
-        // What an earlier run left behind.
-        try? FileManager.default.removeItem(at: BrowserDownload.directory)
+        BrowserDownload.removeLeftovers()
         FerryClient.log("ferry downloads: watching \(client.base)")
         task = Task { [weak self] in
             await client.poll("api/browser-downloads", what: "ferry downloads", known: { self?.known ?? [] }) { (list: List) in
@@ -85,10 +84,14 @@ final class FerryDownloads {
 /// One file: its web view and window, the download, and its way to Ferry.
 @MainActor
 final class BrowserDownload: NSObject, NSWindowDelegate, WKNavigationDelegate, WKDownloadDelegate {
-    static let directory = FileManager.default.temporaryDirectory.appendingPathComponent("prism-ferry-downloads")
+    private static let root = FileManager.default.temporaryDirectory.appendingPathComponent("prism-ferry-downloads")
+    /// One per running Prism: a second one (`ferry-downloads`) has its own.
+    private static let directory = root.appendingPathComponent(String(getpid()))
     /// The web view's own cookies, kept between downloads.
     private static let store = UUID(uuidString: "6E0C1B0A-6A0B-4B0E-9C53-0F2B7D4A91E6")!
     private static let piece = 8 << 20
+    /// How long a check may take before the owner is asked.
+    private static let patience: Duration = .seconds(20)
 
     private let ask: FerryDownload
     private let client: FerryClient
@@ -99,6 +102,7 @@ final class BrowserDownload: NSObject, NSWindowDelegate, WKNavigationDelegate, W
     private let file: URL
     private(set) var downloading = false
     private var visible = false
+    private var checking: Task<Void, Never>?
     private var over = false
     private var download: WKDownload?
     private var arrived = false
@@ -118,14 +122,22 @@ final class BrowserDownload: NSObject, NSWindowDelegate, WKNavigationDelegate, W
         window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         super.init()
         web.navigationDelegate = self
-        window.title = "Ferry · \(ask.filename)"
-        window.subtitle = "Pass the check if it asks. The file then goes to Ferry and this window closes."
+        window.title = "Ferry: please pass this browser check"
+        window.subtitle = ask.filename
         window.contentView = web
         window.delegate = self
         window.isReleasedWhenClosed = false
         window.level = .floating
         window.center()
         load()
+    }
+
+    /// What runs that ended left behind.
+    static func removeLeftovers() {
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [] {
+            if let pid = pid_t(name), pid != getpid(), kill(pid, 0) == 0 { continue }
+            try? FileManager.default.removeItem(at: root.appendingPathComponent(name))
+        }
     }
 
     private func load() {
@@ -155,9 +167,19 @@ final class BrowserDownload: NSObject, NSWindowDelegate, WKNavigationDelegate, W
 
     // MARK: - The person
 
-    /// The server wants a person: loads the page again where one can see it.
+    /// A page instead of the file: a check that passes by itself, or one that
+    /// needs a person.
+    private func waitForCheck() {
+        guard checking == nil else { return }
+        checking = Task { [weak self] in
+            try? await Task.sleep(for: Self.patience)
+            guard let self, !Task.isCancelled, !self.over, !self.downloading, !self.visible else { return }
+            self.needPerson()
+        }
+    }
+
     private func needPerson() {
-        FerryClient.log("ferry downloads: \(ask.filename) needs a browser check")
+        FerryClient.log("ferry downloads: \(ask.filename) needs the owner for its browser check")
         if ask.interactive {
             show()
         } else {
@@ -177,7 +199,8 @@ final class BrowserDownload: NSObject, NSWindowDelegate, WKNavigationDelegate, W
         guard !over, !downloading else { return }
         if !visible {
             visible = true
-            load()
+            // From the notification: the check may have run out by now.
+            if !ask.interactive { load() }
         }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
@@ -207,12 +230,19 @@ final class BrowserDownload: NSObject, NSWindowDelegate, WKNavigationDelegate, W
         var query = ["client": name]
         if let reason { query["reason"] = reason }
         let (client, path) = (client, path)
-        Task { _ = try? await client.send("DELETE", path, query: query) }
+        // Until Ferry heard it: else it waits for this file for good.
+        Task {
+            for _ in 0..<60 {
+                if let status = try? await client.send("DELETE", path, query: query).status, status < 500 { return }
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
     }
 
     private func end(again: Bool = false) {
         guard !over else { return }
         over = true
+        checking?.cancel()
         sender?.cancel()
         download?.cancel { _ in }
         web.stopLoading()
@@ -250,12 +280,9 @@ final class BrowserDownload: NSObject, NSWindowDelegate, WKNavigationDelegate, W
         switch Self.kind(status: http.statusCode, type: http.mimeType, challenge: http.value(forHTTPHeaderField: "cf-mitigated")) {
         case .file:
             decisionHandler(.download)
-        case .page where visible:
-            decisionHandler(.allow)
         case .page:
-            // Nobody sees it: it waits, unloaded, until someone does.
-            decisionHandler(.cancel)
-            needPerson()
+            decisionHandler(.allow)
+            waitForCheck()
         case .error:
             decisionHandler(.cancel)
             fail("HTTP \(http.statusCode)")
@@ -346,8 +373,8 @@ final class BrowserDownload: NSObject, NSWindowDelegate, WKNavigationDelegate, W
                     let (status, data) = try await client.send(
                         "POST", path, query: ["client": name], body: try JSONEncoder().encode(["size": size]))
                     if Task.isCancelled { return }
-                    if status == 409 {
-                        FerryClient.log("ferry downloads: \(ask.filename): another Mac downloads it")
+                    if status == 409 || status == 410 {
+                        FerryClient.log("ferry downloads: \(ask.filename): \(status == 409 ? "another Mac downloads it" : "Ferry no longer wants it")")
                         end()
                         return
                     }
@@ -355,7 +382,6 @@ final class BrowserDownload: NSObject, NSWindowDelegate, WKNavigationDelegate, W
                     let answer = try JSONDecoder().decode(Answer.self, from: data)
                     if answer.done == true { return finish() }
                     offset = answer.offset ?? 0
-                    lost = nil
                     continue
                 }
                 // Ferry may be ahead of a download that started over.
@@ -382,7 +408,7 @@ final class BrowserDownload: NSObject, NSWindowDelegate, WKNavigationDelegate, W
                 let since = lost ?? Date()
                 if lost == nil { FerryClient.log("ferry downloads: \(ask.filename): Ferry does not take it (\(error.localizedDescription)); trying again") }
                 lost = since
-                // Ferry restarts, or the file was paused or deleted there.
+                // Ferry restarts, or can't take the pieces.
                 if Date().timeIntervalSince(since) > 300 {
                     FerryClient.log("ferry downloads: \(ask.filename): given up")
                     end(again: true)
