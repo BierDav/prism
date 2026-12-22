@@ -2318,10 +2318,12 @@ private fun Composer(
     // In Live the slot is ×, end Live, until there is something to send:
     // then send, in its place.
     // As Live ends its controls keep their places until they have faded out,
-    // also with the keyboard up: one on its way down (× lets go of the field)
-    // goes first, so nothing comes in for it on the way.
+    // and what comes after them fades in there: the mic and Live's button, or,
+    // with the keyboard up and staying (Live ended from elsewhere), send. A
+    // keyboard on its way down (× lets go of the field) goes first.
     var liveHolds by remember { mutableStateOf(live != null) }
-    val liveKeeps = live != null || liveComing || (liveHolds && !sending)
+    val liveLeaves = live == null && !liveComing && liveHolds && !sending
+    val liveKeeps = live != null || liveComing || liveLeaves
     val sendShown = if (liveKeeps) (if (something) 1f else 0f) else maxOf(sendWanted, keyboard)
     // Only the keyboard this field raised; an app's under the overlay doesn't count.
     // (A floating keyboard can show with no bottom inset.) Read whatever the
@@ -2336,7 +2338,7 @@ private fun Composer(
         sending = sending,
         canStop = onStop != null,
         text = text,
-        imeVisible = imeVisible && !liveKeeps,
+        imeVisible = imeVisible && (!liveKeeps || (liveLeaves && focused)),
     )
     val micAnimated by animateFloatAsState(
         if (micWanted) 1f else 0f,
@@ -2344,7 +2346,7 @@ private fun Composer(
         label = "mic",
     )
     // In Live the mic's slot holds the mute toggle: always there, still.
-    val micShown = if (live != null || liveComing || (liveKeeps && text.isEmpty())) 1f else if (micWanted) micAnimated else minOf(micAnimated, 1f - keyboard)
+    val micShown = if (liveKeeps) 1f else if (micWanted) micAnimated else minOf(micAnimated, 1f - keyboard)
     LaunchedEffect(text.isNotEmpty(), imeVisible) {
         if ((text.isNotEmpty() || imeVisible) && voice?.active == true) voice.cancel()
     }
@@ -2428,7 +2430,11 @@ private fun Composer(
     // beside the +, and which camera's while it is on; the plain one has
     // neither), each part of the one going is drawn where it was, fading out,
     // as the other fades in over it.
-    val cameraPlace = liveLook && (live?.cameraPlace ?: LiveConversation.mayHaveVideo)
+    // What Live's field turns out to have changes it once it is there, not on the way.
+    val cameraNow = liveLook && (live?.cameraPlace ?: LiveConversation.mayHaveVideo)
+    val cameraAtPress = remember { arrayOf<Boolean?>(null) }
+    if (!liveLook || liveShown >= 1f) cameraAtPress[0] = null else if (cameraAtPress[0] == null) cameraAtPress[0] = cameraNow
+    val cameraPlace = cameraAtPress[0] ?: cameraNow
     val flipPlace = cameraPlace && live?.videoOn == true
     // Live's as it last was, for as long as it fades out.
     var hadCameraPlace by remember { mutableStateOf(cameraPlace) }
@@ -2437,7 +2443,11 @@ private fun Composer(
         hadCameraPlace = cameraPlace
         hadFlipPlace = flipPlace
     }
-    val livePlaces = LiveCameraWidth * ((if (hadCameraPlace) 1 else 0) + (if (hadFlipPlace) 1 else 0))
+    // Live's hint is in the middle, unless typed into; as it was, once × has let go of the field.
+    var liveHintCentred by remember { mutableStateOf(!focused) }
+    if (liveLook) liveHintCentred = !focused
+    // How much further in the field starts for them: not at all in two rows, across the card.
+    val livePlaces = LiveCameraWidth * (1f - rows) * ((if (hadCameraPlace) 1 else 0) + (if (hadFlipPlace) 1 else 0))
     // Gemini's card's field: 20 sp without letter spacing (its text styles
     // have none), Google Sans at that optical size. The same in the card and
     // full screen, so the text doesn't change as one grows into the other.
@@ -2694,7 +2704,7 @@ private fun Composer(
                                         // Gemini Live's. Its field is a camera's width narrower.
                                         if (liveShown > 0f) Text(placeholder, style = textStyle, color = hintColor, maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
-                                            textAlign = if (!focused) androidx.compose.ui.text.style.TextAlign.Center else null,
+                                            textAlign = if (liveHintCentred) androidx.compose.ui.text.style.TextAlign.Center else null,
                                             modifier = Modifier.fillMaxWidth()
                                                 .padding(start = if (liveLook) 0.dp else livePlaces)
                                                 .graphicsLayer { alpha = liveShown })
@@ -2780,7 +2790,7 @@ private fun Composer(
                                         }
                                     }
                                     val micButton = @Composable {
-                                        if (mic != null && (!liveLook || liveShown < 1f)) Box(
+                                        if (mic != null && (!liveLook || liveShown < 1f) && (!liveLeaves || micWanted)) Box(
                                             // Over the mute button, or under it once that takes the taps: one
                                             // element all along, so its light fades on from where it was.
                                             Modifier.zIndex(if (liveLook) -1f else 1f)
@@ -2833,7 +2843,9 @@ private fun Composer(
                             }
                         }) {
                             Box(contentAlignment = Alignment.Center) {
-                                if (live == null || liveShown < 1f) LiveWave(
+                                if (liveLeaves && focused && imeVisible) Box(Modifier.graphicsLayer { alpha = 1f - liveShown }.clearAndSetSemantics {}) {
+                                    SendSlot(shown = 1f, sending = false, canSend = false, onSend = {}, onStop = null)
+                                } else if (live == null || liveShown < 1f) LiveWave(
                                     Modifier.size(28.dp).graphicsLayer { alpha = 1f - liveShown }, colors.onSurface,
                                     description = if (live == null) "Start Live" else null,
                                 )

@@ -134,7 +134,6 @@ internal class LivePreroll(
                     synchronized(queue) {
                         if (!muted && !stopped) {
                             queue.write(samples, n)
-                            hear(samples, n)
                             prerolledMs += n * 1000L / RATE
                         }
                     }
@@ -206,6 +205,15 @@ internal class LivePreroll(
         kept
     }
 
+    /**
+     * What waits and went nowhere yet, 16-bit at [RATE], whoever has the
+     * recorder: for the next one ([inject]), if this session ends before it
+     * was ready. Nothing once the stream carried the microphone.
+     */
+    fun unsent(): ShortArray = synchronized(queue) {
+        if (sent || muted) ShortArray(0) else ShortArray(queue.size) { queue[it].roundToInt().coerceIn(-32768, 32767).toShort() }
+    }
+
     /** Stops the microphone and returns what waits, 16-bit at half [RATE] (gpt-realtime's rate); nothing once WebRTC has it. */
     fun take(): ShortArray {
         val mine = synchronized(owner) { (!webRtc && !stopped).also { if (it) stopped = true } }
@@ -233,13 +241,12 @@ internal class LivePreroll(
 
     /**
      * Queues [pcm] (16-bit samples at [RATE]) as if the microphone had heard
-     * it: for android/live/rtc-demo, which proves the backlog reaches GPT-Live.
+     * it: what an earlier one heard ([unsent]), or a test's words (android/live/rtc-demo).
      */
     internal fun inject(pcm: ShortArray) {
         val samples = FloatArray(pcm.size) { pcm[it].toFloat() }
         synchronized(queue) {
             queue.write(samples, samples.size)
-            for (at in 0..samples.size - FRAME step FRAME) hear(samples.copyOfRange(at, at + FRAME), FRAME)
         }
         prerolledMs += pcm.size * 1000L / RATE
     }
@@ -262,19 +269,22 @@ internal class LivePreroll(
             }
             if (!muted) {
                 queue.write(frame, frames)
-                hear(frame, frames)
             }
             if (!sending) return
             // Catching up, down to nothing waiting (then the microphone passes
-            // straight through). Silence is skipped, but not next to what is
-            // said, before it or after: a word's soft start and end are as quiet.
-            val limit = (loudest / FAR_BELOW).coerceIn(SILENT_RMS, SILENT_MOST_RMS)
-            while (queue.size > frames && silentFor >= MARGIN && queue.quiet(frames * (MARGIN + 1), frames, limit)) {
-                queue.skip(frames)
-                skipped += frames
+            // straight through). Only silence is left out, and not next to what
+            // is said, before it or after: a word's soft start and end are as quiet.
+            if (silentFor >= MARGIN && queue.size > frames) {
+                val silent = queue.silence(frames, SILENT_RMS)
+                val ahead = if (silent * frames >= queue.size) 0 else MARGIN
+                val leave = minOf(silent - ahead, (queue.size - 1) / frames) * frames
+                if (leave > 0) {
+                    queue.skip(leave)
+                    skipped += leave
+                }
             }
             if (queue.size == 0) return
-            silentFor = if (queue.quiet(frames, frames, limit)) silentFor + 1 else 0
+            silentFor = if (queue.silence(frames, SILENT_RMS, most = 1) > 0) silentFor + 1 else 0
             // Every other frame: about 1.4 times as fast.
             squeezed = !squeezed && queue.size >= 2 * frames + LONGEST_PERIOD
             if (squeezed) skipped += queue.squeeze(frame, frames) else queue.read(frame, frames)
@@ -288,13 +298,6 @@ internal class LivePreroll(
     private var squeezed = false
     /** Samples that waited and never went out: silence, and periods squeezed out. Guarded by [queue]. */
     private var skipped = 0L
-    /** The loudest frame heard. Guarded by [queue]. */
-    private var loudest = 0f
-
-    private fun hear(frame: FloatArray, n: Int) {
-        loudest = maxOf(loudest, rms(n) { frame[it] })
-    }
-
     private var scratch = FloatArray(0)
     private fun scratch(n: Int): FloatArray {
         if (scratch.size < n) scratch = FloatArray(n)
@@ -388,13 +391,11 @@ internal class LivePreroll(
             return period
         }
 
-        /** Whether each [frame] of the next [n] samples (as far as there are any) is quieter than [limit]. */
-        fun quiet(n: Int, frame: Int, limit: Float): Boolean {
-            val end = minOf(n, size)
-            for (from in 0 until end step frame) {
-                if (rms(minOf(frame, end - from)) { get(from + it) } >= limit) return false
-            }
-            return true
+        /** How many whole [frame]s from the next on are quieter than [limit], at most [most]. */
+        fun silence(frame: Int, limit: Float, most: Int = Int.MAX_VALUE): Int {
+            val whole = minOf(size / frame, most)
+            for (k in 0 until whole) if (rms(frame) { get(k * frame + it) } >= limit) return k
+            return whole
         }
     }
 
@@ -408,10 +409,6 @@ internal class LivePreroll(
         private const val MAX_SECONDS = 10
         /** Below this RMS (16-bit units) a frame is silence: LiveInterruption's floor for speech. */
         private const val SILENT_RMS = 60f
-        /** At most this, however loud the owner is. */
-        private const val SILENT_MOST_RMS = 300f
-        /** Silence is this far below the loudest frame: 28 dB. */
-        private const val FAR_BELOW = 25f
         /** The frames kept on each side of what is said: 100 ms. */
         private const val MARGIN = 10
         /** A voice's periods, in samples: 400 Hz to 80 Hz. */
