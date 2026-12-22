@@ -1,4 +1,4 @@
-# The previews' renderer (android/previews, `nix build .#android-previews`):
+# The previews' renderer (android/previews/render; nothing builds it now):
 # Paparazzi drives layoutlib, Android Studio's renderer, from a plain JVM; the
 # layoutlib jar (the framework), its runtime (fonts, ICU and the native
 # libraries for Linux and macOS) and the framework's resources come with it.

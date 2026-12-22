@@ -106,6 +106,7 @@ internal fun adbWireChecks() {
     check(AdbService.parse("shell:ls -l") == AdbService.Shell(false, false, "dumb", "ls -l"), "shell:cmd is raw")
     check(AdbService.parse("shell,v2,TERM=xterm-256color,pty:top") == AdbService.Shell(true, true, "xterm-256color", "top"), "shell_v2 with PTY and TERM")
     check(AdbService.parse("shell,v2,raw:echo a:b") == AdbService.Shell(true, false, "dumb", "echo a:b"), "shell_v2 raw, colons in the command")
+    check(AdbService.parse("shell,v2,TERM=,raw:id") == AdbService.Shell(true, false, "dumb", "id"), "an empty TERM is dumb")
     check(AdbService.parse("shell,v2,TERM=\$(x):id") is AdbService.Unsupported, "a TERM with shell characters refused")
     check(AdbService.parse("exec:cmd package 'install' -S 42") == AdbService.Exec("cmd package 'install' -S 42"), "exec")
     check(AdbService.parse("exec:") is AdbService.Unsupported, "exec without a command refused")
