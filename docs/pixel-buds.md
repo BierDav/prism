@@ -94,7 +94,10 @@ code):
   controllable: the tap did nothing.
 - With the extension, dcservice mutes the call through it: Live gets the
   call silence and mutes (and, quiet for 10 s, closes its session:
-  docs/assistant-audio.md). Live's own mute (its button, the notification)
+  docs/assistant-audio.md). That request only asks: the call's silence
+  changes when Live reports it back (`updateIsLocallySilenced`). Without
+  the report dcservice and the buds kept Live unmuted, so every tap asked
+  to mute again and none unmuted. Live's own mute (its button, the notification)
   updates the call silence, so the buds follow it. Telecom's own mute, set
   by a surface without the extension, still reaches Live.
 - Without a call (Live before this, MODE_IN_COMMUNICATION alone), the tap is
