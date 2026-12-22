@@ -214,6 +214,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import at.quickme.prism.shared.AgentOptions
@@ -2316,7 +2317,12 @@ private fun Composer(
     )
     // In Live the slot is ×, end Live, until there is something to send:
     // then send, in its place.
-    val sendShown = if (live != null || liveComing) (if (something) 1f else 0f) else maxOf(sendWanted, keyboard)
+    // As Live ends its controls keep their places until they have faded out,
+    // also with the keyboard up: one on its way down (× lets go of the field)
+    // goes first, so nothing comes in for it on the way.
+    var liveHolds by remember { mutableStateOf(live != null) }
+    val liveKeeps = live != null || liveComing || (liveHolds && !sending)
+    val sendShown = if (liveKeeps) (if (something) 1f else 0f) else maxOf(sendWanted, keyboard)
     // Only the keyboard this field raised; an app's under the overlay doesn't count.
     // (A floating keyboard can show with no bottom inset.) Read whatever the
     // focus: a composable read only once the field has it shifts what comes
@@ -2330,7 +2336,7 @@ private fun Composer(
         sending = sending,
         canStop = onStop != null,
         text = text,
-        imeVisible = imeVisible,
+        imeVisible = imeVisible && !liveKeeps,
     )
     val micAnimated by animateFloatAsState(
         if (micWanted) 1f else 0f,
@@ -2338,7 +2344,7 @@ private fun Composer(
         label = "mic",
     )
     // In Live the mic's slot holds the mute toggle: always there, still.
-    val micShown = if (live != null || liveComing) 1f else if (micWanted) micAnimated else minOf(micAnimated, 1f - keyboard)
+    val micShown = if (live != null || liveComing || (liveKeeps && text.isEmpty())) 1f else if (micWanted) micAnimated else minOf(micAnimated, 1f - keyboard)
     LaunchedEffect(text.isNotEmpty(), imeVisible) {
         if ((text.isNotEmpty() || imeVisible) && voice?.active == true) voice.cancel()
     }
@@ -2393,6 +2399,11 @@ private fun Composer(
         if (!borealisDrawn) warming = true
     }
     val liveLook = live != null || liveComing
+    // Live's tap ends the listening: the plain field fades out as it was, its
+    // mic lit and what was heard still in it.
+    var plainListening by remember { mutableStateOf(voiceActive) }
+    if (!liveLook) plainListening = voiceActive
+    val plainHeard = remember { arrayOf("") }
     if (liveLook || warming) borealisOn = true
     if (!borealisOn) borealisDrawn = false
     if (warming && borealisDrawn) warming = false
@@ -2406,6 +2417,7 @@ private fun Composer(
         if (animate) LiveFade else snap(),
         label = "Live field",
     )
+    if (liveLook) liveHolds = true else if (liveShown <= 0f && (focused || !imeVisible)) liveHolds = false
     // The conversation Live's controls show, kept while they fade out.
     var liveShownFor by remember { mutableStateOf(live) }
     // A new press forgets the last call's (its mute shows no more as it fades).
@@ -2416,7 +2428,7 @@ private fun Composer(
     // beside the +, and which camera's while it is on; the plain one has
     // neither), each part of the one going is drawn where it was, fading out,
     // as the other fades in over it.
-    val cameraPlace = liveLook && (live == null || live.cameraPlace)
+    val cameraPlace = liveLook && (live?.cameraPlace ?: LiveConversation.mayHaveVideo)
     val flipPlace = cameraPlace && live?.videoOn == true
     // Live's as it last was, for as long as it fades out.
     var hadCameraPlace by remember { mutableStateOf(cameraPlace) }
@@ -2557,7 +2569,8 @@ private fun Composer(
             // in dark theme, still dark in light) keeps its contrast.
             at.quickme.prism.assistant.DragHandle(
                 Modifier.align(Alignment.TopCenter).padding(top = 6.dp).then(parts.handle)
-                    .graphicsLayer { alpha = PlateAppear.contentAlpha(age()) },
+                    // Live ended with its camera on (no handle then): it fades in with the plain field.
+                    .graphicsLayer { alpha = PlateAppear.contentAlpha(age()) * (if (!liveLook && hadFlipPlace) 1f - liveShown else 1f) },
                 color = androidx.compose.ui.graphics.lerp(colors.outlineVariant, colors.onSurfaceVariant, liveShown),
             )
         }
@@ -2663,19 +2676,23 @@ private fun Composer(
                                 }
                                 Box(contentAlignment = Alignment.CenterStart) {
                                     if (text.isEmpty()) {
-                                        val heard = voiceActive && voice.heard.isNotBlank()
-                                        val hint = if (heard) voice.heard else placeholder
-                                        val hintColor0 = if (heard) heardColor else hintColor
+                                        if (!liveLook) plainHeard[0] = if (voiceActive) voice.heard else ""
+                                        val heard = plainHeard[0].isNotBlank()
                                         // The plain field's hint, where it is in the plain
-                                        // field (this one starts Live's camera's width further
-                                        // in while Live's place is laid out).
-                                        if (liveShown < 1f) Text(hint, style = textStyle, color = hintColor0, maxLines = 1,
+                                        // field and as wide (Live's, once laid out, starts its
+                                        // camera's width further in): cut nowhere else.
+                                        val before = if (liveLook) livePlaces else 0.dp
+                                        if (liveShown < 1f) Text(if (heard) plainHeard[0] else placeholder, style = textStyle,
+                                            color = if (heard) heardColor else hintColor, maxLines = 1,
                                             overflow = TextOverflow.Ellipsis, softWrap = false,
-                                            modifier = Modifier.offset(x = if (liveLook) -livePlaces else 0.dp)
-                                                .graphicsLayer { alpha = 1f - liveShown })
+                                            modifier = Modifier.layout { hint, limits ->
+                                                val x = before.roundToPx()
+                                                val placed = hint.measure(limits.copy(minWidth = 0, maxWidth = limits.maxWidth + x))
+                                                layout(minOf(placed.width, limits.maxWidth), placed.height) { placed.place(-x, 0) }
+                                            }.graphicsLayer { alpha = 1f - liveShown })
                                         // Live's, untouched: in the middle of Live's field, as
                                         // Gemini Live's. Its field is a camera's width narrower.
-                                        if (liveShown > 0f) Text(hint, style = textStyle, color = hintColor0, maxLines = 1,
+                                        if (liveShown > 0f) Text(placeholder, style = textStyle, color = hintColor, maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             textAlign = if (!focused) androidx.compose.ui.text.style.TextAlign.Center else null,
                                             modifier = Modifier.fillMaxWidth()
@@ -2764,18 +2781,16 @@ private fun Composer(
                                     }
                                     val micButton = @Composable {
                                         if (mic != null && (!liveLook || liveShown < 1f)) Box(
-                                            Modifier.graphicsLayer { alpha = 1f - liveShown }.then(if (liveLook) outgoing else Modifier),
+                                            // Over the mute button, or under it once that takes the taps: one
+                                            // element all along, so its light fades on from where it was.
+                                            Modifier.zIndex(if (liveLook) -1f else 1f)
+                                                .graphicsLayer { alpha = 1f - liveShown }.then(if (liveLook) outgoing else Modifier),
                                         ) {
-                                            MicButton(onClick = { if (!liveLook) mic() }, pulsing = voiceActive, animate = animate, sends = speaking, enabled = micWanted)
+                                            MicButton(onClick = { if (!liveLook) mic() }, pulsing = plainListening, animate = animate, sends = speaking, enabled = micWanted)
                                         }
                                     }
-                                    if (liveLook) {
-                                        key("mic") { micButton() }
-                                        key("mute") { muteButton() }
-                                    } else {
-                                        key("mute") { muteButton() }
-                                        key("mic") { micButton() }
-                                    }
+                                    muteButton()
+                                    micButton()
                                 }
                             },
                         ) { measurables, _ ->
@@ -2787,7 +2802,7 @@ private fun Composer(
                     // the one crossfaded into the other as Live comes and
                     // goes. It is the send button's place too: send takes it
                     // once something is typed.
-                    val liveStart = live == null && onLive != null && !something && !sending && !imeVisible
+                    val liveStart = live == null && onLive != null && !something && !sending && (!imeVisible || liveKeeps)
                     if ((live != null && !something) || liveStart || (liveComing && !something)) {
                         IconButton(onClick = {
                             if (live != null) {

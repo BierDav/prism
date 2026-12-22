@@ -128,11 +128,13 @@ internal class Earcons(private val context: Context) {
                 null
             }
             sound.player = player
-            if (player == null || sound.stopped) return@post finish(sound)
+            if (player == null) return@post finish(sound)
             // Held until it ends: a player nothing refers to is released when it is collected, mid-sound.
             playing += sound
             player.setOnCompletionListener { finish(sound) }
             player.setOnErrorListener { _, _, _ -> finish(sound); true }
+            // Stopped while it was made: never heard.
+            if (sound.stopped) return@post finish(sound)
             try {
                 player.start()
             } catch (e: IllegalStateException) {

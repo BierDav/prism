@@ -8,10 +8,16 @@
 // stops that one. WebRTC's reads then come to [Recorder.read]: what this
 // microphone hears now queues behind what was heard before, and once the
 // stream carries the microphone ([sending]), each frame WebRTC reads is the
-// oldest one waiting. The backlog drains faster than real time where it is
-// quiet: quiet frames are skipped while more wait, so the stream catches up
-// with the owner within the first pause, and from then on the frames pass
-// straight through.
+// oldest one waiting. The backlog drains faster than real time, and nothing
+// said is lost: what waits is played out faster at the same pitch (a period of
+// the voice left out here and there, [squeeze], as WebRTC catches up with what
+// it receives), and silence is skipped but for a margin around what is said.
+// Caught up within a few seconds, in a loud room too, the frames pass straight
+// through.
+//
+// Where Live runs on gpt-realtime instead (GPT-Live out of voice usage, or it
+// couldn't start), its own recorder takes over: what waits goes out first
+// ([take]).
 //
 // (WebRTC's capture post-processing hook would be the tidier place, but the
 // WebRTC build Prism uses (stream-webrtc-android) has no native code for it.)
@@ -32,6 +38,7 @@ import android.os.Process
 import android.util.Log
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.roundToInt
 
 internal class LivePreroll(
     /** This microphone's recording (its audio session) starts or stops: it is Live's own (AudioContext). */
@@ -39,9 +46,9 @@ internal class LivePreroll(
 ) {
     /** Nothing heard is kept while muted; muting drops what waits. Any thread. */
     @Volatile var muted = false
-        set(value) {
+        set(value) = synchronized(queue) {
             field = value
-            if (value) synchronized(queue) { queue.clear() }
+            if (value) queue.clear()
         }
 
     /**
@@ -63,6 +70,9 @@ internal class LivePreroll(
     /** This recorder is WebRTC's now: only WebRTC reads it (and stops and releases it). */
     @Volatile private var webRtc = false
     @Volatile private var stopped = false
+    /** No longer WebRTC's to take over: gpt-realtime's ([keep]). */
+    @Volatile var kept = false
+        private set
     /** Held for each read: this recorder's own thread and WebRTC's never read at once. */
     private val reading = Any()
     @Volatile private var recorder: Recorder? = null
@@ -72,11 +82,10 @@ internal class LivePreroll(
     /** WebRTC's own capture took over: it reads this recorder. */
     val handedOver: Boolean get() = webRtc
 
-    /** What was heard before WebRTC's capture took over, and what quiet the backlog skipped, in ms. */
+    /** What was heard before WebRTC's capture took over, and how much shorter it and what followed went out, in ms. */
     @Volatile var prerolledMs = 0L
         private set
-    @Volatile var skippedMs = 0L
-        private set
+    val skippedMs: Long get() = synchronized(queue) { skipped * 1000L / RATE }
 
     /** How much waits, in ms. */
     val backlogMs: Long get() = synchronized(queue) { queue.size * 1000L / RATE }
@@ -121,10 +130,13 @@ internal class LivePreroll(
                     if (stopped || webRtc) return
                     val n = mic.own(pcm)
                     if (n <= 0) return
-                    if (!muted) {
-                        for (i in 0 until n) samples[i] = pcm[i].toFloat()
-                        synchronized(queue) { queue.write(samples, n) }
-                        prerolledMs += n * 1000L / RATE
+                    for (i in 0 until n) samples[i] = pcm[i].toFloat()
+                    synchronized(queue) {
+                        if (!muted && !stopped) {
+                            queue.write(samples, n)
+                            hear(samples, n)
+                            prerolledMs += n * 1000L / RATE
+                        }
                     }
                 }
             }
@@ -155,7 +167,7 @@ internal class LivePreroll(
     fun takeOver(input: Any, field: java.lang.reflect.Field, record: AudioRecord): Boolean {
         val taken = synchronized(owner) {
             val mine = recorder
-            val fits = mine != null && !stopped && mine.recordingState == AudioRecord.RECORDSTATE_RECORDING &&
+            val fits = mine != null && !stopped && !kept && mine.recordingState == AudioRecord.RECORDSTATE_RECORDING &&
                 record.sampleRate == RATE && record.channelCount == 1 && record.audioFormat == AudioFormat.ENCODING_PCM_16BIT
             if (fits) {
                 field.set(input, mine)
@@ -166,7 +178,7 @@ internal class LivePreroll(
             fits
         }
         if (!taken) {
-            stop()
+            if (!kept) stop()
             return false
         }
         runCatching { record.stop() }
@@ -185,6 +197,30 @@ internal class LivePreroll(
         synchronized(queue) { queue.clear() }
     }
 
+    /**
+     * GPT-Live won't get this microphone (its session couldn't start): it
+     * goes on for gpt-realtime. False once WebRTC has it, or it stopped.
+     */
+    fun keep(): Boolean = synchronized(owner) {
+        if (!webRtc && !stopped) kept = true
+        kept
+    }
+
+    /** Stops the microphone and returns what waits, 16-bit at half [RATE] (gpt-realtime's rate); nothing once WebRTC has it. */
+    fun take(): ShortArray {
+        val mine = synchronized(owner) { (!webRtc && !stopped).also { if (it) stopped = true } }
+        if (!mine) return ShortArray(0)
+        return synchronized(queue) {
+            // Halved, each sample smoothed with its neighbours (what is above the new rate's band would fold into it).
+            val out = ShortArray(queue.size / 2) {
+                val i = 2 * it
+                ((queue[maxOf(i - 1, 0)] + 2 * queue[i] + queue[i + 1]) / 4).toInt().coerceIn(-32768, 32767).toShort()
+            }
+            queue.clear()
+            out
+        }
+    }
+
     /** WebRTC's capture has ended (LiveRtc.close, once its teardown is through), and with it a recorder it took over. */
     fun captureEnded() {
         if (webRtc) finished(session)
@@ -201,7 +237,10 @@ internal class LivePreroll(
      */
     internal fun inject(pcm: ShortArray) {
         val samples = FloatArray(pcm.size) { pcm[it].toFloat() }
-        synchronized(queue) { queue.write(samples, samples.size) }
+        synchronized(queue) {
+            queue.write(samples, samples.size)
+            for (at in 0..samples.size - FRAME step FRAME) hear(samples.copyOfRange(at, at + FRAME), FRAME)
+        }
         prerolledMs += pcm.size * 1000L / RATE
     }
 
@@ -221,18 +260,39 @@ internal class LivePreroll(
                     return
                 }
             }
-            if (!muted) queue.write(frame, frames)
+            if (!muted) {
+                queue.write(frame, frames)
+                hear(frame, frames)
+            }
             if (!sending) return
-            // Quiet frames are skipped while more wait: the stream catches up,
-            // down to nothing waiting (then the microphone passes straight through).
-            while (queue.size > frames && queue.quiet(frames, QUIET_RMS)) {
+            // Catching up, down to nothing waiting (then the microphone passes
+            // straight through). Silence is skipped, but not next to what is
+            // said, before it or after: a word's soft start and end are as quiet.
+            val limit = (loudest / FAR_BELOW).coerceIn(SILENT_RMS, SILENT_MOST_RMS)
+            while (queue.size > frames && silentFor >= MARGIN && queue.quiet(frames * (MARGIN + 1), frames, limit)) {
                 queue.skip(frames)
-                skippedMs += frames * 1000L / RATE
+                skipped += frames
             }
             if (queue.size == 0) return
-            queue.read(frame, frames)
+            silentFor = if (queue.quiet(frames, frames, limit)) silentFor + 1 else 0
+            // Every other frame: about 1.4 times as fast.
+            squeezed = !squeezed && queue.size >= 2 * frames + LONGEST_PERIOD
+            if (squeezed) skipped += queue.squeeze(frame, frames) else queue.read(frame, frames)
         }
-        for (i in 0 until frames) pcm.put(i, frame[i].toInt().coerceIn(-32768, 32767).toShort())
+        for (i in 0 until frames) pcm.put(i, frame[i].roundToInt().coerceIn(-32768, 32767).toShort())
+    }
+
+    /** How many of WebRTC's frames in a row were silent (none before the first). Guarded by [queue]. */
+    private var silentFor = MARGIN
+    /** The last frame was a squeezed one. Guarded by [queue]. */
+    private var squeezed = false
+    /** Samples that waited and never went out: silence, and periods squeezed out. Guarded by [queue]. */
+    private var skipped = 0L
+    /** The loudest frame heard. Guarded by [queue]. */
+    private var loudest = 0f
+
+    private fun hear(frame: FloatArray, n: Int) {
+        loudest = maxOf(loudest, rms(n) { frame[it] })
     }
 
     private var scratch = FloatArray(0)
@@ -294,16 +354,47 @@ internal class LivePreroll(
             size -= k
         }
 
-        /** Whether the next [n] samples are quieter than [rms]. */
-        fun quiet(n: Int, rms: Float): Boolean {
-            val k = minOf(n, size)
-            if (k == 0) return true
-            var energy = 0.0
-            for (i in 0 until k) {
-                val v = get(i).toDouble()
-                energy += v * v
+        /**
+         * Takes [n] samples into [to] and leaves out one period of the voice
+         * more, which it returns: they fade from what is next into what comes
+         * a period later, where the two are most alike. Needs 2 [n] + [LONGEST_PERIOD].
+         */
+        fun squeeze(to: FloatArray, n: Int): Int {
+            var period = LONGEST_PERIOD
+            var best = -1.0
+            for (lag in LONGEST_PERIOD downTo SHORTEST_PERIOD step 4) {
+                var both = 0.0
+                var a = 1.0
+                var b = 1.0
+                for (i in 0 until n step 4) {
+                    val x = get(i).toDouble()
+                    val y = get(i + lag).toDouble()
+                    both += x * y
+                    a += x * x
+                    b += y * y
+                }
+                val alike = both / kotlin.math.sqrt(a * b)
+                // The longest of those as good: two periods rather than one.
+                if (alike > best + 0.02) {
+                    best = alike
+                    period = lag
+                }
             }
-            return kotlin.math.sqrt(energy / k) < rms
+            for (i in 0 until n) {
+                val later = i.toFloat() / n
+                to[i] = get(i) * (1 - later) + get(i + period) * later
+            }
+            skip(n + period)
+            return period
+        }
+
+        /** Whether each [frame] of the next [n] samples (as far as there are any) is quieter than [limit]. */
+        fun quiet(n: Int, frame: Int, limit: Float): Boolean {
+            val end = minOf(n, size)
+            for (from in 0 until end step frame) {
+                if (rms(minOf(frame, end - from)) { get(from + it) } >= limit) return false
+            }
+            return true
         }
     }
 
@@ -315,7 +406,22 @@ internal class LivePreroll(
         private const val FRAME = RATE / 100
         /** At most this much waits; older audio goes. */
         private const val MAX_SECONDS = 10
-        /** Below this RMS (16-bit units) a frame counts as quiet, and may be skipped to catch up. */
-        private const val QUIET_RMS = 300f
+        /** Below this RMS (16-bit units) a frame is silence: LiveInterruption's floor for speech. */
+        private const val SILENT_RMS = 60f
+        /** At most this, however loud the owner is. */
+        private const val SILENT_MOST_RMS = 300f
+        /** Silence is this far below the loudest frame: 28 dB. */
+        private const val FAR_BELOW = 25f
+        /** The frames kept on each side of what is said: 100 ms. */
+        private const val MARGIN = 10
+        /** A voice's periods, in samples: 400 Hz to 80 Hz. */
+        private const val SHORTEST_PERIOD = RATE / 400
+        private const val LONGEST_PERIOD = RATE / 80
+
+        private inline fun rms(n: Int, sample: (Int) -> Float): Float {
+            var energy = 0.0
+            for (i in 0 until n) sample(i).let { energy += it.toDouble() * it }
+            return kotlin.math.sqrt(energy / maxOf(1, n)).toFloat()
+        }
     }
 }

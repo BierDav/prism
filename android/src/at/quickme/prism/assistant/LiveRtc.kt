@@ -179,6 +179,7 @@ internal class LiveRtc(
         this.factory = factory
         capture = this
         shared.adm.setMicrophoneMute(false)
+        shared.adm.setSpeakerMute(false)
         // WebRTC's microphone is Live's: not another app's call (AudioContext).
         at.quickme.prism.AudioContext.liveWebRtcRecording(context, active = true)
         // No ICE servers: ChatGPT's media server is ICE-lite on public
@@ -197,11 +198,7 @@ internal class LiveRtc(
             pc.addTransceiver(it, RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_RECV, listOf("live")))
         }
         // H.264 constrained baseline, packetization-mode 1, or no video at all.
-        val h264 = factory.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO).codecs.filter {
-            it.name.equals("H264", ignoreCase = true) &&
-                it.parameters["packetization-mode"] == "1" &&
-                it.parameters["profile-level-id"].orEmpty().lowercase().startsWith("42e0")
-        }
+        val h264 = shared.h264
         if (h264.isNotEmpty()) {
             video = pc.addTransceiver(
                 MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
@@ -446,10 +443,11 @@ internal class LiveRtc(
         stats?.cancel()
         val heard = preroll
         heard?.stop()
-        // Whatever still records until the teardown is through, silence goes out (this only sets a flag).
+        // Until the teardown is through, silence goes out and Live's voice is off (these only set flags).
         val captured = capture === this
         if (captured) {
             shared?.adm?.setMicrophoneMute(true)
+            shared?.adm?.setSpeakerMute(true)
             capture = null
         }
         if (levels === this) levels = null
@@ -596,6 +594,8 @@ internal class LiveRtc(
         private class Shared(context: Context) {
             val adm: JavaAudioDeviceModule = JavaAudioDeviceModule.builder(context)
                     .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                    // The preroll's: its recorder can only take the place of one like it.
+                    .setInputSampleRate(LivePreroll.RATE)
                     .setUseHardwareAcousticEchoCanceler(true)
                     .setUseHardwareNoiseSuppressor(true)
                     .setAudioAttributes(
@@ -617,6 +617,12 @@ internal class LiveRtc(
                 .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, true))
                 .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl.eglBaseContext))
                 .createPeerConnectionFactory()
+            /** The video GPT-Live can take from this phone: H.264 constrained baseline, packetization-mode 1. */
+            val h264 = factory.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO).codecs.filter {
+                it.name.equals("H264", ignoreCase = true) &&
+                    it.parameters["packetization-mode"] == "1" &&
+                    it.parameters["profile-level-id"].orEmpty().lowercase().startsWith("42e0")
+            }
 
             /** The session's preroll recorder in place of the one WebRTC made, if there is one. */
             private fun handOver() {
@@ -633,13 +639,16 @@ internal class LiveRtc(
                     Log.w(TAG, "preroll not handed over", e)
                     false
                 }
-                if (!taken) preroll.stop()
+                if (!taken && !preroll.kept) preroll.stop()
                 // AudioContext knows the preroll's recorder by its session: WebRTC has none of its own then.
                 at.quickme.prism.AudioContext.liveWebRtcRecording(appContext!!, active = !taken)
             }
         }
 
         @Volatile private var shared: Shared? = null
+
+        /** Whether this phone can send GPT-Live video, as far as is known (WebRTC loaded: [prewarm]). */
+        val mayHaveVideo: Boolean get() = shared?.h264?.isNotEmpty() ?: true
 
         /** The shared factory; makes it the first time (blocks: off the main thread). */
         @Synchronized

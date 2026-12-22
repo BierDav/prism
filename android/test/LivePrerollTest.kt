@@ -17,27 +17,83 @@ class LivePrerollTest {
         return ShortArray(frame) { out.get(it) }
     }
 
+    /** The samples that go out while the microphone hears [hears], until at most [leftMs] wait; at most [reads] frames. */
+    private fun LivePreroll.drain(hears: Short, reads: Int, leftMs: Long = 0): List<Short> = buildList {
+        repeat(reads) {
+            addAll(read(hears).asList())
+            if (backlogMs <= leftMs) return@buildList
+        }
+    }
+
     @Test
-    fun whatWasHeardBeforeTheStreamGoesOutFirstThenItCatchesUpInTheQuiet() {
+    fun whatWasHeardBeforeTheStreamGoesOutFirstThenItCatchesUp() {
         val preroll = LivePreroll()
-        // Said right after the tap: three frames of speech, then a pause.
-        preroll.inject(ShortArray(frame * 3) { 5_000 })
-        preroll.inject(ShortArray(frame * 5) { 0 })
+        // Said right after the tap: 200 ms of speech, then a pause of a second.
+        preroll.inject(ShortArray(frame * 20) { 5_000 })
+        preroll.inject(ShortArray(frame * 100) { 0 })
         // WebRTC's capture runs before the stream carries the microphone: queued, not replaced.
         assertTrue(preroll.read(7_000).all { it == 7_000.toShort() })
-        assertEquals(90L, preroll.backlogMs)
+        assertEquals(1_210L, preroll.backlogMs)
         preroll.sending = true
-        // The speech heard before, in order...
-        repeat(3) { assertTrue(preroll.read(7_000).all { it == 5_000.toShort() }) }
-        // ...the pause skipped while more waits, so what WebRTC heard comes next...
-        assertTrue(preroll.read(7_000).all { it == 7_000.toShort() })
-        assertEquals(50L, preroll.skippedMs)
-        // ...speech still waiting goes out whole; the owner's next pause is skipped...
-        repeat(4) { assertTrue(preroll.read(0).all { it == 7_000.toShort() }) }
-        assertTrue(preroll.read(0).all { it == 0.toShort() })
+        val out = preroll.drain(hears = 0, reads = 200)
+        // Within half a second: the speech, a little of the pause, then what WebRTC heard.
+        assertTrue(out.size < 50 * frame, "${out.size / frame} frames")
+        assertEquals(5_000.toShort(), out.first())
+        assertTrue(out.count { it == 5_000.toShort() } >= frame * 12)
+        assertTrue(out.indexOf(0) in 1 until out.indexOf(7_000))
         assertEquals(0L, preroll.backlogMs)
-        // ...and caught up, the microphone passes straight through.
+        // Caught up, the microphone passes straight through.
         assertTrue(preroll.read(1_234).all { it == 1_234.toShort() })
+        assertEquals(0L, preroll.backlogMs)
+    }
+
+    @Test
+    fun softSpeechIsNoSilence() {
+        val preroll = LivePreroll()
+        preroll.inject(ShortArray(frame * 30) { 200 })
+        preroll.inject(ShortArray(frame) { 5_000 })
+        preroll.sending = true
+        val out = preroll.drain(hears = 0, reads = 100)
+        // Faster, not cut: at least half of it goes out, before the loud frame (a level tone gives up the most).
+        assertTrue(out.takeWhile { it == 200.toShort() }.size >= frame * 15)
+        assertTrue(out.any { it > 4_000 })
+    }
+
+    @Test
+    fun inALoudRoomItCatchesUpToo() {
+        val preroll = LivePreroll()
+        preroll.inject(ShortArray(frame * 150) { 900 })
+        preroll.sending = true
+        // No silence at all: 1.5 s behind is caught up with (to what a squeeze needs) within 5 s.
+        assertTrue(preroll.drain(hears = 900, reads = 500, leftMs = 40).size < 500 * frame)
+    }
+
+    @Test
+    fun aVoiceKeepsItsPitchAndStaysWholeAsItIsPlayedFaster() {
+        val preroll = LivePreroll()
+        fun tone(i: Int) = 8_000 * kotlin.math.sin(2 * Math.PI * 170 * i / LivePreroll.RATE)
+        preroll.inject(ShortArray(frame * 150) { tone(it).toInt().toShort() })
+        preroll.sending = true
+        val out = List(80) { preroll.read(0).asList() }.flatten()
+        // No clicks: no step larger than the tone's own (8000 * 2 pi * 170 / 48000 = 178).
+        assertTrue(out.zipWithNext().all { (a, b) -> kotlin.math.abs(a - b) < 230 })
+        // As loud, and as high: 170 rising zero crossings a second.
+        assertTrue(kotlin.math.sqrt(out.sumOf { it.toDouble() * it } / out.size) > 5_000)
+        val rises = out.zipWithNext().count { (a, b) -> a < 0 && b >= 0 }
+        assertTrue(rises in 130..142, "$rises rises in 0.8 s")
+        assertTrue(preroll.skippedMs > 250)
+    }
+
+    @Test
+    fun gptRealtimeTakesWhatWaitsAtHalfTheRate() {
+        val preroll = LivePreroll()
+        preroll.inject(ShortArray(frame * 4) { 5_000 })
+        assertTrue(preroll.keep())
+        val said = preroll.take()
+        assertEquals(frame * 2, said.size)
+        assertTrue(said.all { it == 5_000.toShort() })
+        // Taken once; the microphone has stopped.
+        assertEquals(0, preroll.take().size)
         assertEquals(0L, preroll.backlogMs)
     }
 

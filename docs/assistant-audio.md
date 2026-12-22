@@ -71,10 +71,12 @@ for its proactive sessions have no counterpart in Prism.
 
 The microphone records from the tap (`assistant/LivePreroll.kt`). GPT-Live's
 session opens about a second and a half later; what was said meanwhile goes
-out first, and the stream catches up with you by skipping quiet frames while
-more waits. That includes what you say over Live's start sound, which the
-echo canceller takes out. The recorder that heard it becomes WebRTC's own as WebRTC's
-capture starts, so nothing is lost between the two. The session opens fast
+out first, also what was said over Live's start sound (the echo canceller
+takes that out). The stream then catches up with you within a few seconds:
+what waits plays out about 1.4 times as fast at the same pitch, and silence
+is skipped. The recorder that heard it becomes WebRTC's own as WebRTC's
+capture starts, so nothing is lost between the two. Where Live runs on
+gpt-realtime instead, that gets what was said first, all at once. The session opens fast
 because the offer goes out with the phone's host candidates at once
 (ChatGPT's media server is ICE-lite on public addresses: no STUN, no waiting
 for a gathering that took its full 3 s through the phone's VPN), the gateway's
