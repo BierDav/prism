@@ -69,24 +69,34 @@ another opening.
 The Pixel Buds app's "Tap to mute and unmute" (Pixel Buds Pro 2: during a
 call, a single tap on either bud mutes or unmutes) works in Live too, because
 Live is a call Android knows (`assistant/LiveTelecom.kt`): a self-managed,
-transactional call in Telecom (Android 14 and later) for as long as Live
-runs. Live's audio, notification and foreground service stay its own
+transactional call in Telecom (Android 14 and later), added with androidx
+core-telecom and its local call silence extension, for as long as Live runs.
+Live's audio, notification and foreground service stay its own
 (`LiveConversation.kt`, `LiveCall.kt`); the call carries its state.
 
 How the tap gets there, as found on the Pixel 11 Pro with Pixel Buds Pro 2
-over LE Audio (2026-12-21, logcat and the apps' code):
+over LE Audio (2026-12-21 and 22, logcat, the HCI snoop log and the apps'
+code):
 
 - Pixel's `com.google.android.apps.pixel.dcservice` has an InCallService
   (`DcInCallService`) that includes self-managed calls. While a call is on,
   the Pixel Buds app (`maestro.companion`) asks it to observe the call's mute
-  and keeps the buds' microphone mute in step with it.
-- A tap mutes the buds, and dcservice mutes the call: with androidx
-  core-telecom's local call silence extension if the app offers it, else
-  with `InCallService.setMuted`. Live gets that as
-  `CallEventCallback.onMuteStateChanged` and mutes (and, quiet for 10 s,
-  closes its session: docs/assistant-audio.md). Live's own mute (its button,
-  the notification) goes to Telecom with `CallControl.requestMuteState`, so
-  the buds follow it.
+  (`ObserveCallMuteState`): muted, and whether the mute is controllable.
+- The Pixel Buds app sends both to the buds on its RFCOMM channel
+  (`25e97ff7-…`; a protobuf: 1 controllable, 2 muted, 3 why). Only with
+  controllable set does a tap come back as a mute message, which the app
+  turns into `SetCallMuteState`; without it the buds send nothing, whatever
+  they play.
+- dcservice's controllable: a managed (SIM) call's always is; a
+  self-managed call's only with the local call silence extension (then the
+  app's `canUserUpdateSilence`). A self-managed call without it, as Live's
+  first was with the platform's `TelecomManager.addCall`, is never
+  controllable: the tap did nothing.
+- With the extension, dcservice mutes the call through it: Live gets the
+  call silence and mutes (and, quiet for 10 s, closes its session:
+  docs/assistant-audio.md). Live's own mute (its button, the notification)
+  updates the call silence, so the buds follow it. Telecom's own mute, set
+  by a surface without the extension, still reaches Live.
 - Without a call (Live before this, MODE_IN_COMMUNICATION alone), the tap is
   LE Audio's media play/pause: it resumed the last player (Quay), whose audio
   focus ended Live.
