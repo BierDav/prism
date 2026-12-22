@@ -111,10 +111,10 @@ oauth2-proxy the same way.
 
 ## Downloads that need a browser
 
-Some file servers (AnimeOut's) ask for a browser check, Cloudflare's, and give
-the file only to the browser that passed it. Ferry doesn't get around that: it
-queues the file, and Prism downloads it (`macos/FerryDownload.swift`; Ferry's
-README, "Browser downloads"):
+Some file servers ask for a browser check (Cloudflare's) and give the file only
+to the browser that passed it. Ferry doesn't get around that: it queues the
+file, and Prism downloads it (`macos/FerryDownload.swift`; Ferry's README,
+"Browser downloads"):
 
 ```
 Ferry ◄── GET /api/browser-downloads?wait=50&known=… (long poll) ── Prism
