@@ -65,6 +65,8 @@ object AudioContext {
 
     // Audio service snapshots can still contain released streams. Long.MAX_VALUE means active.
     @Volatile private var liveRecordings = emptyMap<Int, Long>()
+    /** Serializes changes to [liveRecordings]; not this object's lock, which [start] holds through calls into Android. */
+    private val recordingsLock = Any()
     @Volatile internal var liveCommunication = false
     /**
      * Live's own call is in Telecom (assistant/LiveTelecom.kt): Telecom's
@@ -79,17 +81,17 @@ object AudioContext {
      */
     @Volatile private var webRtcRecordingUntil = 0L
 
-    /** GPT-Live's WebRTC microphone starts or stops. */
+    /** A WebRTC microphone of GPT-Live's own starts or stops (not a recorder it took over: [liveRecording]). Any thread. */
     internal fun liveWebRtcRecording(c: Context, active: Boolean) {
         webRtcRecordingUntil = if (active) Long.MAX_VALUE else SystemClock.uptimeMillis() + STREAM_RELEASE_MS
         if (!active) worker.postDelayed({ refresh(c.applicationContext) }, STREAM_RELEASE_MS)
     }
 
-    /** Live serializes updates to its recorder across conversations. */
+    /** One of Live's own recorders ([session]) starts or stops. Any thread. */
     internal fun liveRecording(c: Context, session: Int, active: Boolean) {
         val now = SystemClock.uptimeMillis()
         val until = if (active) Long.MAX_VALUE else now + STREAM_RELEASE_MS
-        liveRecordings = liveRecordings.filterValues { it > now } + (session to until)
+        synchronized(recordingsLock) { liveRecordings = liveRecordings.filterValues { it > now } + (session to until) }
         if (!active) worker.postDelayed({ refresh(c.applicationContext) }, STREAM_RELEASE_MS)
     }
 

@@ -22,7 +22,17 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
  * sentence (an asset, 48 kHz PCM) into its preroll at the start, as if said
  * right after the tap, and the microphone's own preroll runs too; GPT-Live's
  * transcript of the owner's turn must have the sentence's words. Two
- * sessions, one after the other: the second on the factory the first made.
+ * sessions, one right after the other: the second on the factory the first
+ * made, waiting for its teardown.
+ *
+ * With `--ez listen true` nothing is put into the preroll: Live's start
+ * sound plays, and "What is the capital of France?" must be said as it does
+ * (the log's "tap"), by someone or into an emulator's microphone.
+ * With `--es noise <file>` (48 kHz PCM in the app's files) that goes into the
+ * preroll, and GPT-Live must not take it for a turn: the start sound itself,
+ * as if no echo canceller had taken it out.
+ *
+ * GPT-Live's voice stays off: its transcript says what it answered.
  *
  *   adb shell am start -n at.quickme.prism.liverecdemo/at.quickme.prism.assistant.RtcDemo \
  *       --es url https://ai.quickme.at --es key "$(cat key)"
@@ -32,17 +42,29 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 class RtcDemo : Activity() {
     private val scope = MainScope()
     private lateinit var view: TextView
+    private var listen = false
+    private var noise: String? = null
+
+    /** Live's start sound, as Prism plays it (Earcons.kt). */
+    private fun startSound() {
+        at.quickme.prism.Earcons(this).liveStart()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Asleep, the phone takes the network from a locked screen's app.
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         view = TextView(this).apply { setPadding(32, 96, 32, 32) }
         setContentView(view)
         val url = intent.getStringExtra("url")?.toHttpUrl()
         val key = intent.getStringExtra("key").orEmpty()
         if (url == null || key.isBlank()) return say("needs --es url and --es key")
+        listen = intent.getBooleanExtra("listen", false)
+        noise = intent.getStringExtra("noise")
         LiveRtc.prewarm(this)
         scope.launch {
             delay(1_500) // as the overlay does: WebRTC loads while it is open
+            if (listen) return@launch say("DONE " + session(url, key, "france.pcm", listOf("capital of france")))
             val a = session(url, key, "four.pcm", listOf("two plus two", "2 plus 2", "2+2", "2 + 2"))
             val b = session(url, key, "france.pcm", listOf("capital of france"))
             say("DONE first=${a} second=${b}")
@@ -58,8 +80,11 @@ class RtcDemo : Activity() {
         val tap = SystemClock.elapsedRealtime()
         val preroll = LivePreroll()
         preroll.start()
-        val bytes = assets.open(asset).use { it.readBytes() }
-        preroll.inject(ShortArray(bytes.size / 2) { ((bytes[2 * it].toInt() and 255) or (bytes[2 * it + 1].toInt() shl 8)).toShort() })
+        say("tap")
+        val noise = noise
+        val bytes = if (noise != null) filesDir.resolve(noise).readBytes() else assets.open(asset).use { it.readBytes() }
+        if (listen) startSound()
+        else preroll.inject(ShortArray(bytes.size / 2) { ((bytes[2 * it].toInt() and 255) or (bytes[2 * it + 1].toInt() shl 8)).toShort() })
         val heard = CompletableDeferred<String>()
         val answered = CompletableDeferred<String>()
         val rtc = LiveRtc(this, scope,
@@ -82,10 +107,11 @@ class RtcDemo : Activity() {
                 "You are a test. Answer what you are asked in a few words.", emptyList()))
             val open = SystemClock.elapsedRealtime() - tap
             say("$asset: open ${open} ms after the tap; backlog ${preroll.backlogMs} ms")
+            rtc.voiceEnabled(false)
             rtc.micEnabled(true)
-            val text = withTimeoutOrNull(25_000) { heard.await() }
-            withTimeoutOrNull(10_000) { answered.await() }
-            val ok = text != null && expect.any { text.lowercase().contains(it) }
+            val text = withTimeoutOrNull(if (noise != null) 8_000 else 25_000) { heard.await() }
+            if (noise == null) withTimeoutOrNull(10_000) { answered.await() }
+            val ok = if (noise != null) text == null else text != null && expect.any { text.lowercase().contains(it) }
             say("$asset: user turn '${text}' ok=$ok heardMs=${preroll.prerolledMs} skippedMs=${preroll.skippedMs} handedOver=${preroll.handedOver} backlog=${preroll.backlogMs}")
             "open=${open}ms ok=$ok"
         } catch (e: Exception) {

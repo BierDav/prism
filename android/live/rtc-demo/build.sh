@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds android/live/rtc-demo (RtcDemo.kt) with Live's own LiveRtc.kt,
-# LivePreroll.kt and LiveConversationProtocol.kt; prints the APK's path.
+# LivePreroll.kt, LiveConversationProtocol.kt and Earcons.kt; prints the APK's path.
 # Install it beside Prism (its own package) and start it as RtcDemo.kt says.
 set -eu
 
@@ -11,6 +11,7 @@ app="$project/app"
 sources="$root/android/src/at/quickme/prism/assistant"
 mkdir -p "$app/src" "$app/assets"
 cp "$demo/AndroidManifest.xml" "$demo/RtcDemo.kt" "$demo/Stubs.kt" "$demo/WakeStub.kt" "$app/src/"
+cp "$root/android/src/at/quickme/prism/Earcons.kt" "$app/src/"
 cp "$sources/LiveRtc.kt" "$sources/LivePreroll.kt" "$sources/LiveConversationProtocol.kt" "$app/src/"
 cp "$root/libs.versions.toml" "$project/"
 

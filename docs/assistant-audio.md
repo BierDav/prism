@@ -27,7 +27,8 @@ recordings passed the reply's own voice through almost unreduced: when a
 streamed reply ran dry, and at the start of each new reply. `android/live/audio-demo/build.sh` builds the
 lab app that made those recordings. It records the raw microphone, the
 reference and the cleaned signal, and runs Live's detector during playback.
-Live also suppresses microphone audio during chimes and local announcements.
+gpt-realtime's microphone is also off during chimes and local announcements,
+GPT-Live's during announcements.
 Live's spoken replies are in English. You can type into the same session,
 attach photos, files or the screen with the + (images go to the model as
 images, text files as their text), or mute the microphone, whose button
@@ -71,7 +72,8 @@ for its proactive sessions have no counterpart in Prism.
 The microphone records from the tap (`assistant/LivePreroll.kt`). GPT-Live's
 session opens about a second and a half later; what was said meanwhile goes
 out first, and the stream catches up with you by skipping quiet frames while
-more waits. The recorder that heard it becomes WebRTC's own as WebRTC's
+more waits. That includes what you say over Live's start sound, which the
+echo canceller takes out. The recorder that heard it becomes WebRTC's own as WebRTC's
 capture starts, so nothing is lost between the two. The session opens fast
 because the offer goes out with the phone's host candidates at once
 (ChatGPT's media server is ICE-lite on public addresses: no STUN, no waiting
@@ -79,7 +81,8 @@ for a gathering that took its full 3 s through the phone's VPN), the gateway's
 connection opens as the finger lands, and WebRTC's factory is made ahead,
 once per process. `sh android/live/rtc-demo/build.sh` builds a test app that
 opens two sessions on the phone with Live's own code, each with a spoken
-question in its preroll, and checks that GPT-Live heard it.
+question in its preroll, and checks that GPT-Live heard it (or, told to, that
+it hears one said over the start sound: `RtcDemo.kt`).
 
 Live runs as a call (`assistant/LiveCall.kt`). Closing the overlay keeps it
 listening behind a call-style notification with a timer, its state, Hang up

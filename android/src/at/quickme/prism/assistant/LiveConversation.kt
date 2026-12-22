@@ -276,7 +276,7 @@ internal class LiveConversation(
         val id = "live-inbox-${SystemClock.elapsedRealtime()}"
         announcing = done
         announcingId = id
-        rtc?.micEnabled(false)
+        sendMicrophone()
         if (chime) earcons.liveUnmute()
         if (voice.speak(text, TextToSpeech.QUEUE_FLUSH, android.os.Bundle(), id) != TextToSpeech.SUCCESS) {
             finishAnnouncement(false)
@@ -289,10 +289,21 @@ internal class LiveConversation(
         val done = announcing ?: return
         announcing = null
         announcingId = null
-        rtc?.micEnabled(!muted && !held)
+        sendMicrophone()
         announcementGate.outputEnded(SystemClock.elapsedRealtime())
         active()
         done(played)
+    }
+
+    /**
+     * Whether GPT-Live hears the microphone, as things stand: once its session
+     * is ready, and not muted, held or while Prism's own voice speaks. Until
+     * it is ready the preroll keeps what is heard, under the same terms.
+     */
+    private fun sendMicrophone() {
+        val open = !muted && !held && announcing == null
+        preroll?.muted = !open
+        rtc?.micEnabled(ready && open)
     }
 
     private fun stopAnnouncement() {
@@ -372,10 +383,9 @@ internal class LiveConversation(
         // The microphone records from now on; the stream gets what it heard once it runs.
         preroll?.stop()
         preroll = if (held) null else LivePreroll(
-            chime = { earcons.mayBeAudible(it, LiveMicGate.TAIL_MS) },
             onRecording = { id, on -> AudioContext.liveRecording(context, id, on) },
         ).also {
-            it.muted = muted
+            it.muted = muted || announcing != null
             it.start()
         }
         session.preroll = preroll
@@ -444,7 +454,7 @@ internal class LiveConversation(
             undelivered.clear()
             late.filterNot { deliver(session, null, it) }.let(undelivered::addAll)
         }
-        session.micEnabled(!muted && !held && announcing == null)
+        sendMicrophone()
         session.voiceEnabled(!held)
         session.preroll?.let { p ->
             scope.launch {
@@ -781,7 +791,7 @@ internal class LiveConversation(
                 releaseCommunicationAudio()
                 AssistFocus.release()
             }
-            session.micEnabled(!held && !muted)
+            sendMicrophone()
             session.voiceEnabled(!held)
             return
         }
@@ -813,8 +823,7 @@ internal class LiveConversation(
         muted = on
         log("muted=$on parked=$parked")
         if (on) earcons.liveMute() else earcons.liveUnmute()
-        preroll?.muted = on
-        rtc?.micEnabled(!muted && !held && announcing == null)
+        sendMicrophone()
         active()
         if (muted) {
             speechActive = false
@@ -1126,6 +1135,8 @@ internal class LiveConversation(
         AudioContext.liveCommunication = true
         routing.post {
             if (!communicationMode) return@post
+            // Again, in order: the last call's release may have run since (it is one flag for every call).
+            AudioContext.liveCommunication = true
             runCatching { audioManager.mode = AudioManager.MODE_IN_COMMUNICATION }
             if (!routeFollowed) {
                 routeFollowed = true
