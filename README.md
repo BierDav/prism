@@ -351,18 +351,12 @@ What a build needs on the machine: the Kotlin Toolchain's wrapper fetches
 its own JDK and Android SDK; cargo (rustup, which adds the Android targets'
 standard libraries itself) for the Rust code; the NDK comes from the SDK.
 
-To look at the UI without a phone, the `@Preview` composables in
-`android/previews/` show every screen with the debug build's sample data
-(`Sample.kt`: shared/'s objects, which sample mode also serves as the
-server's JSON through a `PrismTransport`), light and dark: the tabs, the alert, an approval, a subscription
-opened and one ringing, shell access and an app's
-request for it, the assistant composer and a T3 question full screen. `nix build .#android-previews -o previews`
-renders them headless with layoutlib (through Paparazzi's renderer,
-`android/previews/render/Render.kt`), one PNG each at the Pixel 9 Pro's size,
-named `<Preview>-<name>.png` (`previews/Question-dark.png`,
-`previews/PhoneTab-whole.png` for the whole scrolling tab). Its libraries are
-pinned in `android/deps/previews-lock.json` (`android/deps/previews.txt`), and
-the previews never go into the APK.
+The `@Preview` composables in `android/previews/` show the screens with the
+debug build's sample data (`Sample.kt`: shared/'s objects, which sample mode
+also serves as the server's JSON through a `PrismTransport`). Nothing compiles
+or renders them now: the move to the Kotlin Toolchain dropped the Nix build
+that drew them headless as PNGs (`android/previews/render/Render.kt`,
+`android/deps/previews-lock.json`).
 
 ### Tests
 
