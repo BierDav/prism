@@ -502,14 +502,17 @@ internal fun UserLine(e: Entry.User) {
             // Each opens its peek (AttachmentPeek.kt), kept on the phone that sent it.
             SentAttachments(e.files, e.attachments, Modifier.padding(bottom = 4.dp))
         }
-        if (e.text.isNotBlank()) Text(
-            e.text,
-            style = MaterialTheme.typography.bodyLarge,
-            color = colors.onSurface,
-            modifier = Modifier
-                .background(colors.surfaceContainerHigh, RoundedCornerShape(topStart = 24.dp, topEnd = 4.dp, bottomEnd = 24.dp, bottomStart = 24.dp))
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-        )
+        // Selectable, as the answers are (AssistantMarkdown).
+        if (e.text.isNotBlank()) SelectionContainer {
+            Text(
+                e.text,
+                style = MaterialTheme.typography.bodyLarge,
+                color = colors.onSurface,
+                modifier = Modifier
+                    .background(colors.surfaceContainerHigh, RoundedCornerShape(topStart = 24.dp, topEnd = 4.dp, bottomEnd = 24.dp, bottomStart = 24.dp))
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+            )
+        }
     }
 }
 
@@ -533,7 +536,7 @@ internal fun StepLine(e: Entry.Step) {
             )
             if (!e.failed) Icon(Icons.Rounded.Check, null, Modifier.size(16.dp), tint = colors.primary)
         }
-        if (e.failed && e.detail.isNotBlank()) {
+        if (e.failed && e.detail.isNotBlank()) SelectionContainer {
             Text(e.detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 26.dp, top = 2.dp))
         }
     }
@@ -543,7 +546,9 @@ internal fun StepLine(e: Entry.Step) {
 private fun ProblemLine(text: String) {
     Row(verticalAlignment = Alignment.Top) {
         Icon(Icons.Rounded.Warning, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
-        Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(start = 8.dp))
+        SelectionContainer {
+            Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(start = 8.dp))
+        }
     }
 }
 

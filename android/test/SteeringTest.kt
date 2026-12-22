@@ -186,6 +186,52 @@ class SteeringTest {
     }
 
     @Test
+    fun failedFirstRequestKeepsTheOwnersMessageAndTheError() = runBlocking {
+        val executor = FakeExecutor { _, _, _ -> throw RuntimeException("gateway 503") }
+        val harness = Harness(
+            Gateway("https://example.invalid", "k", "m", "test"),
+            tools = emptyList(),
+            systemPrompt = { "sys" },
+            customExecutor = executor,
+        )
+        val before = listOf(
+            Message.User(MessagePart.Text("hi"), ai.koog.prompt.message.RequestMetaInfo.Empty),
+            Message.Assistant("Hello.", ResponseMetaInfo.Empty),
+        )
+        var savedHistory: List<Message>? = null
+        val failed = runCatching {
+            harness.run(
+                history = before,
+                text = "send Anna an email",
+                attachments = emptyList(),
+                emit = {},
+                saved = { savedHistory = it },
+            )
+        }
+        assertTrue(failed.isFailure, "the gateway's failure must propagate")
+        val saved = savedHistory
+        assertTrue(saved != null, "a failed first request must still save the turn")
+        val asked = (saved.last() as Message.User).parts.filterIsInstance<MessagePart.Text>().map { it.text }
+        assertTrue("send Anna an email" in asked, "the owner's message must stay in the history")
+
+        val after = Harness.withFailure(saved, "The model's gateway had a problem (HTTP 503).", saved = true, said = "send Anna an email")
+        assertEquals(saved.size + 1, after.size)
+        assertEquals(after, Harness.sanitize(after), "the history with its failure must pass sanitize intact")
+        val note = (after.last() as Message.Assistant).parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.text }
+        assertTrue(note.startsWith(Harness.FAILED) && "HTTP 503" in note, "the error the owner saw must follow it: $note")
+    }
+
+    @Test
+    fun failureWithNothingSavedAddsTheOwnersMessageFirst() {
+        val after = Harness.withFailure(emptyList(), "No model is set.", saved = false, said = "send Anna an email", attached = listOf("photo.jpg"))
+        assertEquals(2, after.size)
+        val asked = (after[0] as Message.User).parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.text }
+        assertTrue(asked.startsWith("send Anna an email") && "photo.jpg" in asked, asked)
+        val note = (after[1] as Message.Assistant).parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.text }
+        assertTrue("No model is set." in note, note)
+    }
+
+    @Test
     fun steeringDuringForcedFinalAnswerGetsNoTools() = runBlocking {
         val queue = ArrayDeque<Steering>()
         val tool = object : AssistantTool("ping", "Pings") {
