@@ -1083,13 +1083,19 @@ impl T3Hub {
             None => return Err(T3Error::user(format!("Unknown machine {machine}."))),
         };
         target.ssh = target.name != host;
-        // This host's own path to the project, where it names one.
+        // The project the host was picked for; for a machine without T3 its
+        // SSH runner's own.
+        let of = if target.machine.has_t3() {
+            target.name.as_str()
+        } else {
+            host
+        };
         let workspaces = self
             .cfg
             .machines
             .iter()
             .map(|(name, m)| (name.as_str(), m.workspace.as_str()));
-        target.workspace = rocky_prism::fix_workspace("", host, workspaces).to_string();
+        target.workspace = rocky_prism::fix_workspace("", of, workspaces).to_string();
         Ok(target)
     }
 

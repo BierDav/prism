@@ -879,10 +879,26 @@ async fn a_fix_goes_to_the_least_busy_host_with_its_project() {
         Some("demo-server"),
         "only an SSH runner is known to reach it"
     );
+    // Its own host, idle again but without the project, doesn't get it.
+    client.note_host_load(
+        "demo-mb",
+        Some(&rocky_prism::HostLoad {
+            cpus: 64,
+            memory_total_bytes: 64 << 30,
+            ..rocky_prism::HostLoad::default()
+        }),
+    );
+    assert_eq!(picked("Mb").await.as_deref(), Some("demo-mb"));
+    client
+        .replace_machine_projects("demo-mb", &[])
+        .await
+        .expect("projects");
+    assert_eq!(picked("Mb").await.as_deref(), Some("demo-tp"));
     // Older binaries: each runs only its own machine's fixes.
     for machine in ["demo-server", "demo-tp"] {
         client.note_host_scans(machine, &[anywhere[0].into(), anywhere[1].into()]);
     }
-    assert_eq!(picked("Mb").await.as_deref(), Some("demo-mb"));
+    assert_eq!(picked("Mb").await, None);
+    assert_eq!(picked("Cluster").await.as_deref(), Some("demo-server"));
     client.close().await.expect("close");
 }
