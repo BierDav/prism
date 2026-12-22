@@ -79,8 +79,8 @@ final class FerryDownloads {
         }
     }
 
-    /// Tells Ferry, which waits for the file until it hears it. Unreachable
-    /// for five minutes: what it still lists then starts again.
+    /// Tells Ferry, which waits for the file until it hears it. After 60 tries
+    /// in vain, what it still lists starts again.
     private func cancel(_ id: String, reason: String?) {
         guard let client else { return }
         var query = ["client": name]
