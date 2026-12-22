@@ -203,14 +203,16 @@ object AudioContext {
 
     private fun inputs(a: Context): AudioInputs {
         val audio = a.getSystemService(AudioManager::class.java)
-        val now = SystemClock.uptimeMillis()
-        val ownRecordings = liveRecordings.filterValues { it > now }
         val foreignPlayback = audio.activePlaybackConfigurations.any {
             it.audioAttributes.usage == AudioAttributes.USAGE_VOICE_COMMUNICATION
         }
         val recordings = audio.activeRecordingConfigurations.filter {
             it.clientAudioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION
         }
+        // Read after Android's list: a recorder of Live's own is known here before
+        // it starts, so one that is in the list is never taken for another app's.
+        val now = SystemClock.uptimeMillis()
+        val ownRecordings = liveRecordings.filterValues { it > now }
         val webRtc = if (webRtcRecordingUntil > now) 1 else 0
         val foreignRecording = recordings.count { it.clientAudioSessionId > 0 && it.clientAudioSessionId !in ownRecordings } > webRtc ||
             recordings.size > ownRecordings.size + webRtc

@@ -32,6 +32,9 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
  * preroll, and GPT-Live must not take it for a turn: the start sound itself,
  * as if no echo canceller had taken it out.
  *
+ * With `--ez room true` no session opens: it logs how loud the room is to
+ * Live's microphone (levels only), for LivePreroll's limits of silence.
+ *
  * GPT-Live's voice stays off: its transcript says what it answered.
  *
  *   adb shell am start -n at.quickme.prism.liverecdemo/at.quickme.prism.assistant.RtcDemo \
@@ -61,6 +64,10 @@ class RtcDemo : Activity() {
         if (url == null || key.isBlank()) return say("needs --es url and --es key")
         listen = intent.getBooleanExtra("listen", false)
         noise = intent.getStringExtra("noise")
+        if (intent.getBooleanExtra("room", false)) {
+            scope.launch { room() }
+            return
+        }
         LiveRtc.prewarm(this)
         scope.launch {
             delay(1_500) // as the overlay does: WebRTC loads while it is open
@@ -74,6 +81,20 @@ class RtcDemo : Activity() {
     private fun say(line: String) {
         Log.i(TAG, line)
         view.append(line + "\n")
+    }
+
+    /** Eight seconds of the room, as levels (RMS of 16-bit samples) of 10 ms frames and of 100 ms. */
+    private suspend fun room() {
+        val preroll = LivePreroll()
+        preroll.start()
+        delay(8_000)
+        val pcm = preroll.take()
+        fun levels(ms: Int) = pcm.asList().chunked(LivePreroll.RATE / 2 * ms / 1_000)
+            .map { frame -> kotlin.math.sqrt(frame.sumOf { it.toDouble() * it } / frame.size).toInt() }.sorted()
+        for (ms in listOf(10, 100)) levels(ms).let { l ->
+            say("room ${ms}ms: min=${l.first()} p10=${l[l.size / 10]} p50=${l[l.size / 2]} p90=${l[l.size * 9 / 10]} p99=${l[l.size * 99 / 100]} max=${l.last()}")
+        }
+        say("DONE")
     }
 
     private suspend fun session(url: okhttp3.HttpUrl, key: String, asset: String, expect: List<String>): String {
@@ -109,6 +130,11 @@ class RtcDemo : Activity() {
             say("$asset: open ${open} ms after the tap; backlog ${preroll.backlogMs} ms")
             rtc.voiceEnabled(false)
             rtc.micEnabled(true)
+            val sending = SystemClock.elapsedRealtime()
+            scope.launch {
+                while (preroll.backlogMs > 0) delay(20)
+                say("$asset: caught up ${SystemClock.elapsedRealtime() - sending} ms after the stream opened")
+            }
             val text = withTimeoutOrNull(if (noise != null) 8_000 else 25_000) { heard.await() }
             if (noise == null) withTimeoutOrNull(10_000) { answered.await() }
             val ok = if (noise != null) text == null else text != null && expect.any { text.lowercase().contains(it) }
