@@ -236,9 +236,11 @@ class Harness(
             } catch (e: Exception) {
                 // Drain any steers (including still-preparing ones) before failing
                 // out so they stay in history/transcript and don't split into
-                // multiple follow-up turns if the gateway keeps failing.
+                // multiple follow-up turns if the gateway keeps failing. Kept,
+                // with the owner's message the request carried: a later turn
+                // knows what was asked (withFailure adds why it failed).
                 try {
-                    append(keep = false, finalDrain = true)
+                    append(keep = true, finalDrain = true)
                 } catch (drainError: CancellationException) {
                     throw drainError
                 } catch (drainError: Exception) {
@@ -560,6 +562,35 @@ class Harness(
                 Message.User(MessagePart.Text(said), RequestMetaInfo.Empty) +
                 Message.Assistant(answer, ResponseMetaInfo.Empty),
         )
+
+        /** How a failed turn reads in the model's history: [FAILED] and the [problem] the owner saw. */
+        const val FAILED = "[This turn failed; the owner saw this error:"
+
+        /**
+         * [history] after a turn that failed with [problem] (what the owner
+         * saw): the failure as the assistant's reply, so a later turn knows
+         * what was asked and why nothing came. When [saved] is false the run
+         * kept nothing of the turn (it failed before its first request), so
+         * the owner's [said] (with the names of what they [attached]) goes
+         * in first.
+         */
+        fun withFailure(
+            history: List<Message>,
+            problem: String,
+            saved: Boolean,
+            said: String,
+            attached: List<String> = emptyList(),
+        ): List<Message> {
+            val asked = if (saved) emptyList() else listOf(
+                Message.User(
+                    MessagePart.Text(
+                        said.ifBlank { "(no text)" } + attached.joinToString("") { "\n[$it, not kept]" },
+                    ),
+                    RequestMetaInfo.Empty,
+                ),
+            )
+            return sanitize(history + asked + Message.Assistant("$FAILED $problem]", ResponseMetaInfo.Empty))
+        }
 
         fun decode(text: String): List<Message> =
             runCatching { sanitize(json.decodeFromString(listSerializer, text)) }.getOrDefault(emptyList())
