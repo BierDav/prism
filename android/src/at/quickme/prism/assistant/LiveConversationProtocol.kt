@@ -53,6 +53,9 @@ internal object LiveConversationProtocol {
         })
     }
 
+    /** Changes nothing, but gpt-realtime answers it (`session.updated`), after all it got before. */
+    val CHECK = event("session.update") { put("session", buildJsonObject { put("type", "realtime") }) }
+
     /**
      * GPT-Live's session (POST /v1/live/sessions, with [LIVE_ALPHA]): the
      * voice model, which hands tasks to this app (client delegation, as Codex

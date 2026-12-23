@@ -16,8 +16,10 @@ import kotlin.math.sqrt
 internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
     private val limit = seconds * RATE
     private var samples = ShortArray(RATE)
-    /** What Live got since here can still wait again ([rewind]). */
+    /** What Live got since here can still wait again ([rewind]): it isn't done with it. */
     private var from = 0
+    /** What Live got before here has arrived: only a new session needs that again. */
+    private var arrived = 0
     /** What waits begins here. */
     private var next = 0
     private var to = 0
@@ -38,6 +40,7 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
             samples = room
             next -= from
             chimed = maxOf(0, chimed - from)
+            arrived -= from
             from = 0
             to = kept
         }
@@ -78,16 +81,23 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
         return true
     }
 
-    /** Live heard what it got, except perhaps the last [unsure] samples of it. */
+    /** Live is done with what it got, except perhaps the last [unsure] samples of it. */
     @Synchronized
     fun forget(unsure: Int) {
         from = maxOf(from, next - unsure)
     }
 
-    /** Live never heard what it got since [forget]: that waits again. */
+    /** What Live got has arrived, except perhaps the last [unsure] samples of it. */
     @Synchronized
-    fun rewind() {
-        next = from
+    fun arrived(unsure: Int) {
+        arrived = maxOf(arrived, next - unsure)
+    }
+
+    /** What Live isn't done with waits again: for a [newSession] all of it, else only what never arrived. */
+    @Synchronized
+    fun rewind(newSession: Boolean) {
+        next = if (newSession) from else maxOf(from, arrived)
+        arrived = next
     }
 
     @Synchronized
