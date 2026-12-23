@@ -71,7 +71,7 @@ internal object AdbdPort {
             if (prefs.getInt("boot", -1) != boot()) return PortSearch.State()
             return PortSearch.State(
                 port = prefs.getInt("port", 0).takeIf { it != 0 },
-                scannedAt = prefs.getLong("scanned_at", -1).takeIf { it >= 0 },
+                scanFrom = prefs.getLong("scan_from", 0),
                 misses = prefs.getInt("misses", 0),
             )
         }
@@ -79,7 +79,7 @@ internal object AdbdPort {
         override fun save(state: PortSearch.State) = prefs.edit()
             .putInt("boot", boot())
             .putInt("port", state.port ?: 0)
-            .putLong("scanned_at", state.scannedAt ?: -1)
+            .putLong("scan_from", state.scanFrom)
             .putInt("misses", state.misses)
             .apply()
     }

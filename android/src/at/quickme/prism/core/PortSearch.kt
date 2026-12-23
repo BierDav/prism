@@ -9,7 +9,7 @@
 //  - A scan runs alone; whoever asks meanwhile waits for it and gets its answer.
 //  - After a scan the next one waits a minute, and twice as long after each
 //    that found nothing, up to [MAX_WAIT_MS]. Turning the service on starts
-//    over ([changed]).
+//    over ([changed]), once it had time to start listening.
 
 package at.quickme.prism.core
 
@@ -32,8 +32,8 @@ class PortSearch(
         fun save(state: State)
     }
 
-    /** The port last found; when the last scan ended ([clock]; null: none yet) and how many in a row found nothing. */
-    data class State(val port: Int? = null, val scannedAt: Long? = null, val misses: Int = 0)
+    /** The port last found; from when on ([clock]) the next scan may run, and how many in a row found nothing. */
+    data class State(val port: Int? = null, val scanFrom: Long = 0, val misses: Int = 0)
 
     /** How often it scanned since the process started (the metrics). */
     @Volatile
@@ -45,10 +45,11 @@ class PortSearch(
     fun find(skip: Int? = null): Int? {
         known(skip)?.let { return it }
         val state = store.load()
-        if (on() == false || !due(state)) return null
+        if (on() == false || clock() < state.scanFrom) return null
         scans++
         val port = scan(skip)
-        store.save(State(port, clock(), if (port == null) state.misses + 1 else 0))
+        val misses = if (port == null) state.misses + 1 else 0
+        store.save(State(port, clock() + wait(misses), misses))
         return port
     }
 
@@ -67,18 +68,13 @@ class PortSearch(
         return port
     }
 
-    /** The service was turned on or off: what was known is void, and the next [find] may scan. */
+    /** The service was turned on or off: what was known is void, and a scan may run once it had [STARTS_MS] to listen. */
     @Synchronized
-    fun changed() {
-        if (store.load() != State()) store.save(State())
-    }
-
-    private fun due(state: State): Boolean {
-        val since = clock() - (state.scannedAt ?: return true)
-        return since < 0 || since >= wait(state.misses)
-    }
+    fun changed() = store.save(State(scanFrom = clock() + STARTS_MS))
 
     companion object {
+        /** From the service going on until it listens: a scan before would miss it and use up the next minutes. */
+        const val STARTS_MS = 3_000L
         const val MIN_WAIT_MS = 60_000L
         const val MAX_WAIT_MS = 6 * 60 * 60_000L
 

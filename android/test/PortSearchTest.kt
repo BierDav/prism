@@ -81,9 +81,12 @@ internal fun portSearchChecks() {
     // Switched on after long misses: found at once, not in six hours.
     val late = FakeWatch()
     repeat(20) { late.search.find(); late.now += HOUR }
-    late.port = 40_005
     late.search.changed()
-    check(late.search.find() == 40_005, "switched on: the next one scans")
+    val before = late.search.scans
+    check(late.search.find() == null && late.search.scans == before, "just switched on: a host that connects doesn't use up the scan")
+    late.now += PortSearch.STARTS_MS
+    late.port = 40_005
+    check(late.search.find() == 40_005, "switched on: found once adbd listens")
     late.on = false
     check(late.search.find() == null && late.kept == PortSearch.State(), "switched off: the port is forgotten")
 

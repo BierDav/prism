@@ -68,6 +68,7 @@ import java.net.NetworkInterface
 import java.net.URL
 import java.util.Collections
 import java.util.concurrent.TimeUnit
+import at.quickme.prism.core.PortSearch
 import at.quickme.prism.core.ShellPairing
 import at.quickme.prism.Settings as PrismSettings
 
@@ -77,8 +78,8 @@ internal object Signal {
     private const val ADB_SERVICE = "_adb-tls-connect._tcp"
     private const val ADB_WIFI = "adb_wifi_enabled"
 
-    /** From wireless debugging going on until adbd listens, and announces its port by mDNS. */
-    private const val ADBD_STARTS_MS = 3_000L
+    /** From wireless debugging going on until adbd announced its port by mDNS, or may be scanned for (a moment after PortSearch allows it). */
+    private const val ADBD_STARTS_MS = PortSearch.STARTS_MS + 100
     private const val FIRST_CHECK_MS = 20_000L
     private const val KEEPALIVE_MS = 5 * 60_000L
 
