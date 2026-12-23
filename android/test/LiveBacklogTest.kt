@@ -49,6 +49,123 @@ class LiveBacklogTest {
     }
 
     @Test
+    fun lives_start_sound_alone_is_not_taken_for_words() {
+        val backlog = LiveBacklog()
+        backlog.add(tone(500, 0.8), chime = true)
+        assertTrue(backlog.onlyChime())
+        // Silence in the microphone's place, then the room: still no one spoke.
+        backlog.add(ShortArray(rate / 5))
+        backlog.add(room(1.0))
+        assertTrue(backlog.onlyChime())
+        backlog.trim()
+        assertTrue(backlog.onlyChime())
+        backlog.dropChime()
+        assertFalse(backlog.onlyChime())
+        val left = ShortArray(backlog.size).also(backlog::take)
+        assertTrue(left.all { abs(it.toInt()) <= 90 })
+    }
+
+    @Test
+    fun words_that_go_on_after_lives_start_sound_keep_their_beginning() {
+        val backlog = LiveBacklog()
+        backlog.add(room(1.0), chime = true)
+        backlog.add(tone(500, 0.8), chime = true)
+        backlog.add(tone(200, 0.3))
+        backlog.add(room(0.4))
+        assertFalse(backlog.onlyChime())
+        backlog.trim()
+        assertFalse(backlog.onlyChime())
+        val left = ShortArray(backlog.size).also(backlog::take)
+        val said = (tone(500, 0.8) + tone(200, 0.3)).count { abs(it.toInt()) > 90 }
+        assertEquals(said, left.count { abs(it.toInt()) > 90 })
+    }
+
+    @Test
+    fun words_that_end_right_after_lives_start_sound_keep_their_beginning() {
+        val backlog = LiveBacklog()
+        backlog.add(tone(500, 0.8), chime = true)
+        backlog.add(tone(200, 0.05))
+        backlog.add(room(0.4))
+        assertFalse(backlog.onlyChime())
+    }
+
+    @Test
+    fun a_recorder_that_hears_less_of_the_room_is_not_taken_for_words() {
+        fun suppressed(seconds: Double) = room(seconds).map { (it / 3).toShort() }.toShortArray()
+        val backlog = LiveBacklog()
+        backlog.add(tone(500, 0.8), chime = true)
+        backlog.add(room(0.5))
+        backlog.takenOver()
+        backlog.add(suppressed(0.5))
+        assertTrue(backlog.onlyChime())
+        // Words across the change are still words, whole.
+        backlog.add(tone(200, 0.4))
+        assertFalse(backlog.onlyChime())
+        backlog.takenOver()
+        backlog.add(suppressed(0.5))
+        assertFalse(backlog.onlyChime())
+    }
+
+    @Test
+    fun a_mute_right_after_lives_start_sound_is_not_taken_for_words_either() {
+        val backlog = LiveBacklog()
+        backlog.add(tone(500, 0.8), chime = true)
+        backlog.add(room(0.4))
+        // As LiveConversation marks the mute's and the unmute's chime.
+        repeat(2) {
+            tone(700, 0.8).toList().chunked(LiveBacklog.FRAME).forEach { backlog.add(it.toShortArray(), chime = backlog.onlyChime()) }
+            backlog.add(room(0.4))
+            backlog.trim()
+        }
+        assertTrue(backlog.onlyChime())
+    }
+
+    @Test
+    fun what_was_said_before_a_mute_or_an_unmute_stays_said() {
+        val backlog = LiveBacklog()
+        backlog.add(tone(500, 0.8), chime = true)
+        listOf(tone(200, 0.6), room(0.5)).forEach(backlog::add)
+        repeat(2) {
+            tone(700, 0.8).toList().chunked(LiveBacklog.FRAME).forEach { backlog.add(it.toShortArray(), chime = backlog.onlyChime()) }
+            backlog.add(room(1.0))
+            backlog.trim()
+        }
+        assertFalse(backlog.onlyChime())
+    }
+
+    @Test
+    fun lives_start_sound_is_told_apart_in_what_waits_again_too() {
+        val backlog = LiveBacklog()
+        backlog.add(tone(500, 0.8), chime = true)
+        backlog.add(room(1.0))
+        // GPT-Live got it, but is lost: gpt-realtime hears it next.
+        backlog.take(ShortArray(backlog.size))
+        assertFalse(backlog.onlyChime())
+        backlog.rewind()
+        assertTrue(backlog.onlyChime())
+        backlog.trim()
+        assertTrue(backlog.onlyChime())
+        // Dropped, it doesn't come back.
+        backlog.dropChime()
+        backlog.rewind()
+        val left = ShortArray(backlog.size).also(backlog::take)
+        assertTrue(left.all { abs(it.toInt()) <= 90 })
+    }
+
+    @Test
+    fun without_lives_start_sound_nothing_waits() {
+        val backlog = LiveBacklog()
+        assertFalse(backlog.onlyChime())
+        backlog.add(room(0.5))
+        assertFalse(backlog.onlyChime())
+        // What is taken or dropped takes the mark with it.
+        backlog.add(room(0.5), chime = true)
+        backlog.clear()
+        backlog.add(room(3.0))
+        assertFalse(backlog.onlyChime())
+    }
+
+    @Test
     fun only_the_last_part_of_a_long_wait_is_kept() {
         val backlog = LiveBacklog(seconds = 2)
         repeat(5) { second -> backlog.add(ShortArray(rate) { second.toShort() }) }

@@ -4,6 +4,16 @@
 // and its events on the "oai-events" data channel. The session starts with
 // one POST of the offer (/v1/live/sessions); there is no renegotiation, so
 // the video sender is there from the start and the camera only sets its track.
+//
+// Fast to start: the answer is ChatGPT's ICE-lite media server, on public
+// addresses, so the offer goes out with this phone's host candidates as soon
+// as they are there: no STUN, no waiting for a gathering that, through the
+// phone's VPN, took its full 3 s limit. The factory (WebRTC's threads, its
+// audio device and audio processing) is made once per process, off the main
+// thread, ahead of the first session ([prewarm]); a session's teardown runs
+// off the main thread too (it blocks on WebRTC's threads for a while).
+// What the owner said before the stream ran goes out first ([hear],
+// LiveBacklog.kt).
 
 package at.quickme.prism.assistant
 
@@ -25,6 +35,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -84,37 +95,18 @@ internal class LiveRtc(
     }
 
     init {
-        init(context)
+        if (appContext == null) appContext = context.applicationContext
     }
 
     /** The microphone's level, in 16-bit sample units (0..32768), as it is sent. */
     @Volatile var micLevel = 0f
-        private set
+        internal set
 
-    private val adm = JavaAudioDeviceModule.builder(context)
-        .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
-        .setUseHardwareAcousticEchoCanceler(true)
-        .setUseHardwareNoiseSuppressor(true)
-        .setAudioAttributes(
-            AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                .build(),
-        )
-        .setSamplesReadyCallback { samples -> micLevel = rms(samples.data) }
-        .createAudioDeviceModule()
-    private val factory: PeerConnectionFactory = PeerConnectionFactory.builder()
-        .setAudioDeviceModule(adm)
-        .setAudioProcessingFactory(processing)
-        .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, true))
-        .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl.eglBaseContext))
-        .createPeerConnectionFactory()
 
-    // Its microphone is Live's: not another app's call (AudioContext), and
-    // the wake word's recorder pauses meanwhile. Taken once WebRTC is up.
-    init {
-        at.quickme.prism.AudioContext.liveWebRtcRecording(context, active = true)
-    }
+    /** The shared factory, once [open] has it (made off the main thread). */
+    private var factory: PeerConnectionFactory? = null
+
+    // The wake word's recorder pauses while this one runs.
     private val wakeHold = at.quickme.prism.wake.WakeWord.audio.hold()
     private var peer: PeerConnection? = null
     private var channel: DataChannel? = null
@@ -159,6 +151,10 @@ internal class LiveRtc(
     var canSendVideo by mutableStateOf(false)
         private set
 
+    /** Whether [canSendVideo] is known yet (the session's senders are made). */
+    var videoKnown by mutableStateOf(false)
+        private set
+
     /** The coroutine in [connect], cancelled by [close]. */
     private var connecting: Job? = null
 
@@ -183,9 +179,24 @@ internal class LiveRtc(
 
     private suspend fun open(base: HttpUrl, key: String, session: JsonObject): JsonObject {
         stillOpen()
-        val config = PeerConnection.RTCConfiguration(listOf(
-            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-        )).apply {
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        fun at() = android.os.SystemClock.elapsedRealtime() - startedAt
+        // Its connection to the gateway opens meanwhile (DNS, TCP, TLS), for the POST below.
+        warmGateway(base)
+        // After the last session's teardown (on [closer] too): they share one
+        // audio device, and its capture and what it reports are this one's from here.
+        val shared = withContext(closer.asCoroutineDispatcher()) { shared() }
+        stillOpen()
+        val factory = shared.factory
+        this.factory = factory
+        current = this
+        shared.adm.setMicrophoneMute(false)
+        shared.adm.setSpeakerMute(false)
+        // WebRTC's microphone is Live's: not another app's call (AudioContext).
+        at.quickme.prism.AudioContext.liveWebRtcRecording(context, active = true)
+        // No ICE servers: ChatGPT's media server is ICE-lite on public
+        // addresses; it answers this phone's checks from wherever they come.
+        val config = PeerConnection.RTCConfiguration(emptyList()).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
             rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
@@ -199,11 +210,7 @@ internal class LiveRtc(
             pc.addTransceiver(it, RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_RECV, listOf("live")))
         }
         // H.264 constrained baseline, packetization-mode 1, or no video at all.
-        val h264 = factory.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO).codecs.filter {
-            it.name.equals("H264", ignoreCase = true) &&
-                it.parameters["packetization-mode"] == "1" &&
-                it.parameters["profile-level-id"].orEmpty().lowercase().startsWith("42e0")
-        }
+        val h264 = shared.h264
         if (h264.isNotEmpty()) {
             video = pc.addTransceiver(
                 MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
@@ -211,15 +218,18 @@ internal class LiveRtc(
             ).also { it.setCodecPreferences(h264) }
             canSendVideo = true
         } else Log.w(TAG, "No H.264 constrained baseline encoder: Live without video")
+        videoKnown = true
         channel = pc.createDataChannel("oai-events", DataChannel.Init().apply { ordered = true }).also {
             it.registerObserver(channelObserver(it))
         }
 
         val offer = pc.sdp<SessionDescription> { pc.createOffer(it, MediaConstraints()) }
         pc.sdp<Unit> { pc.setLocalDescription(it, offer) }
-        // The relay takes the offer whole: no trickled candidates.
+        // The relay takes the offer whole: no trickled candidates. Host
+        // candidates only, so gathering ends at once.
         withTimeoutOrNull(GATHER_MS) { gathered.await() }
         stillOpen()
+        val offered = at()
         val sdp = pc.localDescription?.description ?: offer.description
         val body = buildJsonObject {
             put("session", session)
@@ -239,6 +249,7 @@ internal class LiveRtc(
             ).execute().use { it.code to it.body.string() }
         }
         stillOpen()
+        val posted = at()
         if (code !in 200..299) throw Refused(code, text.take(2_000))
         val reply = Json.parseToJsonElement(text) as? JsonObject ?: throw Refused(code, "no session")
         val answer = (reply["transport"] as? JsonObject)?.let { (it["sdp"] as? kotlinx.serialization.json.JsonPrimitive)?.content }
@@ -247,6 +258,7 @@ internal class LiveRtc(
         val open = withTimeoutOrNull(OPEN_MS) { opened.await() }
         stillOpen()
         if (open == null) error("Live's event channel didn't open")
+        Log.i(TAG, "gpt-live session offerMs=$offered postMs=${posted - offered} openMs=${at() - posted} totalMs=${at()}")
         stats = scope.launch { readLevels() }
         return reply["session"] as? JsonObject ?: JsonObject(emptyMap())
     }
@@ -329,6 +341,7 @@ internal class LiveRtc(
     /** Turns the camera on ([back]: the main camera) or off; false if it couldn't start. */
     fun camera(on: Boolean, back: Boolean = true): Boolean {
         if (closed) return false
+        val factory = factory ?: return false
         val sender = video?.sender ?: return false
         if (!on) {
             sender.setTrack(null, false)
@@ -484,34 +497,67 @@ internal class LiveRtc(
         stopping = null
     }
 
+    /**
+     * Ends the session. At once for everyone else: nothing more is sent, no
+     * callback comes. The teardown itself (the camera's stop, the peer
+     * connection's close, which waits on WebRTC's threads) runs on [closer].
+     */
     fun close() {
         if (closed) return
         closed = true
         connecting?.cancel()
         connecting = null
-        mic?.setEnabled(false)
         if (catchUp != null) capture = null
         catchUp = null
         stats?.cancel()
-        // Before the factory goes: the camera's source and track are its.
-        stopCamera(wait = true)
+        // Until the teardown is through, silence goes out and Live's voice is off (these only set flags).
+        val captured = current === this
+        if (captured) {
+            shared?.adm?.setMicrophoneMute(true)
+            shared?.adm?.setSpeakerMute(true)
+            current = null
+        }
+        val cam = capturer
+        capturer = null
+        val track = camera
+        camera = null
+        previews.forEach { track?.removeSink(it) }
+        val src = source
+        source = null
+        val helper = textures
+        textures = null
         video = null
         voice = null
-        channel?.unregisterObserver()
-        channel?.close()
-        peer?.close()
-        channel?.dispose()
+        val dc = channel
         channel = null
-        peer?.dispose()
+        val pc = peer
         peer = null
-        mic?.dispose()
+        val micTrack = mic
         mic = null
-        micSource?.dispose()
+        val audio = micSource
         micSource = null
-        factory.dispose()
-        adm.release()
-        wakeHold.close()
-        at.quickme.prism.AudioContext.liveWebRtcRecording(context, active = false)
+        closer.execute {
+            // Every call into WebRTC waits on its threads: none of them on the main thread.
+            micTrack?.setEnabled(false)
+            // Before the peer connection goes: the camera's source and track are its factory's.
+            runCatching { stopping?.get() }
+            if (cam != null) {
+                runCatching { cam.stopCapture() }
+                cam.dispose()
+                track?.dispose()
+                src?.dispose()
+                helper?.dispose()
+            }
+            dc?.unregisterObserver()
+            dc?.close()
+            pc?.close()
+            dc?.dispose()
+            pc?.dispose()
+            micTrack?.dispose()
+            audio?.dispose()
+            wakeHold.close()
+            if (captured) at.quickme.prism.AudioContext.liveWebRtcRecording(context, active = false)
+        }
     }
 
     /** Live's voice level from the inbound audio's stats, a few times a second. */
@@ -601,7 +647,8 @@ internal class LiveRtc(
 
     companion object {
         private const val TAG = "PrismLive"
-        private const val GATHER_MS = 3_000L
+        /** Host candidates only: gathering ends in a few ms; this is only a bound. */
+        private const val GATHER_MS = 500L
         private const val OPEN_MS = 10_000L
         private const val LEVEL_MS = 100L
         private const val CAMERA_WIDTH = 1280
@@ -617,7 +664,10 @@ internal class LiveRtc(
             )
             EglBase.create()
         }
-        private var appContext: Context? = null
+        @Volatile private var appContext: Context? = null
+
+        /** The session the shared audio device records and plays for. */
+        @Volatile private var current: LiveRtc? = null
 
         /** What takes the microphone's place in WebRTC's capture (its audio thread); one session runs at a time. */
         @Volatile private var capture: LiveCatchUp? = null
@@ -639,16 +689,77 @@ internal class LiveRtc(
             }
         }
 
-        /** Loads WebRTC once, before the first session. */
-        fun init(context: Context) {
+        /** What one process needs for every session: made once, kept. */
+        private class Shared(context: Context) {
+            init {
+                // Loads WebRTC's library: [processing] is native from its constructor on.
+                egl
+            }
+            val adm: JavaAudioDeviceModule = JavaAudioDeviceModule.builder(context)
+                    .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                    .setUseHardwareAcousticEchoCanceler(true)
+                    .setUseHardwareNoiseSuppressor(true)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build(),
+                    )
+                    .setSamplesReadyCallback { samples -> current?.micLevel = rms(samples.data) }
+                    .createAudioDeviceModule()
+            val factory: PeerConnectionFactory = PeerConnectionFactory.builder()
+                .setAudioDeviceModule(adm)
+                .setAudioProcessingFactory(processing)
+                .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, true))
+                .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl.eglBaseContext))
+                .createPeerConnectionFactory()
+            /** The video GPT-Live can take from this phone: H.264 constrained baseline, packetization-mode 1. */
+            val h264 = factory.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO).codecs.filter {
+                it.name.equals("H264", ignoreCase = true) &&
+                    it.parameters["packetization-mode"] == "1" &&
+                    it.parameters["profile-level-id"].orEmpty().lowercase().startsWith("42e0")
+            }
+        }
+
+        @Volatile private var shared: Shared? = null
+
+        /** Whether this phone can send GPT-Live video, as far as is known (WebRTC loaded: [prewarm]). */
+        val mayHaveVideo: Boolean get() = shared?.h264?.isNotEmpty() ?: true
+
+        /** The shared factory; makes it the first time (blocks: off the main thread). */
+        @Synchronized
+        private fun shared(): Shared = shared ?: Shared(appContext!!).also { shared = it }
+
+        /**
+         * Loads WebRTC and makes the factory ahead of the first session, off
+         * the main thread: Live's tap then only opens a peer connection.
+         */
+        fun prewarm(context: Context) {
             if (appContext == null) appContext = context.applicationContext
-            egl
+            if (shared != null) return
+            closer.execute { runCatching { shared() }.onFailure { Log.w(TAG, "WebRTC didn't load", it) } }
+        }
+
+        /**
+         * Opens the connection to the gateway (DNS, TCP, TLS) for the session's
+         * POST, ahead of it: Live's button pressed, its session soon asked for.
+         */
+        fun warmGateway(base: HttpUrl) {
+            if (http.connectionPool.connectionCount() > 0) return
+            http.newCall(Request.Builder().url(base.newBuilder().addPathSegments("v1/live/sessions").build()).head().build())
+                .enqueue(object : okhttp3.Callback {
+                    override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {}
+                    override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) = response.close()
+                })
         }
 
         private val http = OkHttpClient.Builder().callTimeout(30, TimeUnit.SECONDS).build()
 
         /** Where cameras stop, off the main thread; one at a time, in order. */
         private val cameraThread = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "live-camera-stop") }
+
+        /** Where WebRTC is made and sessions are torn down, off the main thread; in order. */
+        private val closer = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "live-rtc") }
 
         private fun rms(pcm: ByteArray): Float {
             var energy = 0.0

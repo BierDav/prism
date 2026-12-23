@@ -30,6 +30,12 @@
 //
 // For start, end and mic changes, fall back to the older Robin sound names.
 // Without the Google app or a matching sound, Prism stays silent.
+//
+// Every sound is made, started and released on a thread of its own: making a
+// MediaPlayer prepares it (binder calls to the media server), and asking where
+// the assistant's sound goes asks AudioService, which can hold its locks for
+// a second while Live's call changes the audio mode. On the main thread that
+// froze Live's crossfade; here a sound only starts a few ms later.
 
 package at.quickme.prism
 
@@ -38,21 +44,36 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val GOOGLE = "com.google.android.googlequicksearchbox"
 
 internal class Earcons(private val context: Context) {
-    /** Whether a chime can still have reached this microphone frame. Main thread only. */
+    /** One sound asked for: [stop] stops it, also before it has begun. Its other fields are [worker]'s. */
+    class Sound internal constructor() {
+        @Volatile internal var stopped = false
+        internal var player: MediaPlayer? = null
+        internal var finished = false
+    }
+
+    /** Whether a chime can still have reached this microphone frame (one asked for counts at once). Any thread. */
     fun mayBeAudible(frameStartedAt: Long, tailMs: Long): Boolean =
-        playing.isNotEmpty() || frameStartedAt < lastStoppedAt + tailMs
+        active.get() > 0 || frameStartedAt < lastStoppedAt + tailMs
+
+    /** Whether this microphone frame may have Live's start sound in it, not only its fading end. Any thread. */
+    fun mayBeStart(frameStartedAt: Long): Boolean = frameStartedAt < startUntil
 
     private val audio = context.getSystemService(AudioManager::class.java)
-    private val google: Context? = try {
-        context.createPackageContext(GOOGLE, 0)
-    } catch (e: PackageManager.NameNotFoundException) {
-        null
+    private val google: Context? by lazy {
+        try {
+            context.createPackageContext(GOOGLE, 0)
+        } catch (e: PackageManager.NameNotFoundException) {
+            null
+        }
     }
 
     private val attributes = AudioAttributes.Builder()
@@ -60,75 +81,112 @@ internal class Earcons(private val context: Context) {
         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
         .build()
 
-    fun micOpen() = play(if (headphones()) "eyes_free_robin_regular_mode_mic_on" else "open_mic")
+    fun micOpen() = play { if (headphones()) listOf("eyes_free_robin_regular_mode_mic_on") else listOf("open_mic") }
 
-    fun micClose() = play(if (headphones()) "eyes_free_robin_regular_mode_mic_off" else "gemini_close_mic")
+    fun micClose() = play { if (headphones()) listOf("eyes_free_robin_regular_mode_mic_off") else listOf("gemini_close_mic") }
 
-    fun thinking() = play("thinking")
+    fun thinking() = play { listOf("thinking") }
 
-    fun liveStart() = play("assistant_robin_conversation_mode_invoke", "assistant_robin_conversation_mode_start")
+    fun liveStart(): Sound {
+        startUntil = SystemClock.elapsedRealtime() + START_LOUD_MS
+        val sound = play { listOf("assistant_robin_conversation_mode_invoke", "assistant_robin_conversation_mode_start") }
+        worker.post {
+            startUntil = SystemClock.elapsedRealtime() + START_LOUD_MS
+            // Not played, or on the owner's ears, it doesn't reach the microphone. (Asking can take a second.)
+            if (sound.player == null || headphones()) startUntil = Long.MIN_VALUE
+        }
+        return sound
+    }
 
-    fun liveEnd() = play("assistant_robin_conversation_mode_exit", "assistant_robin_conversation_mode_pause")
+    fun liveEnd() = play { listOf("assistant_robin_conversation_mode_exit", "assistant_robin_conversation_mode_pause") }
 
-    fun liveError() = play("assistant_robin_conversation_mode_error")
+    fun liveError() = play { listOf("assistant_robin_conversation_mode_error") }
 
-    fun liveMute() = play("assistant_robin_conversation_mode_mute", "assistant_robin_conversation_mode_mic_off")
+    fun liveMute() = play { listOf("assistant_robin_conversation_mode_mute", "assistant_robin_conversation_mode_mic_off") }
 
-    fun liveUnmute() = play("assistant_robin_conversation_mode_unmute", "assistant_robin_conversation_mode_mic_on")
+    fun liveUnmute() = play { listOf("assistant_robin_conversation_mode_unmute", "assistant_robin_conversation_mode_mic_on") }
 
     /** One of Live's waiting sounds (_processing_1.._4), never [last] again. Returns its index (0..3). */
-    fun liveWaiting(last: Int): Pair<Int, MediaPlayer?> {
+    fun liveWaiting(last: Int): Pair<Int, Sound> {
         var i = kotlin.random.Random.nextInt(LIVE_WAITING)
         if (i == last) i = (i + 1) % LIVE_WAITING
-        return i to play("assistant_robin_conversation_mode_processing_${i + 1}")
+        return i to play { listOf("assistant_robin_conversation_mode_processing_${i + 1}") }
     }
 
-    /** Stops [player] mid-sound (a waiting sound once the answer comes). */
-    fun stop(player: MediaPlayer?) {
-        if (player == null || player !in playing) return
-        runCatching { player.stop() }
-        release(player)
-    }
-
-    private fun release(player: MediaPlayer) {
-        if (!playing.remove(player)) return
-        lastStoppedAt = SystemClock.elapsedRealtime()
-        player.release()
+    /** Stops [sound] mid-sound (a waiting sound once the answer comes). */
+    fun stop(sound: Sound?) {
+        if (sound == null) return
+        // At once: a sound still waiting for its turn, or being made, never starts.
+        sound.stopped = true
+        worker.post {
+            sound.player?.let { runCatching { it.stop() } }
+            finish(sound)
+        }
     }
 
     /** Whether the assistant's sound goes to something on the owner's ears (not a speaker, a car or the phone). */
     private fun headphones(): Boolean = AudioContext.assistantOut(context).onEars
 
-    private fun play(name: String, fallback: String): MediaPlayer? = play(name) ?: play(fallback)
+    /** Plays the first of [names] (worked out on [worker]) the Google app has. */
+    private fun play(names: () -> List<String>): Sound {
+        val sound = Sound()
+        active.incrementAndGet()
+        worker.post {
+            if (sound.stopped) return@post finish(sound)
+            val player = try {
+                names().firstNotNullOfOrNull(::create)
+            } catch (e: RuntimeException) {
+                Log.w("PrismEarcons", "could not play a sound", e)
+                null
+            }
+            sound.player = player
+            if (player == null) return@post finish(sound)
+            // Held until it ends: a player nothing refers to is released when it is collected, mid-sound.
+            playing += sound
+            player.setOnCompletionListener { finish(sound) }
+            player.setOnErrorListener { _, _, _ -> finish(sound); true }
+            // Stopped while it was made: never heard.
+            if (sound.stopped) return@post finish(sound)
+            try {
+                player.start()
+            } catch (e: IllegalStateException) {
+                Log.w("PrismEarcons", "could not start a sound", e)
+                finish(sound)
+            }
+        }
+        return sound
+    }
 
-    private fun play(name: String): MediaPlayer? {
+    private fun create(name: String): MediaPlayer? {
         val google = google ?: return null
         @Suppress("DiscouragedApi") // another app's resource: only its name is known
         val id = google.resources.getIdentifier(name, "raw", GOOGLE)
         if (id == 0) return null
-        try {
-            val player = MediaPlayer.create(google, id, attributes, audio.generateAudioSessionId()) ?: return null
-            // Held until it ends: a player nothing refers to is released when it is collected, mid-sound.
-            player.setOnCompletionListener(::release)
-            player.setOnErrorListener { failed, _, _ -> release(failed); true }
-            try {
-                player.start()
-            } catch (e: IllegalStateException) {
-                player.release()
-                throw e
-            }
-            playing += player
-            return player
-        } catch (e: RuntimeException) {
-            Log.w("PrismEarcons", "could not play $name", e)
-            return null
-        }
+        return MediaPlayer.create(google, id, attributes, audio.generateAudioSessionId())
+    }
+
+    /** [worker] only. */
+    private fun finish(sound: Sound) {
+        if (sound.finished) return
+        sound.finished = true
+        sound.player?.release()
+        sound.player = null
+        playing -= sound
+        lastStoppedAt = SystemClock.elapsedRealtime()
+        active.decrementAndGet()
     }
 
     private companion object {
-        /** Process-wide: the mic's closing sound often outlives the overlay that played it. Main thread only. */
-        val playing = mutableSetOf<MediaPlayer>()
-        var lastStoppedAt = Long.MIN_VALUE
+        /** Process-wide: the mic's closing sound often outlives the overlay that played it. */
+        val worker: Handler by lazy { Handler(HandlerThread("prism-earcons").apply { start() }.looper) }
+        /** Sounds asked for and not yet finished. */
+        val active = AtomicInteger()
+        /** The sounds playing. [worker] only. */
+        val playing = mutableSetOf<Sound>()
+        @Volatile var lastStoppedAt = Long.MIN_VALUE
+        @Volatile var startUntil = Long.MIN_VALUE
         const val LIVE_WAITING = 4
+        /** Live's start sound lasts 1.3 s but has faded after 0.6; the rest is for the way out of the speaker and the room. */
+        const val START_LOUD_MS = 1_000L
     }
 }

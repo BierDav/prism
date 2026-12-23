@@ -51,6 +51,18 @@ internal object LiveCall {
     /** Why the last one ended, if it failed; for the overlay to show. */
     var endedWith by mutableStateOf<String?>(null)
 
+    /**
+     * Live's button is pressed: what its session needs is readied ahead of
+     * the tap (WebRTC loaded, the gateway's connection open). Costs nothing
+     * if the finger slides off.
+     */
+    fun warm(context: Context) {
+        if (current != null) return
+        val app = context.applicationContext
+        LiveRtc.prewarm(app)
+        if (LiveConversation.setupProblem(app) == null) LiveConversation.gateway(app)?.let(LiveRtc::warmGateway)
+    }
+
     /** Starts Live for [target]'s conversation; null while one runs already. */
     fun start(context: Context, target: AssistantSession, instructions: String): LiveConversation? {
         if (current != null) return null
