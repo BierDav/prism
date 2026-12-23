@@ -68,6 +68,7 @@ import at.quickme.prism.assistant.core.SettingCard
 import at.quickme.prism.assistant.core.StatusThread
 import at.quickme.prism.assistant.core.SystemPrompt
 import at.quickme.prism.assistant.core.T3AssistantPrompt
+import at.quickme.prism.assistant.core.ThreadEnglish
 import at.quickme.prism.assistant.core.ScreenContext
 import at.quickme.prism.assistant.core.Toggles
 import at.quickme.prism.assistant.core.Args
@@ -327,6 +328,7 @@ class AssistantSession(
         newHandoff = ::newHandoff,
         startThread = ::startThread,
         sendPictures = ::sendPictures,
+        inEnglish = ::inEnglish,
         runKoog = { turn, screen ->
             // take_screenshot: the screen as the owner sent the latest message, then a
             // separate post-overlay Koog-only capture (never sent to T3).
@@ -460,7 +462,7 @@ class AssistantSession(
     private fun escalationTool(turn: Turns.Turn) = object : AssistantTool(
         Tools.ESCALATE_T3,
         SystemPrompt.ESCALATE_T3,
-        required = listOf(stringParam("request", "The owner's task with relevant context, ready for T3 to continue")),
+        required = listOf(stringParam("request", "The owner's task with relevant context, in English, ready for T3 to continue")),
         optional = listOf(boolParam("status", SystemPrompt.STATUS_PARAM)),
     ) {
         override suspend fun run(args: Args): ToolOutput {
@@ -687,38 +689,65 @@ class AssistantSession(
 
     /** Asks the assistant's gateway which project [request] is about (ProjectPick); null when it can't tell. */
     private suspend fun pickProject(request: String): String? = try {
-        val key = Settings.assistantApiKey(app)
         val catalog = catalogFetch?.await() ?: PrismApi.call(app) { projects() }.projects
-        val user = ProjectPick.prompt(catalog, request)
-        if (key.isBlank() || user == null) null else {
-            // The text model picked on the Phone tab, else dictation's (a fast one).
-            val model = Settings.textModel(app).ifEmpty { Settings.dictationModel(app) }
-            val body = buildJsonObject {
-                put("model", model)
-                put("temperature", 0)
-                put("max_tokens", 100)
-                put("messages", buildJsonArray {
-                    add(buildJsonObject { put("role", "system"); put("content", ProjectPick.SYSTEM) })
-                    add(buildJsonObject { put("role", "user"); put("content", user) })
-                })
-            }.toString()
-            val raw = Http.request(
-                "POST",
-                Settings.assistantUrl(app).trimEnd('/') + "/v1/chat/completions",
-                body,
-                mapOf("Authorization" to "Bearer $key"),
-                readMs = PICK_MS.toInt(),
-            )
-            val content = (((Json.parseToJsonElement(raw) as? JsonObject)?.get("choices") as? JsonArray)
-                ?.firstOrNull() as? JsonObject)?.get("message")?.let { it as? JsonObject }
-                ?.get("content")?.let { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
-            ProjectPick.parse(content, catalog)
-        }
+        ProjectPick.prompt(catalog, request)
+            ?.let { askFastModel(ProjectPick.SYSTEM, it, PICK_MS, maxTokens = 100) }
+            ?.let { ProjectPick.parse(it, catalog) }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         Log.w(TAG, "picking the project failed (${e.javaClass.simpleName}); the leader picks")
         null
+    }
+
+    /**
+     * The owner's words in English, for a thread that gets them as they are
+     * (ThreadEnglish). When the model doesn't answer within [ENGLISH_MS],
+     * the thread gets them in the owner's language: late or lost is worse.
+     */
+    private suspend fun inEnglish(words: String): String {
+        if (words.isBlank()) return words
+        // Asked once more when it fails: the first try may have met a connection
+        // that died meanwhile (Http doesn't retry), and asking twice does no harm.
+        val english = withTimeoutOrNull(ENGLISH_MS) { translated(words) ?: translated(words) }
+        if (english == null) Log.w(TAG, "the thread gets the owner's words untranslated")
+        return english ?: words
+    }
+
+    private suspend fun translated(words: String): String? = try {
+        askFastModel(ThreadEnglish.SYSTEM, words, ENGLISH_MS)?.let(ThreadEnglish::parse)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "translating for a thread failed (${e.javaClass.simpleName})")
+        null
+    }
+
+    /**
+     * What the assistant gateway's fast model answers to [user]: the text
+     * model picked on the Phone tab, else dictation's. Null without a key.
+     */
+    private suspend fun askFastModel(system: String, user: String, readMs: Long, maxTokens: Int? = null): String? {
+        val key = Settings.assistantApiKey(app).ifBlank { return null }
+        val body = buildJsonObject {
+            put("model", Settings.textModel(app).ifEmpty { Settings.dictationModel(app) })
+            put("temperature", 0)
+            maxTokens?.let { put("max_tokens", it) }
+            put("messages", buildJsonArray {
+                add(buildJsonObject { put("role", "system"); put("content", system) })
+                add(buildJsonObject { put("role", "user"); put("content", user) })
+            })
+        }.toString()
+        val raw = Http.request(
+            "POST",
+            Settings.assistantUrl(app).trimEnd('/') + "/v1/chat/completions",
+            body,
+            mapOf("Authorization" to "Bearer $key"),
+            readMs = readMs.toInt(),
+        )
+        return (((Json.parseToJsonElement(raw) as? JsonObject)?.get("choices") as? JsonArray)
+            ?.firstOrNull() as? JsonObject)?.get("message")?.let { it as? JsonObject }
+            ?.get("content")?.let { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
     }
 
     private suspend fun runKoog(t: Turns.Turn, screen: String, turnCapture: ScreenCapture) {
@@ -1283,6 +1312,8 @@ class AssistantSession(
         private const val TAG = "PrismAssistant"
         /** How long the phone picks a new thread's project before it leaves that to the leader. */
         private const val PICK_MS = 2_000L
+        /** How long a new thread waits for the owner's words in English; a long dictation takes a few seconds. */
+        private const val ENGLISH_MS = 10_000L
         private const val CATALOG_MS = 10 * 60_000L
         private const val PICTURES_NOTE = "The files sent with the request above: the phone's screen as the owner sent it, and what they attached, as the original files."
         /**
