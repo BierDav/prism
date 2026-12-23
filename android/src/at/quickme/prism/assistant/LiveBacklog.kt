@@ -21,24 +21,29 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
     /** What waits begins here. */
     private var next = 0
     private var to = 0
+    /** Up to here, it may be only Live's start sound. */
+    private var chimed = 0
 
     /** How much waits. */
     @get:Synchronized
     val size: Int get() = to - next
 
+    /** [chime]: until the end of [pcm], it may be only Live's start sound. */
     @Synchronized
-    fun add(pcm: ShortArray, count: Int = pcm.size) {
+    fun add(pcm: ShortArray, count: Int = pcm.size, chime: Boolean = false) {
         if (to + count > samples.size) {
             val kept = to - from
             val room = if ((kept + count) * 2 > samples.size) ShortArray((kept + count) * 2) else samples
             samples.copyInto(room, 0, from, to)
             samples = room
             next -= from
+            chimed = maxOf(0, chimed - from)
             from = 0
             to = kept
         }
         pcm.copyInto(samples, to, 0, count)
         to += count
+        if (chime) chimed = to
         from = maxOf(from, to - limit)
         next = maxOf(next, from)
     }
@@ -91,6 +96,35 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
         next = to
     }
 
+    /** Whether all there is to hear may be Live's start sound: nothing stands out from the room after it. */
+    @Synchronized
+    fun onlyChime(): Boolean {
+        if (chimed <= next) return false
+        // Silence put in the microphone's place says nothing about the room.
+        val levels = List((to - chimed) / FRAME) { level(chimed + it * FRAME) }.filter { it > 0f }
+        if (levels.isEmpty()) return true
+        val quiet = quiet(levels)
+        // Words that began over the sound may end right after it.
+        val wentOn = levels.size >= 10 && levels.take(3).count { it > quiet } >= 2
+        return !wentOn && levels.count { it > quiet } < MIN_SOUNDS
+    }
+
+    /**
+     * Another recorder goes on from here, and the room sounds different to it
+     * (its noise suppressed): that difference is not taken for words.
+     */
+    @Synchronized
+    fun takenOver() {
+        if (onlyChime()) chimed = to
+    }
+
+    /** Drops what may be only Live's start sound; it doesn't wait again either. */
+    @Synchronized
+    fun dropChime() {
+        next = maxOf(next, chimed)
+        from = next
+    }
+
     /**
      * Cuts pauses down to [KEEP_FRAMES] around what stands out from the
      * room's noise, so Live catches up sooner. Whether anything did.
@@ -99,9 +133,8 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
     fun trim(): Boolean {
         val frames = (to - next) / FRAME
         if (frames == 0) return false
-        val levels = FloatArray(frames) { level(next + it * FRAME) }
-        // Even speech without a pause has gaps between its sounds: its quietest tenth is the room.
-        val quiet = maxOf(levels.sorted()[frames / 10] * NOISE_RATIO, MIN_LEVEL)
+        val levels = List(frames) { level(next + it * FRAME) }
+        val quiet = quiet(levels)
         val keep = BooleanArray(frames) { it >= frames - KEEP_FRAMES }
         var sounds = 0
         levels.forEachIndexed { i, level ->
@@ -110,14 +143,22 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
             for (near in maxOf(0, i - KEEP_FRAMES)..minOf(frames - 1, i + KEEP_FRAMES)) keep[near] = true
         }
         var end = next
+        // Before what waits, nothing moves.
+        var chimeEnd = minOf(chimed, next)
         for (i in 0 until frames) if (keep[i]) {
             samples.copyInto(samples, end, next + i * FRAME, next + (i + 1) * FRAME)
             end += FRAME
+            if (next + i * FRAME < chimed) chimeEnd = end
         }
+        // Past the last whole frame, the rest moves up with it.
+        chimed = if (chimed > next + frames * FRAME) end + (chimed - next - frames * FRAME) else chimeEnd
         samples.copyInto(samples, end, next + frames * FRAME, to)
         to = end + (to - next - frames * FRAME)
         return sounds >= MIN_SOUNDS
     }
+
+    /** Even speech without a pause has gaps between its sounds: its quietest tenth is the room. */
+    private fun quiet(levels: List<Float>) = maxOf(levels.sorted()[levels.size / 10] * NOISE_RATIO, MIN_LEVEL)
 
     private fun level(at: Int): Float {
         var energy = 0.0

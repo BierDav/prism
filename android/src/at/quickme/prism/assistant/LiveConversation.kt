@@ -113,7 +113,7 @@ internal class LiveConversation(
      */
     var parked by mutableStateOf(false)
         private set
-    /** Unmuted, and the session isn't up yet: what the owner says waits in [backlog] for it. */
+    /** Live started or was unmuted, and the session isn't up yet: what the owner says waits in [backlog] for it. */
     var hearing by mutableStateOf(false)
         private set
     private var hearingJob: Job? = null
@@ -140,6 +140,12 @@ internal class LiveConversation(
     /** GPT-Live's WebRTC session while Live runs on it; null on gpt-realtime's socket. */
     var rtc by mutableStateOf<LiveRtc?>(null)
         private set
+    /**
+     * Whether the composer keeps the camera button's place: on GPT-Live,
+     * unless its session turned out unable to send video.
+     */
+    val cameraPlace: Boolean get() = rtc?.let { if (it.videoKnown) it.canSendVideo else LiveRtc.mayHaveVideo } ?: false
+
     /** Whether the camera is on (GPT-Live only), and whether it shows the front one. */
     var videoOn by mutableStateOf(false)
         private set
@@ -181,11 +187,22 @@ internal class LiveConversation(
     /** Gemini Live's sounds (Earcons.kt). */
     private val earcons = Earcons(context)
     private val audioManager = context.getSystemService(AudioManager::class.java)
-    private var communicationMode = false
+    /**
+     * The call's audio mode and route are set on [routing], never on the main
+     * thread: while the mode changes, AudioService holds its locks for up to
+     * a second, and each of these calls waits for them.
+     */
+    @Volatile private var communicationMode = false
+    /** [routing] only. */
     private var requestedRoute: Int? = null
-    private var headsetRoute: Int? = null
+    /** Whether the route's listeners are registered. [routing] only. */
+    private var routeFollowed = false
+    @Volatile private var headsetRoute: Int? = null
+    /** The communication device as [routing] last saw it, for the main thread. */
+    @Volatile private var communicationDevice: AudioDeviceInfo? = null
     private val communicationRouteChanged = AudioManager.OnCommunicationDeviceChangedListener { device ->
         if (communicationMode) {
+            communicationDevice = device
             output?.route = device
             log("output route type=" + device?.type)
         }
@@ -206,7 +223,7 @@ internal class LiveConversation(
     private var turnVersion = 0
     private var playback: LivePlayback? = null
     /** The call's speaker while communication audio is on; its reference feeds the echo canceller. */
-    private var output: LiveOutput? = null
+    @Volatile private var output: LiveOutput? = null
     private var outputJob: Job? = null
     @Volatile private var renderReference: LiveRenderReference? = null
     /** Resumes a reply paused for speech the gateway didn't confirm (pauseForSpeech). */
@@ -278,7 +295,7 @@ internal class LiveConversation(
         val id = "live-inbox-${SystemClock.elapsedRealtime()}"
         announcing = done
         announcingId = id
-        rtc?.micEnabled(false)
+        sendMicrophone()
         if (chime) earcons.liveUnmute()
         if (voice.speak(text, TextToSpeech.QUEUE_FLUSH, android.os.Bundle(), id) != TextToSpeech.SUCCESS) {
             finishAnnouncement(false)
@@ -291,10 +308,15 @@ internal class LiveConversation(
         val done = announcing ?: return
         announcing = null
         announcingId = null
-        if (ready) rtc?.micEnabled(listens && !held)
+        sendMicrophone()
         announcementGate.outputEnded(SystemClock.elapsedRealtime())
         active()
         done(played)
+    }
+
+    /** Whether GPT-Live hears the microphone, as things stand; before its session is ready only the [backlog] does. */
+    private fun sendMicrophone() {
+        rtc?.micEnabled(ready && listens && !held && announcing == null)
     }
 
     private fun stopAnnouncement() {
@@ -325,6 +347,12 @@ internal class LiveConversation(
     }
 
     fun start(instructions: String, history: () -> List<Pair<String, String>>) {
+        // Ended before it began (a phone call is on): it said so already.
+        if (ended) return
+        // Live's sound goes with what the owner sees: the field turned Live
+        // with the tap, so its sound plays now, not once the session is up.
+        // (end() plays the end, as the field turns back.)
+        earcons.liveStart()
         val url = Settings.assistantUrl(context).trimEnd('/').removeSuffix("/v1").toHttpUrlOrNull()
         val key = Settings.assistantApiKey(context)
         if (url == null || !url.isHttps || key.isBlank()) {
@@ -343,6 +371,8 @@ internal class LiveConversation(
         val limited = gptLiveBackAt - System.currentTimeMillis()
         if (limited > 0) {
             onNotice("GPT-Live is out of voice usage for another ${minutes(limited)}: Live uses gpt-realtime, without video.")
+            startCommunicationAudio()
+            hear()
             connect()
         } else connectLive()
     }
@@ -360,6 +390,8 @@ internal class LiveConversation(
         log("gpt-live connecting retry=$liveRetry")
         // The call's mode first: GPT-Live's voice (a voice call's stream) is then Live's, not another app's call.
         if (!held) startCommunicationAudio(output = false)
+        // The microphone records from now on; the session hears it once it is up.
+        if (listens) hear()
         val session = try {
             LiveRtc(context, scope, onEvent = { receiveLive(it) }, onLost = { liveLost(it) }, onCameraLost = ::cameraLost)
         } catch (e: RuntimeException) {
@@ -442,7 +474,6 @@ internal class LiveConversation(
         log("gpt-live ready video=${session.canSendVideo}")
         if (!started) {
             started = true
-            earcons.liveStart()
             startVoice()
             inbox.start()
             waiting = scope.launch { snapshotFlow { phase }.collectLatest { if (it == Phase.Thinking) waitSounds() } }
@@ -499,7 +530,7 @@ internal class LiveConversation(
         // A task under way goes on: its result goes to the next session (runDelegation).
         finishLiveLine()
         // The next session hears what this one may not have, and what is said until then.
-        if (!ended && started && listens) hear()
+        if (!ended && listens) hear()
         session.close()
         if (ended) return
         unheard()
@@ -658,7 +689,6 @@ internal class LiveConversation(
                             scheduleRenewal(webSocket, delayMs)
                             if (!started) {
                                 started = true
-                                earcons.liveStart()
                                 startVoice()
                                 inbox.start()
                                 waiting = scope.launch { snapshotFlow { phase }.collectLatest { if (it == Phase.Thinking) waitSounds() } }
@@ -754,7 +784,8 @@ internal class LiveConversation(
     }
 
     private fun takeFocus(): Boolean {
-        val unavailable = AudioContext.now(context).voiceOff()
+        // As last seen (kept current off the main thread): asking Android now would block it.
+        val unavailable = AudioContext.latest(context).voiceOff()
         if (unavailable != null) {
             end(unavailable)
             return false
@@ -776,10 +807,12 @@ internal class LiveConversation(
                 if (!takeFocus()) return
                 held = false
                 startCommunicationAudio(output = false)
+                if (!ready && !muted) hear()
                 phase = Phase.Listening
             } else {
                 stopAnnouncement()
                 held = true
+                stopHearing()
                 finishLiveLine()
                 if (videoOn) {
                     session.camera(false)
@@ -789,7 +822,7 @@ internal class LiveConversation(
                 releaseCommunicationAudio()
                 AssistFocus.release()
             }
-            session.micEnabled(!held && listens)
+            sendMicrophone()
             session.voiceEnabled(!held)
             return
         }
@@ -802,6 +835,7 @@ internal class LiveConversation(
         }
         stopAnnouncement()
         held = true
+        stopHearing()
         speechActive = false
         turnVersion++
         recording?.cancel()
@@ -837,7 +871,7 @@ internal class LiveConversation(
             parking?.cancel()
             parking = null
             // Before the session is up, only the backlog hears.
-            if (ready) rtc?.micEnabled(!held && announcing == null) else hear()
+            if (ready) sendMicrophone() else hear()
             wake()
         }
     }
@@ -862,8 +896,9 @@ internal class LiveConversation(
     /** Records into [backlog] until the session's own microphone takes over ([stopHearing]). */
     @SuppressLint("MissingPermission") // The overlay checks RECORD_AUDIO before opening Live.
     private fun hear() {
-        if (held || hearingJob?.isActive == true) return
+        if (held) return
         hearing = true
+        if (hearingJob?.isActive == true) return
         hearingJob = scope.launch {
             try {
                 withContext(Dispatchers.IO) {
@@ -879,14 +914,16 @@ internal class LiveConversation(
                             mic.startRecording()
                             val frame = ShortArray(LiveBacklog.FRAME)
                             while (isActive) {
+                                val frameStartedAt = SystemClock.elapsedRealtime()
                                 val count = mic.read(frame, 0, frame.size, AudioRecord.READ_BLOCKING)
                                 check(count > 0)
                                 withContext(Dispatchers.Main) {
                                     // Prism's own announcement is not the owner.
                                     if (announcing != null) frame.fill(0)
-                                    // The unmute's chime may be in it too: the models hear past it, and don't answer it alone.
-                                    backlog.add(frame, count)
-                                    if (!ready && !muted) {
+                                    // The mute's or unmute's chime may be in it too: the models hear past it, and don't answer it alone.
+                                    // Live's start sound alone, gpt-realtime does answer ([sendBacklog]).
+                                    backlog.add(frame, count, chime = onlyChimes(frameStartedAt))
+                                    if ((!ready || rtc == null) && !muted) {
                                         audioLevel = pcmRms(frame, count)
                                         level = (audioLevel / 32768f * 5f).coerceIn(0f, 1f)
                                     }
@@ -908,6 +945,12 @@ internal class LiveConversation(
             }
         }
     }
+
+    /** Whether Live's start sound is loud then, or a mute's or unmute's right after it. */
+    private fun chimes(at: Long) = earcons.mayBeStart(at) || at - muteChimeAt < MUTE_LOUD_MS
+
+    /** Whether the microphone may have heard only [chimes] until then, so that they don't count as words. */
+    private fun onlyChimes(at: Long) = earcons.mayBeStart(at) || chimes(at) && backlog.onlyChime()
 
     /** The session is lost: what it may not have heard waits for the next one. */
     private fun unheard() {
@@ -934,15 +977,34 @@ internal class LiveConversation(
         return true
     }
 
-    /** Sends gpt-realtime the [backlog], as fast as the socket takes it. */
+    /**
+     * Sends gpt-realtime the [backlog], as fast as the socket takes it. It
+     * hears past Live's start sound under words, but takes the sound alone for
+     * words and answers it (GPT-Live doesn't): with nothing said after the
+     * sound, that part waits for more, then is dropped.
+     */
     private fun sendBacklog(ws: WebSocket) {
         // Set before it runs: with little to send, it ends without ever suspending.
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val frame = ShortArray(LiveBacklog.FRAME)
+            var chimeAt = SystemClock.elapsedRealtime()
+            var words = false
             try {
                 while (socket === ws && ready) {
+                    if (!words && backlog.onlyChime()) {
+                        val now = SystemClock.elapsedRealtime()
+                        // The second begins once the session's own recorder hears the owner.
+                        if (chimes(now) || hearingJob != null) chimeAt = now
+                        if (now - chimeAt < CHIME_WAIT_MS) {
+                            delay(20)
+                            continue
+                        }
+                        log("heard only Live's start sound before ready")
+                        backlog.dropChime()
+                    }
                     val count = if (ws.queueSize() < MAX_SEND_QUEUE_BYTES / 2) backlog.take(frame) else 0
                     if (count > 0) {
+                        words = true
                         if (!sendAudio(Base64.encodeToString(pcmBytes(frame, count), Base64.NO_WRAP))) break
                     } else if (backlog.size == 0 && hearingJob == null) break
                     else delay(20)
@@ -1093,7 +1155,7 @@ internal class LiveConversation(
      */
     private suspend fun waitSounds() {
         delay(WAIT_START_MS)
-        var player: android.media.MediaPlayer? = null
+        var player: Earcons.Sound? = null
         var last = -1
         try {
             while (true) {
@@ -1263,17 +1325,25 @@ internal class LiveConversation(
         if (communicationMode) return
         communicationMode = true
         AudioContext.liveCommunication = true
-        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-        audioManager.addOnCommunicationDeviceChangedListener(context.mainExecutor, communicationRouteChanged)
-        audioManager.registerAudioDeviceCallback(routeChanges, Handler(Looper.getMainLooper()))
-        updateCommunicationRoute()
+        routing.post {
+            if (!communicationMode) return@post
+            // Again, in order: the last call's release may have run since (it is one flag for every call).
+            AudioContext.liveCommunication = true
+            runCatching { audioManager.mode = AudioManager.MODE_IN_COMMUNICATION }
+            if (!routeFollowed) {
+                routeFollowed = true
+                audioManager.addOnCommunicationDeviceChangedListener(onRouting, communicationRouteChanged)
+                audioManager.registerAudioDeviceCallback(routeChanges, routing)
+            }
+            updateCommunicationRoute()
+        }
         if (output) startOutput()
     }
 
     /** Starts the call's speaker; it plays silence until a reply comes. */
     private fun startOutput() {
         if (outputJob?.isActive == true) return
-        val speaker = LiveOutput(audioManager.communicationDevice)
+        val speaker = LiveOutput(communicationDevice)
         output = speaker
         renderReference = speaker.reference
         outputJob = scope.launch {
@@ -1301,6 +1371,7 @@ internal class LiveConversation(
         renderReference = null
     }
 
+    /** [routing] only. */
     private fun updateCommunicationRoute() {
         if (!communicationMode) return
         val devices = audioManager.availableCommunicationDevices
@@ -1324,13 +1395,17 @@ internal class LiveConversation(
             }
         }
         val route = headset ?: devices.firstOrNull { handsetOnly && it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-        if (route?.id == requestedRoute) return
-        if (route != null && runCatching { audioManager.setCommunicationDevice(route) }.getOrDefault(false)) {
-            requestedRoute = route.id
-        } else if (requestedRoute != null) {
-            audioManager.clearCommunicationDevice()
-            requestedRoute = null
+        if (route?.id != requestedRoute) {
+            if (route != null && runCatching { audioManager.setCommunicationDevice(route) }.getOrDefault(false)) {
+                requestedRoute = route.id
+            } else if (requestedRoute != null) {
+                audioManager.clearCommunicationDevice()
+                requestedRoute = null
+            }
         }
+        val now = audioManager.communicationDevice
+        communicationDevice = now
+        output?.route = now
     }
 
     private fun releaseCommunicationAudio() {
@@ -1338,14 +1413,22 @@ internal class LiveConversation(
         if (!communicationMode) return
         communicationMode = false
         headsetRoute = null
-        audioManager.removeOnCommunicationDeviceChangedListener(communicationRouteChanged)
-        audioManager.unregisterAudioDeviceCallback(routeChanges)
-        if (requestedRoute != null) {
-            runCatching { audioManager.clearCommunicationDevice() }
-            requestedRoute = null
+        communicationDevice = null
+        routing.post {
+            // Started again meanwhile (a hold let go, a new session): it stays.
+            if (communicationMode) return@post
+            if (routeFollowed) {
+                routeFollowed = false
+                audioManager.removeOnCommunicationDeviceChangedListener(communicationRouteChanged)
+                audioManager.unregisterAudioDeviceCallback(routeChanges)
+            }
+            if (requestedRoute != null) {
+                runCatching { audioManager.clearCommunicationDevice() }
+                requestedRoute = null
+            }
+            runCatching { audioManager.mode = AudioManager.MODE_NORMAL }
+            AudioContext.liveCommunication = false
         }
-        runCatching { audioManager.mode = AudioManager.MODE_NORMAL }
-        AudioContext.liveCommunication = false
     }
 
     private fun listen() {
@@ -1361,6 +1444,9 @@ internal class LiveConversation(
     private suspend fun record() {
         try {
             startCommunicationAudio()
+            // Below, the microphone is off while a chime plays; the backlog's isn't,
+            // so that goes on until Live's start sound has ended.
+            while (hearingJob?.isActive == true && earcons.mayBeAudible(SystemClock.elapsedRealtime(), LiveMicGate.TAIL_MS)) delay(20)
             withContext(Dispatchers.IO) {
                 WakeWord.audio.hold().use {
                     val rate = LiveConversationProtocol.SAMPLE_RATE
@@ -1391,6 +1477,7 @@ internal class LiveConversation(
                         val interruption = LiveInterruption()
                         var previousSource: LiveRenderReference? = null
                         var previousTrack = 0
+                        var settled = 0
                         var replyFrames = 0
                         var replyPeak = 0f
                         // Leave two frames of headroom for capture and scheduling jitter.
@@ -1409,6 +1496,7 @@ internal class LiveConversation(
                                 }
                                 renderReference?.resync()
                                 softwareEcho.reset()
+                                settled = 0
                                 interruption.reset()
                                 log("realigned echo reference after microphone stall")
                             }
@@ -1421,6 +1509,7 @@ internal class LiveConversation(
                                 if (source != null && (source !== previousSource || source.track != previousTrack)) {
                                     // A new speaker track plays with a new output delay.
                                     softwareEcho.reset()
+                                    settled = 0
                                     interruption.reset()
                                     previousSource = source
                                     previousTrack = source.track
@@ -1436,8 +1525,13 @@ internal class LiveConversation(
                                 val rawRms = if (clean) pcmRms(bytes, 0, count) else rms
                                 val replying = withContext(Dispatchers.Main) {
                                     var audible = false
+                                    // The echo canceller's noise suppression starts loud: until it has settled, the room
+                                    // would count as words after Live's start sound. The backlog's recorder goes on meanwhile.
+                                    val settling = hearingJob != null && settled++ < SETTLE_FRAMES && backlog.onlyChime()
+                                    if (settling) interruption.reset()
                                     // Without a session, it is only kept for the next one.
-                                    if ((ready || hearingJob == null) && !held && listens) {
+                                    else if ((ready || hearingJob == null) && !held && listens) {
+                                        if (hearingJob != null) backlog.takenOver()
                                         if (ready) stopHearing()
                                         val now = SystemClock.elapsedRealtime()
                                         // The owner speaks over the mute's and the unmute's chime, and the model hears past it.
@@ -1469,8 +1563,9 @@ internal class LiveConversation(
                                         val micLevel = if (frames.isEmpty() || muted) 0f else rms
                                         level = (micLevel / 32768f * 5f).coerceIn(0f, 1f)
                                         if (phase != Phase.Speaking) audioLevel = micLevel
+                                        val chime = onlyChimes(frameStartedAt)
                                         for (frame in frames.ifEmpty { listOf(silence) }) {
-                                            backlog.add(pcmShorts(frame, count))
+                                            backlog.add(pcmShorts(frame, count), chime = chime)
                                             // Behind what still waits, or right away.
                                             if (!ready || sending != null) continue
                                             backlog.skip(count / 2)
@@ -1521,7 +1616,7 @@ internal class LiveConversation(
     private fun allowsMicrophone(mic: AudioRecord, frameStartedAt: Long): Boolean {
         val audible = liveReplies.filter { !it.paused }
         val speakerReply = audible.isNotEmpty() && run {
-            val output = headsetRoute?.let { id -> audioManager.communicationDevice?.takeIf { it.id == id } }
+            val output = headsetRoute?.let { id -> communicationDevice?.takeIf { it.id == id } }
             // A preferred device can fall back to the speaker. Require both actual routes.
             output == null || mic.routedDevice?.type != output.type || this.output?.routedDeviceId != output.id
         }
@@ -1686,8 +1781,8 @@ internal class LiveConversation(
         stopHearing()
         sending?.cancel()
         backlog.clear()
-        // Gemini's end sounds only for a session that began (its start played).
-        if (started) if (message == null) earcons.liveEnd() else earcons.liveError()
+        // Its start played with the tap (start()): the end plays as the field turns back.
+        if (message == null) earcons.liveEnd() else earcons.liveError()
         deadline?.cancel()
         renewal?.cancel()
         reconnecting?.cancel()
@@ -1716,11 +1811,16 @@ internal class LiveConversation(
 
     companion object {
         private val recordingLock = Mutex()
+        /** Where every call's audio mode and route change, in order, off the main thread. */
+        private val routing: Handler by lazy { Handler(android.os.HandlerThread("live-audio-route").apply { start() }.looper) }
+        private val onRouting = java.util.concurrent.Executor { routing.post(it) }
         // A new call can start while a previous call's playback worker is releasing its track.
         private val liveReplies = mutableSetOf<LivePlayback>()
         private val micGate = LiveMicGate()
         private val announcementGate = LiveMicGate()
         private const val NO_GATEWAY = "Set up an HTTPS assistant gateway to go Live."
+        /** Whether the next call has the camera, as far as is known before it starts (the composer keeps its place). */
+        val mayHaveVideo: Boolean get() = gptLiveBackAt <= System.currentTimeMillis() && LiveRtc.mayHaveVideo
         /** Until when ChatGPT's voice limit keeps GPT-Live away (ms since the epoch): gpt-realtime till then. */
         @Volatile private var gptLiveBackAt = 0L
         /** A GPT-Live session up this long dropped by chance: its drop doesn't count toward gpt-realtime. */
@@ -1749,10 +1849,20 @@ internal class LiveConversation(
         const val PARK_AFTER_MS = 10_000L
         /** How long what was said before muting again waits for a session. */
         private const val BACKLOG_WAIT_MS = 60_000L
+        /** 0.5 s. */
+        private const val SETTLE_FRAMES = 25
+        /** The mute's and the unmute's chime (0.8 s), without its echo. */
+        private const val MUTE_LOUD_MS = 1_000L
+        /** How long gpt-realtime's first words may take, once it is ready and Live's start sound is over. */
+        private const val CHIME_WAIT_MS = 1_000L
         /** 5 s of silence, sent at once: gpt-realtime waits up to 4 s for more of a sentence that seems unfinished. */
         private const val TURN_END_FRAMES = 250
         /** How long GPT-Live's voice is quiet before it counts as done. */
         private const val SPEAKING_TAIL_MS = 1_200L
+
+        /** The gateway Live's sessions go to, if one is set up. */
+        fun gateway(context: Context): okhttp3.HttpUrl? =
+            Settings.assistantUrl(context).trimEnd('/').removeSuffix("/v1").toHttpUrlOrNull()?.takeIf { it.isHttps }
 
         /** Why Live can't start with these settings, or null. */
         fun setupProblem(context: Context): String? {

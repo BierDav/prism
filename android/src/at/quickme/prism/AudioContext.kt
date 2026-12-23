@@ -40,7 +40,7 @@ import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import android.os.SystemClock
 import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
@@ -65,6 +65,8 @@ object AudioContext {
 
     // Audio service snapshots can still contain released streams. Long.MAX_VALUE means active.
     @Volatile private var liveRecordings = emptyMap<Int, Long>()
+    /** Serializes changes to [liveRecordings]; not this object's lock, which [start] holds through calls into Android. */
+    private val recordingsLock = Any()
     @Volatile internal var liveCommunication = false
     /**
      * Live's own call is in Telecom (assistant/LiveTelecom.kt): Telecom's
@@ -79,19 +81,18 @@ object AudioContext {
      */
     @Volatile private var webRtcRecordingUntil = 0L
 
-    /** GPT-Live's WebRTC microphone starts or stops. */
+    /** GPT-Live's WebRTC microphone starts or stops. Any thread. */
     internal fun liveWebRtcRecording(c: Context, active: Boolean) {
         webRtcRecordingUntil = if (active) Long.MAX_VALUE else SystemClock.uptimeMillis() + STREAM_RELEASE_MS
-        if (!active) main.postDelayed({ refresh(c) }, STREAM_RELEASE_MS)
+        if (!active) worker.postDelayed({ refresh(c.applicationContext) }, STREAM_RELEASE_MS)
     }
 
-    /** One of Live's recorders starts or stops; two overlap while one takes over from the other. */
-    @Synchronized
+    /** One of Live's recorders ([session]) starts or stops; two overlap while one takes over from the other. Any thread. */
     internal fun liveRecording(c: Context, session: Int, active: Boolean) {
         val now = SystemClock.uptimeMillis()
         val until = if (active) Long.MAX_VALUE else now + STREAM_RELEASE_MS
-        liveRecordings = liveRecordings.filterValues { it > now } + (session to until)
-        if (!active) main.postDelayed({ refresh(c) }, STREAM_RELEASE_MS)
+        synchronized(recordingsLock) { liveRecordings = liveRecordings.filterValues { it > now } + (session to until) }
+        if (!active) worker.postDelayed({ refresh(c.applicationContext) }, STREAM_RELEASE_MS)
     }
 
     private val current = MutableStateFlow(AudioState())
@@ -101,12 +102,29 @@ object AudioContext {
 
     private var app: Context? = null // guarded by this
     private var phoneStateFollowed = false // guarded by this
-    private val main = Handler(Looper.getMainLooper())
+    /**
+     * Where Android's audio and call callbacks come and the state is read
+     * again: never the main thread. While Live's call switches the audio mode,
+     * AudioService holds its locks for up to a second, and every one of these
+     * reads (getMode, getCommunicationDevice) waits for them: on the main
+     * thread that froze the overlay mid-animation.
+     */
+    private val worker: Handler by lazy { Handler(HandlerThread("prism-audio-context").apply { start() }.looper) }
+    private val onWorker = java.util.concurrent.Executor { worker.post(it) }
+    /** A refresh is posted and hasn't run yet: a burst of callbacks reads the state once. */
+    private val refreshPosted = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** VoIP apps' call notifications by their key, from PrismNotificationListener. */
     private val notices = LinkedHashMap<String, CallNotice>() // guarded by notices
 
-    /** The state now, read fresh from Android (and kept for [state]). Any thread. */
+    /**
+     * The state as last seen, kept current by Android's callbacks, without
+     * asking Android again: for the main thread. Before [start], [now].
+     */
+    @JvmStatic
+    fun latest(c: Context): AudioState = if (synchronized(this) { app != null }) current.value else now(c)
+
+    /** The state now, read fresh from Android (and kept for [state]). Any thread, but it can block (see [worker]). */
     @JvmStatic
     fun now(c: Context): AudioState {
         start(c)
@@ -124,28 +142,27 @@ object AudioContext {
         if (app == null) {
             app = a
             val audio = a.getSystemService(AudioManager::class.java)
-            val executor = a.mainExecutor
-            audio.addOnModeChangedListener(executor) { refresh(a) }
-            audio.addOnCommunicationDeviceChangedListener(executor) { refresh(a) }
+            audio.addOnModeChangedListener(onWorker) { refreshSoon(a) }
+            audio.addOnCommunicationDeviceChangedListener(onWorker) { refreshSoon(a) }
             audio.registerAudioDeviceCallback(object : AudioDeviceCallback() {
-                override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) { refresh(a) }
-                override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) { refresh(a) }
-            }, main)
+                override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) { refreshSoon(a) }
+                override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) { refreshSoon(a) }
+            }, worker)
             audio.registerAudioPlaybackCallback(object : AudioManager.AudioPlaybackCallback() {
-                override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) { refresh(a) }
-            }, main)
+                override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) { refreshSoon(a) }
+            }, worker)
             audio.registerAudioRecordingCallback(object : AudioManager.AudioRecordingCallback() {
-                override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) { refresh(a) }
-            }, main)
+                override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) { refreshSoon(a) }
+            }, worker)
             a.registerReceiver(object : BroadcastReceiver() {
-                override fun onReceive(context: Context, intent: Intent) { refresh(a) }
-            }, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), Context.RECEIVER_EXPORTED)
+                override fun onReceive(context: Context, intent: Intent) { refreshSoon(a) }
+            }, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), null, worker, Context.RECEIVER_EXPORTED)
         }
         if (!phoneStateFollowed && a.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED) {
             phoneStateFollowed = true
             a.registerReceiver(object : BroadcastReceiver() {
-                override fun onReceive(context: Context, intent: Intent) { refresh(a) }
-            }, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED), Context.RECEIVER_EXPORTED)
+                override fun onReceive(context: Context, intent: Intent) { refreshSoon(a) }
+            }, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED), null, worker, Context.RECEIVER_EXPORTED)
         }
     }
 
@@ -154,13 +171,21 @@ object AudioContext {
         val changed = synchronized(notices) {
             if (notice == null) notices.remove(key) != null else notices.put(key, notice) != notice
         }
-        if (changed) refresh(c.applicationContext)
+        if (changed) refreshSoon(c.applicationContext)
     }
 
     /** The notification listener disconnected: what it saw is no longer known. */
     internal fun forgetNotices(c: Context) {
         synchronized(notices) { notices.clear() }
-        refresh(c.applicationContext)
+        refreshSoon(c.applicationContext)
+    }
+
+    /** Reads the state again on [worker], once for a burst of callbacks. */
+    private fun refreshSoon(a: Context) {
+        if (refreshPosted.compareAndSet(false, true)) worker.post {
+            refreshPosted.set(false)
+            refresh(a)
+        }
     }
 
     private fun refresh(a: Context): AudioState {
@@ -178,14 +203,16 @@ object AudioContext {
 
     private fun inputs(a: Context): AudioInputs {
         val audio = a.getSystemService(AudioManager::class.java)
-        val now = SystemClock.uptimeMillis()
-        val ownRecordings = liveRecordings.filterValues { it > now }
         val foreignPlayback = audio.activePlaybackConfigurations.any {
             it.audioAttributes.usage == AudioAttributes.USAGE_VOICE_COMMUNICATION
         }
         val recordings = audio.activeRecordingConfigurations.filter {
             it.clientAudioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION
         }
+        // Read after Android's list: a recorder of Live's own is known here before
+        // it starts, so one that is in the list is never taken for another app's.
+        val now = SystemClock.uptimeMillis()
+        val ownRecordings = liveRecordings.filterValues { it > now }
         val webRtc = if (webRtcRecordingUntil > now) 1 else 0
         val foreignRecording = recordings.count { it.clientAudioSessionId > 0 && it.clientAudioSessionId !in ownRecordings } > webRtc ||
             recordings.size > ownRecordings.size + webRtc
