@@ -85,9 +85,7 @@ internal object LiveCall {
         var memory: List<ai.koog.prompt.message.Message>? = null
         val tools = ThreadTools(app)
         conversation = LiveConversation(app, scope, tools,
-            onUser = { target.liveSaid(id, it) },
-            onAnswer = { target.liveAnswered(id, it) },
-            onNotice = { target.liveNoted(id, it) },
+            chat = target.liveChat(id),
             // GPT-Live's tasks: the assistant model, with Live's thread tools while this call runs.
             delegate = { task, camera, progress ->
                 val read = ArrayList<LiveInboxItem>()
@@ -103,6 +101,7 @@ internal object LiveCall {
                     current = null
                     conversationId = null
                     endedWith = error
+                    target.liveChat(id).working(false)
                     watch?.cancel()
                     // The service stops itself once it sees no conversation,
                     // after its startForeground: stopped before that, Android

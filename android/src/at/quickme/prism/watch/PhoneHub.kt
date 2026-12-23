@@ -464,6 +464,8 @@ object PhoneHub {
 
     private fun assistantLines(entries: List<Entry>): List<AssistLine> = entries.mapNotNull { e ->
         when (e) {
+            // The watch gets an answer once, whole.
+            is Entry.Answer if e.coming -> null
             is Entry.User -> AssistLine("user", e.text)
             is Entry.Answer -> AssistLine("answer", e.text)
             is Entry.Step -> AssistLine("step", e.label, running = e.running, failed = e.failed)

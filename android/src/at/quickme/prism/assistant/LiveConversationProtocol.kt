@@ -1,5 +1,6 @@
 package at.quickme.prism.assistant
 
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
@@ -269,6 +270,22 @@ internal object LiveConversationProtocol {
         put("item_id", id)
         put("content_index", contentIndex)
         put("audio_end_ms", playedMs)
+    }
+
+    /** Words of GPT-Live's reply: the first with `turn.created`, the others with each `turn.delta`, and when they begin on its session's clock. */
+    fun liveWords(event: JsonObject): Pair<String, Long?> {
+        val turn = event["turn"] as? JsonObject
+        val start = ((turn ?: event)["start_ms"] as? JsonPrimitive)?.longOrNull
+        return (turn?.string("transcript") ?: event.string("delta")) to start
+    }
+
+    /** A tool gpt-realtime calls, as its item begins and once its arguments are there: its call ID, its name and them; null for another item. */
+    fun toolCall(event: JsonObject): Triple<String, String, JsonObject>? {
+        val item = (event["item"] as? JsonObject)?.takeIf { it.string("type") == "function_call" } ?: return null
+        val id = item.string("call_id").ifBlank { return null }
+        val name = item.string("name").ifBlank { return null }
+        val args = runCatching { Json.parseToJsonElement(item.string("arguments")) as? JsonObject }.getOrNull()
+        return Triple(id, name, args ?: JsonObject(emptyMap()))
     }
 
     /** The completed response also carries the transcript in its output items. */

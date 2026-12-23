@@ -23,10 +23,14 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -470,5 +474,109 @@ class SteeringTest {
             scope.cancel()
             main.close()
         }
+    }
+
+    /** A gateway that streams: each round's frames, one by one. */
+    private class StreamingExecutor(private val rounds: List<Flow<StreamFrame>>) : PromptExecutor() {
+        val prompts = mutableListOf<Prompt>()
+
+        override suspend fun execute(prompt: Prompt, model: LLModel, tools: List<ToolDescriptor>): Message.Assistant = error("it streams")
+        override fun executeStreaming(prompt: Prompt, model: LLModel, tools: List<ToolDescriptor>): Flow<StreamFrame> {
+            prompts += prompt
+            return rounds[prompts.size - 1]
+        }
+
+        override suspend fun moderate(prompt: Prompt, model: LLModel): ModerationResult = error("unused")
+        override fun close() = Unit
+    }
+
+    private fun streaming(executor: PromptExecutor, vararg tools: AssistantTool) = Harness(
+        Gateway("https://example.invalid", "k", "m", "test"), tools = tools.toList(), systemPrompt = { "sys" }, customExecutor = executor,
+    )
+
+    @Test
+    fun aStreamedTurnShowsWordsAndToolsAsTheyCome() = runBlocking {
+        val events = ArrayList<Event>()
+        var ran = false
+        val tool = object : AssistantTool("echo", "Echoes") {
+            override suspend fun run(args: Args): ToolOutput {
+                ran = true
+                return ToolOutput("echoed " + args.optString("text"))
+            }
+        }
+        var shownBeforeArguments = false
+        val executor = StreamingExecutor(listOf(
+            flow {
+                emit(StreamFrame.TextDelta("Let me", 0))
+                emit(StreamFrame.TextDelta(" look.", 0))
+                emit(StreamFrame.TextComplete("Let me look.", 0))
+                emit(StreamFrame.ToolCallDelta("c1", "echo", "", 1))
+                shownBeforeArguments = events.any { it is Event.ToolStarted && it.early } && !ran
+                emit(StreamFrame.ToolCallDelta(null, null, "{\"text\":\"hi\"}", 1))
+                emit(StreamFrame.ToolCallComplete("c1", "echo", "{\"text\":\"hi\"}", 1))
+                assertTrue(!ran, "the tool runs once the response is whole")
+                emit(StreamFrame.End("tool_calls", ResponseMetaInfo.Empty))
+            },
+            flow {
+                emit(StreamFrame.TextDelta("It says", 0))
+                emit(StreamFrame.TextDelta(" hi.", 0))
+                emit(StreamFrame.TextComplete("It says hi.", 0))
+                emit(StreamFrame.End("stop", ResponseMetaInfo.Empty))
+            },
+        ))
+        val history = streaming(executor, tool).run(emptyList(), "run echo", emptyList(), emit = { events += it }, saved = {}, drain = { emptyList() })
+
+        assertTrue(shownBeforeArguments, "the call shows as soon as the model names it")
+        assertEquals(listOf("Let me", "Let me look.", "It says", "It says hi."), events.filterIsInstance<Event.AnswerPart>().map { it.text })
+        assertEquals(1, events.filterIsInstance<Event.ToolStarted>().map { it.callId }.distinct().size, "one call, one line")
+        assertEquals(events.filterIsInstance<Event.ToolStarted>().first().callId, events.filterIsInstance<Event.ToolFinished>().single().callId)
+        val transcript = events.fold(Transcript()) { t, e -> t.after(e) }
+        assertEquals(listOf("User", "Answer", "Step", "Answer"), transcript.entries.map { it::class.simpleName })
+        assertEquals(listOf("Let me look.", "It says hi."), transcript.entries.filterIsInstance<Entry.Answer>().map { it.text })
+        assertTrue(transcript.entries.none { it is Entry.Answer && it.coming || it is Entry.Step && it.running }, "nothing is left coming")
+        // The model gets the same conversation as without streaming.
+        assertEquals("Let me look.", (executor.prompts[1].messages[2] as Message.Assistant).parts.filterIsInstance<MessagePart.Text>().single().text)
+        assertEquals("c1", ((executor.prompts[1].messages[3] as Message.User).parts.single() as MessagePart.Tool.Result).id)
+        assertEquals("It says hi.", (history.last() as Message.Assistant).parts.filterIsInstance<MessagePart.Text>().single().text)
+    }
+
+    @Test
+    fun aStoppedAnswerKeepsWhatWasRead() = runBlocking {
+        val events = java.util.Collections.synchronizedList(ArrayList<Event>())
+        val half = CompletableDeferred<Unit>()
+        val executor = StreamingExecutor(listOf(
+            flow {
+                emit(StreamFrame.TextDelta("Rainbows form when", 0))
+                half.complete(Unit)
+                awaitCancellation()
+            },
+        ))
+        var kept = emptyList<Message>()
+        val job = launch(kotlinx.coroutines.Dispatchers.Default) {
+            streaming(executor).run(emptyList(), "rainbows?", emptyList(), emit = { events += it }, saved = { kept = it }, drain = { emptyList() })
+        }
+        withTimeout(5_000) { half.await() }
+        job.cancelAndJoin()
+        val transcript = events.toList().fold(Transcript()) { t, e -> t.after(e) }
+        val answer = transcript.entries.last() as Entry.Answer
+        assertEquals("Rainbows form when", answer.text)
+        assertTrue(!answer.coming)
+        assertEquals("Rainbows form when", (kept.last() as Message.Assistant).parts.filterIsInstance<MessagePart.Text>().single().text, "the next turn knows what was said")
+    }
+
+    @Test
+    fun aStreamThatBreaksKeepsItsWordsAndFails() = runBlocking {
+        val events = ArrayList<Event>()
+        val executor = StreamingExecutor(listOf(
+            flow {
+                emit(StreamFrame.TextDelta("It is", 0))
+                throw java.io.IOException("connection reset")
+            },
+        ))
+        val failed = runCatching {
+            streaming(executor).run(emptyList(), "the time?", emptyList(), emit = { events += it }, saved = {}, drain = { emptyList() })
+        }
+        assertTrue(failed.isFailure, "the turn says that it failed")
+        assertEquals("It is", (events.fold(Transcript()) { t, e -> t.after(e) }.entries.last() as Entry.Answer).text)
     }
 }

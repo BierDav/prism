@@ -3,9 +3,13 @@ package com.swmansion.enriched.markdown.spans
 import android.os.Build
 import android.text.TextPaint
 import android.text.style.CharacterStyle
+import android.text.style.UpdateAppearance
 import androidx.annotation.FloatRange
 
-class FadeInSpan : CharacterStyle() {
+/** Prism: it only changes how text is drawn, and says so ([UpdateAppearance]): setting it again redraws. */
+class FadeInSpan :
+  CharacterStyle(),
+  UpdateAppearance {
   @setparam:FloatRange(from = 0.0, to = 1.0)
   var alpha: Float = 0f
 

@@ -109,6 +109,9 @@ Kept small, so a later version can be taken over the same way:
   shows as plain text; a `Throwable` doesn't end the render thread;
   `onLayoutRequest` tells the host of each layout the view asks for, which
   Compose can lose (`AssistantMarkdown.kt`).
+- `TextArrivals.kt` (new), `EnrichedMarkdown.kt` and `spans/FadeInSpan.kt`:
+  while the markdown arrives, what each render adds at its end fades in (not
+  with animations off); upstream has this in its React Native view only.
 - `MarkdownRenderDispatcher.kt`: a worker catches whatever a job throws, so a
   render error can't end the app's process.
 - `AppCompatTextView`/`AppCompatImageButton` → the platform's `TextView`/`ImageButton`
@@ -137,7 +140,7 @@ plugin's engine `LICENSE.RaTeX`, `OFL.KaTeX` and `NOTICE.KaTeX` (RaTeX's
   (`AssistantLinks`) renders an image as a link to it, so text from the model
   never makes the phone fetch anything.
 - The React Native views, input, block slots, link pills, streaming effects
-  (fade-in) and the pacer, the measurement store, and upstream's tests.
+  (its fade-in; `TextArrivals.kt` is ours) and the pacer, the measurement store, and upstream's tests.
 
 ## Updating
 
