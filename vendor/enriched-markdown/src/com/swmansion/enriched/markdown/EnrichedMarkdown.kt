@@ -115,6 +115,7 @@ class EnrichedMarkdown(
 
   private var pendingSegments: PendingSegments? = null
   private var needsSegmentReset = false
+  private val arrivals = TextArrivals(this)
   private val renderGuard = SegmentRenderGuard { message, error -> Log.e(TAG, message, error) }
 
   /** Prism: told of each layout this view or a child asks for, as Compose can lose one (AssistantMarkdown.kt). */
@@ -396,6 +397,7 @@ class EnrichedMarkdown(
     pendingSegments = null
     renderGuard.reset()
     applySegments(emptyList(), reset = true)
+    arrivals.reset()
   }
 
   override fun onConfigurationChanged(newConfig: Configuration) {
@@ -585,6 +587,7 @@ class EnrichedMarkdown(
     val reset = needsSegmentReset
     needsSegmentReset = false
     val topologyChanged = applySegments(renderedSegments, reset)
+    arrivals.rendered(segmentViews, isStreaming)
 
     if (width > 0) {
       val heightBefore = computeSegmentsTotalHeight()

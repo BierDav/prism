@@ -1548,7 +1548,7 @@ private fun Assist(
         )
         // The chat in the panel, as it is now; a panel that leaves keeps what
         // it showed (New chat empties the session before it has gone).
-        val shownChat = if (chatting) ShownChat(session.conversationId, session.transcript, session.running, session, session.waiting, session.busy) else null
+        val shownChat = if (chatting) ShownChat(session.conversationId, session.transcript, session.running, session, session.waiting, session.busy, session.working) else null
         val above = Above(shownChat, null)
         val strip: @Composable () -> Unit = {
             at.quickme.prism.assistant.RecentChatsStrip(
@@ -1651,6 +1651,8 @@ private fun Assist(
                             running = shown.running,
                             waiting = shown.waiting,
                             busy = shown.busy,
+                            reveals = shown.session.reveals,
+                            working = shown.working,
                             statuses = if (now) statuses else emptyList(),
                             onNew = ::newChat,
                             onAction = act,
@@ -1821,6 +1823,8 @@ private fun Assist(
                         running = session.running,
                         waiting = session.waiting,
                         busy = session.busy,
+                        reveals = session.reveals,
+                        working = session.working,
                         loading = false,
                         error = null,
                         configured = true,
@@ -2027,6 +2031,8 @@ private data class ShownChat(
     val id: String, val transcript: at.quickme.prism.assistant.core.Transcript, val running: Boolean, val session: AssistantSession,
     /** What the owner sent and the transcript doesn't have yet, and whether a turn is at work (AssistantSession). */
     val waiting: List<at.quickme.prism.assistant.core.Entry.User>, val busy: Boolean,
+    /** Whether a turn, or Live, is at work for the owner. */
+    val working: Boolean,
 )
 
 /** What is above the card: the chat in the panel, if any, and the last chat offered as a chip (its ID and title), if any. */
