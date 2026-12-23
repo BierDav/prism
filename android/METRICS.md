@@ -140,6 +140,7 @@ restarts keeps counting. Only the top ones by total go out, without an
 | `phone_prism_cpu_seconds_total` | | Prism's whole process, ended threads included (resets when it restarts) |
 | `phone_prism_replica_open` | | 1 while the Rocky replica is open and syncing (PrismApi: screen on, charging, or shortly after a push or a call) |
 | `phone_prism_replica_opens_total`, `phone_prism_replica_closes_total` | | How often it opened and closed since Prism's process started |
+| `phone_prism_adbd_port_scans_total` | | On the watch: scans for its own wireless-debugging port since Prism's process started (`core/PortSearch.kt`). Each costs seconds of CPU; more than a few a day means something is wrong |
 
 ## Background policy
 
