@@ -49,6 +49,51 @@ class LiveBacklogTest {
     }
 
     @Test
+    fun prisms_own_sound_alone_is_not_taken_for_words() {
+        val backlog = LiveBacklog()
+        backlog.add(tone(500, 0.8), chime = true)
+        assertTrue(backlog.onlyChime())
+        // Silence in the microphone's place, then the room: still no one spoke.
+        backlog.add(ShortArray(rate / 5))
+        backlog.add(room(1.0))
+        assertTrue(backlog.onlyChime())
+        backlog.trim()
+        assertTrue(backlog.onlyChime())
+        backlog.dropChime()
+        assertFalse(backlog.onlyChime())
+        val left = ShortArray(backlog.size).also(backlog::take)
+        assertTrue(left.all { abs(it.toInt()) <= 90 })
+    }
+
+    @Test
+    fun words_that_go_on_after_prisms_own_sound_keep_their_beginning() {
+        val backlog = LiveBacklog()
+        backlog.add(room(1.0), chime = true)
+        backlog.add(tone(500, 0.8), chime = true)
+        backlog.add(tone(200, 0.3))
+        backlog.add(room(0.4))
+        assertFalse(backlog.onlyChime())
+        backlog.trim()
+        assertFalse(backlog.onlyChime())
+        val left = ShortArray(backlog.size).also(backlog::take)
+        val said = (tone(500, 0.8) + tone(200, 0.3)).count { abs(it.toInt()) > 90 }
+        assertEquals(said, left.count { abs(it.toInt()) > 90 })
+    }
+
+    @Test
+    fun without_a_sound_of_prisms_nothing_waits() {
+        val backlog = LiveBacklog()
+        assertFalse(backlog.onlyChime())
+        backlog.add(room(0.5))
+        assertFalse(backlog.onlyChime())
+        // What is taken or dropped takes the mark with it.
+        backlog.add(room(0.5), chime = true)
+        backlog.clear()
+        backlog.add(room(3.0))
+        assertFalse(backlog.onlyChime())
+    }
+
+    @Test
     fun only_the_last_part_of_a_long_wait_is_kept() {
         val backlog = LiveBacklog(seconds = 2)
         repeat(5) { second -> backlog.add(ShortArray(rate) { second.toShort() }) }

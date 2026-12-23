@@ -336,6 +336,8 @@ internal class LiveConversation(
     }
 
     fun start(instructions: String, history: () -> List<Pair<String, String>>) {
+        // Ended before it began (a phone call is on): it said so already.
+        if (ended) return
         // Live's sound goes with what the owner sees: the field turned Live
         // with the tap, so its sound plays now, not once the session is up.
         // (end() plays the end, as the field turns back.)
@@ -866,13 +868,14 @@ internal class LiveConversation(
                             mic.startRecording()
                             val frame = ShortArray(LiveBacklog.FRAME)
                             while (isActive) {
+                                val frameStartedAt = SystemClock.elapsedRealtime()
                                 val count = mic.read(frame, 0, frame.size, AudioRecord.READ_BLOCKING)
                                 check(count > 0)
                                 withContext(Dispatchers.Main) {
                                     // Prism's own announcement is not the owner.
                                     if (announcing != null) frame.fill(0)
-                                    // Live's start sound or the unmute's may be in it too: the models hear past it, and don't answer it alone.
-                                    backlog.add(frame, count)
+                                    // Live's start sound or the unmute's may be in it too, under the owner's words.
+                                    backlog.add(frame, count, chime = earcons.mayBeLoud(frameStartedAt))
                                     if (!ready) {
                                         audioLevel = pcmRms(frame, count)
                                         level = (audioLevel / 32768f * 5f).coerceIn(0f, 1f)
@@ -914,13 +917,31 @@ internal class LiveConversation(
         return true
     }
 
-    /** Sends gpt-realtime the [backlog], as fast as the socket takes it. */
+    /**
+     * Sends gpt-realtime the [backlog], as fast as the socket takes it. It
+     * hears past Prism's own sound under words, but takes the sound alone for
+     * words and answers it (GPT-Live doesn't): with nothing said after the
+     * sound, that part waits for more, then is dropped.
+     */
     private fun sendBacklog(ws: WebSocket) {
         // Set before it runs: with little to send, it ends without ever suspending.
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val frame = ShortArray(LiveBacklog.FRAME)
+            var chimeAt = SystemClock.elapsedRealtime()
+            var words = false
             try {
                 while (socket === ws && ready) {
+                    if (!words && backlog.onlyChime()) {
+                        val now = SystemClock.elapsedRealtime()
+                        if (earcons.mayBeLoud(now)) chimeAt = now
+                        if (now - chimeAt < CHIME_WAIT_MS) {
+                            delay(20)
+                            continue
+                        }
+                        log("heard only Prism's own sound before ready")
+                        backlog.dropChime()
+                    }
+                    words = true
                     val count = if (ws.queueSize() < MAX_SEND_QUEUE_BYTES / 2) backlog.take(frame) else 0
                     if (count > 0) {
                         if (!sendAudio(Base64.encodeToString(pcmBytes(frame, count), Base64.NO_WRAP))) break
@@ -1744,6 +1765,8 @@ internal class LiveConversation(
         const val PARK_AFTER_MS = 10_000L
         /** How long what was said before muting again waits for a session. */
         private const val BACKLOG_WAIT_MS = 60_000L
+        /** How long gpt-realtime's first words may take to follow Prism's own sound. */
+        private const val CHIME_WAIT_MS = 1_000L
         /** 5 s of silence, sent at once: gpt-realtime waits up to 4 s for more of a sentence that seems unfinished. */
         private const val TURN_END_FRAMES = 250
         /** How long GPT-Live's voice is quiet before it counts as done. */

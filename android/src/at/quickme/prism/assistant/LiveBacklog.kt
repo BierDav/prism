@@ -14,22 +14,27 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
     private var samples = ShortArray(RATE)
     private var from = 0
     private var to = 0
+    /** Up to here, one of Prism's own sounds may be in it. */
+    private var chimed = 0
 
     @get:Synchronized
     val size: Int get() = to - from
 
+    /** [chime]: one of Prism's own sounds may be in [pcm]. */
     @Synchronized
-    fun add(pcm: ShortArray, count: Int = pcm.size) {
+    fun add(pcm: ShortArray, count: Int = pcm.size, chime: Boolean = false) {
         if (to + count > samples.size) {
             val kept = to - from
             val room = if ((kept + count) * 2 > samples.size) ShortArray((kept + count) * 2) else samples
             samples.copyInto(room, 0, from, to)
             samples = room
+            chimed = maxOf(0, chimed - from)
             from = 0
             to = kept
         }
         pcm.copyInto(samples, to, 0, count)
         to += count
+        if (chime) chimed = to
         from = maxOf(from, to - limit)
     }
 
@@ -60,6 +65,23 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
         from = to
     }
 
+    /** Whether all there is to hear may be Prism's own sound: nothing stands out from the room after it. */
+    @Synchronized
+    fun onlyChime(): Boolean {
+        if (chimed <= from) return false
+        // Silence put in the microphone's place says nothing about the room.
+        val levels = List((to - chimed) / FRAME) { level(chimed + it * FRAME) }.filter { it > 0f }
+        if (levels.isEmpty()) return true
+        val quiet = quiet(levels)
+        return levels.count { it > quiet } < MIN_SOUNDS
+    }
+
+    /** Drops what Prism's own sound may be in. */
+    @Synchronized
+    fun dropChime() {
+        from = maxOf(from, chimed)
+    }
+
     /**
      * Cuts pauses down to [KEEP_FRAMES] around what stands out from the
      * room's noise, so Live catches up sooner. Whether anything did.
@@ -68,9 +90,8 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
     fun trim(): Boolean {
         val frames = (to - from) / FRAME
         if (frames == 0) return false
-        val levels = FloatArray(frames) { level(from + it * FRAME) }
-        // Even speech without a pause has gaps between its sounds: its quietest tenth is the room.
-        val quiet = maxOf(levels.sorted()[frames / 10] * NOISE_RATIO, MIN_LEVEL)
+        val levels = List(frames) { level(from + it * FRAME) }
+        val quiet = quiet(levels)
         val keep = BooleanArray(frames) { it >= frames - KEEP_FRAMES }
         var sounds = 0
         levels.forEachIndexed { i, level ->
@@ -79,14 +100,21 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
             for (near in maxOf(0, i - KEEP_FRAMES)..minOf(frames - 1, i + KEEP_FRAMES)) keep[near] = true
         }
         var end = from
+        var chimeEnd = from
         for (i in 0 until frames) if (keep[i]) {
             samples.copyInto(samples, end, from + i * FRAME, from + (i + 1) * FRAME)
             end += FRAME
+            if (from + i * FRAME < chimed) chimeEnd = end
         }
+        // Past the last whole frame, the rest moves up with it.
+        chimed = if (chimed > from + frames * FRAME) end + (chimed - from - frames * FRAME) else chimeEnd
         samples.copyInto(samples, end, from + frames * FRAME, to)
         to = end + (to - from - frames * FRAME)
         return sounds >= MIN_SOUNDS
     }
+
+    /** Even speech without a pause has gaps between its sounds: its quietest tenth is the room. */
+    private fun quiet(levels: List<Float>) = maxOf(levels.sorted()[levels.size / 10] * NOISE_RATIO, MIN_LEVEL)
 
     private fun level(at: Int): Float {
         var energy = 0.0
