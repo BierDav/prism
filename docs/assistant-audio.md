@@ -76,8 +76,10 @@ it has been quiet for 10 s it closes the session and every stream with it:
 GPT-Live's WebRTC connection or gpt-realtime's socket, the microphone, the
 camera. A long mute costs no voice minutes or tokens. The call stays
 (notification, audio route, announcements of watched threads in Android's
-own voice). Unmuting opens a new session with the chat as context; typing
-while muted opens one for that turn, which closes again once it is quiet.
+own voice). Unmuting opens a new session with the chat as context; until it
+is up (seconds, longer on a bad network) the notification's button says
+"Unmuting…", and tapping it again changes nothing. Typing while muted opens
+one for that turn, which closes again once it is quiet.
 
 Live keeps its call and chat open with the screen locked or when the gateway
 connection drops. The call
