@@ -15,9 +15,10 @@ class PrismApplication : Application() {
         SentryAndroid.init(this) { options ->
             options.dsn = SENTRY_DSN
             options.environment = if (isDebug) "debug" else "production"
-            options.tracesSampleRate = if (isDebug) 1.0 else 0.1
-            options.logs.isEnabled = true
-            // Disabled until embedded AndroidView WebViews (BrowserActivity, T3Activity)
+            // No tracing or logs: our Sentry (selfhosted-platform, docs/sentry.md)
+            // doesn't process them.
+
+            // Session replay is disabled until embedded AndroidView WebViews (BrowserActivity, T3Activity)
             // are explicitly masked and verified on-device.
             options.sessionReplay.sessionSampleRate = 0.0
             options.sessionReplay.onErrorSampleRate = 0.0
@@ -26,6 +27,6 @@ class PrismApplication : Application() {
 
     companion object {
         private const val SENTRY_DSN =
-            "https://9c0c81bc7dba1605c8ed2a72d39c390e@o4511121417306112.ingest.de.sentry.io/4512547970875472"
+            "https://45409a46b2176c69dc0160a0d259e60a@sentry.quickme.at/2"
     }
 }

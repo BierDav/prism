@@ -272,12 +272,18 @@ pub const RUNS_APPROVALS: &str = "run:approvals";
 /// leader takes back the agent requests with a record that such a host
 /// holds ([`PrismClient::release_journaled_agents`]).
 pub const RUNS_LAUNCHES: &str = "run:launches";
+/// A host whose `/health` says it `runs` `fixes-anywhere` runs an alert's
+/// fix on its own T3 whatever machine the alert is about
+/// ([`PrismClient::alert_action_host`]). A binary without it refuses a fix
+/// for another machine, so it gets only its own.
+pub const RUNS_FIXES_ANYWHERE: &str = "run:fixes-anywhere";
 
 /// The routing fields in the published device config, with no T3 credentials.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct RoutingConfig {
     cluster_machine: String,
+    t3_workspace: String,
     ssh_runners: Vec<String>,
     machines: std::collections::BTreeMap<String, RoutingMachine>,
 }
@@ -287,6 +293,76 @@ struct RoutingConfig {
 struct RoutingMachine {
     aliases: Vec<String>,
     t3: Option<bool>,
+    workspace: String,
+}
+
+/// The project folder a fix works in: the cluster's (`t3_workspace`) for a
+/// cluster alert (`machine` empty), else the machine's own `workspace`, or
+/// for a machine that names none the first one another machine names. Each
+/// host has the project under its own path, so hosts are matched by
+/// [`folder_name`].
+pub fn fix_workspace<'a>(
+    t3_workspace: &'a str,
+    machine: &str,
+    workspaces: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+) -> &'a str {
+    if machine.is_empty() {
+        return t3_workspace;
+    }
+    let named = workspaces.filter(|(_, w)| !w.is_empty());
+    named
+        .clone()
+        .find(|(name, _)| *name == machine)
+        .or_else(|| named.clone().next())
+        .map_or("", |(_, w)| w)
+}
+
+/// A path's last folder: the name T3 gives a project by default.
+pub fn folder_name(path: &str) -> &str {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+}
+
+/// How big and how busy a machine is, for picking one
+/// ([`MachineLoad::better_than`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MachineLoad {
+    pub cores: f64,
+    pub mem_gib: f64,
+    /// The share of the CPUs busy, 0 to 1.
+    pub cpu: f64,
+    /// The share of the memory in use, 0 to 1.
+    pub mem: f64,
+}
+
+impl MachineLoad {
+    fn tier(&self) -> i32 {
+        let p = self.cores * self.mem_gib;
+        if p < 2.0 { 0 } else { p.log2() as i32 }
+    }
+
+    fn light(&self) -> bool {
+        self.cpu < 0.6 && self.mem < 0.85
+    }
+
+    fn load(&self) -> f64 {
+        self.cpu + self.mem / 2.0
+    }
+
+    /// Whether work goes here rather than to `other`: a lightly used machine
+    /// first, among those the strongest tier and in it the least used; when
+    /// both are busy, the less used.
+    pub fn better_than(&self, other: &Self) -> bool {
+        if self.light() != other.light() {
+            self.light()
+        } else if self.light() && self.tier() != other.tier() {
+            self.tier() > other.tier()
+        } else {
+            self.load() < other.load()
+        }
+    }
 }
 
 impl HostEntry {
@@ -377,6 +453,18 @@ pub struct HostLoad {
     pub running_spaces: u32,
 }
 
+impl HostLoad {
+    /// For [`MachineLoad::better_than`].
+    pub fn machine_load(&self) -> MachineLoad {
+        MachineLoad {
+            cores: f64::from(self.cpus),
+            mem_gib: self.memory_total_bytes as f64 / (1_u64 << 30) as f64,
+            cpu: self.cpu_busy,
+            mem: self.memory_used_bytes as f64 / self.memory_total_bytes.max(1) as f64,
+        }
+    }
+}
+
 /// How often a host samples its [`HostLoad`].
 pub const HOST_LOAD_EVERY_SECS: i64 = 15;
 
@@ -397,6 +485,8 @@ pub struct HostLiveness {
     scans: BTreeMap<String, Vec<String>>,
     /// The live load each machine's last answer reported ([`HostLoad`]).
     loads: BTreeMap<String, HostLoad>,
+    /// The host this process is, if any ([`PrismClient::note_own_host`]).
+    own: Option<String>,
 }
 
 impl HostLiveness {
@@ -467,11 +557,12 @@ impl HostLiveness {
         }
     }
 
-    /// Whether a machine other than `machine` answered at or after `since`.
+    /// Whether a machine other than `machine` answered at or after `since`
+    /// (this process's own host doesn't count: nothing crossed NetBird).
     fn other_answered_since(&self, machine: &str, since: i64) -> bool {
         self.answered
             .iter()
-            .any(|(m, at)| m != machine && *at >= since)
+            .any(|(m, at)| m != machine && self.own.as_ref() != Some(m) && *at >= since)
     }
 }
 
@@ -729,6 +820,17 @@ impl PrismClient {
             .note(machine, probe.into(), now);
     }
 
+    /// Forgets when `machine` last answered: a device about to choose among
+    /// hosts goes by what they answer now, not by an answer up to
+    /// [`HOST_STALE_SECS`] old (a laptop closed since).
+    pub fn forget_host_answer(&self, machine: &str) {
+        self.liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .answered
+            .remove(machine);
+    }
+
     /// What this replica's Rocky has heard from the other nodes as of
     /// `now` ([`RockyView`]). Reads Rocky's status; writes nothing.
     pub async fn rocky_view(&self, now: i64) -> Result<RockyView, PrismError> {
@@ -751,6 +853,29 @@ impl PrismClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .note_load(machine, load);
+    }
+
+    /// Records that this process is the host `machine` and what its own
+    /// `/health` says: it never probes itself (a Mac can't even reach its
+    /// own NetBird address), and without this a host that leads the mesh
+    /// would wait for its own first probe forever
+    /// ([`PrismClient::hosts_unjudged`]) and route nothing. It is no
+    /// evidence about NetBird ([`PrismClient::other_host_answered_since`]).
+    pub fn note_own_host(
+        &self,
+        machine: &str,
+        scans: &[String],
+        load: Option<&HostLoad>,
+        now: i64,
+    ) {
+        let mut liveness = self
+            .liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        liveness.own = Some(machine.to_string());
+        liveness.note(machine, Probe::Answered, now);
+        liveness.note_scans(machine, scans);
+        liveness.note_load(machine, load);
     }
 
     /// The live load `machine`'s last answered probe reported. Says nothing
@@ -911,33 +1036,62 @@ impl PrismClient {
             .filter(|h| self.host_serves(h, SCAN_T3, now)))
     }
 
-    /// The host a fix runs on, as T3 picks it (the alert's `machine`, else
-    /// `cluster_machine`; for a machine without T3 an `ssh_runners` host),
-    /// among the live hosts that scan their T3 themselves and run fixes
-    /// ([`PrismClient::host_runs_fixes`]: not a draining one): for a machine
-    /// without T3 the first such runner. None leaves the fix to the leader.
-    /// The shared writer needs only the public routing config.
+    /// The host a fix runs on: of the hosts that may run it
+    /// ([`PrismClient::alert_action_candidates`]), live ones that scan their
+    /// T3 themselves and run fixes ([`PrismClient::host_runs_fixes`]: not a
+    /// draining one), the best by live load ([`MachineLoad::better_than`]).
+    /// A host whose binary runs only its own machine's fixes
+    /// ([`RUNS_FIXES_ANYWHERE`]) counts for those alone. None leaves the fix
+    /// to the leader. The shared writer needs only the public routing config.
     pub async fn alert_action_host(
         &self,
         row: &crate::AlertRow,
         now: i64,
     ) -> Result<Option<HostEntry>, PrismError> {
-        Ok(self
-            .alert_action_candidates(row)
-            .await?
-            .into_iter()
-            .find(|h| self.host_runs_fixes(h, now)))
+        let (own, any) = self.fix_hosts(row).await?;
+        let own = own.into_iter().filter(|h| self.host_runs_fixes(h, now));
+        let any = any.into_iter().filter(|h| {
+            self.host_runs_fixes(h, now) && self.host_scans(&h.machine, RUNS_FIXES_ANYWHERE)
+        });
+        let mut best: Option<(HostEntry, Option<MachineLoad>)> = None;
+        for host in own.chain(any) {
+            let load = self.host_load(&host.machine).map(|l| l.machine_load());
+            let better = match (&best, &load) {
+                (None, _) => true,
+                (Some((_, Some(b))), Some(l)) => l.better_than(b),
+                (Some((_, None)), Some(_)) => true,
+                (Some(_), None) => false,
+            };
+            if better {
+                best = Some((host, load));
+            }
+        }
+        Ok(best.map(|(host, _)| host))
     }
 
-    /// The registered hosts a fix of `row` may run on, in the order they
-    /// are tried ([`PrismClient::alert_action_host`]), whatever their
-    /// liveness: the alert's machine's host, or for a machine without T3
-    /// the `ssh_runners` hosts (else the cluster machine's). A writer with
-    /// no probe of them yet probes these before it writes the fix.
+    /// The registered hosts a fix of `row` may run on, whatever their
+    /// liveness. A writer with no probe of them yet probes these before it
+    /// writes the fix.
     pub async fn alert_action_candidates(
         &self,
         row: &crate::AlertRow,
     ) -> Result<Vec<HostEntry>, PrismError> {
+        let (mut hosts, any) = self.fix_hosts(row).await?;
+        hosts.extend(any);
+        Ok(hosts)
+    }
+
+    /// The hosts a fix of `row` may run on: first the ones any binary runs
+    /// it on (the alert's machine's host, else the cluster machine's; for a
+    /// machine without T3 the `ssh_runners` hosts, else the cluster
+    /// machine's), then every other host whose T3 has the project the fix
+    /// works in ([`fix_workspace`]), from where the agent works on the
+    /// machine over SSH. A machine without T3 has only its runners: they
+    /// alone are known to reach it.
+    async fn fix_hosts(
+        &self,
+        row: &crate::AlertRow,
+    ) -> Result<(Vec<HostEntry>, Vec<HostEntry>), PrismError> {
         let cfg: RoutingConfig = self
             .get_setting("t3.config")
             .await?
@@ -945,31 +1099,54 @@ impl PrismClient {
             .unwrap_or_default();
         let alert = row.alert();
         let label = normalize_target(alert.label("machine"));
-        let target = if label.is_empty() || label == "cluster" {
+        let cluster = label.is_empty() || label == "cluster";
+        let target = if cluster {
             &cfg.cluster_machine
         } else {
             &label
         };
         let hosts = self.hosts().await?;
         let find = |name: &str| hosts.iter().find(|h| h.answers_to(name)).cloned();
-        Ok(
-            match cfg
-                .machines
+        let machine = cfg
+            .machines
+            .iter()
+            .find(|(name, m)| *name == target || m.aliases.contains(target));
+        if machine.is_some_and(|(_, m)| m.t3 == Some(false)) {
+            let runners = if cfg.ssh_runners.is_empty() {
+                std::slice::from_ref(&cfg.cluster_machine)
+            } else {
+                &cfg.ssh_runners
+            };
+            return Ok((runners.iter().filter_map(|r| find(r)).collect(), Vec::new()));
+        }
+        let name = machine.map_or(target, |(name, _)| name);
+        let own = find(name);
+        let project = folder_name(fix_workspace(
+            &cfg.t3_workspace,
+            if cluster { "" } else { name },
+            cfg.machines
                 .iter()
-                .find(|(name, m)| *name == target || m.aliases.contains(target))
-            {
-                Some((_, m)) if m.t3 == Some(false) => {
-                    if cfg.ssh_runners.is_empty() {
-                        find(&cfg.cluster_machine).into_iter().collect()
-                    } else {
-                        cfg.ssh_runners.iter().filter_map(|r| find(r)).collect()
-                    }
-                }
-                machine => find(machine.map_or(target, |(name, _)| name))
-                    .into_iter()
-                    .collect(),
-            },
-        )
+                .map(|(n, m)| (n.as_str(), m.workspace.as_str())),
+        ));
+        let with_project: std::collections::BTreeSet<String> = self
+            .list_projects()
+            .await?
+            .into_iter()
+            .filter(|p| p.name == project)
+            .filter_map(|p| {
+                let (host, _) = p.project_id.strip_prefix("host:")?.split_once('/')?;
+                Some(host.to_string())
+            })
+            .collect();
+        let any: Vec<HostEntry> = hosts
+            .iter()
+            .filter(|h| h.runs_requests && with_project.contains(&h.machine))
+            .filter(|h| own.as_ref().is_none_or(|o| o.machine != h.machine))
+            .cloned()
+            .collect();
+        // Its own host needs the project too, once another is known to have it.
+        let own = own.filter(|o| any.is_empty() || with_project.contains(&o.machine));
+        Ok((own.into_iter().collect(), any))
     }
 
     /// Redirects a row written by a client that did not have a host route.

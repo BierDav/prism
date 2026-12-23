@@ -778,3 +778,127 @@ async fn a_draining_host_is_handed_no_new_fix() {
     client.close().await.expect("close");
     attachment.close().await;
 }
+
+/// A fix goes to the least busy live host whose T3 has the project it works
+/// in, not to the alert's own machine whatever its load; one whose binary
+/// runs only its own machine's fixes gets no other.
+#[tokio::test]
+async fn a_fix_goes_to_the_least_busy_host_with_its_project() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+        .await
+        .expect("open");
+    client
+        .set_setting(
+            "t3.config",
+            r#"{"cluster_machine": "david-server", "t3_workspace": "/home/d/platform",
+                "ssh_runners": ["david-server"],
+                "machines": {"david-mb": {"workspace": "/Users/d/fleet"}, "no-t3": {"t3": false}}}"#,
+            NOW,
+        )
+        .await
+        .expect("config");
+    let anywhere = [
+        rocky_prism::SCAN_T3,
+        rocky_prism::RUNS_FIXES,
+        rocky_prism::RUNS_FIXES_ANYWHERE,
+    ];
+    for (machine, busy, projects) in [
+        ("david-mb", 0.99, &["fleet", "platform"][..]),
+        ("david-server", 0.3, &["fleet", "platform"][..]),
+        ("david-tp", 0.05, &["fleet"][..]),
+    ] {
+        let host = HostEntry {
+            machine: machine.into(),
+            contact: "rocky://peer/test".into(),
+            runs_requests: true,
+            ..HostEntry::default()
+        };
+        client
+            .set_setting(
+                &format!("{}{machine}", rocky_prism::HOST_SETTING_PREFIX),
+                &serde_json::to_string(&host).expect("json"),
+                NOW,
+            )
+            .await
+            .expect("register");
+        let rows: Vec<_> = projects
+            .iter()
+            .map(|name| rocky_prism::ProjectRow {
+                project_id: format!("host:{machine}/{name}-id"),
+                name: (*name).into(),
+                icon_json: String::new(),
+                machines_json: "[]".into(),
+                repository: false,
+                updated_at: NOW,
+            })
+            .collect();
+        client
+            .replace_machine_projects(machine, &rows)
+            .await
+            .expect("projects");
+        client.note_host_probe(machine, true, NOW);
+        client.note_host_scans(machine, &anywhere.map(String::from));
+        client.note_host_load(
+            machine,
+            Some(&rocky_prism::HostLoad {
+                cpus: 8,
+                cpu_busy: busy,
+                memory_total_bytes: 16 << 30,
+                memory_used_bytes: 4 << 30,
+                ..rocky_prism::HostLoad::default()
+            }),
+        );
+    }
+    let firing = serde_json::json!({"status": "firing", "alerts": [
+        {"labels": {"alertname": "Mb", "machine": "david-mb"}, "startsAt": "2026-11-21T10:00:00Z"},
+        {"labels": {"alertname": "Cluster"}, "startsAt": "2026-11-21T10:00:00Z"},
+        {"labels": {"alertname": "NoT3", "machine": "no-t3"}, "startsAt": "2026-11-21T10:00:00Z"},
+    ]});
+    client
+        .record_alert_webhook(firing.to_string().as_bytes(), NOW)
+        .await
+        .expect("fire");
+    let rows = client.alert_rows().await.expect("rows");
+    let picked = async |name: &str| {
+        let row = rows.iter().find(|r| r.alert().name() == name).expect(name);
+        client
+            .alert_action_host(row, NOW)
+            .await
+            .expect("host")
+            .map(|h| h.machine)
+    };
+    assert_eq!(picked("Mb").await.as_deref(), Some("david-tp"));
+    assert_eq!(
+        picked("Cluster").await.as_deref(),
+        Some("david-server"),
+        "david-tp has no platform project"
+    );
+    assert_eq!(
+        picked("NoT3").await.as_deref(),
+        Some("david-server"),
+        "only an SSH runner is known to reach it"
+    );
+    // Its own host, idle again but without the project, doesn't get it.
+    client.note_host_load(
+        "david-mb",
+        Some(&rocky_prism::HostLoad {
+            cpus: 64,
+            memory_total_bytes: 64 << 30,
+            ..rocky_prism::HostLoad::default()
+        }),
+    );
+    assert_eq!(picked("Mb").await.as_deref(), Some("david-mb"));
+    client
+        .replace_machine_projects("david-mb", &[])
+        .await
+        .expect("projects");
+    assert_eq!(picked("Mb").await.as_deref(), Some("david-tp"));
+    // Older binaries: each runs only its own machine's fixes.
+    for machine in ["david-server", "david-tp"] {
+        client.note_host_scans(machine, &[anywhere[0].into(), anywhere[1].into()]);
+    }
+    assert_eq!(picked("Mb").await, None);
+    assert_eq!(picked("Cluster").await.as_deref(), Some("david-server"));
+    client.close().await.expect("close");
+}

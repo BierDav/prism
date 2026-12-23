@@ -57,7 +57,7 @@ class SteeringTest {
         val queue = ArrayDeque<Steering>()
         val tool = object : AssistantTool("echo", "Echoes") {
             override suspend fun run(args: Args): ToolOutput {
-                queue.addLast(Steering("actually make it brief"))
+                queue.addLast(Steering("actually make it brief", requestId = "steer-1"))
                 return ToolOutput("echoed")
             }
         }
@@ -93,6 +93,7 @@ class SteeringTest {
         assertTrue(steerIdx > framingIdx, "steering text must follow the framing text")
         val said = transcript.entries.filterIsInstance<Entry.User>().map { it.text }
         assertEquals(listOf("run echo", "actually make it brief"), said)
+        assertEquals("steer-1", (transcript.entries.filterIsInstance<Entry.User>().last()).sentId, "the transcript knows which send it read")
         val answers = transcript.entries.filterIsInstance<Entry.Answer>().map { it.text }
         assertEquals(listOf("Done briefly."), answers)
     }

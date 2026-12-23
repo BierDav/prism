@@ -93,8 +93,3 @@
 -keep class com.swmansion.enriched.markdown.parser.MarkdownASTNode$NodeType { *; }
 -keep class com.swmansion.enriched.markdown.parser.Md4cFlags { <fields>; }
 -keepclasseswithmembers class com.swmansion.enriched.markdown.parser.** { native <methods>; }
-
-# Live's preroll (assistant/LivePreroll.kt, LiveRtc.kt) puts its recorder in
-# place of WebRTC's own by these fields' names.
--keepclassmembers class org.webrtc.audio.JavaAudioDeviceModule { org.webrtc.audio.WebRtcAudioRecord audioInput; }
--keepclassmembers class org.webrtc.audio.WebRtcAudioRecord { android.media.AudioRecord audioRecord; }

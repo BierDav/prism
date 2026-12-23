@@ -16,9 +16,10 @@ object TranscriptRows {
     }
 
     /** An entry as it is (the owner's words, an answer, a shown surface, a failed tool, a problem). */
-    data class One(val entry: Entry) : Row {
-        override val key: String get() = entry.id
-    }
+    data class One(val entry: Entry, override val key: String = entry.id) : Row
+
+    /** What the owner sent while a turn runs, which it hasn't read yet. Read, it becomes a [One] under the same key. */
+    data class Waiting(val entry: Entry.User, override val key: String) : Row
 
     /** A tool line in a fold. */
     data class Line(val id: String, val tool: String, val label: String, val running: Boolean)
@@ -37,9 +38,24 @@ object TranscriptRows {
         val ms: Long?,
     ) : Row
 
+    /**
+     * [entries] as rows; [running] while a turn runs (the last fold is live, or "Thinking…" follows).
+     * [waiting] is what the owner sent and [entries] doesn't have yet, in
+     * send order: it comes last, as [Waiting]. Unless a turn is at work
+     * ([busy]), the first of it is what the next turn begins with, and shows
+     * as said already.
+     */
+    fun of(entries: List<Entry>, running: Boolean, waiting: List<Entry.User>, busy: Boolean): List<Row> {
+        val said = entries.mapNotNullTo(HashSet()) { (it as? Entry.User)?.sentId }
+        val unread = waiting.filter { it.sentId !in said }.distinctBy { it.sentId }
+        val begins = if (busy) 0 else 1
+        return of(entries + unread.take(begins), running) + unread.drop(begins).map { Waiting(it, SENT + it.sentId) }
+    }
+
     /** [entries] as rows; [running] while a turn runs (the last fold is live, or "Thinking…" follows). */
     fun of(entries: List<Entry>, running: Boolean): List<Row> {
         val rows = ArrayList<Row>()
+        val sent = HashSet<String>()
         var lines = ArrayList<Line>()
         var key = KEY + START
         // When the work began: the latest time an entry before it was kept at.
@@ -68,8 +84,10 @@ object TranscriptRows {
                 lines += line
             } else {
                 fold(live = false, from = i)
-                rows += One(e)
-                key = KEY + e.id
+                // The key a waiting bubble has, once: a send that came twice is two rows.
+                val id = (e as? Entry.User)?.sentId?.takeIf { it.isNotEmpty() && sent.add(it) }?.let { SENT + it } ?: e.id
+                rows += One(e, id)
+                key = KEY + id
             }
             when (e) {
                 is Entry.User -> e.at
@@ -108,6 +126,7 @@ object TranscriptRows {
     }
 
     private const val KEY = "work:"
+    private const val SENT = "sent:"
     private const val START = "start"
     private const val MAX_NOUNS = 3
 }

@@ -117,8 +117,16 @@ class EnrichedMarkdown(
   private var needsSegmentReset = false
   private val renderGuard = SegmentRenderGuard { message, error -> Log.e(TAG, message, error) }
 
+  /** Prism: told of each layout this view or a child asks for, as Compose can lose one (AssistantMarkdown.kt). */
+  var onLayoutRequest: (() -> Unit)? = null
+
   init {
     segmentViewFactory = RootFactory()
+  }
+
+  override fun requestLayout() {
+    super.requestLayout()
+    onLayoutRequest?.invoke()
   }
 
   fun setMarkdownContent(markdown: String) {
@@ -372,6 +380,7 @@ class EnrichedMarkdown(
     ++currentRenderId
     pendingRender.set(null)
     onRenderResult = null
+    onLayoutRequest = null
     setOnLinkPressCallback(null)
     setOnLinkLongPressCallback(null)
     setOnTaskListItemPressCallback(null)

@@ -27,8 +27,8 @@ recordings passed the reply's own voice through almost unreduced: when a
 streamed reply ran dry, and at the start of each new reply. `android/live/audio-demo/build.sh` builds the
 lab app that made those recordings. It records the raw microphone, the
 reference and the cleaned signal, and runs Live's detector during playback.
-gpt-realtime's microphone is also off during chimes and local announcements,
-GPT-Live's during announcements.
+Once its session is up, Live also suppresses microphone audio during chimes and
+local announcements.
 Live's spoken replies are in English. You can type into the same session,
 attach photos, files or the screen with the + (images go to the model as
 images, text files as their text), or mute the microphone, whose button
@@ -69,22 +69,14 @@ see, not with the session: the start as Live's button is tapped, the end as
 × is. Gemini's sounds for glasses and cars and
 for its proactive sessions have no counterpart in Prism.
 
-The microphone records from the tap (`assistant/LivePreroll.kt`). GPT-Live's
-session opens about a second and a half later; what was said meanwhile goes
-out first, also what was said over Live's start sound (the echo canceller
-takes that out). The stream then catches up with you within a few seconds:
-what waits plays out about 1.4 times as fast at the same pitch, and silence
-is skipped. The recorder that heard it becomes WebRTC's own as WebRTC's
-capture starts, so nothing is lost between the two. Where Live runs on
-gpt-realtime instead, or changes to it before GPT-Live was ready, that gets
-what was said first, all at once. The session opens fast because the offer goes out with the phone's host candidates at once
+The microphone records from the tap, as from an unmute (`assistant/LiveBacklog.kt`,
+below), so what you say before the session is up isn't lost. The session opens fast because the offer goes out with the phone's host candidates at once
 (ChatGPT's media server is ICE-lite on public addresses: no STUN, no waiting
 for a gathering that took its full 3 s through the phone's VPN), the gateway's
 connection opens as the finger lands, and WebRTC's factory is made ahead,
 once per process. `sh android/live/rtc-demo/build.sh` builds a test app that
-opens two sessions on the phone with Live's own code, each with a spoken
-question in its preroll, and checks that GPT-Live heard it (or, told to, that
-it hears one said over the start sound: `RtcDemo.kt`).
+opens two sessions on the phone with Live's own code, each with a question
+spoken before it was up, and checks that GPT-Live heard it.
 
 Live runs as a call (`assistant/LiveCall.kt`). Closing the overlay keeps it
 listening behind a call-style notification with a timer, its state, Hang up
@@ -104,16 +96,30 @@ it has been quiet for 10 s it closes the session and every stream with it:
 GPT-Live's WebRTC connection or gpt-realtime's socket, the microphone, the
 camera. A long mute costs no voice minutes or tokens. The call stays
 (notification, audio route, announcements of watched threads in Android's
-own voice). Unmuting opens a new session with the chat as context; typing
+own voice). Unmuting opens a new session with the chat as context. Typing
 while muted opens one for that turn, which closes again once it is quiet.
+
+The session takes seconds to open, longer on a bad network. Live listens from
+the unmute on all the same (`assistant/LiveBacklog.kt`): the notification says
+"Listening, connecting…", and what you say is kept in memory, up to the last
+minute, never on disk. Once the session is up it hears that first, with long
+pauses cut short, and then the microphone. gpt-realtime takes it in one burst.
+GPT-Live listens in real time and loses most of a burst, so WebRTC sends it at
+1.5 times its speed, pitch kept, in the microphone's place until it has caught
+up. Muting again before the session is up doesn't take back what you said: Live
+still hears and answers it, unless no session comes within a minute, which it
+says in the chat. On the speaker, the unmute chime is in the recording too:
+neither model answers it alone, and both understand words over it. After every
+mute, Live sends 5 s of silence, which tells the model that you are done: a
+muted WebRTC sends nothing, and GPT-Live then sometimes kept waiting for more.
 
 Live keeps its call and chat open with the screen locked or when the gateway
 connection drops. The call
 notification shows reconnecting while Prism opens a fresh session and restores
 recent messages from the chat. Near session expiry Prism renews the connection
-between turns when it can. Speech during a disconnected interval is dropped
-(on GPT-Live, from the moment a new session is asked for it waits for it, as
-at the start), and interrupted tool calls are never automatically retried.
+between turns when it can. What you say while GPT-Live reconnects waits for the
+new session, as at the start; on gpt-realtime it is dropped. Interrupted tool
+calls are never automatically retried.
 
 Reply audio plays on a background worker. It keeps unplayed audio until Android
 reports playback progress, so a stalled output track can be rebuilt and resume

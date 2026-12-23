@@ -1,0 +1,103 @@
+import at.quickme.prism.assistant.LiveBacklog
+import at.quickme.prism.assistant.LiveCatchUp
+import at.quickme.prism.assistant.LiveSpeedUp
+import java.nio.FloatBuffer
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.sin
+import kotlin.random.Random
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class LiveBacklogTest {
+    private val rate = LiveBacklog.RATE
+
+    private fun tone(hz: Int, seconds: Double, at: Int = rate) =
+        ShortArray((seconds * at).toInt()) { (8_000 * sin(2 * PI * hz * it / at)).toInt().toShort() }
+
+    private fun room(seconds: Double) = Random(1).let { r -> ShortArray((seconds * rate).toInt()) { r.nextInt(-90, 91).toShort() } }
+
+    /** Its pitch, from how often it rises through zero. */
+    private fun pitch(pcm: List<Float>, at: Int) = pcm.zipWithNext().count { (a, b) -> a < 0 && b >= 0 } * at / pcm.size
+
+    /** What WebRTC sends for [mic], 10 ms frames at 48 kHz. */
+    private fun LiveCatchUp.sends(mic: ShortArray): List<Float> = mic.toList().chunked(480).flatMap { part ->
+        val frame = FloatBuffer.wrap(FloatArray(480) { part[it].toFloat() })
+        process(frame, 480)
+        frame.array().toList()
+    }
+
+    @Test
+    fun pauses_are_cut_short_and_words_are_not() {
+        val backlog = LiveBacklog()
+        listOf(room(2.0), tone(200, 0.6), room(3.0), tone(200, 0.4), room(1.0)).forEach(backlog::add)
+        assertTrue(backlog.trim())
+        // Each sound with 240 ms around it, and the last 240 ms.
+        assertEquals((0.24 + 0.6 + 0.48 + 0.4 + 0.48) * rate, backlog.size.toDouble(), rate * 0.05)
+        val left = ShortArray(backlog.size).also(backlog::take)
+        assertEquals(1.0 * rate, left.count { abs(it.toInt()) > 90 } * 1.0, rate * 0.02)
+    }
+
+    @Test
+    fun a_room_in_which_no_one_spoke_leaves_nothing_to_say() {
+        val backlog = LiveBacklog()
+        backlog.add(room(4.0))
+        assertFalse(backlog.trim())
+        assertTrue(backlog.size <= rate / 4)
+    }
+
+    @Test
+    fun only_the_last_part_of_a_long_wait_is_kept() {
+        val backlog = LiveBacklog(seconds = 2)
+        repeat(5) { second -> backlog.add(ShortArray(rate) { second.toShort() }) }
+        val left = ShortArray(backlog.size).also(backlog::take)
+        assertEquals(listOf<Short>(3, 4), left.toSet().toList())
+        assertEquals(2 * rate, left.size)
+    }
+
+    @Test
+    fun sped_up_speech_keeps_its_pitch() {
+        val backlog = LiveBacklog()
+        backlog.add(tone(150, 3.0))
+        val speedUp = LiveSpeedUp(backlog)
+        val out = ArrayList<Float>()
+        val slice = ShortArray(LiveSpeedUp.SLICE)
+        while (speedUp.read(slice) || speedUp.rest(slice)) slice.forEach { out += it.toFloat() }
+        assertEquals(2.0 * rate, out.size.toDouble(), rate * 0.05)
+        assertEquals(150.0, pitch(out, rate).toDouble(), 3.0)
+    }
+
+    @Test
+    fun the_microphone_follows_what_was_said_before_it_and_ends_up_live() {
+        val backlog = LiveBacklog()
+        backlog.add(tone(150, 1.0))
+        var done = false
+        lateinit var catchUp: LiveCatchUp
+        catchUp = LiveCatchUp(backlog, onFirst = { catchUp.live = true }, onDone = { done = true })
+        catchUp.open = true
+        val mic = tone(400, 4.0, at = 48_000)
+        val sent = catchUp.sends(mic)
+        assertEquals(150.0, pitch(sent.subList(0, 28_800), 48_000).toDouble(), 5.0)
+        assertEquals(400.0, pitch(sent.subList(48_000, 86_400), 48_000).toDouble(), 5.0)
+        assertTrue(done)
+        // A second of speech at half a second gained per second: caught up after two.
+        assertEquals(mic.toList().subList(106_000, 192_000).map { it.toFloat() }, sent.subList(106_000, 192_000))
+    }
+
+    @Test
+    fun muted_again_live_still_hears_what_was_said_and_nothing_after_it() {
+        val backlog = LiveBacklog()
+        backlog.add(tone(150, 1.0))
+        var done = false
+        val catchUp = LiveCatchUp(backlog, onFirst = {}, onDone = { done = true })
+        val sent = catchUp.sends(tone(400, 5.5, at = 48_000))
+        assertEquals(150.0, pitch(sent.subList(0, 28_800), 48_000).toDouble(), 5.0)
+        // Then the silence that ends the turn, before WebRTC's microphone stops.
+        assertTrue(sent.drop(38_400).all { it == 0f })
+        assertFalse(done)
+        catchUp.sends(tone(400, 0.5, at = 48_000))
+        assertTrue(done)
+    }
+}

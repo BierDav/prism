@@ -928,7 +928,7 @@ pub(crate) async fn read_conversation(
         ));
     }
     let (host, machine, via) = conversation_route(&state, &id).await?;
-    let hub = crate::agent_attachments::hub_for_state(&state).await;
+    let hub = crate::agent_attachments::hub_for_thread(&state, &host, &machine).await;
     let (source, environment) = hub.thread_route(&host, &machine, &via);
     let raw = hub
         .call(
@@ -1007,7 +1007,7 @@ pub(crate) async fn send_conversation_message(
         ));
     }
     let (host, machine, via) = conversation_route(&state, &id).await?;
-    let hub = crate::agent_attachments::hub_for_state(&state).await;
+    let hub = crate::agent_attachments::hub_for_thread(&state, &host, &machine).await;
     let (source, environment) = hub.thread_route(&host, &machine, &via);
     let sent = hub
         .call(

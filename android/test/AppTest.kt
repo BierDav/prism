@@ -12,6 +12,7 @@ class AppTest {
     @Test fun a2ui() = a2uiChecks()
     @Test fun outbox() = outboxChecks()
     @Test fun hotspot() = hotspotChecks()
+    @Test fun portSearch() = portSearchChecks()
     @Test fun clickNLoad() = clickNLoadChecks()
     @Test fun attachment() = attachmentChecks()
     @Test fun circleSelect() = circleSelectChecks()
@@ -31,6 +32,7 @@ class AppTest {
     @Test fun watchAgents() = watchAgentsChecks()
     @Test fun chatLabels() = chatLabelsChecks()
     @Test fun transcriptRows() = transcriptRowsChecks()
+    @Test fun keyboardDrag() = keyboardDragChecks()
     @Test fun audio() = audioChecks()
     @Test fun callGuard() = callGuardChecks()
     @Test fun screenContext() = screenContextChecks()
@@ -41,6 +43,7 @@ class AppTest {
     @Test fun markdown() = markdownChecks()
     @Test fun adbWire() = adbWireChecks()
     @Test fun micShare() = micShareChecks()
+    @Test fun remoteButtonMap() = remoteButtonMapChecks()
     @Test fun wakeModel() = wakeModelChecks()
 
     /** The remote-write body, decoded by the reference snappy too (remote_write_decode.py) where python3 has it. */

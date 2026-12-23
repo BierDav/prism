@@ -12,8 +12,8 @@
 // audio device and audio processing) is made once per process, off the main
 // thread, ahead of the first session ([prewarm]); a session's teardown runs
 // off the main thread too (it blocks on WebRTC's threads for a while).
-// What the microphone heard before the stream ran goes out first: the
-// recorder that heard it becomes WebRTC's (LivePreroll.kt).
+// What the owner said before the stream ran goes out first ([hear],
+// LiveBacklog.kt).
 
 package at.quickme.prism.assistant
 
@@ -25,6 +25,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -57,6 +58,7 @@ import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
+import org.webrtc.ExternalAudioProcessingFactory
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
@@ -99,11 +101,6 @@ internal class LiveRtc(
     @Volatile var micLevel = 0f
         internal set
 
-    /**
-     * What the microphone heard before this session's stream ran; its frames
-     * replace WebRTC's until it has caught up (LivePreroll.kt). Set before [connect].
-     */
-    var preroll: LivePreroll? = null
 
     /** The shared factory, once [open] has it (made off the main thread). */
     private var factory: PeerConnectionFactory? = null
@@ -177,7 +174,7 @@ internal class LiveRtc(
         stillOpen()
         val factory = shared.factory
         this.factory = factory
-        capture = this
+        current = this
         shared.adm.setMicrophoneMute(false)
         shared.adm.setSpeakerMute(false)
         // WebRTC's microphone is Live's: not another app's call (AudioContext).
@@ -260,10 +257,55 @@ internal class LiveRtc(
 
     /** Whether the microphone reaches Live (off while muted, held, or Prism's own voice speaks). */
     fun micEnabled(on: Boolean) {
-        mic?.setEnabled(on)
-        // What was heard before goes out first, once it can.
-        preroll?.sending = on
+        val behind = catchUp
+        if (behind == null) mic?.setEnabled(on)
+        else {
+            // The track stays on until the backlog is out, whatever the microphone does.
+            behind.open = on
+            mic?.setEnabled(true)
+        }
         if (!on) micLevel = 0f
+    }
+
+    /** Muted: Live still hears what was said until now, and that it has ended. */
+    fun mute() {
+        if (catchUp == null && mic?.enabled() == true) hear(LiveBacklog(), open = false) {}
+        micEnabled(false)
+    }
+
+    private var catchUp: LiveCatchUp? = null
+
+    /**
+     * Live hears [backlog] first, sped up, then the microphone if it is [open].
+     * [onTakeOver]: this session's microphone runs, and goes on where the
+     * backlog ends.
+     */
+    fun hear(backlog: LiveBacklog, open: Boolean, onTakeOver: () -> Unit) {
+        lateinit var next: LiveCatchUp
+        next = LiveCatchUp(
+            backlog,
+            onFirst = {
+                scope.launch {
+                    if (closed) return@launch
+                    onTakeOver()
+                    next.live = true
+                }
+            },
+            onDone = {
+                scope.launch {
+                    if (closed || catchUp !== next) return@launch
+                    // The track first: muted, only the hook keeps the microphone out of it.
+                    mic?.setEnabled(next.open)
+                    catchUp = null
+                    capture = null
+                }
+            },
+        )
+        next.open = open
+        catchUp = next
+        capture = next
+        // The track last: muted, only the hook keeps the microphone out of it.
+        mic?.setEnabled(true)
     }
 
     /** Whether Live's voice plays (off while held). */
@@ -440,17 +482,16 @@ internal class LiveRtc(
         closed = true
         connecting?.cancel()
         connecting = null
+        if (catchUp != null) capture = null
+        catchUp = null
         stats?.cancel()
-        val heard = preroll
-        heard?.stop()
         // Until the teardown is through, silence goes out and Live's voice is off (these only set flags).
-        val captured = capture === this
+        val captured = current === this
         if (captured) {
             shared?.adm?.setMicrophoneMute(true)
             shared?.adm?.setSpeakerMute(true)
-            capture = null
+            current = null
         }
-        if (levels === this) levels = null
         val cam = capturer
         capturer = null
         val track = camera
@@ -490,7 +531,6 @@ internal class LiveRtc(
             micTrack?.dispose()
             audio?.dispose()
             wakeHold.close()
-            heard?.captureEnded()
             if (captured) at.quickme.prism.AudioContext.liveWebRtcRecording(context, active = false)
         }
     }
@@ -530,7 +570,6 @@ internal class LiveRtc(
             when (state) {
                 PeerConnection.PeerConnectionState.FAILED,
                 PeerConnection.PeerConnectionState.CLOSED -> if (!closed) scope.launch { if (!closed) onLost("peer connection " + state.name.lowercase()) }
-                PeerConnection.PeerConnectionState.CONNECTED -> if (!closed) levels = this@LiveRtc
                 else -> {}
             }
         }
@@ -585,17 +624,37 @@ internal class LiveRtc(
         }
         @Volatile private var appContext: Context? = null
 
-        /** The session whose microphone frames WebRTC captures now (its preroll replaces them). */
-        @Volatile private var capture: LiveRtc? = null
-        /** The session whose microphone level the audio device reports. */
-        @Volatile private var levels: LiveRtc? = null
+        /** The session the shared audio device records and plays for. */
+        @Volatile private var current: LiveRtc? = null
+
+        /** What takes the microphone's place in WebRTC's capture (its audio thread); one session runs at a time. */
+        @Volatile private var capture: LiveCatchUp? = null
+
+        /**
+         * WebRTC's usual audio processing, and after it [capture]. One for
+         * all sessions: natively it is a singleton, which destroying leaves
+         * dangling.
+         */
+        private val processing by lazy {
+            ExternalAudioProcessingFactory().apply {
+                setCapturePostProcessing(object : ExternalAudioProcessingFactory.AudioProcessing {
+                    override fun initialize(sampleRateHz: Int, numChannels: Int) {}
+                    override fun reset(newRate: Int) {}
+                    override fun process(numBands: Int, numFrames: Int, buffer: ByteBuffer) {
+                        capture?.process(buffer.order(ByteOrder.nativeOrder()).asFloatBuffer(), numFrames)
+                    }
+                })
+            }
+        }
 
         /** What one process needs for every session: made once, kept. */
         private class Shared(context: Context) {
+            init {
+                // Loads WebRTC's library: [processing] is native from its constructor on.
+                egl
+            }
             val adm: JavaAudioDeviceModule = JavaAudioDeviceModule.builder(context)
                     .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
-                    // The preroll's: its recorder can only take the place of one like it.
-                    .setInputSampleRate(LivePreroll.RATE)
                     .setUseHardwareAcousticEchoCanceler(true)
                     .setUseHardwareNoiseSuppressor(true)
                     .setAudioAttributes(
@@ -604,16 +663,11 @@ internal class LiveRtc(
                             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                             .build(),
                     )
-                    .setSamplesReadyCallback { samples -> (capture ?: levels)?.micLevel = rms(samples.data) }
-                    // On WebRTC's recording thread, before its first read: what
-                    // the microphone heard before goes out first (LivePreroll.kt).
-                    .setAudioRecordStateCallback(object : JavaAudioDeviceModule.AudioRecordStateCallback {
-                        override fun onWebRtcAudioRecordStart() = handOver()
-                        override fun onWebRtcAudioRecordStop() {}
-                    })
+                    .setSamplesReadyCallback { samples -> current?.micLevel = rms(samples.data) }
                     .createAudioDeviceModule()
             val factory: PeerConnectionFactory = PeerConnectionFactory.builder()
                 .setAudioDeviceModule(adm)
+                .setAudioProcessingFactory(processing)
                 .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, true))
                 .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl.eglBaseContext))
                 .createPeerConnectionFactory()
@@ -622,26 +676,6 @@ internal class LiveRtc(
                 it.name.equals("H264", ignoreCase = true) &&
                     it.parameters["packetization-mode"] == "1" &&
                     it.parameters["profile-level-id"].orEmpty().lowercase().startsWith("42e0")
-            }
-
-            /** The session's preroll recorder in place of the one WebRTC made, if there is one. */
-            private fun handOver() {
-                val preroll = capture?.preroll ?: return
-                val taken = try {
-                    val input = JavaAudioDeviceModule::class.java.getDeclaredField("audioInput").apply { isAccessible = true }.get(adm)
-                    val field = input?.javaClass?.getDeclaredField("audioRecord")?.apply { isAccessible = true }
-                    val record = field?.get(input) as? android.media.AudioRecord
-                    record != null && preroll.takeOver(input, field, record)
-                } catch (e: ReflectiveOperationException) {
-                    Log.w(TAG, "preroll not handed over", e)
-                    false
-                } catch (e: RuntimeException) {
-                    Log.w(TAG, "preroll not handed over", e)
-                    false
-                }
-                if (!taken && !preroll.kept) preroll.stop()
-                // AudioContext knows the preroll's recorder by its session: WebRTC has none of its own then.
-                at.quickme.prism.AudioContext.liveWebRtcRecording(appContext!!, active = !taken)
             }
         }
 

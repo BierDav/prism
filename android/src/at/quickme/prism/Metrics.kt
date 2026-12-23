@@ -352,6 +352,8 @@ object Metrics {
             "phone_prism_replica_closes_total" to PrismApi.closes.toDouble(),
             "phone_metrics_collect_duration_seconds" to (SystemClock.elapsedRealtime() - collectStart) / 1000.0,
         )
+        // The scans for its own wireless-debugging port, which once took most of its battery.
+        if (watch) self["phone_prism_adbd_port_scans_total"] = at.quickme.prism.shell.AdbdPort.search(c).scans.toDouble()
         val info = try {
             val pi = c.packageManager.getPackageInfo(c.packageName, 0)
             mapOf("app" to "${pi.versionName} (${pi.longVersionCode})")

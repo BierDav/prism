@@ -6,8 +6,9 @@
 //                           P-256 key, as the Secure Enclave signs) against
 //                           ssh-keygen -Y verify, the shared Kotlin module
 //                           (Shared.swift), the hotspot's and calls'
-//                           vectors (Hotspot.swift, PhoneCalls.swift) and the
-//                           presence rules (Presence.swift)
+//                           vectors (Hotspot.swift, PhoneCalls.swift), the
+//                           presence rules (Presence.swift) and Ferry's
+//                           browser downloads (FerryDownload.swift)
 //   sign -n NAMESPACE FILE  sign FILE (or stdin, "-") after Touch ID, like
 //                           ssh-keygen -Y sign: FILE.sig, or stdout for stdin
 //   preview                 the popout in a window, for screenshots (Preview.swift)
@@ -58,6 +59,7 @@ func usage() -> Never {
                prism wifi-status
                prism click-n-load --config FILE
                prism ferry-captchas --config FILE
+               prism ferry-downloads --config FILE
                prism presence-status
                prism trackpad-status | trackpad-record FILE [SECONDS] | trackpad-replay FILE... | trackpad-train [--dry-run] FILE... | trackpad-haptic [WAVEFORM[:A:B]...]
                prism preview [--menu-bar] [--dark|--light] [--approval|--machines|--subscriptions|--wifi] [--expand N] [--live --config FILE] [--snapshot PNG]
@@ -82,7 +84,8 @@ case "self-test":
     let calls = PhoneCalls.selfTest()
     let presence = MainActor.assumeIsolated { PresenceMonitor.selfTest() }
     let gestures = GestureSelfTest.run()
-    exit(signatures && shared && hotspot && wifi && calls && presence && gestures ? 0 : 1)
+    let downloads = BrowserDownload.selfTest()
+    exit(signatures && shared && hotspot && wifi && calls && presence && gestures && downloads ? 0 : 1)
 
 case "hotspot-uuid":
     var rest = Array(arguments.dropFirst())
@@ -172,6 +175,7 @@ case nil, "--config":
         AppDelegate.calls = PhoneCalls(keyFile: config.calls == true ? config.hotspotKeyFile : nil)
         AppDelegate.clickNLoad = ClickNLoad(config: config.ferry)
         AppDelegate.ferryCaptchas = FerryCaptchas(config: config.ferry)
+        AppDelegate.ferryDownloads = FerryDownloads(config: config.ferry)
     }
     PrismApp.main()
 
@@ -202,6 +206,23 @@ case "ferry-captchas":
             let captchas = FerryCaptchas(config: config.ferry)
             captchas.start()
             withExtendedLifetime(captchas) { app.run() }
+        }
+    } catch {
+        fail("cannot read the configuration: \(error.localizedDescription)")
+    }
+
+case "ferry-downloads":
+    // Only the downloads Ferry needs a browser for, in the foreground.
+    guard arguments.count == 3, arguments[1] == "--config" else { usage() }
+    do {
+        let config = try Config.load(arguments[2])
+        guard config.ferry != nil else { fail("no ferry in \(arguments[2])") }
+        MainActor.assumeIsolated {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.accessory)
+            let downloads = FerryDownloads(config: config.ferry)
+            downloads.start()
+            withExtendedLifetime(downloads) { app.run() }
         }
     } catch {
         fail("cannot read the configuration: \(error.localizedDescription)")
