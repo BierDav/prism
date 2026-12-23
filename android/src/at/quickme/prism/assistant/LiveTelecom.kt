@@ -12,7 +12,11 @@
 // The call only carries state: Live keeps its own audio (LiveConversation),
 // its notification and its foreground service (LiveCall.kt). The call's
 // silence and Live's mute go together both ways; a disconnect from elsewhere
-// (a car, a watch, another call) ends Live.
+// (a car, a watch, another call) ends Live. It can't be held, and Telecom
+// dials no phone call while it is up (it asks in a dialog whether to end it,
+// and refuses further ones: "Call cannot be placed due to your
+// at.quickme.prism call"). So for a call the owner asks Prism for it ends first
+// ([finish], LiveCall.handOver), and a new one starts after that call.
 
 package at.quickme.prism.assistant
 
@@ -32,9 +36,11 @@ import at.quickme.prism.AudioContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Live's call in Telecom while [LiveCall] runs one; does nothing before Android 14. Main thread. */
 internal class LiveTelecom(
@@ -47,6 +53,8 @@ internal class LiveTelecom(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var started = false
     private var ended = false
+    /** Runs for as long as Telecom has the call. */
+    private var running: Job? = null
     /** Live's mute, as the call last heard it: the silence the call starts with, too. */
     private var muted = false
     /** Telecom's own (the whole phone's) mute, which another surface may set. */
@@ -65,7 +73,7 @@ internal class LiveTelecom(
         // call starts, before it says the call is active, and Live must not
         // take that loss for another app's.
         setUp(true)
-        scope.launch {
+        running = scope.launch {
             try {
                 add()
             } catch (e: CancellationException) {
@@ -103,6 +111,12 @@ internal class LiveTelecom(
             call.disconnect(DisconnectCause(DisconnectCause.LOCAL))
             scope.cancel()
         }
+    }
+
+    /** [end], and waits until Telecom has let go of the call (also one still being added): it takes another only then. */
+    suspend fun finish() {
+        end()
+        if (withTimeoutOrNull(FINISH_MS) { running?.join() ?: Unit } == null) Log.w(TAG, "Telecom still has Live's call")
     }
 
     private fun setUp(value: Boolean) {
@@ -185,5 +199,6 @@ internal class LiveTelecom(
     private companion object {
         const val TAG = "PrismLive"
         const val SCHEME = "prism"
+        const val FINISH_MS = 3_000L
     }
 }

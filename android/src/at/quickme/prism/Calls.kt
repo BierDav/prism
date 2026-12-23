@@ -16,10 +16,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
 import android.util.Log
+import at.quickme.prism.assistant.PhoneCalls
 import at.quickme.prism.core.CallLink
 import at.quickme.prism.core.HotspotToken
 import at.quickme.prism.shell.CallBridge
@@ -58,9 +58,7 @@ object Calls {
                             err = "missing CALL_PHONE permission"
                         } else {
                             Log.i(TAG, "dialing requested number from ${req.requestedBy}")
-                            val intent = Intent(Intent.ACTION_CALL, Uri.fromParts("tel", number, null))
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            app.startActivity(intent)
+                            PhoneCalls.place(app, number)
                         }
                     } catch (e: Exception) {
                         err = e.message ?: e.javaClass.simpleName

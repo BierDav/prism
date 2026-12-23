@@ -44,6 +44,15 @@ class LiveGptLiveTest {
     }
 
     @Test
+    fun afterAPhoneCallLiveKnowsItIsOverAndSaysNothingOfIt() {
+        val event = parse(LiveConversationProtocol.liveAfterCall(listOf("Calling Anna.")))
+        // Not "speakable": "Calling Anna" would be said after the call with Anna.
+        assertEquals("commentary", event["channel"]!!.jsonPrimitive.content)
+        val text = event["content"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content
+        assertTrue("Don't place it again" in text && "Calling Anna." in text)
+    }
+
+    @Test
     fun delegationRepliesComeInCodexSizedAppends() {
         val text = "ä".repeat(400) // 800 bytes
         val events = LiveConversationProtocol.liveDelegationReply("dlg_1", text, commentary = false).map(::parse)

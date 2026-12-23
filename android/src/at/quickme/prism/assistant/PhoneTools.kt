@@ -395,9 +395,8 @@ internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): L
         ) {
             override suspend fun run(args: Args): ToolOutput {
                 guard.allow(c, Tools.CALL, args.json.texts())
-                Grants.require(c, Manifest.permission.CALL_PHONE)
                 val (name, number) = withContext(Dispatchers.IO) { contacts.resolve(args.string("to")) }
-                c.launch(Intent(Intent.ACTION_CALL, Uri.fromParts("tel", number, null)))
+                PhoneCalls.place(c, number)
                 return ToolOutput("Calling $name ($number).", CallCard(name, number))
             }
         },

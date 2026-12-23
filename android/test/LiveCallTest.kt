@@ -15,4 +15,11 @@ class LiveCallTest {
         assertEquals("Mic muted", liveState(Phase.Reconnecting, muted = true))
         assertEquals("Reconnecting…", liveState(Phase.Reconnecting, muted = false))
     }
+
+    @Test
+    fun a_live_paused_for_a_phone_call_says_so_first() {
+        assertEquals("Paused for your call", liveState(Phase.OnHold, muted = false, onPhoneCall = true))
+        assertEquals("Paused for your call, mic muted", liveState(Phase.OnHold, muted = true, onPhoneCall = true))
+        assertEquals("On hold", liveState(Phase.OnHold, muted = false))
+    }
 }
