@@ -12,12 +12,20 @@
 // So the watch tries its own ports instead: adbd listens for wireless
 // debugging on all addresses, loopback too, on a port from the kernel's
 // ephemeral range, and answers an adb CNXN with STLS (it wants TLS next),
-// which nothing else does. A closed loopback port refuses at once, so a scan
-// of the range takes about a second; the last port found is tried first.
+// which nothing else does. A scan of the range (some 28,000 ports) costs the
+// watch seconds of CPU, so core/PortSearch.kt decides when one may run: never
+// while wireless debugging is off, and rarely after one that found nothing.
 
 package at.quickme.prism.shell
 
+import android.content.Context
+import android.os.SystemClock
+import android.provider.Settings
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
+import at.quickme.prism.core.PortSearch
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
@@ -29,7 +37,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 internal object AdbdPort {
     private const val TAG = "PrismAdbdPort"
-    private const val THREADS = 8
+    private const val THREADS = 2
     private const val CONNECT_MS = 250
     private const val READ_MS = 1_000
 
@@ -37,13 +45,50 @@ internal object AdbdPort {
     private const val A_CNXN = 0x4e584e43
     private const val A_STLS = 0x534c5453
 
+    /** Every address of both families (::), as adbd listens. */
+    private val ANY: InetAddress = InetAddress.getByAddress(ByteArray(16))
+
+    @Volatile private var search: PortSearch? = null
+
+    /** The one search of this process: Signal and the phone's bridge (watch/AdbBridge.kt) share what it knows. */
+    fun search(c: Context): PortSearch = search ?: synchronized(this) {
+        search ?: PortSearch(
+            on = { Signal.wirelessDebugging(c.applicationContext) },
+            told = { Shell.property("service.adb.tls.port")?.toIntOrNull() },
+            answers = ::isAdbdTls,
+            scan = ::scan,
+            clock = SystemClock::elapsedRealtime,
+            store = Stored(c.applicationContext),
+        ).also { search = it }
+    }
+
+    /** What the search knows, kept until the next boot: adbd's port and [SystemClock.elapsedRealtime] end with it. */
+    private class Stored(private val c: Context) : PortSearch.Store {
+        private val prefs = c.getSharedPreferences("adbd_port", Context.MODE_PRIVATE)
+        private fun boot() = Settings.Global.getInt(c.contentResolver, Settings.Global.BOOT_COUNT, 0)
+
+        override fun load(): PortSearch.State {
+            if (prefs.getInt("boot", -1) != boot()) return PortSearch.State()
+            return PortSearch.State(
+                port = prefs.getInt("port", 0).takeIf { it != 0 },
+                scannedAt = prefs.getLong("scanned_at", -1).takeIf { it >= 0 },
+                misses = prefs.getInt("misses", 0),
+            )
+        }
+
+        override fun save(state: PortSearch.State) = prefs.edit()
+            .putInt("boot", boot())
+            .putInt("port", state.port ?: 0)
+            .putLong("scanned_at", state.scannedAt ?: -1)
+            .putInt("misses", state.misses)
+            .apply()
+    }
+
     /**
-     * adbd's wireless-debugging port, trying [hint] first; null if none
-     * listens. [skip] is never probed (the pairing port: a stray connection
-     * would use up one of its attempts). Blocks: not on the main thread.
+     * Tries every port adbd could have but [skip] (the pairing port: a stray
+     * connection would use up one of its attempts).
      */
-    fun find(hint: Int?, skip: Int? = null): Int? {
-        if (hint != null && hint != skip && isAdbdTls(hint)) return hint
+    private fun scan(skip: Int?): Int? {
         val (low, high) = range()
         val started = System.nanoTime()
         val found = AtomicInteger(0)
@@ -51,7 +96,7 @@ internal object AdbdPort {
             Thread({
                 var port = low + t
                 while (port <= high && found.get() == 0) {
-                    if (port != hint && port != skip && isAdbdTls(port)) found.compareAndSet(0, port)
+                    if (port != skip && taken(port) && isAdbdTls(port)) found.compareAndSet(0, port)
                     port += THREADS
                 }
             }, "prism-adbd-port-$t").apply {
@@ -63,6 +108,33 @@ internal object AdbdPort {
         val port = found.get().takeIf { it != 0 }
         Log.i(TAG, "scanned $low-$high in ${(System.nanoTime() - started) / 1_000_000} ms: ${port ?: "no wireless debugging"}")
         return port
+    }
+
+    /**
+     * Whether anything holds [port]: only then binding it fails. It tells the
+     * few ports worth a connection from the free ones for a fraction of what
+     * connecting to each costs (no handshake, no exception for a free port).
+     */
+    private fun taken(port: Int): Boolean {
+        val fd = try {
+            Os.socket(OsConstants.AF_INET6, OsConstants.SOCK_STREAM, 0)
+        } catch (e: ErrnoException) {
+            return true // can't tell: connect to it
+        }
+        return try {
+            Os.bind(fd, ANY, port)
+            false
+        } catch (e: ErrnoException) {
+            true
+        } catch (e: IOException) {
+            true
+        } finally {
+            try {
+                Os.close(fd)
+            } catch (e: ErrnoException) {
+                // Closed all the same.
+            }
+        }
     }
 
     /** The kernel's ephemeral range, where adbd's port comes from. */
@@ -79,7 +151,7 @@ internal object AdbdPort {
     }
 
     /** Whether adbd's TLS server listens on [port]: it answers CNXN with STLS. */
-    fun isAdbdTls(port: Int): Boolean = try {
+    private fun isAdbdTls(port: Int): Boolean = try {
         Socket().use { s ->
             s.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), port), CONNECT_MS)
             s.soTimeout = READ_MS
