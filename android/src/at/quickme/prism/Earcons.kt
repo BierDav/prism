@@ -132,7 +132,10 @@ internal class Earcons(private val context: Context) {
                 null
             }
             sound.player = player
-            if (player == null) return@post finish(sound)
+            if (player == null) {
+                loudUntil = Long.MIN_VALUE
+                return@post finish(sound)
+            }
             // Held until it ends: a player nothing refers to is released when it is collected, mid-sound.
             playing += sound
             player.setOnCompletionListener { finish(sound) }
@@ -141,7 +144,8 @@ internal class Earcons(private val context: Context) {
             if (sound.stopped) return@post finish(sound)
             try {
                 player.start()
-                loudUntil = SystemClock.elapsedRealtime() + LOUD_MS
+                // On the owner's ears, it doesn't reach the microphone.
+                loudUntil = if (headphones()) Long.MIN_VALUE else SystemClock.elapsedRealtime() + LOUD_MS
             } catch (e: IllegalStateException) {
                 Log.w("PrismEarcons", "could not start a sound", e)
                 finish(sound)

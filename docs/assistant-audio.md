@@ -111,10 +111,11 @@ still hears and answers it, unless no session comes within a minute, which it
 says in the chat. On the speaker, Live's start sound or the unmute chime is in
 the recording too. Both models understand words over it, and GPT-Live doesn't
 answer it alone. gpt-realtime does: it took the start sound for "Oh". So its
-part of the recording goes there only once something is said after it, and is
-dropped if a second passes without. After every mute, Live sends 5 s of silence,
-which tells the model that you are done: a muted WebRTC sends nothing, and
-GPT-Live then sometimes kept waiting for more.
+part of the recording goes there only once something is said before or after it,
+and is dropped if nothing is said for a second once the session is up and the
+sound is over. After every mute, Live sends 5 s of silence, which tells the
+model that you are done: a muted WebRTC sends nothing, and GPT-Live then
+sometimes kept waiting for more.
 
 Live keeps its call and chat open with the screen locked or when the gateway
 connection drops. The call

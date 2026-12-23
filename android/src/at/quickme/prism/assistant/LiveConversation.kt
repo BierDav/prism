@@ -1765,7 +1765,7 @@ internal class LiveConversation(
         const val PARK_AFTER_MS = 10_000L
         /** How long what was said before muting again waits for a session. */
         private const val BACKLOG_WAIT_MS = 60_000L
-        /** How long gpt-realtime's first words may take to follow Prism's own sound. */
+        /** How long gpt-realtime's first words may take, once it is ready and Prism's own sound is over. */
         private const val CHIME_WAIT_MS = 1_000L
         /** 5 s of silence, sent at once: gpt-realtime waits up to 4 s for more of a sentence that seems unfinished. */
         private const val TURN_END_FRAMES = 250
