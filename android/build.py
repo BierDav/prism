@@ -13,18 +13,21 @@ The version code must grow with every build the phone installs: by default
 it is the commit's time (seconds, fits Android's int until 2038), the name
 1.0-<short commit>, with -dirty for uncommitted changes. The toolchain reads
 them from version.module-template.yaml only, so this writes them there for
-the build and puts the file back afterwards.
+the build and puts the file back afterwards. It does the same with the key of
+Google's Maps SDK (res/values/maps.xml), if PRISM_MAPS_API_KEY is set.
 """
 
 import argparse
 import glob
 import os
+import re
 import subprocess
 import sys
 
 ANDROID = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(ANDROID)
 VERSION_FILE = os.path.join(ANDROID, "version.module-template.yaml")
+MAPS_FILE = os.path.join(ANDROID, "res", "values", "maps.xml")
 
 
 def log(*args):
@@ -49,8 +52,13 @@ def build(version_code=None, version_name=None):
         code, name = default_version()
         version_code = code if version_code is None else version_code
         version_name = name if version_name is None else version_name
+    maps_key = os.environ.get("PRISM_MAPS_API_KEY", "").strip()
+    if maps_key and not re.fullmatch(r"[A-Za-z0-9_-]+", maps_key):
+        sys.exit("android-build: PRISM_MAPS_API_KEY is not an API key")
     with open(VERSION_FILE) as f:
         original = f.read()
+    with open(MAPS_FILE) as f:
+        original_maps = f.read()
     stamped = (
         "# Written by build.py for this build; it puts the original back.\n"
         "settings:\n"
@@ -62,6 +70,9 @@ def build(version_code=None, version_name=None):
     try:
         with open(VERSION_FILE, "w") as f:
             f.write(stamped)
+        if maps_key:
+            with open(MAPS_FILE, "w") as f:
+                f.write(original_maps.replace("></string>", ">%s</string>" % maps_key))
         subprocess.run(
             [os.path.join(ROOT, "kotlin"), "build", "-m", "android", "-v", "release"],
             cwd=ROOT,
@@ -71,6 +82,8 @@ def build(version_code=None, version_name=None):
     finally:
         with open(VERSION_FILE, "w") as f:
             f.write(original)
+        with open(MAPS_FILE, "w") as f:
+            f.write(original_maps)
     task_dir = os.path.join(ROOT, "build", "tasks", "_android_buildAndroidRelease")
     apks = glob.glob(os.path.join(task_dir, "*.apk"))
     if not apks:

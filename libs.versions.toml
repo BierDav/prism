@@ -71,6 +71,8 @@ a2ui-compose-runtime = { module = "androidx.a2ui.compose:compose-runtime", versi
 # Data Layer between the phone and the watch, Wear Compose for the watch's
 # screens, and Wear's text input (voice, keyboard) for its answers.
 play-services-wearable = { module = "com.google.android.gms:play-services-wearable", version = "20.0.1" }
+# The map in the assistant's chat (android/src/at/quickme/prism/assistant/a2ui/MapUi.kt).
+play-services-maps = { module = "com.google.android.gms:play-services-maps", version = "20.1.0" }
 coroutines-play-services = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-play-services", version.ref = "coroutines" }
 wear-compose-material3 = { module = "androidx.wear.compose:compose-material3", version = "1.7.2" }
 wear-compose-foundation = { module = "androidx.wear.compose:compose-foundation", version = "1.7.2" }

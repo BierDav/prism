@@ -164,7 +164,7 @@ internal fun catalogComponents(displayOnly: Boolean): List<A2uiComponent> {
         TextUi(displayOnly = displayOnly), ImageUi, IconUi, VideoUi, AudioUi,
         RowUi, ColumnUi, ListUi, CardUi, TabsUi, ModalUi,
         DividerUi, ButtonUi, TextFieldUi, CheckBoxUi, ChoicePickerUi, SliderUi, DateTimeUi,
-    ) + statusComponents + PrismCatalog.cards.map(::CardComponent) + ToolResultComponent
+    ) + statusComponents + MapComponent + PrismCatalog.cards.map(::CardComponent) + ToolResultComponent
     return if (displayOnly) all.filter { it.name in ThreadStatus.DISPLAY_ONLY } else all
 }
 

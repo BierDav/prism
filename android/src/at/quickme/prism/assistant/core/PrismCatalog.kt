@@ -49,9 +49,15 @@ object PrismCatalog {
 
         /** A Checklist's items: a list of {label, state}, or a binding. */
         CHECKLIST,
+
+        /** A list of objects with the properties [Prop.item], or a binding. */
+        ITEMS,
     }
 
-    data class Prop(val name: String, val kind: Kind, val required: Boolean = false, val values: List<String> = emptyList())
+    data class Prop(
+        val name: String, val kind: Kind, val required: Boolean = false, val values: List<String> = emptyList(),
+        val item: List<Prop> = emptyList(),
+    )
 
     /** A component: its name, what it is for, its properties; [card] for the assistant's cards. */
     class Spec(val name: String, val description: String, props: List<Prop>, val card: KSerializer<out Card>? = null) {
@@ -145,6 +151,21 @@ object PrismCatalog {
         Spec("Checklist", "Steps with where each stands; the active one spins.", listOf(p("title", Kind.DYN_STRING), p("items", Kind.CHECKLIST, true))),
     )
 
+    private val PLACE = listOf(p("latitude", Kind.DYN_NUMBER, true), p("longitude", Kind.DYN_NUMBER, true))
+    private val COLOR = Prop("color", Kind.ENUM, false, MapParts.COLORS)
+
+    /** A map in the chat; not for a thread's status, which loads nothing. */
+    val map = Spec(
+        "Map",
+        "A map with places marked on it; the owner can open it large and move it. A marker's badge is a number, letter or emoji in its pin; " +
+            "a line joins points in order (it is no route); a circle's radius is in metres.",
+        listOf(
+            Prop("markers", Kind.ITEMS, true, item = PLACE + listOf(p("label", Kind.DYN_STRING, true), p("detail", Kind.DYN_STRING), p("badge", Kind.DYN_STRING), COLOR)),
+            Prop("lines", Kind.ITEMS, item = listOf(Prop("points", Kind.ITEMS, true, item = PLACE), COLOR, p("dashed", Kind.BOOLEAN))),
+            Prop("circles", Kind.ITEMS, item = PLACE + listOf(p("radius", Kind.DYN_NUMBER, true), COLOR)),
+        ),
+    )
+
     /** The assistant's cards as components: their properties are the cards' fields. */
     val cards: List<Spec> = listOf(
         card("Weather", "The weather card (get_weather).", WeatherCard.serializer()),
@@ -182,7 +203,7 @@ object PrismCatalog {
         listOf(p("call", Kind.STRING, true)),
     )
 
-    val all: Map<String, Spec> = (basic + status + cards + toolResult).associateBy { it.name }
+    val all: Map<String, Spec> = (basic + status + map + cards + toolResult).associateBy { it.name }
 
     /** The component that shows [card]. */
     fun specOf(card: Card): Spec = cards.first { it.card!!.descriptor.serialName == cardSerializer(card).descriptor.serialName }
@@ -209,7 +230,7 @@ object PrismCatalog {
     /** The catalog in a few lines, for the model (show_ui's description). */
     fun describe(): String = buildString {
         append("Basic: ")
-        append((basic + status).joinToString("; ") { s -> s.name + "(" + s.props.filter { it.name != "weight" && !it.name.startsWith("@") }.joinToString(", ") { pr -> describe(pr) } + ")" })
+        append((basic + status + map).joinToString("; ") { s -> s.name + "(" + s.props.filter { it.name != "weight" && !it.name.startsWith("@") }.joinToString(", ") { pr -> describe(pr) } + ")" })
         append(". Prism cards (properties are the card's fields): ")
         append(cards.joinToString("; ") { s -> s.name + "(" + s.props.filter { it.name != "weight" && !it.name.startsWith("@") }.joinToString(", ") { pr -> pr.name + if (pr.required) "*" else "" } + ")" })
         append(". ToolResult(call*): a tool's own card from this chat, by the name its result gave (\"c…\"); its buttons act on the phone (prefer it to a card component of your own for what a tool did).")
@@ -224,6 +245,7 @@ object PrismCatalog {
         Kind.OPTIONS -> ": [{label, value}]"
         Kind.TABS -> ": [{title, child}]"
         Kind.CHECKLIST -> ": [{label, state: ${CHECKLIST_STATES.joinToString("|")}}]"
+        Kind.ITEMS -> ": [{" + p.item.joinToString(", ") { describe(it) } + "}]"
         else -> ""
     }
 
@@ -273,6 +295,7 @@ object PrismCatalog {
             edges[id] = refs
             if (spec.card != null) cardError(s, c, spec)?.let { errors += "\"$id\" ($type): $it" }
             if (type == "Slider") range(c)?.let { errors += "\"$id\" (Slider): $it" }
+            if (type == map.name) places(c, "\"$id\" (Map)", errors)
             if (type == "Progress") {
                 val v = (c["value"] as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toDoubleOrNull()
                 if (v != null && v !in 0.0..1.0) errors += "\"$id\" (Progress): value must be from 0 to 1"
@@ -309,6 +332,22 @@ object PrismCatalog {
                     }
                 }
                 else -> if (!binding(v, at, errors)) bad("a list of {label, state} or a binding")
+            }
+            Kind.ITEMS -> when (v) {
+                is JsonArray -> v.forEachIndexed { i, item ->
+                    val o = item as? JsonObject
+                    if (o == null) {
+                        errors += "$at[$i] must be an object {${prop.item.joinToString(", ") { it.name }}}"
+                        return@forEachIndexed
+                    }
+                    for ((key, value) in o) {
+                        val field = prop.item.firstOrNull { it.name == key }
+                        if (field == null) errors += "$at[$i] has no \"$key\"; it takes ${prop.item.joinToString(", ") { it.name }}"
+                        else check(field, value, "$at[$i].$key", ids, refs, errors)
+                    }
+                    for (field in prop.item) if (field.required && field.name !in o) errors += "$at[$i] needs a \"${field.name}\""
+                }
+                else -> if (!binding(v, at, errors)) bad("a list of {${prop.item.joinToString(", ") { it.name }}} or a binding")
             }
             Kind.DYN_STRINGS -> if (!(v is JsonArray && v.all { it is JsonPrimitive && it.isString }) && !binding(v, at, errors)) bad("a list of strings or a binding")
             Kind.DYN_ANY -> if (v is JsonObject) binding(v, at, errors)
@@ -362,6 +401,20 @@ object PrismCatalog {
         // A written value must lie in the range (a bound one is shown at the nearest end).
         val value = (c["value"] as? JsonPrimitive)?.content?.toDoubleOrNull() ?: return null
         return if (value in min..max) null else "value ($value) must be from min ($min) to max ($max)"
+    }
+
+    /** What of [c], a Map, has no place on a map (written values only; what is bound is left out when it is drawn). */
+    private fun places(c: JsonObject, at: String, errors: MutableList<String>) {
+        fun number(o: JsonObject, key: String) = (o[key] as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toDoubleOrNull()
+        fun objects(v: JsonElement?) = (v as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+        if ((c["markers"] as? JsonArray)?.isEmpty() == true) errors += "$at: markers needs at least one marker"
+        val lines = objects(c["lines"])
+        for (o in objects(c["markers"]) + objects(c["circles"]) + lines.flatMap { objects(it["points"]) }) {
+            number(o, "latitude")?.let { if (it !in -90.0..90.0) errors += "$at: latitude $it must be from -90 to 90" }
+            number(o, "longitude")?.let { if (it !in -180.0..180.0) errors += "$at: longitude $it must be from -180 to 180" }
+            number(o, "radius")?.let { if (it <= 0) errors += "$at: a circle's radius must be above 0" }
+        }
+        for (l in lines) if ((l["points"] as? JsonArray)?.let { it.size < 2 } == true) errors += "$at: a line needs at least two points"
     }
 
     private fun isNull(v: JsonElement) = v is kotlinx.serialization.json.JsonNull

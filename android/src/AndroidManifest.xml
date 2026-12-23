@@ -129,6 +129,8 @@
              camera-extensions' own manifest entry, which this build doesn't merge. -->
         <uses-library android:name="androidx.camera.extensions.impl" android:required="false" />
         <meta-data android:name="com.google.android.wearable.standalone" android:value="true" />
+        <!-- The map in the assistant's chat (assistant/a2ui/MapUi.kt). -->
+        <meta-data android:name="com.google.android.geo.API_KEY" android:value="@string/maps_api_key" />
         <!-- Managed configuration, if an MDM sets it (Settings.kt). -->
         <meta-data android:name="android.content.APP_RESTRICTIONS" android:resource="@xml/app_restrictions" />
         <!-- Sentry is initialized programmatically in PrismApplication.kt. -->
