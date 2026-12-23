@@ -243,6 +243,19 @@ internal class LiveConversation(
     private var ended = false
     private var ready = false
     private var held = false
+    /**
+     * A phone call the owner asked Prism for goes on (LiveCall.handOver): Live
+     * is held and [parked], with no microphone, voice, audio focus or session,
+     * until [resumeAfterCall]. Muting still counts, for after the call.
+     */
+    var onPhoneCall by mutableStateOf(false)
+        private set
+    /** How many phone calls Live made way for. */
+    private var phoneCalls = 0
+    /** A phone call was made since the last session: the next one hears of it, with [duringCall]. */
+    private var afterCall = false
+    /** What tasks came to while the call they placed went on: old news once Live is back. */
+    private val duringCall = ArrayList<String>()
     private var needsResponse = false
     private var responseRequested = false
     /** The turn the response asked for answers; a later turn supersedes it. */
@@ -490,6 +503,10 @@ internal class LiveConversation(
         liveReadyAt = SystemClock.elapsedRealtime()
         ready = true
         if (!held) startCommunicationAudio(output = false)
+        if (afterCall && session.send(LiveConversationProtocol.liveAfterCall(duringCall))) {
+            afterCall = false
+            duringCall.clear()
+        }
         if (undelivered.isNotEmpty()) scope.launch {
             // Live often asks for them itself first, from the chat (runDelegation).
             delay(ASKS_AGAIN_MS)
@@ -720,6 +737,7 @@ internal class LiveConversation(
             if (ended) return@launch
             if (!held) phase = Phase.Thinking
             log("gpt-live delegation started")
+            val callsBefore = phoneCalls
             val camera = if (videoOn && rtc === session) session.snapshot()?.let { AssistAttachment(it, "image/jpeg", "camera.jpg") } else null
             val done = try {
                 delegate.run(LiveConversationProtocol.delegationTask(task, history()), camera) { step ->
@@ -734,7 +752,16 @@ internal class LiveConversation(
             if (ended) return@launch
             asked.done = done
             val now = rtc
-            if (now == null || !ready || !deliver(now, asked.item.takeIf { now === asked.session }, done)) undelivered += done
+            if (phoneCalls != callsBefore) {
+                // It placed a phone call, over by the time Live can speak: "Calling Anna" isn't said after that,
+                // also not to a session that hands the task on again from the chat.
+                // Reports it read stay unread: nobody heard them.
+                val over = LiveDelegate.Done(LiveConversationProtocol.callOver(done.text))
+                asked.done = over
+                if (now != null && ready && now === asked.session) deliver(now, asked.item, over)
+                else if (now != null && ready && !afterCall) now.send(LiveConversationProtocol.liveAfterCall(listOf(done.text)))
+                else duringCall += done.text
+            } else if (now == null || !ready || !deliver(now, asked.item.takeIf { now === asked.session }, done)) undelivered += done
             active()
         }
     }
@@ -903,14 +930,86 @@ internal class LiveConversation(
             end(unavailable)
             return false
         }
-        // As a call in Telecom (LiveTelecom), the call's own focus replaces
-        // Live's, and nothing else gets focus while it lasts.
-        if (AssistFocus.take(context, forLiveCall = true) {
-                if (AudioContext.liveTelecomCall) log("audio focus went to Live's call")
-                else end("Live stopped when another app took audio focus.")
-            }) return true
+        if (askFocus()) return true
         end("Live couldn't take audio focus.")
         return false
+    }
+
+    // As a call in Telecom (LiveTelecom), the call's own focus replaces
+    // Live's, and nothing else gets focus while it lasts.
+    private fun askFocus() = AssistFocus.take(context, forLiveCall = true) {
+        if (AudioContext.liveTelecomCall) log("audio focus went to Live's call")
+        else end("Live stopped when another app took audio focus.")
+    }
+
+    /**
+     * The owner asked for a phone call: Live lets go of everything it could
+     * hear or say in it, at once and without a sound, and closes its session.
+     * The conversation, its chat and its notification stay.
+     */
+    fun pauseForCall() {
+        if (ended || onPhoneCall) return
+        log("paused for a phone call muted=$muted parked=$parked")
+        onPhoneCall = true
+        // First: a send that fails below then can't open the microphone again (connectionLost).
+        held = true
+        stopAnnouncement()
+        lastWords?.cancel()
+        lastWords = null
+        // The call asked for, if GPT-Live has yet to write it down: the chat has it, as after a lost session.
+        unwritten?.let { liveTurn(user = true, it) }
+        unwritten = null
+        unheardVoice = false
+        askingAgain?.cancel()
+        // Muted, it would say in the call that a line stayed unanswered.
+        parking?.cancel()
+        unanswered = false
+        sending?.cancel()
+        stopHearing()
+        speechActive = false
+        needsResponse = false
+        turnVersion++
+        interrupt(cancel = true)
+        responseRequested = false
+        responseActive = false
+        if (parked) backlog.clear() else park()
+        spoken = false
+        phase = Phase.OnHold
+        releaseCommunicationAudio()
+        AssistFocus.release()
+    }
+
+    /** The phone took the call Live is paused for. */
+    fun phoneCallBegan() {
+        phoneCalls++
+        afterCall = true
+    }
+
+    /**
+     * The phone call is over, or never was: the same Live goes on as the owner
+     * left it, listening, or muted if they muted it before or during the call.
+     * False, still paused, while Android keeps the audio focus from it.
+     */
+    fun resumeAfterCall(): Boolean {
+        if (ended || !onPhoneCall) return true
+        if (!askFocus()) return false
+        log("back after the phone call muted=$muted")
+        onPhoneCall = false
+        held = false
+        phase = Phase.Listening
+        active()
+        startCommunicationAudio(output = false)
+        if (muted) {
+            // What a task came to ("couldn't call") is said muted too.
+            if (toolCall?.isActive == true || undelivered.isNotEmpty()) wake()
+            parkWhenQuiet()
+        } else {
+            earcons.liveUnmute()
+            muteChimeAt = SystemClock.elapsedRealtime()
+            hear()
+            wake()
+        }
+        return true
     }
 
     fun hold() {
@@ -967,6 +1066,8 @@ internal class LiveConversation(
         if (ended || on == muted) return
         muted = on
         log("muted=$on parked=$parked")
+        // For after the phone call (resumeAfterCall): now nothing listens, and a sound would go into the call.
+        if (onPhoneCall) return
         if (on) earcons.liveMute() else earcons.liveUnmute()
         muteChimeAt = SystemClock.elapsedRealtime()
         active()
@@ -1931,7 +2032,8 @@ internal class LiveConversation(
         sending?.cancel()
         backlog.clear()
         // Its start played with the tap (start()): the end plays as the field turns back.
-        if (message == null) earcons.liveEnd() else earcons.liveError()
+        // In a phone call, neither: it would sound into that.
+        if (!onPhoneCall) if (message == null) earcons.liveEnd() else earcons.liveError()
         deadline?.cancel()
         renewal?.cancel()
         reconnecting?.cancel()

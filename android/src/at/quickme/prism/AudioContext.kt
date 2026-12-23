@@ -45,6 +45,7 @@ import android.os.SystemClock
 import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
 import android.util.Log
+import at.quickme.prism.assistant.core.LineState
 import at.quickme.prism.core.AudioInputs
 import at.quickme.prism.core.AudioOut
 import at.quickme.prism.core.AudioState
@@ -255,6 +256,24 @@ object AudioContext {
     } catch (e: SecurityException) {
         false
     }
+
+    /**
+     * What the phone's line does now. The audio mode is a call's from its
+     * connecting on; Telecom and the call state have it only once it dials.
+     * Any thread, but it can block (see [worker]).
+     */
+    internal fun line(c: Context): LineState {
+        val a = c.applicationContext
+        if (!now(a).busy) return LineState.Idle
+        // Not allowed to read the call state: the audio mode is all there is.
+        val blind = a.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED
+        return if (blind || telecomInCall(a) || callState(a) != AudioState.CALL_STATE_IDLE) LineState.Calling else LineState.Connecting
+    }
+
+    /** Whether anything records a voice call's microphone now, Live included. Any thread, but it can block. */
+    internal fun voiceRecording(c: Context): Boolean =
+        c.applicationContext.getSystemService(AudioManager::class.java).activeRecordingConfigurations
+            .any { it.clientAudioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION }
 
     /** Where Prism's own sound goes now (the earcons': Earcons.kt). Any thread. */
     @JvmStatic
