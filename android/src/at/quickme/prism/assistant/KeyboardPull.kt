@@ -27,9 +27,14 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Velocity
@@ -58,11 +63,13 @@ internal class KeyboardPull(
     /** Where it goes once let go. */
     private var stays = true
     private var settling: Job? = null
+    private var holding: Job? = null
 
     /**
      * The keyboard's height (px) just after it was let stay, else 0. While
      * it is ours, Android has the window's insets without it, and Compose
-     * reads those for a moment as we give it back: the chat would jump.
+     * reads those for a moment as we give it back: the chat and the field
+     * would jump, and the field let go of the focus ([LocalKeyboardHeld]).
      */
     var held by mutableIntStateOf(0)
         private set
@@ -107,13 +114,23 @@ internal class KeyboardPull(
         if (controller != null) finish(stays)
     }
 
-    val connection = object : NestedScrollConnection {
-        override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset =
-            if (source == NestedScrollSource.UserInput) Offset(0f, drag(available.y)) else Offset.Zero
+    /** A finger is on the chat. TalkBack's scrolls come as the owner's too, but nothing is let go after them. */
+    private var finger = false
 
-        override suspend fun onPreFling(available: Velocity): Velocity =
-            if (release(available.y)) available else Velocity.Zero
-    }
+    /** On the chat's list: its drags, the keyboard's first. */
+    val drags: Modifier = Modifier
+        .pointerInput(this) {
+            awaitPointerEventScope {
+                while (true) finger = awaitPointerEvent(PointerEventPass.Initial).changes.any { it.pressed }
+            }
+        }
+        .nestedScroll(object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset =
+                if (source == NestedScrollSource.UserInput && (finger || took)) Offset(0f, drag(available.y)) else Offset.Zero
+
+            override suspend fun onPreFling(available: Velocity): Velocity =
+                if (release(available.y)) available else Velocity.Zero
+        })
 
     /** Asks Android for the keyboard, when it is up. */
     private fun ask(): Boolean {
@@ -124,6 +141,7 @@ internal class KeyboardPull(
         drag = KeyboardDrag(height.toFloat())
         letGo = null
         stays = true
+        holding?.cancel()
         held = 0
         val signal = CancellationSignal()
         asking = signal
@@ -199,7 +217,8 @@ internal class KeyboardPull(
         if (!c.isReady) return
         if (shown) {
             held = c.shownStateInsets.bottom
-            scope.launch {
+            holding?.cancel()
+            holding = scope.launch {
                 delay(KEYBOARD_SETTLES_MS)
                 held = 0
             }
@@ -207,6 +226,9 @@ internal class KeyboardPull(
         c.finish(shown)
     }
 }
+
+/** [KeyboardPull.held] for the field under the chat: with the insets' own, how high the keyboard is. */
+internal val LocalKeyboardHeld = staticCompositionLocalOf<() -> Int> { { 0 } }
 
 @Composable
 internal fun rememberKeyboardPull(): KeyboardPull {
@@ -221,7 +243,7 @@ internal fun rememberKeyboardPull(): KeyboardPull {
 }
 
 /** How long the insets may say the keyboard is gone when it isn't, as a drag of it ends. */
-internal const val KEYBOARD_SETTLES_MS = 100L
+private const val KEYBOARD_SETTLES_MS = 100L
 
 /** Let go nearer to where it was than this, the keyboard comes back up. */
 private val KeyboardSlack = 24.dp

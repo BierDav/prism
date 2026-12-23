@@ -10,9 +10,6 @@ class KeyboardDrag(val height: Float) {
     var pulled = 0f
         private set
 
-    /** All the way down. */
-    val down: Boolean get() = height > 0f && pulled >= height
-
     /** The way it has gone, 0..1. */
     val fraction: Float get() = if (height > 0f) pulled / height else 0f
 

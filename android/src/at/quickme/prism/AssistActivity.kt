@@ -2283,8 +2283,10 @@ private fun Composer(
         label = "rows",
     )
     val density0 = LocalDensity.current
-    val imeNow = WindowInsets.ime.getBottom(density0)
-    val imeFull = maxOf(WindowInsets.imeAnimationSource.getBottom(density0), WindowInsets.imeAnimationTarget.getBottom(density0))
+    // Let stay after a drag, the insets are without it for a moment.
+    val imeHeld = at.quickme.prism.assistant.LocalKeyboardHeld.current
+    val imeNow = maxOf(WindowInsets.ime.getBottom(density0), imeHeld())
+    val imeFull = maxOf(WindowInsets.imeAnimationSource.getBottom(density0), WindowInsets.imeAnimationTarget.getBottom(density0), imeHeld())
     // The keyboard rose for this field: followed down to the end, even once
     // the field has let go of the focus.
     // (Not state: the insets recompose this every frame they move.)
@@ -2332,20 +2334,14 @@ private fun Composer(
     LaunchedEffect(text.isNotEmpty(), imeVisible) {
         if ((text.isNotEmpty() || imeVisible) && voice?.active == true) voice.cancel()
     }
-    // No caret without the keyboard: the field lets go of the focus as it
-    // goes. Once it stays gone: as a drag of it ends (KeyboardPull), the
-    // insets are without it for a moment, also when it is let stay.
+    // No caret without the keyboard: the field lets go of the focus as it goes.
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val imeInsets = WindowInsets.ime
     val focusedNow by androidx.compose.runtime.rememberUpdatedState(focused)
     LaunchedEffect(Unit) {
-        snapshotFlow { imeInsets.getBottom(density0) > 0 }
+        snapshotFlow { maxOf(imeInsets.getBottom(density0), imeHeld()) > 0 }
             .drop(1)
-            .collectLatest { up ->
-                if (up) return@collectLatest
-                kotlinx.coroutines.delay(at.quickme.prism.assistant.KEYBOARD_SETTLES_MS)
-                if (focusedNow) focusManager.clearFocus()
-            }
+            .collect { up -> if (!up && focusedNow) focusManager.clearFocus() }
     }
     val dark = overlayDark()
     val plateColors = remember(colors, dark) { PlateColors(colors, dark) }

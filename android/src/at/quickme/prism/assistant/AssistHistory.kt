@@ -739,8 +739,9 @@ internal fun HistoryChat(
     // while the keyboard lingers after the bottom field let go of it.
     var chatFocused by remember { mutableStateOf(false) }
     val ime = WindowInsets.ime
-    val inChatField by remember(ime, density) {
-        androidx.compose.runtime.derivedStateOf { ime.getBottom(density) > 0 && chatFocused && !arriving && !collapsing }
+    fun keyboardUp(): Int = maxOf(ime.getBottom(density), keyboard.held)
+    val inChatField by remember(ime, density, keyboard) {
+        androidx.compose.runtime.derivedStateOf { keyboardUp() > 0 && chatFocused && !arriving && !collapsing }
     }
     val aside by androidx.compose.animation.core.animateFloatAsState(if (inChatField) 1f else 0f, tween(200), label = "fieldAside")
     // The overlay's card lies over the chat at its bottom (as in the overlay),
@@ -942,8 +943,8 @@ internal fun HistoryChat(
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.fillMaxSize()
                                 .onFocusChanged { chatFocused = it.hasFocus }
-                                .above { if (inChatField) ime.getBottom(density) else 0 }
-                                .nestedScroll(keyboard.connection).nestedScroll(overscrollPull).fadeUnderBar(list, padding.calculateTopPadding()),
+                                .above { if (inChatField) keyboardUp() else 0 }
+                                .then(keyboard.drags).nestedScroll(overscrollPull).fadeUnderBar(list, padding.calculateTopPadding()),
                         ) {
                             transcriptItems(transcript, running, surfaces, statuses, now, seen, waiting, busy)
                         }
@@ -968,22 +969,24 @@ internal fun HistoryChat(
                     // Aside (down off the screen, where no tap reaches it) while a field in the chat is typed in.
                     .graphicsLayer {
                         alpha = 1f - aside
-                        translationY = aside * (size.height + ime.getBottom(density))
+                        translationY = aside * (size.height + keyboardUp())
                     },
                 contentAlignment = Alignment.BottomCenter,
             ) {
-                if (composer != null) composer() else at.quickme.prism.AssistComposer(
-                    text = text,
-                    onText = onText,
-                    canSend = configured && canSend,
-                    sending = running,
-                    onSend = onSend,
-                    onStop = onStop,
-                    animate = true,
-                    flat = true,
-                    selectors = {},
-                    modifier = Modifier.fillMaxWidth().widthIn(max = 696.dp),
-                )
+                androidx.compose.runtime.CompositionLocalProvider(LocalKeyboardHeld provides remember(keyboard) { { keyboard.held } }) {
+                    if (composer != null) composer() else at.quickme.prism.AssistComposer(
+                        text = text,
+                        onText = onText,
+                        canSend = configured && canSend,
+                        sending = running,
+                        onSend = onSend,
+                        onStop = onStop,
+                        animate = true,
+                        flat = true,
+                        selectors = {},
+                        modifier = Modifier.fillMaxWidth().widthIn(max = 696.dp),
+                    )
+                }
             }
         }
     }
