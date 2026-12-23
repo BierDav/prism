@@ -105,7 +105,7 @@ internal class LiveConversation(
     private val listens get() = !muted || lastWords != null
     /** When the mute's or unmute's chime last began (elapsed realtime, ms). */
     private var muteChimeAt = 0L
-    /** Whether the owner was speaking as it began: then it goes out with the words. */
+    /** Whether the owner was speaking as it began, as far as is known by now: then it goes out with the words. */
     private var muteChimeOverWords = false
     /**
      * Muted and quiet, Live has no session: no WebRTC or socket, no
@@ -953,8 +953,7 @@ internal class LiveConversation(
      * Whether the microphone may hear only Prism's own sound then (Live's
      * start, a mute or an unmute), with nothing the owner said waiting before it.
      */
-    private fun onlyChime(at: Long) = earcons.mayBeLoud(at) &&
-        (backlog.onlyChime() || backlog.size == 0 && !muteChimeOverWords)
+    private fun onlyChime(at: Long) = earcons.mayBeLoud(at) && !muteChimeOverWords && backlog.wordless()
 
     /** The session is lost: what it may not have heard waits for the next one. */
     private fun unheard() {
@@ -995,7 +994,7 @@ internal class LiveConversation(
             var words = false
             try {
                 while (socket === ws && ready) {
-                    if (!words && backlog.onlyChime()) {
+                    if (!words && !muteChimeOverWords && backlog.onlyChime()) {
                         val now = SystemClock.elapsedRealtime()
                         // The second begins once the session's own recorder hears the owner.
                         if (earcons.mayBeLoud(now) || hearingJob != null) chimeAt = now
@@ -1190,6 +1189,8 @@ internal class LiveConversation(
             "input_audio_buffer.speech_started" -> if (!held) {
                 stopAnnouncement()
                 speechActive = true
+                // Nothing of a chime that waits was sent: these words began before it.
+                muteChimeOverWords = true
                 turnVersion++
                 needsResponse = false
                 interrupt(cancel = false)
