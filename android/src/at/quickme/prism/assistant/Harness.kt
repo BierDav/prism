@@ -45,6 +45,8 @@ import ai.koog.prompt.message.Message
 import ai.koog.prompt.message.MessagePart
 import ai.koog.prompt.message.RequestMetaInfo
 import ai.koog.prompt.message.ResponseMetaInfo
+import ai.koog.prompt.streaming.StreamFrame
+import ai.koog.prompt.streaming.toMessageResponse
 import ai.koog.serialization.JSONElement
 import ai.koog.serialization.JSONObject
 import ai.koog.serialization.JSONPrimitive
@@ -203,6 +205,7 @@ class Harness(
         val registry = ToolRegistry {
             for (t in tools) tool(KoogTool(t, { last = it }, { why = it }, { cardEntry }))
         }
+        val descriptors = registry.tools.map { it.descriptor }
         var progress = sanitize(history)
         val strategy = functionalStrategy<Turn, List<Message>>("prism-assistant") { turn ->
             suspend fun remember() {
@@ -231,11 +234,39 @@ class Harness(
                     for (s in steered) emit(Event.Said(s.shown ?: s.text, s.attachments.map { it.name }, s.attachments.mapNotNull { it.sentFile() }, s.requestId))
                     steered.isNotEmpty()
                 }
+            // The answer under way and the calls it announced, for as long as no response has them.
+            var answerKey = ""
+            var announced = emptyList<StreamedTurn.Call>()
+            var read: StreamedTurn? = null
+            /** An answer that broke off: what the owner has read of it stays, in the chat and for the model. */
+            suspend fun keepRead() {
+                val text = read?.text?.trim().orEmpty()
+                read = null
+                if (text.isEmpty()) return
+                llm.writeSession { appendPrompt { assistant(text) } }
+                remember()
+                emit(Event.Answer(text, answerKey))
+            }
             suspend fun request(allowTools: Boolean): Message.Assistant = try {
-                llm.writeSession { if (allowTools) requestLLM() else requestLLMWithoutTools() }
+                llm.writeSession {
+                    answerKey = "answer-" + ANSWERS.incrementAndGet()
+                    announced = emptyList()
+                    val streamed = StreamedTurn(answerKey, prompt.messages.size)
+                    read = streamed
+                    executor.executeStreaming(prompt, model, if (allowTools) descriptors else emptyList()).collect { frame ->
+                        streamed.take(frame).forEach { emit(it) }
+                        announced = streamed.calls
+                    }
+                    val response = streamed.response()
+                    if (response != null) response.also { appendPrompt { message(it) } }
+                    // A gateway that doesn't stream: the response in one piece.
+                    else if (allowTools) requestLLM() else requestLLMWithoutTools()
+                }.also { read = null }
             } catch (e: CancellationException) {
+                withContext(NonCancellable) { keepRead() }
                 throw e
             } catch (e: Exception) {
+                keepRead()
                 // Drain any steers (including still-preparing ones) before failing
                 // out so they stay in history/transcript and don't split into
                 // multiple follow-up turns if the gateway keeps failing. Kept,
@@ -250,6 +281,11 @@ class Harness(
                 }
                 throw e
             }
+            /** [response] came whole: kept, with its answer in the chat, also when the turn is stopped just now. */
+            suspend fun answered(response: Message.Assistant) = withContext(NonCancellable) {
+                remember()
+                getTextParts(response).joinToString("") { it.text }.takeIf { it.isNotBlank() }?.let { emit(Event.Answer(it, answerKey)) }
+            }
             append(keep = false) { userParts(turn) }
             var response = try {
                 request(allowTools = true)
@@ -259,20 +295,19 @@ class Harness(
                 withContext(NonCancellable) { remember() }
                 throw e
             }
-            remember()
+            answered(response)
             var rounds = 0
             // A task in the browser takes an action a round: it gets more of them.
             var browsing = false
             // Enough rounds: the model answers with what it has, also to what was sent meanwhile.
             fun enough() = rounds >= (if (browsing) BROWSER_ROUNDS else MAX_ROUNDS)
             while (true) {
-                getTextParts(response).joinToString("") { it.text }.takeIf { it.isNotBlank() }?.let { emit(Event.Answer(it)) }
                 val calls = getToolCalls(response)
                 if (calls.isEmpty()) {
                     // Sent as it answered: wait (bounded) for preparing steers and drain them into this turn.
                     if (!append(keep = true, parts = null, finalDrain = true)) break
                     response = request(allowTools = !enough())
-                    remember()
+                    answered(response)
                     continue
                 }
                 if (calls.any { Tools.isBrowser(it.tool) }) browsing = true
@@ -281,7 +316,9 @@ class Harness(
                 var running = -1
                 try {
                     for ((i, call) in calls.withIndex()) {
-                        val callId = (call.id ?: "call").ifEmpty { "call" } + "#" + progress.size + "." + i
+                        // The one it was announced under, as the model named it.
+                        val callId = announced.getOrNull(i)?.takeIf { it.tool == call.tool }?.callId
+                            ?: ((call.id ?: "call").ifEmpty { "call" } + "#" + progress.size + "." + i)
                         val args = runCatching { call.argsJson }.getOrDefault(JsonObject(emptyMap()))
                         emit(Event.ToolStarted(callId, call.tool, Tools.label(call.tool, args)))
                         last = null
@@ -331,7 +368,7 @@ class Harness(
                     }
                 }
                 response = request(allowTools = !enough())
-                remember()
+                answered(response)
             }
             llm.readSession { prompt.messages }.filter { it !is Message.System }
         }
@@ -349,6 +386,53 @@ class Harness(
             toolRegistry = registry,
         )
         return agent.run(Turn(text, attachments, note, found))
+    }
+
+    /**
+     * A response as it streams: its text so far, and each tool as soon as
+     * the model names it. [position]: how many messages come before it, which
+     * with the call's own ID makes the transcript's.
+     */
+    private class StreamedTurn(private val key: String, private val position: Int) {
+        class Call(val callId: String, val tool: String)
+
+        private val frames = ArrayList<StreamFrame>()
+        private val begun = LinkedHashMap<Int, Call>()
+        private val words = StringBuilder()
+        val text get() = words.toString()
+        val calls get() = begun.values.toList()
+
+        /** What [frame] is for the chat. */
+        fun take(frame: StreamFrame): List<Event> {
+            frames += frame
+            return when (frame) {
+                is StreamFrame.TextDelta -> {
+                    words.append(frame.text)
+                    if (frame.text.isEmpty() || words.isBlank()) emptyList() else listOf(Event.AnswerPart(key, text))
+                }
+                is StreamFrame.ToolCallDelta -> {
+                    val name = frame.name?.takeIf { it.isNotBlank() } ?: return emptyList()
+                    val index = frame.index ?: begun.size
+                    if (index in begun) emptyList() else listOf(begin(index, frame.id, name))
+                }
+                is StreamFrame.ToolCallComplete -> {
+                    val args = runCatching { frame.contentJson }.getOrDefault(JsonObject(emptyMap()))
+                    val index = frame.index ?: begun.values.indexOfLast { it.tool == frame.name }.takeIf { it >= 0 } ?: begun.size
+                    listOf(begin(index, frame.id, frame.name, args))
+                }
+                else -> emptyList()
+            }
+        }
+
+        private fun begin(index: Int, id: String?, tool: String, args: JsonObject? = null): Event {
+            val call = begun.getOrPut(index) { Call((id ?: "call").ifEmpty { "call" } + "#" + position + "." + begun.size, tool) }
+            return Event.ToolStarted(call.callId, tool, Tools.label(tool, args ?: JsonObject(emptyMap())), early = args == null)
+        }
+
+        /** The whole response; null when nothing streamed. */
+        fun response(): Message.Assistant? =
+            if (frames.none { it is StreamFrame.TextComplete || it is StreamFrame.TextDelta || it is StreamFrame.ToolCallComplete }) null
+            else frames.toMessageResponse()
     }
 
     private fun RequestMessagePartsBuilder.userParts(turn: Turn) =
@@ -428,6 +512,8 @@ class Harness(
     }
 
     companion object {
+        /** The answers of this process, which names each. */
+        private val ANSWERS = java.util.concurrent.atomic.AtomicLong()
         /** What goes ahead of a message the owner sent while the turn ran (steering). */
         const val STEERING = "The owner adds, while you work:"
         /** Tool rounds in one turn before the model must answer. */
@@ -564,6 +650,14 @@ class Harness(
                 Message.User(MessagePart.Text(said), RequestMetaInfo.Empty) +
                 Message.Assistant(answer, ResponseMetaInfo.Empty),
         )
+
+        /** [history] once the owner spoke over its [answer]: only what they [heard] of it was said. */
+        fun withAnswerCut(history: List<Message>, answer: String, heard: String): List<Message> {
+            val at = history.indexOfLast { it is Message.Assistant && it.textContent() == answer }
+            if (at < 0) return history
+            val cut = if (heard.isBlank()) emptyList() else listOf(Message.Assistant(heard, ResponseMetaInfo.Empty))
+            return sanitize(history.take(at) + cut + history.drop(at + 1))
+        }
 
         /** How a failed turn reads in the model's history: [FAILED] and the [problem] the owner saw. */
         const val FAILED = "[This turn failed; the owner saw this error:"
