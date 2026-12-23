@@ -46,6 +46,8 @@ object PrismSdkAliases {
         // Web
         "web.search" to Tools.WEB_SEARCH,
         "web.fetch" to Tools.WEB_FETCH,
+        // A map in the chat
+        "map.show" to Tools.SHOW_MAP,
         // Phone / personal data
         "weather.get" to Tools.WEATHER,
         "contacts.find" to Tools.FIND_CONTACTS,

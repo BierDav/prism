@@ -4,13 +4,15 @@
 // and updates it later by its surfaceId. Its messages are checked against
 // the catalog (core/UiActions.kt's ShowUi, core/PrismCatalog.kt), with every
 // problem in the tool's error so the model can fix them; the owner's taps
-// come back as the next turn (AssistantSession.act).
+// come back as the next turn (AssistantSession.act). And show_map: a map
+// alone, for every tier, also those without show_ui.
 
 package at.quickme.prism.assistant
 
 import ai.koog.agents.core.tools.ToolParameterDescriptor
 import ai.koog.agents.core.tools.ToolParameterType
 import at.quickme.prism.assistant.core.Args
+import at.quickme.prism.assistant.core.MapParts
 import at.quickme.prism.assistant.core.PrismCatalog
 import at.quickme.prism.assistant.core.ShowUi
 import at.quickme.prism.assistant.core.Surface
@@ -52,3 +54,32 @@ internal fun uiTools(shown: (String) -> Surface?, taken: (String) -> Boolean, ca
         }
     },
 )
+
+private fun objects(name: String, description: String) =
+    ToolParameterDescriptor(name, description, ToolParameterType.List(ToolParameterType.Object(emptyList(), emptyList(), true, null)))
+
+/**
+ * show_map: places marked on a map in the chat (PrismCatalog.map). What a
+ * marker takes is in the description: prism_run's catalog shows the model
+ * only that and the parameters' names.
+ */
+internal fun mapTool(): AssistantTool = object : AssistantTool(
+    Tools.SHOW_MAP,
+    "Show a map in the chat with places marked on it: a trip, several places to choose from, what is near what. " +
+        "It opens no app and starts no navigation. Take coordinates from a tool's result, never from memory. " +
+        "markers: [{latitude, longitude, label, detail?, badge? (in the pin: a number, a letter or an emoji, at most ${MapParts.MAX_BADGE} characters), color?}]; " +
+        "number them when the order matters, else mark kinds with emoji and groups with colors. " +
+        "lines (through points in order, no routes): [{points: [{latitude, longitude}], color?, dashed? (true or false)}]. " +
+        "circles (areas): [{latitude, longitude, radius (metres), color?}]. Colors: ${MapParts.COLORS.joinToString(", ")}.",
+    required = listOf(objects("markers", "The places")),
+    optional = listOf(objects("lines", "Lines between places"), objects("circles", "Areas")),
+) {
+    override suspend fun run(args: Args): ToolOutput {
+        val change = try {
+            MapParts.show(args.json, "map" + System.currentTimeMillis().toString(36))
+        } catch (e: UiError) {
+            throw ToolArgumentException(e.message ?: "The map wasn't shown.")
+        }
+        return ToolOutput("The map is in the chat (surface \"${change.created?.surfaceId}\").", ui = change)
+    }
+}
