@@ -113,7 +113,7 @@ class LiveBacklogTest {
         backlog.add(room(0.4))
         // As LiveConversation marks the mute's and the unmute's chime.
         repeat(2) {
-            tone(700, 0.8).toList().chunked(LiveBacklog.FRAME).forEach { backlog.add(it.toShortArray(), chime = backlog.onlyChime()) }
+            tone(700, 0.8).toList().chunked(LiveBacklog.FRAME).forEach { backlog.add(it.toShortArray(), chime = backlog.wordless()) }
             backlog.add(room(0.4))
             backlog.trim()
         }
@@ -126,7 +126,7 @@ class LiveBacklogTest {
         backlog.add(tone(500, 0.8), chime = true)
         listOf(tone(200, 0.6), room(0.5)).forEach(backlog::add)
         repeat(2) {
-            tone(700, 0.8).toList().chunked(LiveBacklog.FRAME).forEach { backlog.add(it.toShortArray(), chime = backlog.onlyChime()) }
+            tone(700, 0.8).toList().chunked(LiveBacklog.FRAME).forEach { backlog.add(it.toShortArray(), chime = backlog.wordless()) }
             backlog.add(room(1.0))
             backlog.trim()
         }
@@ -205,6 +205,12 @@ class LiveBacklogTest {
         // The word began under the unmute's sound; the mute comes before it ends.
         backlog.add(tone(200, 0.2))
         assertTrue(backlog.speaking())
+        // After a long mute, the room is heard only under the sound.
+        val parked = LiveBacklog()
+        listOf(room(0.1), tone(700, 0.4), room(0.2)).forEach { parked.add(it, chime = true) }
+        assertFalse(parked.speaking())
+        parked.add(tone(200, 0.2))
+        assertTrue(parked.speaking())
         // Right after a reply, there is hardly any room to compare it with.
         val after = LiveBacklog()
         after.add(ShortArray(rate))
