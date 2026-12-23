@@ -4,15 +4,14 @@
 
 package at.quickme.prism.assistant
 
-import android.Manifest
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
-import android.net.Uri
 import android.provider.AlarmClock
+import android.util.Log
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.core.CallDefaults
 import at.quickme.prism.assistant.core.GatewayHome
@@ -36,6 +35,7 @@ import at.quickme.prism.assistant.core.Weather
 import at.quickme.prism.assistant.core.WeatherDay
 import at.quickme.prism.assistant.core.formatDuration
 import at.quickme.prism.shell.Shell
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -125,9 +125,14 @@ internal class LocalActionExecutor(
         } catch (e: ToolArgumentException) {
             return LocalActionResult.Done(e.message ?: "Confirm calling $name.", disambiguation = true)
         }
-        Grants.require(app, Manifest.permission.CALL_PHONE)
-        withContext(Dispatchers.Main) {
-            app.launch(Intent(Intent.ACTION_CALL, Uri.fromParts("tel", number, null)))
+        try {
+            PhoneCalls.place(app, number)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Said, not handed on: the next tier would only call again.
+            Log.w("PrismCalls", "a spoken call wasn't placed: $e")
+            return LocalActionResult.Done("I couldn't call $name. ${e.message ?: "The phone didn't place the call."}")
         }
         return LocalActionResult.Done("Calling $name ($number).")
     }

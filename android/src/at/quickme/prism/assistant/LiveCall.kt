@@ -1,7 +1,8 @@
 // Live as a call, as Gemini Live runs it: the conversation outlives the
 // overlay, kept in the foreground by a call-style notification (Hang up,
 // Mute) until it is hung up, ended in the field, or the phone needs the
-// microphone for a call. On Android 16 the notification is a Live Update
+// microphone for a call. A call the owner asks Prism for only pauses it
+// (handOver). On Android 16 the notification is a Live Update
 // (promoted ongoing): a chip in the status bar with Live's time so far.
 // Tapped, it opens the overlay on Live's chat, full screen.
 
@@ -30,18 +31,24 @@ import androidx.compose.runtime.snapshotFlow
 import at.quickme.prism.AudioContext
 import at.quickme.prism.PrismAssistantService
 import at.quickme.prism.R
+import at.quickme.prism.assistant.core.LiveSide
+import at.quickme.prism.assistant.core.PhoneHandoff
 import at.quickme.prism.shared.LiveInboxItem
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** The one Live conversation, wherever the overlay is. */
 internal object LiveCall {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var watch: Job? = null
+    /** [current]'s call in Telecom; a new one after each phone call Live made way for. */
+    private var telecom: LiveTelecom? = null
 
     var current by mutableStateOf<LiveConversation?>(null)
         private set
@@ -74,11 +81,6 @@ internal object LiveCall {
         }
         val id = target.conversationId
         lateinit var conversation: LiveConversation
-        // Live as a call Android knows: the Pixel Buds' tap mutes it, as it mutes a call (LiveTelecom.kt).
-        val telecom = LiveTelecom(app,
-            onMute = { muted -> if (current === conversation) conversation.mute(muted) },
-            onDisconnect = { if (current === conversation) conversation.end() },
-        )
         // The delegate's memory across this call's tasks (they run one after another).
         var memory: List<ai.koog.prompt.message.Message>? = null
         val tools = ThreadTools(app)
@@ -95,8 +97,9 @@ internal object LiveCall {
                 LiveDelegate.Done(done.text, if (done.failed) emptyList() else read)
             },
             onEnd = { error ->
-                telecom.end()
                 if (current === conversation) {
+                    telecom?.end()
+                    telecom = null
                     current = null
                     conversationId = null
                     endedWith = error
@@ -125,23 +128,63 @@ internal object LiveCall {
         }
         watch = scope.launch {
             // Live's mute, from wherever it changed, is the call's: the buds show it too.
-            launch { snapshotFlow { conversation.muted }.collect(telecom::mute) }
-            AudioContext.state.collect { audio -> audio.voiceOff()?.let { conversation.end(it) } }
+            launch { snapshotFlow { conversation.muted }.collect { telecom?.mute(it) } }
+            // A call that comes in ends Live; one the owner asked Prism for only pauses it.
+            AudioContext.state.collect { audio -> if (!conversation.onPhoneCall) audio.voiceOff()?.let { conversation.end(it) } }
         }
         conversation.start(instructions) {
             if (target.conversationId == id) target.liveHistory() else emptyList()
         }
-        if (current === conversation) telecom.start()
+        if (current === conversation) joinTelecom(app, conversation)
         return conversation
+    }
+
+    /** Live as a call Android knows: the Pixel Buds' tap mutes it, as it mutes a call (LiveTelecom.kt). */
+    private fun joinTelecom(app: Context, conversation: LiveConversation) {
+        telecom = LiveTelecom(app,
+            onMute = { muted -> if (current === conversation) conversation.mute(muted) },
+            onDisconnect = { if (current === conversation) conversation.end() },
+        ).also {
+            it.mute(conversation.muted)
+            it.start()
+        }
+    }
+
+    /**
+     * Live makes way for a phone call the owner asked for, which [dial] asks
+     * Android for: Live pauses, the same Live is back once the call is over or
+     * didn't start (core/PhoneHandoff.kt). Returns whether the phone took the
+     * call, or null, with nothing done, when no Live is in the way.
+     */
+    suspend fun handOver(context: Context, dial: () -> Unit): Boolean? = withContext(Dispatchers.Main.immediate) {
+        val app = context.applicationContext
+        val conversation = current?.takeUnless { it.onPhoneCall } ?: return@withContext null
+        val side = object : LiveSide {
+            override val runs get() = current === conversation
+            override fun pause() = conversation.pauseForCall()
+            override suspend fun leaveTelecom() { telecom?.finish() }
+            override fun callBegan() = conversation.phoneCallBegan()
+            override fun resume(): Boolean {
+                if (!conversation.resumeAfterCall()) return false
+                joinTelecom(app, conversation)
+                return true
+            }
+            override fun giveUp() = conversation.end("Live couldn't take the audio back after the call.")
+        }
+        val placed = CompletableDeferred<Boolean>()
+        // Live's own, not the asking task's: that one may end first, and Live must come back all the same.
+        scope.launch { PhoneHandoff(side, PhoneCalls.line(app)).run(placed, dial) }
+        placed.await()
     }
 }
 
 /**
  * The notification's line for Live in [phase] (null: ended), as Gemini words it: muted first, then what the conversation does.
- * [hearing]: unmuted, it listens already while its session still opens.
+ * [hearing]: unmuted, it listens already while its session still opens. [onPhoneCall]: it waits for a phone call to end.
  */
-internal fun liveState(phase: LiveConversation.Phase?, muted: Boolean, hearing: Boolean = false): String = when {
+internal fun liveState(phase: LiveConversation.Phase?, muted: Boolean, hearing: Boolean = false, onPhoneCall: Boolean = false): String = when {
     phase == null -> "Ending…"
+    onPhoneCall -> if (muted) "Paused for your call, mic muted" else "Paused for your call"
     muted -> "Mic muted"
     hearing -> "Listening, connecting…"
     phase == LiveConversation.Phase.Reconnecting -> "Reconnecting…"
@@ -193,7 +236,7 @@ class LiveCallService : Service() {
                 return START_NOT_STICKY
             }
             scope.launch {
-                snapshotFlow { LiveCall.current?.let { listOf(it.phase, it.muted, it.hearing, it.inbox.unread, it.inbox.focus) } }.collect { state ->
+                snapshotFlow { LiveCall.current?.let { listOf(it.phase, it.muted, it.hearing, it.onPhoneCall, it.inbox.unread, it.inbox.focus) } }.collect { state ->
                     val now = LiveCall.current
                     if (state == null || now == null) {
                         keepCpuAwake(false)
@@ -201,7 +244,8 @@ class LiveCallService : Service() {
                     }
                     else {
                         served = now
-                        keepCpuAwake(now.phase != LiveConversation.Phase.OnHold)
+                        // In a phone call too: Live comes back as it ends, with the screen off as well.
+                        keepCpuAwake(now.phase != LiveConversation.Phase.OnHold || now.onPhoneCall)
                         getSystemService(NotificationManager::class.java).notify(ID, build(now))
                     }
                 }
@@ -245,7 +289,7 @@ class LiveCallService : Service() {
             .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
             .setImportant(true)
             .build()
-        val state = liveState(conversation?.phase, muted, conversation?.hearing == true)
+        val state = liveState(conversation?.phase, muted, conversation?.hearing == true, conversation?.onPhoneCall == true)
         // Watched threads' updates: a silent count, and Focus, which keeps them silent (turned on and off by voice).
         val unread = conversation?.inbox?.unread ?: 0
         val focus = conversation?.inbox?.focus == true

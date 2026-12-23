@@ -2712,7 +2712,7 @@ private fun Composer(
                                             }.graphicsLayer { alpha = 1f - liveShown })
                                         // Live's, untouched: in the middle of Live's field, as
                                         // Gemini Live's. Its field is a camera's width narrower.
-                                        if (liveShown > 0f) Text(placeholder, style = textStyle, color = hintColor, maxLines = 1,
+                                        if (liveShown > 0f) Text(if (live?.onPhoneCall == true) "Live is paused" else placeholder, style = textStyle, color = hintColor, maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             textAlign = if (liveHintCentred) androidx.compose.ui.text.style.TextAlign.Center else null,
                                             modifier = Modifier.fillMaxWidth()
