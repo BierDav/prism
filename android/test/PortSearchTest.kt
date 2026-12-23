@@ -78,6 +78,17 @@ internal fun portSearchChecks() {
     found.told = 40_004
     check(found.search.find() == 40_004 && found.search.scans == 2L, "told the port: no scan")
 
+    // Told it after long misses, then moved with nobody to tell: a minute, not the six hours those misses had earned.
+    val told = FakeWatch()
+    repeat(20) { told.search.find(); told.now += HOUR }
+    told.port = 40_008
+    told.told = 40_008
+    told.search.find()
+    told.told = null
+    told.port = 40_009
+    told.now += PortSearch.MIN_WAIT_MS
+    check(told.search.find() == 40_009, "a told port ends the long wait")
+
     // Switched on after long misses: found at once, not in six hours.
     val late = FakeWatch()
     repeat(20) { late.search.find(); late.now += HOUR }
