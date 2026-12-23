@@ -64,7 +64,7 @@ class PortSearch(
         fun ok(port: Int?) = port != null && port != skip && answers(port)
         if (ok(state.port)) return state.port
         val port = told().takeIf { it != state.port && ok(it) } ?: return null
-        store.save(state.copy(port = port, misses = 0))
+        store.save(State(port, clock() + wait(0)))
         return port
     }
 

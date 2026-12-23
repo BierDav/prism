@@ -174,12 +174,12 @@ object WatchAdb {
     /** The port a channel's target means on the watch, if it listens. */
     private fun port(c: Context, target: String): Int? = when (target) {
         "tls" -> tlsPort(c)
-        "pair" -> pairingPort()
+        "pair" -> pairingPort(Pairing.state)
         else -> null
     }
 
     /** The pairing dialog's port; once the code is sent, the one it went to: the cluster connects only then. */
-    private fun pairingPort(): Int? = Pairing.state.port ?: Pairing.pairingPort()
+    private fun pairingPort(pairing: Pairing.State): Int? = pairing.port ?: Pairing.pairingPort()
 
     /**
      * Wireless debugging's port, checked now. While the pairing dialog is open
@@ -187,9 +187,10 @@ object WatchAdb {
      * port, so a probe never uses up a pairing attempt.
      */
     private fun tlsPort(c: Context): Int? {
-        val skip = pairingPort()
+        val pairing = Pairing.state // read once: it may go from SENDING to SENT meanwhile
+        val skip = pairingPort(pairing)
         val search = AdbdPort.search(c)
-        return when (Pairing.state.phase) {
+        return when (pairing.phase) {
             Pairing.Phase.WAITING, Pairing.Phase.SENDING -> search.known(skip)
             else -> search.find(skip)
         }
