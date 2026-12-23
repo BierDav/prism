@@ -63,6 +63,7 @@ import at.quickme.prism.assistant.core.Event
 import at.quickme.prism.assistant.core.HandNotes
 import at.quickme.prism.assistant.core.HandoffCard
 import at.quickme.prism.assistant.core.Problems
+import at.quickme.prism.assistant.core.MapParts
 import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.SettingCard
 import at.quickme.prism.assistant.core.StatusThread
@@ -222,7 +223,7 @@ class AssistantSession(
         val phone = phoneTools(context, ScreenCapture.None, TurnGuard.turn(null)).filterNot { it.name == Tools.SCREENSHOT }
         val delegates = phone + homeTools(app) + matrixTools(m) +
             t3Agents { requestId, start -> coordinator.withLaunchFiles(id, requestId, coordinator.liveFiles(camera), start) } + webTools(app) +
-            waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app)
+            waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app) + mapTool()
         val tools = listOf(prismRunTool(delegates), statusTool()) + liveTools + browserTools(app) { context } +
             uiTools({ ref -> transcript.modelSurface(ref) }, { ref -> transcript.surface(ref)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
         val harness = Harness(
@@ -394,7 +395,7 @@ class AssistantSession(
                 coordinator.withLaunchFiles(turn.conversation, requestId, coordinator.handoffFiles(turn), start)
             }
             val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + home + chat + t3Agents(launchFiles) + webTools(app) +
-                waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app)
+                waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app) + mapTool()
             listOf(prismRunTool(delegates), statusTool()) + ThreadTools(app).chatTools() +
                 browserTools(app) { context } +
                 uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
@@ -409,7 +410,7 @@ class AssistantSession(
                 // The owner's accounts through CLIProxy MCP: "make me an
                 // appointment and email Papa" is the quick tier's to do,
                 // not something to refuse as read-only.
-                gatewayTools(app)
+                gatewayTools(app) + mapTool()
             // The owner's T3 threads (read, message, watch, their status
             // in the chat) are the quick tier's too: only new work on a
             // computer goes on to T3.
@@ -854,12 +855,15 @@ class AssistantSession(
     /**
      * Debug builds in sample mode only (Sample.RENDER_COMMAND sent from the
      * overlay): an answer and a sample thread's card and status that show
-     * what the assistant's Markdown renders (math, folds, alerts).
+     * what the assistant's Markdown renders (math, folds, alerts), and a map.
      */
     internal fun showSampleRender() {
         if (!at.quickme.prism.Sample.on(app)) return
         apply(Event.Said(at.quickme.prism.Sample.RENDER_COMMAND))
         apply(Event.Answer(at.quickme.prism.Sample.RENDER_MARKDOWN))
+        val map = MapParts.show(Json.parseToJsonElement(at.quickme.prism.Sample.RENDER_MAP) as JsonObject, "sample-map")
+        apply(Event.ToolStarted("sample-map", Tools.SHOW_MAP, Tools.label(Tools.SHOW_MAP)))
+        apply(Event.ToolFinished("sample-map", Tools.SHOW_MAP, "", ui = map))
         transcript = transcript.withHandoff(
             HandoffCard(
                 at.quickme.prism.Sample.RENDER_COMMAND, requestId = "sample-render",
@@ -1561,7 +1565,8 @@ internal fun buildPrismRunTool(delegates: List<AssistantTool>): AssistantTool {
                 anyFailed -> "ERROR: batch stopped after step failure\n$formatted"
                 else -> formatted
             }
-            return ToolOutput(text, card = card, image = image, ui = ui)
+            // So does a surface the producer made (show_map), which the chat would drop for the card (Transcript.after).
+            return ToolOutput(text, card = card.takeIf { ui?.created == null }, image = image, ui = ui)
         }
     }
 }
