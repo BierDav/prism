@@ -111,7 +111,8 @@ keeps what it sends in the same memory until the model has surely heard it:
   WebRTC's checks (every 2.5 s), or since the turn you are speaking began.
   GPT-Live also sends 50 packets a second, even while it is silent: a second
   without one means that the network is gone.
-- On gpt-realtime, it is what you said since the last turn it transcribed.
+- On gpt-realtime, it is what you said since the last turn it transcribed or
+  answered.
 
 A new session hears that first, and what you say until it is up. If the network
 is back before WebRTC gives up, the same session hears it. Live may hear the last
