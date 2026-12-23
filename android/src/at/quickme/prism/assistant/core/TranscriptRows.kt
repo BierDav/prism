@@ -26,7 +26,8 @@ object TranscriptRows {
 
     /**
      * A turn's tools, folded. [live] while the turn still works on them: then
-     * [now] is what runs (null: the model is thinking). Done, [summary] says
+     * [now] is what runs (null: the model is thinking), the first of several
+     * calls, as they run in turn. Done, [summary] says
      * what was done and [ms] how long it took (null when unknown).
      */
     data class Work(
@@ -43,17 +44,21 @@ object TranscriptRows {
      * [waiting] is what the owner sent and [entries] doesn't have yet, in
      * send order: it comes last, as [Waiting]. Unless a turn is at work
      * ([busy]), the first of it is what the next turn begins with, and shows
-     * as said already.
+     * as said already. [onward]: see the other [of].
      */
-    fun of(entries: List<Entry>, running: Boolean, waiting: List<Entry.User>, busy: Boolean): List<Row> {
+    fun of(entries: List<Entry>, running: Boolean, waiting: List<Entry.User>, busy: Boolean, onward: Boolean = false): List<Row> {
         val said = entries.mapNotNullTo(HashSet()) { (it as? Entry.User)?.sentId }
         val unread = waiting.filter { it.sentId !in said }.distinctBy { it.sentId }
         val begins = if (busy) 0 else 1
-        return of(entries + unread.take(begins), running) + unread.drop(begins).map { Waiting(it, SENT + it.sentId) }
+        return of(entries + unread.take(begins), running, onward) + unread.drop(begins).map { Waiting(it, SENT + it.sentId) }
     }
 
-    /** [entries] as rows; [running] while a turn runs (the last fold is live, or "Thinking…" follows). */
-    fun of(entries: List<Entry>, running: Boolean): List<Row> {
+    /**
+     * [entries] as rows; [running] while a turn runs (the last fold is live, or "Thinking…" follows).
+     * A turn ends with its answer, so nothing follows that. [onward]: what
+     * runs goes on past one (Live says "Got it." and then does the task).
+     */
+    fun of(entries: List<Entry>, running: Boolean, onward: Boolean = false): List<Row> {
         val rows = ArrayList<Row>()
         val sent = HashSet<String>()
         var lines = ArrayList<Line>()
@@ -63,11 +68,13 @@ object TranscriptRows {
         var lastAt = 0L
         // Until the turn's answer, also past what the model showed before it.
         fun fold(live: Boolean, from: Int) {
-            if (lines.isEmpty() && !live) return
+            // An answer that comes says enough by itself: no "Thinking…" below it.
+            val answer = entries.lastOrNull() as? Entry.Answer
+            if (lines.isEmpty() && (!live || answer != null && (answer.coming || !onward))) return
             val end = entries.drop(from).firstOrNull { it is Entry.Answer || it is Entry.User }.let { (it as? Entry.Answer)?.at } ?: 0L
             rows += Work(
                 key, lines, live,
-                now = lines.lastOrNull()?.takeIf { live && it.running },
+                now = lines.firstOrNull { it.running }?.takeIf { live },
                 summary = summary(lines),
                 ms = if (since > 0 && end >= since) end - since else null,
             )

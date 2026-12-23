@@ -5,6 +5,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.SystemClock
+import at.quickme.prism.assistant.core.PlayedPace
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -52,6 +53,15 @@ internal class LivePlayback {
     }
 
     fun finish() = synchronized(lock) { finished = true }
+
+    /** How much of the reply came and was heard, for its words (PlayedPace). */
+    fun progress() = synchronized(lock) {
+        PlayedPace.Playback(
+            played = playedBytes * 1_000L / LiveOutput.BYTES_PER_SECOND,
+            received = received * 1_000L / LiveOutput.BYTES_PER_SECOND,
+            complete = finished,
+        )
+    }
 
     fun diagnostics(): String = synchronized(lock) {
         val played = playedBytes
