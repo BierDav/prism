@@ -64,8 +64,8 @@ internal class Earcons(private val context: Context) {
     fun mayBeAudible(frameStartedAt: Long, tailMs: Long): Boolean =
         active.get() > 0 || frameStartedAt < lastStoppedAt + tailMs
 
-    /** Whether this microphone frame may have Live's start sound in it, not only its fading end. Any thread. */
-    fun mayBeStart(frameStartedAt: Long): Boolean = frameStartedAt < startUntil
+    /** Whether this microphone frame may have Live's start, mute or unmute sound in it, not only its fading end. Any thread. */
+    fun mayBeLoud(frameStartedAt: Long): Boolean = frameStartedAt < loudUntil
 
     private val audio = context.getSystemService(AudioManager::class.java)
     private val google: Context? by lazy {
@@ -87,24 +87,15 @@ internal class Earcons(private val context: Context) {
 
     fun thinking() = play { listOf("thinking") }
 
-    fun liveStart(): Sound {
-        startUntil = SystemClock.elapsedRealtime() + START_LOUD_MS
-        val sound = play { listOf("assistant_robin_conversation_mode_invoke", "assistant_robin_conversation_mode_start") }
-        worker.post {
-            startUntil = SystemClock.elapsedRealtime() + START_LOUD_MS
-            // Not played, or on the owner's ears, it doesn't reach the microphone. (Asking can take a second.)
-            if (sound.player == null || headphones()) startUntil = Long.MIN_VALUE
-        }
-        return sound
-    }
+    fun liveStart() = playLoud(START_LOUD_MS) { listOf("assistant_robin_conversation_mode_invoke", "assistant_robin_conversation_mode_start") }
 
     fun liveEnd() = play { listOf("assistant_robin_conversation_mode_exit", "assistant_robin_conversation_mode_pause") }
 
     fun liveError() = play { listOf("assistant_robin_conversation_mode_error") }
 
-    fun liveMute() = play { listOf("assistant_robin_conversation_mode_mute", "assistant_robin_conversation_mode_mic_off") }
+    fun liveMute() = playLoud(MUTE_LOUD_MS) { listOf("assistant_robin_conversation_mode_mute", "assistant_robin_conversation_mode_mic_off") }
 
-    fun liveUnmute() = play { listOf("assistant_robin_conversation_mode_unmute", "assistant_robin_conversation_mode_mic_on") }
+    fun liveUnmute() = playLoud(MUTE_LOUD_MS) { listOf("assistant_robin_conversation_mode_unmute", "assistant_robin_conversation_mode_mic_on") }
 
     /** One of Live's waiting sounds (_processing_1.._4), never [last] again. Returns its index (0..3). */
     fun liveWaiting(last: Int): Pair<Int, Sound> {
@@ -126,6 +117,18 @@ internal class Earcons(private val context: Context) {
 
     /** Whether the assistant's sound goes to something on the owner's ears (not a speaker, a car or the phone). */
     private fun headphones(): Boolean = AudioContext.assistantOut(context).onEars
+
+    /** [play]s a sound the microphone hears for [ms] while Live listens ([mayBeLoud]). */
+    private fun playLoud(ms: Long, names: () -> List<String>): Sound {
+        loudUntil = SystemClock.elapsedRealtime() + ms
+        val sound = play(names)
+        worker.post {
+            loudUntil = SystemClock.elapsedRealtime() + ms
+            // Not played, or on the owner's ears, it doesn't reach the microphone. (Asking can take a second.)
+            if (sound.player == null || headphones()) loudUntil = Long.MIN_VALUE
+        }
+        return sound
+    }
 
     /** Plays the first of [names] (worked out on [worker]) the Google app has. */
     private fun play(names: () -> List<String>): Sound {
@@ -184,9 +187,11 @@ internal class Earcons(private val context: Context) {
         /** The sounds playing. [worker] only. */
         val playing = mutableSetOf<Sound>()
         @Volatile var lastStoppedAt = Long.MIN_VALUE
-        @Volatile var startUntil = Long.MIN_VALUE
+        @Volatile var loudUntil = Long.MIN_VALUE
         const val LIVE_WAITING = 4
         /** Live's start sound lasts 1.3 s but has faded after 0.6; the rest is for the way out of the speaker and the room. */
         const val START_LOUD_MS = 1_000L
+        /** The mute's and the unmute's last 0.8 s and have faded after 0.5. */
+        const val MUTE_LOUD_MS = 700L
     }
 }

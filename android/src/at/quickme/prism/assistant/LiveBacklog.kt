@@ -23,14 +23,15 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
     /** What waits begins here. */
     private var next = 0
     private var to = 0
-    /** Up to here, it may be only Live's start sound. */
+    /** From [chimeFrom] to [chimed], it may be only Prism's own sound: Live's start, a mute or an unmute. */
+    private var chimeFrom = 0
     private var chimed = 0
 
     /** How much waits. */
     @get:Synchronized
     val size: Int get() = to - next
 
-    /** [chime]: until the end of [pcm], it may be only Live's start sound. */
+    /** [chime]: [pcm] may be only Prism's own sound. */
     @Synchronized
     fun add(pcm: ShortArray, count: Int = pcm.size, chime: Boolean = false) {
         if (to + count > samples.size) {
@@ -39,11 +40,14 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
             samples.copyInto(room, 0, from, to)
             samples = room
             next -= from
+            chimeFrom = maxOf(0, chimeFrom - from)
             chimed = maxOf(0, chimed - from)
             arrived -= from
             from = 0
             to = kept
         }
+        // The first of it: another one that still waits goes on.
+        if (chime && chimed <= next) chimeFrom = to
         pcm.copyInto(samples, to, 0, count)
         to += count
         if (chime) chimed = to
@@ -106,18 +110,41 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
         next = to
     }
 
-    /** Whether all there is to hear may be Live's start sound: nothing stands out from the room after it. */
+    /** Whether all there is to hear may be Prism's own sound: nothing stands out from the room before or after it. */
     @Synchronized
     fun onlyChime(): Boolean {
-        if (chimed <= next) return false
-        // Silence put in the microphone's place says nothing about the room.
-        val levels = List((to - chimed) / FRAME) { level(chimed + it * FRAME) }.filter { it > 0f }
+        if (chimed <= next || words(levels(next, chimeFrom))) return false
+        val levels = levels(chimed, to)
         if (levels.isEmpty()) return true
         val quiet = quiet(levels)
         // Words that began over the sound may end right after it.
-        val wentOn = levels.size >= 10 && levels.take(3).count { it > quiet } >= 2
-        return !wentOn && levels.count { it > quiet } < MIN_SOUNDS
+        val wentOn = levels.size >= MIN_SOUNDS && levels.take(3).count { it > quiet } >= 2
+        return !wentOn && !words(levels)
     }
+
+    /** Whether nothing the owner said waits: nothing at all, only the room, or [onlyChime]. */
+    @Synchronized
+    fun wordless(): Boolean = if (chimed > next) onlyChime() else !words(levels(next, to))
+
+    /** Whether someone speaks right now: the last 300 ms stand out from the 3 s they end. Prism's own sound doesn't count. */
+    @Synchronized
+    fun speaking(): Boolean {
+        val start = maxOf(from, to - 3 * RATE)
+        val now = levels(maxOf(start, chimed, to - NOW), to)
+        // The room is heard under that sound too, before it begins and once it has faded: often nowhere else.
+        val quiet = quiet(levels(start, to).ifEmpty { return false })
+        return now.count { it > quiet } >= MIN_SOUNDS
+    }
+
+    private fun words(levels: List<Float>): Boolean {
+        if (levels.size < MIN_SOUNDS) return false
+        val quiet = quiet(levels)
+        return levels.count { it > quiet } >= MIN_SOUNDS
+    }
+
+    /** The 20 ms frames' levels. Silence put in the microphone's place says nothing about the room: left out. */
+    private fun levels(start: Int, end: Int) =
+        List(maxOf(0, end - start) / FRAME) { level(start + it * FRAME) }.filter { it > 0f }
 
     /**
      * Another recorder goes on from here, and the room sounds different to it
@@ -128,11 +155,14 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
         if (onlyChime()) chimed = to
     }
 
-    /** Drops what may be only Live's start sound; it doesn't wait again either. */
+    /** Drops what may be only Prism's own sound; it doesn't wait again either. */
     @Synchronized
     fun dropChime() {
-        next = maxOf(next, chimed)
-        from = next
+        val start = maxOf(next, chimeFrom)
+        if (chimed <= start) return
+        samples.copyInto(samples, start, chimed, to)
+        to -= chimed - start
+        chimed = 0
     }
 
     /**
@@ -154,13 +184,16 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
         }
         var end = next
         // Before what waits, nothing moves.
+        var chimeStart = minOf(chimeFrom, next)
         var chimeEnd = minOf(chimed, next)
         for (i in 0 until frames) if (keep[i]) {
             samples.copyInto(samples, end, next + i * FRAME, next + (i + 1) * FRAME)
             end += FRAME
+            if (next + (i + 1) * FRAME <= chimeFrom) chimeStart = end
             if (next + i * FRAME < chimed) chimeEnd = end
         }
         // Past the last whole frame, the rest moves up with it.
+        chimeFrom = if (chimeFrom > next + frames * FRAME) end + (chimeFrom - next - frames * FRAME) else chimeStart
         chimed = if (chimed > next + frames * FRAME) end + (chimed - next - frames * FRAME) else chimeEnd
         samples.copyInto(samples, end, next + frames * FRAME, to)
         to = end + (to - next - frames * FRAME)
@@ -187,6 +220,8 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
         private const val MIN_LEVEL = 30f
         /** Fewer 20 ms frames of sound than this are a click, not words. */
         private const val MIN_SOUNDS = 5
+        /** 300 ms. */
+        private const val NOW = RATE * 3 / 10
     }
 }
 
