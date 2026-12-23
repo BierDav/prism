@@ -254,7 +254,11 @@ above it, its bubbles and fading edges). Dragging the card up grows it with
 the finger and, past a threshold, into the conversation full screen in the
 same window (a shared transition; Back shrinks it into the card again), and
 from there the Chats screen (`assistant/AssistHistory.kt`) lists the
-conversations newest first, opens one, continues it and deletes it. Every
+conversations newest first, opens one, continues it and deletes it. Full
+screen, the keyboard pushes the chat up as it comes, and a drag down over the
+chat takes it down with the finger; let go, it is gone
+(`assistant/KeyboardPull.kt`). What is sent shows in the chat at once; while
+a turn is at work it waits at the end, marked, until the turn reads it. Every
 card in a conversation is an A2UI surface (a2ui.org, v1.0), drawn by Google's
 Compose renderer (androidx.a2ui) with Prism's catalog
 (`https://prism.quickme.at/a2ui/catalog/v1`: A2UI's basic components and the

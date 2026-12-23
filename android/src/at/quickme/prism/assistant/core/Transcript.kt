@@ -12,11 +12,21 @@ package at.quickme.prism.assistant.core
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 /** What the harness reports while it works, in order. */
 sealed interface Event {
-    /** The owner's request, with the names of what was attached (and, kept on this phone, the files: their previews). */
-    data class Said(val text: String, val attachments: List<String> = emptyList(), val files: List<SentFile> = emptyList()) : Event
+    /**
+     * The owner's request, with the names of what was attached (and, kept on
+     * this phone, the files: their previews). [sentId]: the send it came from
+     * (Steering.requestId), whose waiting bubble it takes the place of.
+     */
+    data class Said(
+        val text: String,
+        val attachments: List<String> = emptyList(),
+        val files: List<SentFile> = emptyList(),
+        val sentId: String = "",
+    ) : Event
 
     /** A tool call began; [callId] pairs it with its [ToolFinished]. */
     data class ToolStarted(val callId: String, val tool: String, val label: String) : Event
@@ -56,6 +66,8 @@ sealed interface Entry {
         val at: Long = 0,
         /** What was attached, kept on the phone that sent it (AttachmentStore): its chips open a preview. Empty in entries stored before. */
         val files: List<SentFile> = emptyList(),
+        /** The send it came from (Event.Said), while this process has it: its row stays the one that showed it waiting (TranscriptRows). */
+        @Transient val sentId: String = "",
     ) : Entry
 
     @Serializable
@@ -121,7 +133,7 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
 
     /** The transcript with [event] in it. */
     fun after(event: Event): Transcript = when (event) {
-        is Event.Said -> add { Entry.User(it, event.text, event.attachments, System.currentTimeMillis(), event.files) }
+        is Event.Said -> add { Entry.User(it, event.text, event.attachments, System.currentTimeMillis(), event.files, event.sentId) }
         is Event.Answer -> if (event.text.isBlank()) this else add { Entry.Answer(it, event.text.trim(), System.currentTimeMillis()) }
         is Event.Failed -> add { Entry.Problem(it, event.message) }
         is Event.ToolStarted -> copy(entries = entries + Entry.Step(stepId(event.callId), event.tool, event.label))

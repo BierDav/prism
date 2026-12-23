@@ -32,6 +32,7 @@ class AppTest {
     @Test fun watchAgents() = watchAgentsChecks()
     @Test fun chatLabels() = chatLabelsChecks()
     @Test fun transcriptRows() = transcriptRowsChecks()
+    @Test fun keyboardDrag() = keyboardDragChecks()
     @Test fun audio() = audioChecks()
     @Test fun callGuard() = callGuardChecks()
     @Test fun screenContext() = screenContextChecks()

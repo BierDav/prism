@@ -132,6 +132,12 @@ class AssistantSession(
     var running by mutableStateOf(false)
         private set
     private var turnRunning = false
+    /** What the owner sent and [transcript] doesn't have yet, in send order: the chat shows it at once (TranscriptRows). */
+    var waiting by mutableStateOf(emptyList<Entry.User>())
+        private set
+    /** The turn that runs has read what it began with: what the owner sends now waits for its next round. */
+    var busy by mutableStateOf(false)
+        private set
     private var deciding = false
 
     internal val canStartLive: Boolean get() = !running && configured
@@ -307,7 +313,7 @@ class AssistantSession(
         setTranscript = { transcript = it },
         configured = { configured },
         applyEvent = ::apply,
-        onTurnRunning = { turnRunning = it; running = turnRunning || deciding },
+        onTurnRunning = { turnRunning = it; busy = false; running = turnRunning || deciding },
         onDeciding = { deciding = it; running = turnRunning || deciding },
         onActivity = {
             activeAt = nowSeconds()
@@ -529,7 +535,32 @@ class AssistantSession(
         requestId: String = PrismClient.requestId(),
     ): Turns.Sent {
         val target = liveForSubmit()
-        return target.turns.post(Steering(text, attachments, source = source, requestId = requestId, screen = target.screenNow(source)))
+        return target.submit(Steering(text, attachments, source = source, requestId = requestId, screen = target.screenNow(source)))
+    }
+
+    /**
+     * Main thread. Posts [m] to the turns and shows it in the chat at once
+     * ([waiting]): the transcript has it only when a turn reads it, seconds
+     * later while Level 1 decides, a tool runs or the model answers. It
+     * waits until then ([apply]), or until it went without being read.
+     */
+    private fun submit(m: Steering, background: Boolean = false, tap: OwnerTap? = null): Turns.Sent {
+        // A met wait's turn isn't the owner's words.
+        if (background) return turns.post(m, true, tap)
+        waiting = waiting + Entry.User(
+            m.requestId, m.shown ?: m.text, m.attachments.map { it.name }, files = m.attachments.mapNotNull { it.sentFile() }, sentId = m.requestId,
+        )
+        val sent = turns.post(m, false, tap)
+        turnScope.launch {
+            sent.join()
+            read(m.requestId)
+        }
+        return sent
+    }
+
+    /** The transcript has the send [sentId] now, or never will. */
+    private fun read(sentId: String) {
+        if (waiting.any { it.sentId == sentId }) waiting = waiting.filterNot { it.sentId == sentId }
     }
 
     /** The screen under the overlay as the owner sends from it, or null when the assistant may not look. */
@@ -547,7 +578,7 @@ class AssistantSession(
     private suspend fun send(text: String, attachments: List<AssistAttachment>, shown: String?, background: Boolean, tap: OwnerTap?) {
         val sent = withContext(Dispatchers.Main.immediate) {
             val target = liveForSubmit()
-            target.turns.post(
+            target.submit(
                 Steering(text, attachments, shown, source = AssistantRouteSource.OVERLAY.takeIf { shown == null && !background }),
                 background,
                 tap,
@@ -697,7 +728,7 @@ class AssistantSession(
         val model = AssistantModel.forTurn(app)
         if (conversationId != mine) return
         if (model == null) {
-            apply(Event.Said(shown ?: text, attachments.map { it.name }, attachments.mapNotNull { it.sentFile() }))
+            apply(Event.Said(shown ?: text, attachments.map { it.name }, attachments.mapNotNull { it.sentFile() }, t.message.requestId))
             apply(Event.Failed(Problems.NO_MODEL))
             failed(Problems.NO_MODEL, saved = false, shown ?: text, attachments)
             return
@@ -717,6 +748,7 @@ class AssistantSession(
                 // Messages Level 1 sends to Koog steer this turn at its next round.
                 drain = t::drain,
                 drainFinal = t::awaitDrain,
+                sentId = t.message.requestId,
             )
             if (conversationId == mine) history = result
         } catch (e: CancellationException) {
@@ -811,6 +843,11 @@ class AssistantSession(
 
     private fun apply(e: Event) {
         transcript = transcript.after(e)
+        // In one step with the transcript: the bubble neither goes nor shows twice.
+        if (e is Event.Said) {
+            read(e.sentId)
+            busy = turnRunning
+        }
         activeAt = nowSeconds()
         // The owner said what it is about: the strip's label (once per chat).
         if (e is Event.Said) ChatLabeler.ensure(app, conversationId, transcript)
@@ -1113,6 +1150,7 @@ class AssistantSession(
         turns.drop(old)
         coordinator.clearPendingPictures()
         transcript = Transcript()
+        waiting = emptyList()
         history = emptyList()
         notes.clear()
         conversationId = Conversations.newId()
@@ -1139,6 +1177,7 @@ class AssistantSession(
         activeAt = s.updatedAt.takeIf { it > 0 } ?: activeAt
         revision = s.revision
         transcript = Conversations.transcript(s.entries.map { it.id to it.body })
+        waiting = emptyList()
         history = Harness.decodeEach(s.history)
         notes.clear()
         hold(old)
@@ -1179,6 +1218,7 @@ class AssistantSession(
         ChatLabeler.forget(app, old)
         StatusThreads.forget(app, old)
         transcript = Transcript()
+        waiting = emptyList()
         history = emptyList()
         notes.clear()
         conversationId = Conversations.newId()
