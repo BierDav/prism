@@ -16,10 +16,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
 import android.util.Log
+import at.quickme.prism.assistant.PhoneCalls
 import at.quickme.prism.core.CallLink
 import at.quickme.prism.core.HotspotToken
 import at.quickme.prism.shell.CallBridge
@@ -28,6 +28,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import java.io.IOException
 
 object Calls {
@@ -41,11 +42,15 @@ object Calls {
 
     @Volatile private var bridging = false
 
+    /** A request stays pending until its call is placed, which takes seconds: read again meanwhile, it would be dialed twice. */
+    private val dialing = Mutex()
+
     /** Picks up pending outgoing call requests written by a Mac and dials them. */
     @JvmStatic
     fun handleDialRequests(c: Context) {
         val app = c.applicationContext
         dialScope.launch {
+            dialing.lock()
             try {
                 val pending = PrismApi.call(app) { pendingCallRequests() }
                 for (req in pending) {
@@ -58,9 +63,7 @@ object Calls {
                             err = "missing CALL_PHONE permission"
                         } else {
                             Log.i(TAG, "dialing requested number from ${req.requestedBy}")
-                            val intent = Intent(Intent.ACTION_CALL, Uri.fromParts("tel", number, null))
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            app.startActivity(intent)
+                            PhoneCalls.place(app, number)
                         }
                     } catch (e: Exception) {
                         err = e.message ?: e.javaClass.simpleName
@@ -74,6 +77,8 @@ object Calls {
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "handleDialRequests: ${e.message}")
+            } finally {
+                dialing.unlock()
             }
         }
     }

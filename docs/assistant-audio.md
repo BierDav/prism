@@ -83,7 +83,8 @@ listening behind a call-style notification with a timer, its state, Hang up
 and Mute. On Android 16 and later it is a Live Update: a status bar chip shows
 how long Live has run. Tapping the notification opens Live's chat full screen;
 opening the assistant again returns to its chat. It ends with the
-field's ×, Hang up, or a phone call. A T3 thread started from the chat
+field's ×, Hang up, or a call that comes in; a call you ask Prism for only
+pauses it ("Phone calls from Live" below). A T3 thread started from the chat
 doesn't end it: the chat stays the assistant's
 ([ADR 0007](decisions/0007-chat-stays-the-assistants.md)). On Android 14 and later it
 is also a call in Telecom (`assistant/LiveTelecom.kt`), so headsets treat it
@@ -229,6 +230,38 @@ order are in `core/AudioState.kt`, checked in `android/test/AudioTest.kt`.
   switches the owner taps themselves aren't asked again.
 - `set_volume` with no stream named changes the call's volume during a
   call, and the ringer's while one rings; otherwise media's.
+
+## Phone calls from Live (`core/PhoneHandoff.kt`)
+
+Live is itself a call in Android's Telecom, one that can't be held, and
+Telecom doesn't dial while it is up. It shows a dialog asking whether the new
+call may end Live's, and until that is answered it refuses every further call
+("Call cannot be placed due to your at.quickme.prism call"). The app that asked
+hears of neither. So Live makes way for a call you ask Prism for (`LiveCall.handOver`), whether the
+assistant places it, you tap a card's call button, or your Mac asks for it:
+
+1. Live pauses: it stops listening and talking at once, closes its session,
+   microphone and camera, and gives up the audio mode and focus. The
+   conversation, its chat and its notification stay; the notification says
+   "Paused for your call", the field "Live is paused".
+2. Live's own call in Telecom ends, and Prism waits until Telecom, the audio
+   mode and the microphone are free (3 s at most; if another call still holds
+   the line, the phone isn't asked at all).
+3. The phone dials (`PhoneCalls.kt`, Telecom's `placeCall`, which needs no
+   window in front). The call counts as placed only once it dials. If it
+   fails before that (no service, airplane mode) or nothing has happened after
+   6 s, the assistant says it didn't go through.
+4. Once the phone has been out of any call for a second, the same Live comes
+   back with its unmute sound and listens. That is also so when the call was
+   refused, canceled or never answered. The new session knows that the call was
+   made, so it neither places it again nor says "Calling Anna" after it.
+
+Mute and Hang up in Live's notification work during the call, without a sound:
+a Live you muted, before or during the call, comes back muted (it still says
+that a call didn't go through), and one you ended stays ended. The confirmation for a call during a call is unchanged.
+
+A call you dial in the phone app while Live runs still brings up that dialog:
+Prism isn't asked. Confirming it ends Live.
 
 ## Audio focus (`AssistFocus.kt`)
 
