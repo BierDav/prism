@@ -94,11 +94,17 @@ internal class LiveConversation(
     var audioLevel by mutableFloatStateOf(0f)
         private set
     /**
-     * Nothing the microphone hears is sent; once the conversation has been
-     * quiet for [PARK_AFTER_MS], it is [parked].
+     * Nothing the microphone hears is sent, once [lastWords] are over; once
+     * the conversation has been quiet for [PARK_AFTER_MS], it is [parked].
      */
     var muted by mutableStateOf(false)
         private set
+    /** Just muted, Live still listens for [LAST_WORDS_MS]: the owner often mutes before the last word is quite out. */
+    private var lastWords: Job? = null
+    /** Whether what the microphone hears counts. */
+    private val listens get() = !muted || lastWords != null
+    /** When the mute's or unmute's chime last began (elapsed realtime, ms). */
+    private var muteChimeAt = 0L
     /**
      * Muted and quiet, Live has no session: no WebRTC or socket, no
      * microphone, no camera, so a long mute uses no voice minutes or tokens.
@@ -280,7 +286,7 @@ internal class LiveConversation(
         val done = announcing ?: return
         announcing = null
         announcingId = null
-        if (ready) rtc?.micEnabled(!muted && !held)
+        if (ready) rtc?.micEnabled(listens && !held)
         announcementGate.outputEnded(SystemClock.elapsedRealtime())
         active()
         done(played)
@@ -422,7 +428,7 @@ internal class LiveConversation(
             undelivered.clear()
             late.filterNot { deliver(session, null, it) }.let(undelivered::addAll)
         }
-        val open = !muted && !held && announcing == null
+        val open = listens && !held && announcing == null
         if (backlogWaits()) session.hear(backlog, open, onTakeOver = ::stopHearing) else session.micEnabled(open)
         session.voiceEnabled(!held)
         if (videoOn && (held || !session.camera(true, back = !frontCamera))) videoOn = false
@@ -753,7 +759,7 @@ internal class LiveConversation(
                 releaseCommunicationAudio()
                 AssistFocus.release()
             }
-            session.micEnabled(!held && !muted)
+            session.micEnabled(!held && listens)
             session.voiceEnabled(!held)
             return
         }
@@ -785,25 +791,37 @@ internal class LiveConversation(
         muted = on
         log("muted=$on parked=$parked")
         if (on) earcons.liveMute() else earcons.liveUnmute()
-        // Before the session is up, only the backlog hears.
-        if (muted) rtc?.mute() else if (ready) rtc?.micEnabled(!held && announcing == null)
+        muteChimeAt = SystemClock.elapsedRealtime()
         active()
+        lastWords?.cancel()
+        lastWords = null
         if (muted) {
-            stopHearing()
             level = 0f
             if (phase != Phase.Speaking) audioLevel = 0f
-            // What was said counts, also when the session isn't up yet.
-            if (!ready) {
-                spoken = backlog.trim() || spoken
-                if (!spoken) backlog.clear()
-            } else if (rtc == null && sending == null) endSpeech()
-            parkWhenQuiet()
+            lastWords = scope.launch {
+                delay(LAST_WORDS_MS)
+                lastWords = null
+                stopListening()
+            }
         } else {
             parking?.cancel()
             parking = null
-            if (!ready) hear()
+            // Before the session is up, only the backlog hears.
+            if (ready) rtc?.micEnabled(!held && announcing == null) else hear()
             wake()
         }
+    }
+
+    /** Muted, and the [lastWords] are over: Live hears that the owner is done. */
+    private fun stopListening() {
+        rtc?.mute()
+        stopHearing()
+        // What was said counts, also when the session isn't up yet.
+        if (!ready) {
+            spoken = backlog.trim() || spoken
+            if (!spoken) backlog.clear()
+        } else if (rtc == null && sending == null) endSpeech()
+        parkWhenQuiet()
     }
 
     /** Muted, gpt-realtime hears the pause that ends a turn: what was said until now counts. */
@@ -838,7 +856,7 @@ internal class LiveConversation(
                                     if (announcing != null) frame.fill(0)
                                     // The unmute's chime may be in it too: the models hear past it, and don't answer it alone.
                                     backlog.add(frame, count)
-                                    if (!ready) {
+                                    if (!ready && !muted) {
                                         audioLevel = pcmRms(frame, count)
                                         level = (audioLevel / 32768f * 5f).coerceIn(0f, 1f)
                                     }
@@ -895,7 +913,7 @@ internal class LiveConversation(
             } finally {
                 sending = null
             }
-            if (muted && socket === ws && ready) endSpeech()
+            if (!listens && socket === ws && ready) endSpeech()
         }
         sending = job
         job.start()
@@ -1378,11 +1396,13 @@ internal class LiveConversation(
                                 val rawRms = if (clean) pcmRms(bytes, 0, count) else rms
                                 val replying = withContext(Dispatchers.Main) {
                                     var audible = false
-                                    if (capturedFor != null && socket === capturedFor && !held && !muted) {
+                                    if (capturedFor != null && socket === capturedFor && !held && listens) {
                                         stopHearing()
                                         val now = SystemClock.elapsedRealtime()
+                                        // The owner speaks over the mute's and the unmute's chime, and the model hears past it.
+                                        val muteChime = phase == Phase.Listening && now - muteChimeAt < MUTE_CHIME_MS
                                         val localAudio = !announcementGate.allowsInput(frameStartedAt, now, announcing != null) ||
-                                            earcons.mayBeAudible(frameStartedAt, LiveMicGate.TAIL_MS)
+                                            (!muteChime && earcons.mayBeAudible(frameStartedAt, LiveMicGate.TAIL_MS))
                                         val player = playback
                                         // A possible interruption paused the reply: the speaker is quiet.
                                         val paused = player?.paused == true
@@ -1405,7 +1425,7 @@ internal class LiveConversation(
                                         if (speakerAudible && !paused && frames.isNotEmpty() && player != null && player in liveReplies) {
                                             pauseForSpeech(player)
                                         }
-                                        val micLevel = if (frames.isEmpty()) 0f else rms
+                                        val micLevel = if (frames.isEmpty() || muted) 0f else rms
                                         level = (micLevel / 32768f * 5f).coerceIn(0f, 1f)
                                         if (phase != Phase.Speaking) audioLevel = micLevel
                                         if (sending != null) {
@@ -1619,6 +1639,7 @@ internal class LiveConversation(
         ended = true
         log("call ended phase=$phase" + (message?.let { " error=$it" } ?: ""))
         waiting?.cancel()
+        lastWords?.cancel()
         parking?.cancel()
         typedWhileParked.clear()
         stopHearing()
@@ -1676,6 +1697,10 @@ internal class LiveConversation(
                 "Updates from watched threads never interrupt you; when the owner asks for them, delegate."
         /** GPT-Live's voice above this (16-bit RMS) counts as speaking. */
         private const val VOICE_FLOOR = 300f
+        /** How long Live still listens after a mute. */
+        private const val LAST_WORDS_MS = 1_000L
+        /** Longer than the mute's and the unmute's chime (0.8 s) and its echo. */
+        private const val MUTE_CHIME_MS = 1_500L
         /** How long a muted conversation stays connected with nothing going on before it parks (closes its session). */
         const val PARK_AFTER_MS = 10_000L
         /** How long what was said before muting again waits for a session. */
