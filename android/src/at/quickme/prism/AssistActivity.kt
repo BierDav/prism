@@ -1547,7 +1547,7 @@ private fun Assist(
         )
         // The chat in the panel, as it is now; a panel that leaves keeps what
         // it showed (New chat empties the session before it has gone).
-        val shownChat = if (chatting) ShownChat(session.conversationId, session.transcript, session.running, session) else null
+        val shownChat = if (chatting) ShownChat(session.conversationId, session.transcript, session.running, session, session.waiting, session.busy) else null
         val above = Above(shownChat, null)
         val strip: @Composable () -> Unit = {
             at.quickme.prism.assistant.RecentChatsStrip(
@@ -1648,6 +1648,8 @@ private fun Assist(
                         AssistantTranscript(
                             transcript = shown.transcript,
                             running = shown.running,
+                            waiting = shown.waiting,
+                            busy = shown.busy,
                             statuses = if (now) statuses else emptyList(),
                             onNew = ::newChat,
                             onAction = act,
@@ -1816,6 +1818,8 @@ private fun Assist(
                         transcript = session.transcript,
                         conversationId = session.conversationId,
                         running = session.running,
+                        waiting = session.waiting,
+                        busy = session.busy,
                         loading = false,
                         error = null,
                         configured = true,
@@ -2000,7 +2004,11 @@ private fun Modifier.keepWidth(hold: Boolean): Modifier {
 private const val MORPH_MS = 450
 
 /** The chat the overlay's panel shows: [transcript] and [running] as they were last, of [session]. */
-private data class ShownChat(val id: String, val transcript: at.quickme.prism.assistant.core.Transcript, val running: Boolean, val session: AssistantSession)
+private data class ShownChat(
+    val id: String, val transcript: at.quickme.prism.assistant.core.Transcript, val running: Boolean, val session: AssistantSession,
+    /** What the owner sent and the transcript doesn't have yet, and whether a turn is at work (AssistantSession). */
+    val waiting: List<at.quickme.prism.assistant.core.Entry.User>, val busy: Boolean,
+)
 
 /** What is above the card: the chat in the panel, if any, and the last chat offered as a chip (its ID and title), if any. */
 private data class Above(val chat: ShownChat?, val last: Pair<String, String>?)
@@ -2324,14 +2332,20 @@ private fun Composer(
     LaunchedEffect(text.isNotEmpty(), imeVisible) {
         if ((text.isNotEmpty() || imeVisible) && voice?.active == true) voice.cancel()
     }
-    // No caret without the keyboard: the field lets go of the focus as it goes.
+    // No caret without the keyboard: the field lets go of the focus as it
+    // goes. Once it stays gone: as a drag of it ends (KeyboardPull), the
+    // insets are without it for a moment, also when it is let stay.
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val imeInsets = WindowInsets.ime
     val focusedNow by androidx.compose.runtime.rememberUpdatedState(focused)
     LaunchedEffect(Unit) {
         snapshotFlow { imeInsets.getBottom(density0) > 0 }
             .drop(1)
-            .collect { up -> if (!up && focusedNow) focusManager.clearFocus() }
+            .collectLatest { up ->
+                if (up) return@collectLatest
+                kotlinx.coroutines.delay(at.quickme.prism.assistant.KEYBOARD_SETTLES_MS)
+                if (focusedNow) focusManager.clearFocus()
+            }
     }
     val dark = overlayDark()
     val plateColors = remember(colors, dark) { PlateColors(colors, dark) }

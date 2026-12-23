@@ -277,7 +277,7 @@ internal class AssistantLevelCoordinator(
     private fun answeredLocally(conversation: String, m: Steering) {
         val handled = m.level1 as? LocalRouteResult.Handled ?: return
         if (conversation != conversationId()) return
-        applyEvent(Event.Said(m.shown ?: m.text))
+        applyEvent(Event.Said(m.shown ?: m.text, sentId = m.requestId))
         showLocalCards(handled.cards)
         applyEvent(Event.Answer(handled.text))
         // The model's history gets the whole result, where the transcript has a line beside a card.
@@ -304,7 +304,7 @@ internal class AssistantLevelCoordinator(
             catchUp(mine)
             when (route) {
                 is AssistantRoute.Local -> {
-                    applyEvent(Event.Said(shown ?: text))
+                    applyEvent(Event.Said(shown ?: text, sentId = t.message.requestId))
                     showLocalCards(route.cards)
                     applyEvent(Event.Answer(route.answer))
                 }
@@ -319,7 +319,7 @@ internal class AssistantLevelCoordinator(
                     val files = conversationFiles(withScreenshot(t.message), transcript(), keptFile)
                     if (conversationId() != mine) return
                     val prompt = formatForThread(text, screen, files) + previous
-                    applyEvent(Event.Said(shown ?: text, attachments.map { it.name }, attachments.mapNotNull { it.sentFile() }))
+                    applyEvent(Event.Said(shown ?: text, attachments.map { it.name }, attachments.mapNotNull { it.sentFile() }, t.message.requestId))
                     val hasPictures = files.isNotEmpty()
                     // No model decides here: the owner asked for T3 by name, so its status is attached.
                     val card = newHandoff(prompt, t.message.requestId, text, hasPictures, true)
