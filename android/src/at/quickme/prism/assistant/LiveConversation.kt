@@ -386,7 +386,7 @@ internal class LiveConversation(
         // The call's mode first: GPT-Live's voice (a voice call's stream) is then Live's, not another app's call.
         if (!held) startCommunicationAudio(output = false)
         // The microphone records from now on; the session hears it once it is up.
-        if (!muted) hear()
+        if (listens) hear()
         val session = try {
             LiveRtc(context, scope, onEvent = { receiveLive(it) }, onLost = { liveLost(it) }, onCameraLost = ::cameraLost)
         } catch (e: RuntimeException) {
@@ -512,7 +512,7 @@ internal class LiveConversation(
         session.close()
         if (ended) return
         // What the owner says until the next session is up isn't lost.
-        if (!muted) hear()
+        if (listens) hear()
         if (!started || liveDrops >= 2) {
             useRealtime(
                 if (started) "GPT-Live dropped: Live goes on with gpt-realtime, without video."
@@ -966,9 +966,9 @@ internal class LiveConversation(
                         log("heard only Live's start sound before ready")
                         backlog.dropChime()
                     }
-                    words = true
                     val count = if (ws.queueSize() < MAX_SEND_QUEUE_BYTES / 2) backlog.take(frame) else 0
                     if (count > 0) {
+                        words = true
                         if (!sendAudio(Base64.encodeToString(pcmBytes(frame, count), Base64.NO_WRAP))) break
                     } else if (backlog.size == 0 && hearingJob == null) break
                     else delay(20)
@@ -1437,6 +1437,7 @@ internal class LiveConversation(
                         val interruption = LiveInterruption()
                         var previousSource: LiveRenderReference? = null
                         var previousTrack = 0
+                        var settled = 0
                         var replyFrames = 0
                         var replyPeak = 0f
                         // Leave two frames of headroom for capture and scheduling jitter.
@@ -1483,7 +1484,11 @@ internal class LiveConversation(
                                 val rawRms = if (clean) pcmRms(bytes, 0, count) else rms
                                 val replying = withContext(Dispatchers.Main) {
                                     var audible = false
-                                    if (capturedFor != null && socket === capturedFor && !held && listens) {
+                                    // The echo canceller's noise suppression starts loud: until it has settled, the room
+                                    // would count as words after Live's start sound. The backlog's recorder goes on meanwhile.
+                                    val settling = hearingJob != null && settled++ < SETTLE_FRAMES && backlog.onlyChime()
+                                    if (settling) interruption.reset()
+                                    else if (capturedFor != null && socket === capturedFor && !held && listens) {
                                         if (hearingJob != null) backlog.takenOver()
                                         stopHearing()
                                         val now = SystemClock.elapsedRealtime()
@@ -1799,6 +1804,8 @@ internal class LiveConversation(
         const val PARK_AFTER_MS = 10_000L
         /** How long what was said before muting again waits for a session. */
         private const val BACKLOG_WAIT_MS = 60_000L
+        /** 0.5 s. */
+        private const val SETTLE_FRAMES = 25
         /** The mute's and the unmute's chime (0.8 s), without its echo. */
         private const val MUTE_LOUD_MS = 1_000L
         /** How long gpt-realtime's first words may take, once it is ready and Live's start sound is over. */
