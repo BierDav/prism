@@ -85,8 +85,9 @@ internal class LiveRtc(
     private val onEvent: (JsonObject) -> Unit,
     private val onLost: (String) -> Unit,
     /**
-     * The other side answered a check: what was sent until `unsureMs` ago has
-     * arrived, except what was sent while the network was [gone] just now (`gap`).
+     * The other side answered a check, or WebRTC took another way to it: what
+     * was sent until `unsureMs` ago has arrived, unless there was a `gap` just
+     * now: then nothing has since the last time.
      */
     private val onArrived: (gap: Boolean, unsureMs: Long) -> Unit,
     /** The camera failed or another app took it. */
@@ -201,8 +202,10 @@ internal class LiveRtc(
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
             rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
             // Often: they say what has arrived when the network goes (onArrived).
-            iceCheckIntervalStrongConnectivityMs = CHECK_MS
             stableWritableConnectionPingIntervalMs = CHECK_MS
+            // The way in use comes first whenever it is due: were it due each time, WebRTC
+            // would never check the others, and drop mobile data, say, after 30 s.
+            iceCheckIntervalStrongConnectivityMs = CHECK_MS / 2
         }
         val pc = factory.createPeerConnection(config, observer) ?: error("WebRTC could not create a peer connection")
         peer = pc
@@ -585,17 +588,18 @@ internal class LiveRtc(
             val way = stats.values.firstOrNull { it.type == "transport" }?.members?.get("selectedCandidatePairId") as? String ?: ""
             val pair = stats[way]
             val responses = number(pair, "responsesReceived")?.toLong() ?: 0L
-            if (way != path) {
-                // Off a way that had stopped working: what took it since is lost.
-                if (path.isNotEmpty() && now - answeredAt > SWITCH_MS) gone = true
-                path = way
-            } else if (responses > answers) {
-                val gap = gone
+            // Onto a way that works (WebRTC takes no other), off one that had stopped working.
+            val switched = way.isNotEmpty() && path.isNotEmpty() && way != path && (gone || now - answeredAt > SWITCH_MS)
+            if (switched || way == path && responses > answers) {
+                val gap = gone || switched
                 gone = false
                 answeredAt = now
                 onArrived(gap, ((number(pair, "currentRoundTripTime")?.toDouble() ?: 0.0) * 1000).toLong() + LEVEL_MS + SEND_MS)
             }
-            answers = responses
+            if (way.isNotEmpty()) {
+                path = way
+                answers = responses
+            }
             // Live sends all the time, also while it says nothing. A few checks alone can get lost.
             if (now - packetAt > GONE_MS && now - answeredAt > GONE_MS) gone = true
             delay(LEVEL_MS)

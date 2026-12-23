@@ -173,6 +173,8 @@ internal class LiveConversation(
     private var liveLevels: Job? = null
     /** GPT-Live's voice hasn't been heard since the network was gone: an answer that ends now was lost. */
     private var unheardVoice = false
+    /** What GPT-Live says now may have waited for the network: it is late. */
+    private val late get() = unheardVoice || rtc?.gone == true
     /** Asks GPT-Live for a lost answer again. */
     private var askingAgain: Job? = null
     /** Who speaks in GPT-Live's turn under way: the owner (true), Live (false), or no one. */
@@ -200,8 +202,10 @@ internal class LiveConversation(
     private val undelivered = ArrayList<LiveDelegate.Done>()
     /** The call's tasks. A new session may hand one on again, from the chat it starts with. */
     private val tasks = ArrayList<Task>()
-    /** Whether the owner has said or typed anything in GPT-Live's session: a task before that is from the chat. */
-    private var liveAsked = false
+    /** What the owner last said or typed in GPT-Live's session: a task in other words is one from the chat. */
+    private var liveHeard = ""
+    /** The words of a task whose turn GPT-Live has yet to write down. */
+    private var unwritten: String? = null
 
     /** A task GPT-Live handed on in the owner's [words]; its result goes to [item] of [session]. */
     private class Task(val words: String, var session: LiveRtc, var item: String) {
@@ -425,7 +429,7 @@ internal class LiveConversation(
             return
         }
         rtc = session
-        liveAsked = false
+        liveHeard = ""
         // The camera that was on (a session that dropped) or is turned on
         // while this one connects shows as soon as the session can carry it,
         // not once it has connected: the overlay shows its picture at once.
@@ -567,6 +571,8 @@ internal class LiveConversation(
         unheardVoice = false
         askingAgain?.cancel()
         // A task under way goes on: its result goes to the next session (runDelegation).
+        unwritten?.let { liveTurn(user = true, it) }
+        unwritten = null
         finishLiveLine()
         // The next session hears what this one may not have, and what is said until then.
         if (!ended && listens) hear()
@@ -635,6 +641,8 @@ internal class LiveConversation(
             delay(SAY_AGAIN_MS)
             if (rtc !== session || !ready) return@launch
             log("gpt-live's answer was lost in the gap, asked again")
+            // Should it hand the task on again instead, that is no new one.
+            liveHeard = ""
             session.send(LiveConversationProtocol.liveUserMessage(listOf(LiveConversationProtocol.Part.Text(SAY_AGAIN))))
             active()
         }
@@ -652,17 +660,21 @@ internal class LiveConversation(
         when (type) {
             // Who speaks now; the words come whole with turn.done.
             "turn.created" -> if (!held) {
-                val user = (event["turn"] as? JsonObject)?.string("role") == "user"
+                val turn = event["turn"] as? JsonObject
+                val user = turn?.string("role") == "user"
                 liveSpeaker = user
-                if (user) liveAsked = true
+                if (user) liveHeard = turn.string("transcript")
                 phase = if (user) Phase.Listening else Phase.Speaking
             }
+            "turn.delta" -> if (liveSpeaker == true) liveHeard += event.string("delta")
             "turn.done" -> if (!held) {
                 val turn = event["turn"] as? JsonObject ?: return
                 val user = turn.string("role") == "user"
-                // Late, after a gap, it says nothing about what was said since.
-                if (user && !session.gone) backlog.forget(TURN_DONE)
-                if (!user && (unheardVoice || session.gone)) sayAgain(session) else liveTurn(user, turn.string("transcript"))
+                // Late, it says nothing about what was said since.
+                if (user && !late) backlog.forget(TURN_DONE)
+                if (user) unwritten = null
+                // (With a task under way, what matters is still to come.)
+                if (!user && late && toolCall?.isActive != true) sayAgain(session) else liveTurn(user, turn.string("transcript"))
             }
             "output_transcript.added" -> if (!held && phase != Phase.Speaking) phase = Phase.Speaking
             // A task for Prism: the assistant model does it (runDelegation).
@@ -683,8 +695,11 @@ internal class LiveConversation(
      * the first, and nothing is done twice.
      */
     private fun runDelegation(session: LiveRtc, item: String, task: String) {
-        val words = words(task)
-        if (!liveAsked && words.isNotEmpty()) tasks.lastOrNull { it.words == words }?.let { same ->
+        // A typed task comes without its words.
+        val words = words(task.ifBlank { history().lastOrNull { it.first == "user" }?.second.orEmpty() })
+        val heard = words(liveHeard)
+        val fromChat = heard.isEmpty() || !words.startsWith(heard) && !heard.startsWith(words)
+        if (fromChat && words.isNotEmpty()) tasks.lastOrNull { it.words == words }?.let { same ->
             log("gpt-live delegation again, from the chat done=${same.done != null}")
             same.session = session
             same.item = item
@@ -693,6 +708,11 @@ internal class LiveConversation(
         }
         val asked = Task(words, session, item)
         tasks += asked
+        if (task.isNotBlank()) {
+            unwritten = task
+            // Another session gets the task from the chat (liveLost), not to hear again.
+            if (!late) backlog.forget(TURN_DONE)
+        }
         val previous = toolCall
         toolCall = delegations.launch {
             previous?.join()
@@ -1235,7 +1255,7 @@ internal class LiveConversation(
         stopAnnouncement()
         active()
         turnVersion++
-        liveAsked = true
+        liveHeard = text
         if (rtc == null) interrupt(cancel = true)
         if (!ready) return false
         val parts = buildList {
