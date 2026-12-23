@@ -29,6 +29,8 @@ package at.quickme.prism.watch
 
 import android.content.Context
 import android.util.Log
+import at.quickme.prism.shell.AdbdPort
+import at.quickme.prism.shell.Pairing
 import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.Wearable
 import kotlinx.coroutines.runBlocking
@@ -170,26 +172,27 @@ object WatchAdb {
     private const val TAG = "PrismWatchAdb"
 
     /** The port a channel's target means on the watch, if it listens. */
-    private fun port(target: String): Int? = when (target) {
-        "tls" -> tlsPort()
-        "pair" -> at.quickme.prism.shell.Pairing.pairingPort()
+    private fun port(c: Context, target: String): Int? = when (target) {
+        "tls" -> tlsPort(c)
+        "pair" -> pairingPort(Pairing.state)
         else -> null
     }
 
+    /** The pairing dialog's port; once the code is sent, the one it went to: the cluster connects only then. */
+    private fun pairingPort(pairing: Pairing.State): Int? = pairing.port ?: Pairing.pairingPort()
+
     /**
-     * Wireless debugging's port, checked now: Signal's may be stale or not yet
-     * found. While the pairing dialog is open only the known port is tried, and
-     * once the code is sent the scan skips the pairing port, so the probe
-     * never uses up a pairing attempt.
+     * Wireless debugging's port, checked now. While the pairing dialog is open
+     * nothing is scanned, and once the code is sent the scan skips the pairing
+     * port, so a probe never uses up a pairing attempt.
      */
-    private fun tlsPort(): Int? {
-        val hint = at.quickme.prism.shell.Signal.tlsPort()
-        val pairing = at.quickme.prism.shell.Pairing.state // SENT keeps the port the code went to
-        val skip = pairing.port ?: at.quickme.prism.shell.Pairing.pairingPort()
+    private fun tlsPort(c: Context): Int? {
+        val pairing = Pairing.state // read once: it may go from SENDING to SENT meanwhile
+        val skip = pairingPort(pairing)
+        val search = AdbdPort.search(c)
         return when (pairing.phase) {
-            at.quickme.prism.shell.Pairing.Phase.WAITING, at.quickme.prism.shell.Pairing.Phase.SENDING ->
-                hint?.takeIf { it != skip && at.quickme.prism.shell.AdbdPort.isAdbdTls(it) }
-            else -> at.quickme.prism.shell.AdbdPort.find(hint, skip)
+            Pairing.Phase.WAITING, Pairing.Phase.SENDING -> search.known(skip)
+            else -> search.find(skip)
         }
     }
 
@@ -217,7 +220,7 @@ object WatchAdb {
         val channels = Wearable.getChannelClient(app)
         var held = false
         try {
-            val port = port(target) ?: throw IOException("adbd has no $target port now")
+            val port = port(app, target) ?: throw IOException("adbd has no $target port now")
             val (input, output) = runBlocking {
                 channels.getInputStream(channel).await() to channels.getOutputStream(channel).await()
             }
