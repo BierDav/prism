@@ -81,6 +81,35 @@ class LiveBacklogTest {
     }
 
     @Test
+    fun words_that_end_right_after_prisms_own_sound_keep_their_beginning() {
+        val backlog = LiveBacklog()
+        backlog.add(tone(500, 0.8), chime = true)
+        backlog.add(tone(200, 0.05))
+        backlog.add(room(0.4))
+        assertFalse(backlog.onlyChime())
+    }
+
+    @Test
+    fun what_was_said_before_another_unmute_is_not_taken_for_its_sound() {
+        val backlog = LiveBacklog()
+        backlog.add(tone(500, 0.8), chime = true)
+        listOf(tone(200, 0.6), room(0.5)).forEach(backlog::add)
+        backlog.trim()
+        repeat(2) { backlog.add(tone(500, 0.4), chime = true) }
+        backlog.add(room(1.0))
+        assertFalse(backlog.onlyChime())
+        // Sent, it says nothing about what comes next.
+        backlog.take(ShortArray(backlog.size))
+        backlog.add(tone(500, 0.8), chime = true)
+        assertTrue(backlog.onlyChime())
+        // Unmuted twice without a word: still only the sounds.
+        backlog.add(room(1.0))
+        backlog.add(tone(500, 0.8), chime = true)
+        backlog.add(room(1.0))
+        assertTrue(backlog.onlyChime())
+    }
+
+    @Test
     fun without_a_sound_of_prisms_nothing_waits() {
         val backlog = LiveBacklog()
         assertFalse(backlog.onlyChime())
