@@ -46,6 +46,11 @@ class LiveBacklogTest {
         backlog.add(room(4.0))
         assertFalse(backlog.trim())
         assertTrue(backlog.size <= rate / 4)
+        // The chime of the unmute alone is no word either.
+        backlog.add(tone(900, 0.5))
+        backlog.add(room(1.0))
+        assertFalse(backlog.trim(recent = rate))
+        assertTrue(backlog.trim())
     }
 
     @Test
