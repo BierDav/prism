@@ -290,9 +290,10 @@ internal class LiveRtc(
             },
         )
         next.open = open
-        mic?.setEnabled(true)
         catchUp = next
         capture = next
+        // The track last: muted, only the hook keeps the microphone out of it.
+        mic?.setEnabled(true)
     }
 
     /** Whether Live's voice plays (off while held). */

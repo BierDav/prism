@@ -115,8 +115,6 @@ internal class LiveConversation(
     private val backlog = LiveBacklog()
     /** Whether an earlier unmute left words in the [backlog]. */
     private var spoken = false
-    /** How many samples came since the unmute's chime could last be in them: on the speaker, the microphone hears it too. */
-    private var sinceChime = 0
     /** gpt-realtime gets the [backlog], and what is said meanwhile behind it. */
     private var sending: Job? = null
     /** Parks the conversation once a mute has been quiet long enough. */
@@ -796,7 +794,7 @@ internal class LiveConversation(
             if (phase != Phase.Speaking) audioLevel = 0f
             // What was said counts, also when the session isn't up yet.
             if (!ready) {
-                spoken = backlog.trim(sinceChime) || spoken
+                spoken = backlog.trim() || spoken
                 if (!spoken) backlog.clear()
             } else if (rtc == null && sending == null) endSpeech()
             parkWhenQuiet()
@@ -818,7 +816,6 @@ internal class LiveConversation(
     private fun hear() {
         if (held || hearingJob?.isActive == true) return
         hearing = true
-        sinceChime = 0
         hearingJob = scope.launch {
             try {
                 withContext(Dispatchers.IO) {
@@ -839,9 +836,8 @@ internal class LiveConversation(
                                 withContext(Dispatchers.Main) {
                                     // Prism's own announcement is not the owner.
                                     if (announcing != null) frame.fill(0)
+                                    // The unmute's chime may be in it too: the models hear past it, and don't answer it alone.
                                     backlog.add(frame, count)
-                                    val chime = headsetRoute == null && earcons.mayBeAudible(SystemClock.elapsedRealtime(), LiveMicGate.TAIL_MS)
-                                    sinceChime = if (chime) 0 else sinceChime + count
                                     if (!ready) {
                                         audioLevel = pcmRms(frame, count)
                                         level = (audioLevel / 32768f * 5f).coerceIn(0f, 1f)
