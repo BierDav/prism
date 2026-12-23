@@ -156,7 +156,8 @@ class PhoneHandoff(private val live: LiveSide, private val line: PhoneLine) {
                 // Another call came meanwhile: after that one.
                 refusedSince = null
             } else {
-                if (live.resume()) return
+                // The owner may have ended Live while the phone was asked.
+                if (!live.runs || live.resume()) return
                 val since = refusedSince ?: line.now().also { refusedSince = it }
                 if (line.now() - since >= FOCUS_MS) return live.giveUp()
             }

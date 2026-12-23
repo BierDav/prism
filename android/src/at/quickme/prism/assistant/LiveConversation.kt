@@ -755,14 +755,12 @@ internal class LiveConversation(
             if (phoneCalls != callsBefore) {
                 // It placed a phone call, over by the time Live can speak: "Calling Anna" isn't said after that,
                 // also not to a session that hands the task on again from the chat.
-                val over = LiveDelegate.Done(LiveConversationProtocol.callOver(done.text), done.read)
+                // Reports it read stay unread: nobody heard them.
+                val over = LiveDelegate.Done(LiveConversationProtocol.callOver(done.text))
                 asked.done = over
                 if (now != null && ready && now === asked.session) deliver(now, asked.item, over)
-                else {
-                    if (now != null && ready && !afterCall) now.send(LiveConversationProtocol.liveAfterCall(listOf(done.text)))
-                    else duringCall += done.text
-                    if (done.read.isNotEmpty()) inbox.delivered(done.read)
-                }
+                else if (now != null && ready && !afterCall) now.send(LiveConversationProtocol.liveAfterCall(listOf(done.text)))
+                else duringCall += done.text
             } else if (now == null || !ready || !deliver(now, asked.item.takeIf { now === asked.session }, done)) undelivered += done
             active()
         }
@@ -963,6 +961,9 @@ internal class LiveConversation(
         unwritten = null
         unheardVoice = false
         askingAgain?.cancel()
+        // Muted, it would say in the call that a line stayed unanswered.
+        parking?.cancel()
+        unanswered = false
         sending?.cancel()
         stopHearing()
         speechActive = false
@@ -998,8 +999,11 @@ internal class LiveConversation(
         phase = Phase.Listening
         active()
         startCommunicationAudio(output = false)
-        if (muted) parkWhenQuiet()
-        else {
+        if (muted) {
+            // What a task came to ("couldn't call") is said muted too.
+            if (toolCall?.isActive == true || undelivered.isNotEmpty()) wake()
+            parkWhenQuiet()
+        } else {
             earcons.liveUnmute()
             muteChimeAt = SystemClock.elapsedRealtime()
             hear()
@@ -1009,7 +1013,7 @@ internal class LiveConversation(
     }
 
     fun hold() {
-        if (!started || ended || onPhoneCall) return
+        if (!started || ended) return
         rtc?.let { session ->
             if (held) {
                 if (!takeFocus()) return
