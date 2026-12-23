@@ -94,11 +94,17 @@ internal class LiveConversation(
     var audioLevel by mutableFloatStateOf(0f)
         private set
     /**
-     * Nothing the microphone hears is sent; once the conversation has been
-     * quiet for [PARK_AFTER_MS], it is [parked].
+     * Nothing the microphone hears is sent, once [lastWords] are over; once
+     * the conversation has been quiet for [PARK_AFTER_MS], it is [parked].
      */
     var muted by mutableStateOf(false)
         private set
+    /** Just muted, Live still listens for [LAST_WORDS_MS]: the owner often mutes before the last word is quite out. */
+    private var lastWords: Job? = null
+    /** Whether what the microphone hears counts. */
+    private val listens get() = !muted || lastWords != null
+    /** When the mute's or unmute's chime last began (elapsed realtime, ms). */
+    private var muteChimeAt = 0L
     /**
      * Muted and quiet, Live has no session: no WebRTC or socket, no
      * microphone, no camera, so a long mute uses no voice minutes or tokens.
@@ -305,7 +311,7 @@ internal class LiveConversation(
 
     /** Whether GPT-Live hears the microphone, as things stand; before its session is ready only the [backlog] does. */
     private fun sendMicrophone() {
-        rtc?.micEnabled(ready && !muted && !held && announcing == null)
+        rtc?.micEnabled(ready && listens && !held && announcing == null)
     }
 
     private fun stopAnnouncement() {
@@ -454,7 +460,7 @@ internal class LiveConversation(
             undelivered.clear()
             late.filterNot { deliver(session, null, it) }.let(undelivered::addAll)
         }
-        val open = !muted && !held && announcing == null
+        val open = listens && !held && announcing == null
         if (backlogWaits()) session.hear(backlog, open, onTakeOver = ::stopHearing) else sendMicrophone()
         session.voiceEnabled(!held)
         if (videoOn && (held || !session.camera(true, back = !frontCamera))) videoOn = false
@@ -821,25 +827,37 @@ internal class LiveConversation(
         muted = on
         log("muted=$on parked=$parked")
         if (on) earcons.liveMute() else earcons.liveUnmute()
-        // Before the session is up, only the backlog hears.
-        if (muted) rtc?.mute() else sendMicrophone()
+        muteChimeAt = SystemClock.elapsedRealtime()
         active()
+        lastWords?.cancel()
+        lastWords = null
         if (muted) {
-            stopHearing()
             level = 0f
             if (phase != Phase.Speaking) audioLevel = 0f
-            // What was said counts, also when the session isn't up yet.
-            if (!ready) {
-                spoken = backlog.trim() || spoken
-                if (!spoken) backlog.clear()
-            } else if (rtc == null && sending == null) endSpeech()
-            parkWhenQuiet()
+            lastWords = scope.launch {
+                delay(LAST_WORDS_MS)
+                lastWords = null
+                stopListening()
+            }
         } else {
             parking?.cancel()
             parking = null
-            if (!ready) hear()
+            // Before the session is up, only the backlog hears.
+            if (ready) sendMicrophone() else hear()
             wake()
         }
+    }
+
+    /** Muted, and the [lastWords] are over: Live hears that the owner is done. */
+    private fun stopListening() {
+        rtc?.mute()
+        stopHearing()
+        // What was said counts, also when the session isn't up yet.
+        if (!ready) {
+            spoken = backlog.trim() || spoken
+            if (!spoken) backlog.clear()
+        } else if (rtc == null && sending == null) endSpeech()
+        parkWhenQuiet()
     }
 
     /** Muted, gpt-realtime hears the pause that ends a turn: what was said until now counts. */
@@ -874,9 +892,10 @@ internal class LiveConversation(
                                 withContext(Dispatchers.Main) {
                                     // Prism's own announcement is not the owner.
                                     if (announcing != null) frame.fill(0)
-                                    // Live's start sound or the unmute's may be in it too, under the owner's words.
-                                    backlog.add(frame, count, chime = earcons.mayBeLoud(frameStartedAt))
-                                    if (!ready) {
+                                    // The mute's or unmute's chime may be in it too: the models hear past it, and don't answer it alone.
+                                    // Live's start sound alone, gpt-realtime does answer ([sendBacklog]).
+                                    backlog.add(frame, count, chime = onlyChimes(frameStartedAt))
+                                    if (!ready && !muted) {
                                         audioLevel = pcmRms(frame, count)
                                         level = (audioLevel / 32768f * 5f).coerceIn(0f, 1f)
                                     }
@@ -899,6 +918,12 @@ internal class LiveConversation(
         }
     }
 
+    /** Whether Live's start sound is loud then, or a mute's or unmute's right after it. */
+    private fun chimes(at: Long) = earcons.mayBeStart(at) || at - muteChimeAt < MUTE_LOUD_MS
+
+    /** Whether the microphone may have heard only [chimes] until then, so that they don't count as words. */
+    private fun onlyChimes(at: Long) = earcons.mayBeStart(at) || chimes(at) && backlog.onlyChime()
+
     private fun stopHearing() {
         hearingJob?.cancel()
         hearingJob = null
@@ -919,7 +944,7 @@ internal class LiveConversation(
 
     /**
      * Sends gpt-realtime the [backlog], as fast as the socket takes it. It
-     * hears past Prism's own sound under words, but takes the sound alone for
+     * hears past Live's start sound under words, but takes the sound alone for
      * words and answers it (GPT-Live doesn't): with nothing said after the
      * sound, that part waits for more, then is dropped.
      */
@@ -933,12 +958,12 @@ internal class LiveConversation(
                 while (socket === ws && ready) {
                     if (!words && backlog.onlyChime()) {
                         val now = SystemClock.elapsedRealtime()
-                        if (earcons.mayBeLoud(now)) chimeAt = now
+                        if (chimes(now)) chimeAt = now
                         if (now - chimeAt < CHIME_WAIT_MS) {
                             delay(20)
                             continue
                         }
-                        log("heard only Prism's own sound before ready")
+                        log("heard only Live's start sound before ready")
                         backlog.dropChime()
                     }
                     words = true
@@ -951,7 +976,7 @@ internal class LiveConversation(
             } finally {
                 sending = null
             }
-            if (muted && socket === ws && ready) endSpeech()
+            if (!listens && socket === ws && ready) endSpeech()
         }
         sending = job
         job.start()
@@ -1458,11 +1483,14 @@ internal class LiveConversation(
                                 val rawRms = if (clean) pcmRms(bytes, 0, count) else rms
                                 val replying = withContext(Dispatchers.Main) {
                                     var audible = false
-                                    if (capturedFor != null && socket === capturedFor && !held && !muted) {
+                                    if (capturedFor != null && socket === capturedFor && !held && listens) {
+                                        if (hearingJob != null) backlog.takenOver()
                                         stopHearing()
                                         val now = SystemClock.elapsedRealtime()
+                                        // The owner speaks over the mute's and the unmute's chime, and the model hears past it.
+                                        val muteChime = phase == Phase.Listening && now - muteChimeAt < MUTE_CHIME_MS
                                         val localAudio = !announcementGate.allowsInput(frameStartedAt, now, announcing != null) ||
-                                            earcons.mayBeAudible(frameStartedAt, LiveMicGate.TAIL_MS)
+                                            (!muteChime && earcons.mayBeAudible(frameStartedAt, LiveMicGate.TAIL_MS))
                                         val player = playback
                                         // A possible interruption paused the reply: the speaker is quiet.
                                         val paused = player?.paused == true
@@ -1485,11 +1513,12 @@ internal class LiveConversation(
                                         if (speakerAudible && !paused && frames.isNotEmpty() && player != null && player in liveReplies) {
                                             pauseForSpeech(player)
                                         }
-                                        val micLevel = if (frames.isEmpty()) 0f else rms
+                                        val micLevel = if (frames.isEmpty() || muted) 0f else rms
                                         level = (micLevel / 32768f * 5f).coerceIn(0f, 1f)
                                         if (phase != Phase.Speaking) audioLevel = micLevel
                                         if (sending != null) {
-                                            for (frame in frames.ifEmpty { listOf(silence) }) backlog.add(pcmShorts(frame, count))
+                                            val chime = onlyChimes(frameStartedAt)
+                                            for (frame in frames.ifEmpty { listOf(silence) }) backlog.add(pcmShorts(frame, count), chime = chime)
                                         } else if (frames.isEmpty()) {
                                             sendAudio(if (fullFrame) silenceFrame else Base64.encodeToString(silence, 0, count, Base64.NO_WRAP))
                                         } else for (frame in frames) {
@@ -1699,6 +1728,7 @@ internal class LiveConversation(
         ended = true
         log("call ended phase=$phase" + (message?.let { " error=$it" } ?: ""))
         waiting?.cancel()
+        lastWords?.cancel()
         parking?.cancel()
         typedWhileParked.clear()
         stopHearing()
@@ -1761,11 +1791,17 @@ internal class LiveConversation(
                 "Updates from watched threads never interrupt you; when the owner asks for them, delegate."
         /** GPT-Live's voice above this (16-bit RMS) counts as speaking. */
         private const val VOICE_FLOOR = 300f
+        /** How long Live still listens after a mute. */
+        private const val LAST_WORDS_MS = 1_000L
+        /** Longer than the mute's and the unmute's chime (0.8 s) and its echo. */
+        private const val MUTE_CHIME_MS = 1_500L
         /** How long a muted conversation stays connected with nothing going on before it parks (closes its session). */
         const val PARK_AFTER_MS = 10_000L
         /** How long what was said before muting again waits for a session. */
         private const val BACKLOG_WAIT_MS = 60_000L
-        /** How long gpt-realtime's first words may take, once it is ready and Prism's own sound is over. */
+        /** The mute's and the unmute's chime (0.8 s), without its echo. */
+        private const val MUTE_LOUD_MS = 1_000L
+        /** How long gpt-realtime's first words may take, once it is ready and Live's start sound is over. */
         private const val CHIME_WAIT_MS = 1_000L
         /** 5 s of silence, sent at once: gpt-realtime waits up to 4 s for more of a sentence that seems unfinished. */
         private const val TURN_END_FRAMES = 250

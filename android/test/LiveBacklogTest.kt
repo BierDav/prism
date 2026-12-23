@@ -49,7 +49,7 @@ class LiveBacklogTest {
     }
 
     @Test
-    fun prisms_own_sound_alone_is_not_taken_for_words() {
+    fun lives_start_sound_alone_is_not_taken_for_words() {
         val backlog = LiveBacklog()
         backlog.add(tone(500, 0.8), chime = true)
         assertTrue(backlog.onlyChime())
@@ -66,7 +66,7 @@ class LiveBacklogTest {
     }
 
     @Test
-    fun words_that_go_on_after_prisms_own_sound_keep_their_beginning() {
+    fun words_that_go_on_after_lives_start_sound_keep_their_beginning() {
         val backlog = LiveBacklog()
         backlog.add(room(1.0), chime = true)
         backlog.add(tone(500, 0.8), chime = true)
@@ -81,7 +81,7 @@ class LiveBacklogTest {
     }
 
     @Test
-    fun words_that_end_right_after_prisms_own_sound_keep_their_beginning() {
+    fun words_that_end_right_after_lives_start_sound_keep_their_beginning() {
         val backlog = LiveBacklog()
         backlog.add(tone(500, 0.8), chime = true)
         backlog.add(tone(200, 0.05))
@@ -90,27 +90,51 @@ class LiveBacklogTest {
     }
 
     @Test
-    fun what_was_said_before_another_unmute_is_not_taken_for_its_sound() {
+    fun a_recorder_that_hears_less_of_the_room_is_not_taken_for_words() {
+        fun suppressed(seconds: Double) = room(seconds).map { (it / 3).toShort() }.toShortArray()
         val backlog = LiveBacklog()
         backlog.add(tone(500, 0.8), chime = true)
-        listOf(tone(200, 0.6), room(0.5)).forEach(backlog::add)
-        backlog.trim()
-        repeat(2) { backlog.add(tone(500, 0.4), chime = true) }
-        backlog.add(room(1.0))
-        assertFalse(backlog.onlyChime())
-        // Sent, it says nothing about what comes next.
-        backlog.take(ShortArray(backlog.size))
-        backlog.add(tone(500, 0.8), chime = true)
+        backlog.add(room(0.5))
+        backlog.takenOver()
+        backlog.add(suppressed(0.5))
         assertTrue(backlog.onlyChime())
-        // Unmuted twice without a word: still only the sounds.
-        backlog.add(room(1.0))
+        // Words across the change are still words, whole.
+        backlog.add(tone(200, 0.4))
+        assertFalse(backlog.onlyChime())
+        backlog.takenOver()
+        backlog.add(suppressed(0.5))
+        assertFalse(backlog.onlyChime())
+    }
+
+    @Test
+    fun a_mute_right_after_lives_start_sound_is_not_taken_for_words_either() {
+        val backlog = LiveBacklog()
         backlog.add(tone(500, 0.8), chime = true)
-        backlog.add(room(1.0))
+        backlog.add(room(0.4))
+        // As LiveConversation marks the mute's and the unmute's chime.
+        repeat(2) {
+            tone(700, 0.8).toList().chunked(LiveBacklog.FRAME).forEach { backlog.add(it.toShortArray(), chime = backlog.onlyChime()) }
+            backlog.add(room(0.4))
+            backlog.trim()
+        }
         assertTrue(backlog.onlyChime())
     }
 
     @Test
-    fun without_a_sound_of_prisms_nothing_waits() {
+    fun what_was_said_before_a_mute_or_an_unmute_stays_said() {
+        val backlog = LiveBacklog()
+        backlog.add(tone(500, 0.8), chime = true)
+        listOf(tone(200, 0.6), room(0.5)).forEach(backlog::add)
+        repeat(2) {
+            tone(700, 0.8).toList().chunked(LiveBacklog.FRAME).forEach { backlog.add(it.toShortArray(), chime = backlog.onlyChime()) }
+            backlog.add(room(1.0))
+            backlog.trim()
+        }
+        assertFalse(backlog.onlyChime())
+    }
+
+    @Test
+    fun without_lives_start_sound_nothing_waits() {
         val backlog = LiveBacklog()
         assertFalse(backlog.onlyChime())
         backlog.add(room(0.5))

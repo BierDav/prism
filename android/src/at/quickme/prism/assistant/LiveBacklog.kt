@@ -14,15 +14,13 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
     private var samples = ShortArray(RATE)
     private var from = 0
     private var to = 0
-    /** Up to here, one of Prism's own sounds may be in it. */
+    /** Up to here, it may be only Live's start sound. */
     private var chimed = 0
-    /** Whether something was said before the last of those sounds. */
-    private var words = false
 
     @get:Synchronized
     val size: Int get() = to - from
 
-    /** [chime]: one of Prism's own sounds may be in [pcm]. */
+    /** [chime]: until the end of [pcm], it may be only Live's start sound. */
     @Synchronized
     fun add(pcm: ShortArray, count: Int = pcm.size, chime: Boolean = false) {
         if (to + count > samples.size) {
@@ -34,8 +32,6 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
             from = 0
             to = kept
         }
-        // Another sound begins (unmuted once more): what was said before it stays said.
-        if (chime && chimed < to && said()) words = true
         pcm.copyInto(samples, to, 0, count)
         to += count
         if (chime) chimed = to
@@ -62,29 +58,34 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
     @Synchronized
     fun skip(count: Int) {
         from = minOf(to, from + count)
-        if (from == to) words = false
     }
 
     @Synchronized
     fun clear() = skip(to - from)
 
-    /** Whether all there is to hear may be Prism's own sound: nothing was said before or after it. */
+    /** Whether all there is to hear may be Live's start sound: nothing stands out from the room after it. */
     @Synchronized
-    fun onlyChime(): Boolean = chimed > from && !words && !said()
-
-    /** Whether something stands out from the room after Prism's last sound. */
-    private fun said(): Boolean {
-        val start = maxOf(from, chimed)
+    fun onlyChime(): Boolean {
+        if (chimed <= from) return false
         // Silence put in the microphone's place says nothing about the room.
-        val levels = List((to - start) / FRAME) { level(start + it * FRAME) }.filter { it > 0f }
-        if (levels.isEmpty()) return false
+        val levels = List((to - chimed) / FRAME) { level(chimed + it * FRAME) }.filter { it > 0f }
+        if (levels.isEmpty()) return true
         val quiet = quiet(levels)
-        return levels.count { it > quiet } >= MIN_SOUNDS ||
-            // Words that began over the sound may end right after it.
-            levels.size >= 10 && levels.take(3).count { it > quiet } >= 2
+        // Words that began over the sound may end right after it.
+        val wentOn = levels.size >= 10 && levels.take(3).count { it > quiet } >= 2
+        return !wentOn && levels.count { it > quiet } < MIN_SOUNDS
     }
 
-    /** Drops what Prism's own sound may be in. */
+    /**
+     * Another recorder goes on from here, and the room sounds different to it
+     * (its noise suppressed): that difference is not taken for words.
+     */
+    @Synchronized
+    fun takenOver() {
+        if (onlyChime()) chimed = to
+    }
+
+    /** Drops what may be only Live's start sound. */
     @Synchronized
     fun dropChime() = skip(chimed - from)
 

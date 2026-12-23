@@ -27,8 +27,8 @@ recordings passed the reply's own voice through almost unreduced: when a
 streamed reply ran dry, and at the start of each new reply. `android/live/audio-demo/build.sh` builds the
 lab app that made those recordings. It records the raw microphone, the
 reference and the cleaned signal, and runs Live's detector during playback.
-Once its session is up, Live also suppresses microphone audio during chimes and
-local announcements.
+Once its session is up, Live also suppresses microphone audio during local
+announcements and chimes, except the mute's and the unmute's while it listens.
 Live's spoken replies are in English. You can type into the same session,
 attach photos, files or the screen with the + (images go to the model as
 images, text files as their text), or mute the microphone, whose button
@@ -108,13 +108,14 @@ GPT-Live listens in real time and loses most of a burst, so WebRTC sends it at
 1.5 times its speed, pitch kept, in the microphone's place until it has caught
 up. Muting again before the session is up doesn't take back what you said: Live
 still hears and answers it, unless no session comes within a minute, which it
-says in the chat. On the speaker, Live's start sound or the unmute chime is in
-the recording too. Both models understand words over it, and GPT-Live doesn't
-answer it alone. gpt-realtime does: it took the start sound for "Oh". So its
-part of the recording goes there only once something is said before or after it,
-and is dropped if nothing is said for a second once the session is up and the
-sound is over. After every mute, Live sends 5 s of silence, which tells the
-model that you are done: a muted WebRTC sends nothing, and GPT-Live then
+says in the chat. On the speaker, the unmute chime is in the recording too:
+neither model answers it alone, and both understand words over it. So is Live's
+start sound, but gpt-realtime took that one alone for "Oh" and answered. Until
+something is said after it, that part waits; it is dropped if nothing is said
+for a second once the session is up and the sound is over. After every mute,
+Live listens for one more second, because the mute often comes a little before
+the last word ends, chime included. Then it sends 5 s of silence, which tells
+the model that you are done: a muted WebRTC sends nothing, and GPT-Live then
 sometimes kept waiting for more.
 
 Live keeps its call and chat open with the screen locked or when the gateway

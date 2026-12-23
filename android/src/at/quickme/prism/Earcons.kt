@@ -64,8 +64,8 @@ internal class Earcons(private val context: Context) {
     fun mayBeAudible(frameStartedAt: Long, tailMs: Long): Boolean =
         active.get() > 0 || frameStartedAt < lastStoppedAt + tailMs
 
-    /** Whether this microphone frame may have a chime itself in it, not only its fading end. Any thread. */
-    fun mayBeLoud(frameStartedAt: Long): Boolean = frameStartedAt < loudUntil
+    /** Whether this microphone frame may have Live's start sound in it, not only its fading end. Any thread. */
+    fun mayBeStart(frameStartedAt: Long): Boolean = frameStartedAt < startUntil
 
     private val audio = context.getSystemService(AudioManager::class.java)
     private val google: Context? by lazy {
@@ -87,7 +87,16 @@ internal class Earcons(private val context: Context) {
 
     fun thinking() = play { listOf("thinking") }
 
-    fun liveStart() = play { listOf("assistant_robin_conversation_mode_invoke", "assistant_robin_conversation_mode_start") }
+    fun liveStart(): Sound {
+        startUntil = SystemClock.elapsedRealtime() + START_LOUD_MS
+        val sound = play { listOf("assistant_robin_conversation_mode_invoke", "assistant_robin_conversation_mode_start") }
+        worker.post {
+            startUntil = SystemClock.elapsedRealtime() + START_LOUD_MS
+            // Not played, or on the owner's ears, it doesn't reach the microphone. (Asking can take a second.)
+            if (sound.player == null || headphones()) startUntil = Long.MIN_VALUE
+        }
+        return sound
+    }
 
     fun liveEnd() = play { listOf("assistant_robin_conversation_mode_exit", "assistant_robin_conversation_mode_pause") }
 
@@ -122,7 +131,6 @@ internal class Earcons(private val context: Context) {
     private fun play(names: () -> List<String>): Sound {
         val sound = Sound()
         active.incrementAndGet()
-        loudUntil = SystemClock.elapsedRealtime() + LOUD_MS
         worker.post {
             if (sound.stopped) return@post finish(sound)
             val player = try {
@@ -132,10 +140,7 @@ internal class Earcons(private val context: Context) {
                 null
             }
             sound.player = player
-            if (player == null) {
-                loudUntil = Long.MIN_VALUE
-                return@post finish(sound)
-            }
+            if (player == null) return@post finish(sound)
             // Held until it ends: a player nothing refers to is released when it is collected, mid-sound.
             playing += sound
             player.setOnCompletionListener { finish(sound) }
@@ -144,8 +149,6 @@ internal class Earcons(private val context: Context) {
             if (sound.stopped) return@post finish(sound)
             try {
                 player.start()
-                // On the owner's ears, it doesn't reach the microphone.
-                loudUntil = if (headphones()) Long.MIN_VALUE else SystemClock.elapsedRealtime() + LOUD_MS
             } catch (e: IllegalStateException) {
                 Log.w("PrismEarcons", "could not start a sound", e)
                 finish(sound)
@@ -181,9 +184,9 @@ internal class Earcons(private val context: Context) {
         /** The sounds playing. [worker] only. */
         val playing = mutableSetOf<Sound>()
         @Volatile var lastStoppedAt = Long.MIN_VALUE
-        @Volatile var loudUntil = Long.MIN_VALUE
+        @Volatile var startUntil = Long.MIN_VALUE
         const val LIVE_WAITING = 4
         /** Live's start sound lasts 1.3 s but has faded after 0.6; the rest is for the way out of the speaker and the room. */
-        const val LOUD_MS = 1_000L
+        const val START_LOUD_MS = 1_000L
     }
 }
