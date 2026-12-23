@@ -95,11 +95,10 @@ internal class LiveTelecom(
         if (ended) return
         ended = true
         setUp(false)
-        val call = call
-        if (call == null) {
-            scope.cancel()
-            return
-        }
+        // Still being added: onCall ends it as it comes up. Cancelled here
+        // instead, core-telecom would leave it dialing in Telecom for as long as
+        // Prism runs, and Android would refuse every other call.
+        val call = call ?: return
         scope.launch {
             call.disconnect(DisconnectCause(DisconnectCause.LOCAL))
             scope.cancel()

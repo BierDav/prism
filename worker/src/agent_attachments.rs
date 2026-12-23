@@ -173,8 +173,14 @@ fn media_type(header: &str) -> Option<String> {
     (mime.len() <= 127 && token(kind) && token(sub)).then_some(mime)
 }
 
-pub(crate) async fn hub_for_state(state: &AppState) -> T3Hub {
-    if let Some((machine, local_t3)) = &state.local_t3 {
+/// The T3 hub for a thread on `host` (`client` when a row names no host). A
+/// `prism host` calls its own T3 with its local session and every other
+/// machine's with the paired sessions, as the workers do for all of them.
+pub(crate) async fn hub_for_thread(state: &AppState, host: &str, client: &str) -> T3Hub {
+    let runs_on = if host.is_empty() { client } else { host };
+    if let Some((machine, local_t3)) = &state.local_t3
+        && machine.eq_ignore_ascii_case(runs_on)
+    {
         let mut cfg = (*state.cfg).clone();
         cfg.t3_url.clear();
         for m in cfg.machines.values_mut() {
@@ -286,7 +292,7 @@ pub(crate) async fn upload(
             );
         }
     };
-    let hub = hub_for_state(&state).await;
+    let hub = hub_for_thread(&state, &agent.host, &agent.client).await;
     let (source, via) = hub.thread_route(&agent.host, &agent.client, &agent.environment_id);
     if let Caller::Machine(ref caller_machine) = caller {
         let target = if source.is_empty() {

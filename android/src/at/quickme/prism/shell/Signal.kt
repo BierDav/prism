@@ -18,9 +18,12 @@
 // a Wi-Fi network. Like Shizuku's start on boot, Prism turns it back on when
 // it is down and on Wi-Fi, with WRITE_SECURE_SETTINGS, which enrollment
 // grants (enroll.py, `pm grant`; the network must have been allowed once with
-// "Always allow on this network"). adb authorizations expire as Android
-// sets them (7 days without a connection by default): earlier versions
-// turned the expiry off, and Prism undoes that once (restoreAuthorizationTimeout).
+// "Always allow on this network"). Never on a TV: the hosts reach its adbd over
+// its own network debugging (port 5555), and each try would put Android's
+// "Allow wireless debugging on this network?" on the screen. adb
+// authorizations expire as Android sets them (7 days without a connection
+// by default): earlier versions turned the expiry off, and Prism undoes that
+// once (restoreAuthorizationTimeout).
 //
 // Each message also says whether adbd listens on TCP 5555 (`adb_tcp`), which
 // it shouldn't: the cluster reaches the running server on its own NetBird
@@ -42,6 +45,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -64,6 +68,7 @@ import java.net.NetworkInterface
 import java.net.URL
 import java.util.Collections
 import java.util.concurrent.TimeUnit
+import at.quickme.prism.core.PortSearch
 import at.quickme.prism.core.ShellPairing
 import at.quickme.prism.Settings as PrismSettings
 
@@ -71,6 +76,10 @@ internal object Signal {
     private const val TAG = "PrismShell"
     const val TOPIC = "prism-shell"
     private const val ADB_SERVICE = "_adb-tls-connect._tcp"
+    private const val ADB_WIFI = "adb_wifi_enabled"
+
+    /** From wireless debugging going on until adbd announced its port by mDNS, or may be scanned for (a moment after PortSearch allows it). */
+    private const val ADBD_STARTS_MS = PortSearch.STARTS_MS + 100
     private const val FIRST_CHECK_MS = 20_000L
     private const val KEEPALIVE_MS = 5 * 60_000L
 
@@ -102,18 +111,18 @@ internal object Signal {
     private val wifi: MutableSet<Network> = Collections.synchronizedSet(HashSet())
     private val networks: MutableSet<Network> = Collections.synchronizedSet(HashSet())
     private var down = false // handler thread only
-    @Volatile private var adbPort: Int? = null // written on the handler thread; the watch's bridge reads it
+    private var adbPort: Int? = null // handler thread only
     private var discovery: NsdManager.DiscoveryListener? = null // handler thread only
     private val toResolve = ArrayList<NsdServiceInfo>() // handler thread only
     private var resolving = false // handler thread only
     private var probing = false // handler thread only (the watch)
-    private var probeAgain = false // handler thread only: asked for while a probe ran
     private val PAIRING = setOf(Pairing.Phase.WAITING, Pairing.Phase.SENDING, Pairing.Phase.SENT)
     private var keepalive: PendingIntent? = null
 
     // Fixed instances, so removeCallbacks finds them.
     private val WIFI_JOINED = Runnable { wifiJoined() }
     private val STOP_DISCOVERY = Runnable { stopDiscovery() }
+    private val PROBE = Runnable { probeLoopback() }
     private var retryReason: String? = null // handler thread only
     private val RETRY = Runnable {
         val reason = retryReason
@@ -175,6 +184,15 @@ internal object Signal {
         keepalive = PendingIntent.getBroadcast(
             app, 0, Intent(ALARM).setPackage(app.packageName), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+
+        if (at.quickme.prism.watch.Watch.on(app)) {
+            app.contentResolver.registerContentObserver(
+                Settings.Global.getUriFor(ADB_WIFI), false,
+                object : ContentObserver(handler) {
+                    override fun onChange(selfChange: Boolean) = wirelessDebuggingSwitched()
+                },
+            )
+        }
 
         // NetBird up: the cluster can reach the phone now, so ask again.
         var netbird = false
@@ -324,18 +342,23 @@ internal object Signal {
         }
     }
 
-    /** Wireless debugging on, if it is off, we are on Wi-Fi and may. */
+    /**
+     * Wireless debugging on, if it is off, we are on Wi-Fi and may. Not on a
+     * TV, which doesn't need it: on a network that isn't allowed, Android asks
+     * on the screen and turns it off again, so every keepalive would ask anew.
+     */
     private fun ensureWirelessDebugging() {
+        if (at.quickme.prism.DeviceKey.tv(app)) return
         if (!hasWifi() || !maySetSecureSettings()) return
         try {
-            if (Settings.Global.getInt(app.contentResolver, "adb_wifi_enabled", 0) != 1) {
-                Settings.Global.putInt(app.contentResolver, "adb_wifi_enabled", 1)
+            if (Settings.Global.getInt(app.contentResolver, ADB_WIFI, 0) != 1) {
+                Settings.Global.putInt(app.contentResolver, ADB_WIFI, 1)
                 Log.i(TAG, "turned Wireless debugging on")
-                // adbd announces its new port by mDNS in a few seconds.
+                if (at.quickme.prism.watch.Watch.on(app)) return wirelessDebuggingSwitched()
                 h.postDelayed({
                     stopDiscovery()
                     startDiscovery()
-                }, 3_000)
+                }, ADBD_STARTS_MS)
             }
         } catch (e: RuntimeException) {
             Log.w(TAG, "can't turn Wireless debugging on", e)
@@ -385,7 +408,7 @@ internal object Signal {
             ",\"state\":\"" + state + "\",\"reason\":\"" + reason + "\"" +
             ",\"wifi\":" + hasWifi() +
             ",\"netbird\":" + netbird() +
-            ",\"adb_wifi\":" + adbWifi() +
+            ",\"adb_wifi\":" + wirelessDebugging(app) +
             ",\"adb_port\":" + port +
             ",\"adb_tcp\":" + adbTcp() +
             ",\"app_version\":" + appVersion() + extra +
@@ -463,9 +486,9 @@ internal object Signal {
         0
     }
 
-    /** Settings.Global adb_wifi_enabled, or null if an app may not read it. */
-    private fun adbWifi(): Boolean? = try {
-        Settings.Global.getInt(app.contentResolver, "adb_wifi_enabled", 0) != 0
+    /** Whether wireless debugging is on (Settings.Global adb_wifi_enabled), or null if an app may not read it. */
+    internal fun wirelessDebugging(c: Context): Boolean? = try {
+        Settings.Global.getInt(c.contentResolver, ADB_WIFI, 0) != 0
     } catch (e: RuntimeException) {
         null
     }
@@ -513,9 +536,6 @@ internal object Signal {
 
     /** The port adbd listens on for wireless debugging, if we know it. */
     private fun currentPort(): Int? = portFromProperty() ?: adbPort
-
-    /** The same, for the watch's adb bridge (watch/WatchAdb.kt). */
-    internal fun tlsPort(): Int? = currentPort()
 
     /** service.adb.tls.port, if readable (property). */
     private fun portFromProperty(): Int? {
@@ -570,25 +590,27 @@ internal object Signal {
      * would reach the pairing port too.
      */
     private fun probeLoopback() {
-        if (Pairing.state.phase in PAIRING) return
-        if (probing) {
-            probeAgain = true // adbd may bind behind the running scan
-            return
-        }
+        // One is due once adbd listens (wirelessDebuggingSwitched): now would find nothing.
+        if (Pairing.state.phase in PAIRING || probing || h.hasCallbacks(PROBE)) return
         probing = true
-        probeAgain = false
-        val hint = adbPort
         Thread({
-            val port = AdbdPort.find(hint)
+            val port = AdbdPort.search(app).find()
             h.post {
                 probing = false
                 if (port != null) found(port)
-                if (probeAgain) probeLoopback()
             }
         }, "prism-adbd-port").apply {
             isDaemon = true
             start()
         }
+    }
+
+    /** The watch's wireless debugging went on or off, here or in Settings: its old port is void, a new one takes adbd a moment. */
+    private fun wirelessDebuggingSwitched() {
+        AdbdPort.search(app).changed()
+        adbPort = null
+        h.removeCallbacks(PROBE)
+        if (down && wirelessDebugging(app) == true) h.postDelayed(PROBE, ADBD_STARTS_MS)
     }
 
     private fun stopDiscovery() {

@@ -184,6 +184,9 @@ fun AssistantTranscript(
     host: SurfaceHost? = null,
     /** In place of the last chat's chip and New chat: the overlay's recent-chats strip. */
     controls: (@Composable () -> Unit)? = null,
+    /** What the owner sent and [transcript] doesn't have yet, and whether a turn is at work (AssistantSession.waiting, busy). */
+    waiting: List<Entry.User> = emptyList(),
+    busy: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < 0.5f
@@ -195,9 +198,9 @@ fun AssistantTranscript(
     // a frame or more later.
     val list = rememberLazyListState(entries.size, 100_000)
     val surfaces = rememberSurfaceHost(entries, onAction, host)
-    val seen = rememberSeenRows(transcript, running)
-    LaunchedEffect(entries.size, (entries.lastOrNull() as? Entry.Answer)?.text?.length, running, statuses.map { it.progress }) {
-        if (entries.isEmpty()) return@LaunchedEffect
+    val seen = rememberSeenRows(transcript, running, waiting, busy)
+    LaunchedEffect(entries.size, waiting.size, (entries.lastOrNull() as? Entry.Answer)?.text?.length, running, statuses.map { it.progress }) {
+        if (entries.isEmpty() && waiting.isEmpty()) return@LaunchedEffect
         // To the end of the last item, also once the panel has grown to fit
         // what was added (animateContentSize): a list scrolled past its end
         // stops at it.
@@ -245,7 +248,7 @@ fun AssistantTranscript(
                     },
                 ),
             ) {
-                transcriptItems(transcript, running, surfaces, statuses, now, seen)
+                transcriptItems(transcript, running, surfaces, statuses, now, seen, waiting, busy)
             }
         }
     }
@@ -397,8 +400,11 @@ fun androidx.compose.foundation.lazy.LazyListScope.transcriptItems(
     now: (() -> Long)? = null,
     /** The rows already shown ([rememberSeenRows]): those not in it yet arrive animated (Entrances.kt). */
     seen: MutableSet<String>? = null,
+    /** What the owner sent and [transcript] doesn't have yet, and whether a turn is at work (AssistantSession.waiting, busy). */
+    waiting: List<Entry.User> = emptyList(),
+    busy: Boolean = false,
 ) {
-    val rows = TranscriptRows.of(transcript.entries, running)
+    val rows = TranscriptRows.of(transcript.entries, running, waiting, busy)
     // The speaker under each turn's last answer, once the turn is done.
     val spoken = transcript.spokenAnswers(running)
     items(rows, key = { it.key }) { row ->
@@ -409,6 +415,7 @@ fun androidx.compose.foundation.lazy.LazyListScope.transcriptItems(
                 TranscriptEntry(row.entry, host, now)
                 spoken[row.entry.id]?.let { AnswerSpeaker(row.entry.id, it) }
             }
+            is TranscriptRows.Waiting -> Column(arrives) { UserLine(row.entry, waiting = true) }
             is TranscriptRows.Work -> WorkRow(row, arrives)
         }
     }
@@ -420,11 +427,12 @@ fun androidx.compose.foundation.lazy.LazyListScope.transcriptItems(
 
 /** The rows [transcript] shows now, which are there at once; later ones arrive animated. */
 @Composable
-fun rememberSeenRows(transcript: Transcript, running: Boolean): MutableSet<String> =
-    remember { TranscriptRows.of(transcript.entries, running).map { it.key }.toHashSet() }
+fun rememberSeenRows(transcript: Transcript, running: Boolean, waiting: List<Entry.User> = emptyList(), busy: Boolean = false): MutableSet<String> =
+    remember { TranscriptRows.of(transcript.entries, running, waiting, busy).map { it.key }.toHashSet() }
 
 private fun entranceOf(row: TranscriptRows.Row): Entrance = when (row) {
     is TranscriptRows.Work -> Entrance.RISE
+    is TranscriptRows.Waiting -> Entrance.BUBBLE
     is TranscriptRows.One -> when (val e = row.entry) {
         is Entry.User -> Entrance.BUBBLE
         is Entry.Ui, is Entry.Shown, is Entry.Page -> Entrance.CARD
@@ -492,10 +500,11 @@ fun AnswerSpeaker(key: String, text: String) {
  * What the owner said, at the right, with what they attached: Gemini's user
  * bubble (user_bubble_layout_v5), the highest-but-one surface container with
  * 24 dp corners but 4 dp at the top end, 12 dp above and below the text, at
- * least 42 dp from the start.
+ * least 42 dp from the start. [waiting]: sent while Prism works, which hasn't
+ * read it yet, and says so below.
  */
 @Composable
-internal fun UserLine(e: Entry.User) {
+internal fun UserLine(e: Entry.User, waiting: Boolean = false) {
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().padding(start = 42.dp, top = 4.dp, bottom = 4.dp), horizontalAlignment = Alignment.End) {
         if (e.attachments.isNotEmpty() || e.files.isNotEmpty()) {
@@ -513,6 +522,11 @@ internal fun UserLine(e: Entry.User) {
                     .padding(horizontal = 16.dp, vertical = 12.dp),
             )
         }
+        if (waiting) Text(
+            "Waiting for Prism to read it",
+            style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
+            modifier = Modifier.padding(top = 4.dp, end = 4.dp),
+        )
     }
 }
 

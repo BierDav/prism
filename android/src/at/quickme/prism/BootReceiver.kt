@@ -23,6 +23,7 @@ class BootReceiver : BroadcastReceiver() {
             return
         }
         Dpc.setUp(context, packageReplaced = action == Intent.ACTION_MY_PACKAGE_REPLACED)
+        at.quickme.prism.remote.RemoteButtons.apply(context)
         PushService.start(context)
         Metrics.schedule(context)
         Netbird.start(context)

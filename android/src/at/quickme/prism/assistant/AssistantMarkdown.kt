@@ -52,6 +52,7 @@ import android.graphics.Color as AndroidColor
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
+import android.view.View
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
@@ -201,17 +202,10 @@ private fun EngineMarkdown(markdown: String, modifier: Modifier, streaming: Bool
     val open by rememberUpdatedState { url: String -> AssistantLinks.web(url)?.let { runCatching { uriHandler.openUri(it) } } }
     val reject by rememberUpdatedState { text: String -> if (text.isNotEmpty() && text == markdown) rejected = text }
     val style = remember(colors, typography) { assistantMarkdownStyle(colors, typography) }
-    // The height the view last measured at, read by the lookahead pass (the
-    // overlay's SharedTransitionLayout): a render that lands later calls the
-    // view's requestLayout, which remeasures only the main pass, so without it
-    // a lazy list there (its state is the lookahead's) kept the answer's
-    // height from before its first render (0) and cut the rest off.
-    val measured = remember { mutableIntStateOf(0) }
+    val requests = remember { LayoutRequests() }
     AndroidView(
         modifier = modifier.layout { measurable, constraints ->
-            if (isLookingAhead) measured.intValue // read: its change remeasures this pass
-            val p = measurable.measure(constraints)
-            if (!isLookingAhead) measured.intValue = p.height
+            val p = requests.measure { measurable.measure(constraints) }
             layout(p.width, p.height) { p.place(0, 0) }
         },
         factory = { context ->
@@ -225,6 +219,7 @@ private fun EngineMarkdown(markdown: String, modifier: Modifier, streaming: Bool
             }
         },
         update = { view ->
+            requests.of(view)
             view.setOnLinkPressCallback { url -> open(url) }
             view.onRenderResult = { failed, renderedMarkdown -> if (failed) reject(renderedMarkdown) }
             view.setPlugins(PLUGINS)
@@ -240,6 +235,48 @@ private fun EngineMarkdown(markdown: String, modifier: Modifier, streaming: Bool
         onReset = { view -> view.prepareForViewReuse() },
         onRelease = { view -> view.prepareForViewReuse() },
     )
+}
+
+/**
+ * The layouts the view asked for. It renders after its first measure (at
+ * height 0), and what lands asks for a layout, which Compose alone may miss:
+ * - The view moved before it is measured again (a list scrolling to its end
+ *   as the answer comes) has Android forget the request, and measuring it
+ *   then gives the size from before: the answer stayed empty.
+ * - Only the main pass measures again, not the lookahead (the overlay's
+ *   SharedTransitionLayout), whose sizes a lazy list there goes by: the end
+ *   of a long answer was cut off.
+ * So both passes read [asked], and the view is measured anew after each.
+ */
+private class LayoutRequests {
+    private var view: EnrichedMarkdown? = null
+    private var count = 0
+    private val asked = mutableIntStateOf(0)
+    private var measured = 0
+    private var measuring = false
+
+    fun of(view: EnrichedMarkdown) {
+        this.view = view
+        // Measuring asks too (Compose sets the view's minimum width then): that measure is the answer, and counting it never ended.
+        view.onLayoutRequest = { if (!measuring) asked.intValue = ++count }
+    }
+
+    /** [measure]s the view, anew when it asked for a layout since. */
+    fun <T> measure(measure: () -> T): T {
+        val now = asked.intValue
+        if (now != measured) {
+            measured = now
+            view?.forceLayout()
+            // Compose's holder around it, which it measures.
+            (view?.parent as? View)?.forceLayout()
+        }
+        measuring = true
+        return try {
+            measure()
+        } finally {
+            measuring = false
+        }
+    }
 }
 
 /** The text the engine is given at all; past it, [PlainMarkdown]. */

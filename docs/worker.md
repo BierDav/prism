@@ -1617,8 +1617,8 @@ only when `PRISM_HOST_HEALTH_BIND` says so). It answers `{machine, scans, runs}`
 session, `approvals` with a client session; left out by a binary from before
 P10 step 6, and while the leader's published config doesn't hand hosts their
 scans, see "Local T3 scans"); `runs` lists what it can run of what it holds
-besides agents and follow-ups, whatever the config says (`fixes` and
-`questions` with an MCP session, `approvals` with a client session; a binary
+besides agents and follow-ups, whatever the config says (`fixes`,
+`fixes-anywhere` and `questions` with an MCP session, `approvals` with a client session; a binary
 from before P10 step 6 says nothing and runs only agents and follow-ups).
 Probers keep both in memory with the answer; neither is registered in the
 replica. A host with a config file also answers `leading`: it runs the
@@ -1685,9 +1685,17 @@ A request addressed to a registered host is written already claimed as
   writer and says `approvals` in `/health`;
 - a question answer for a question whose T3's host is live to the writer
   and says `t3`;
-- an alert fix whose execution host (the alert's `machine`, else
-  `cluster_machine`; for a machine without T3 the first `ssh_runners` host
-  that qualifies) is live to the writer, runs requests and says `t3`.
+- an alert fix, for the least busy host (by the `load` in `/health`: a
+  lightly used machine first, then the biggest, then the least loaded) that
+  is live to the writer, runs requests, says `t3` and `fixes`, and whose T3
+  has the project the fix works in: `t3_workspace`'s for a cluster alert,
+  else the machine's `workspace`, matched by folder name. The agent works on
+  another machine over SSH, and its first message says so. A machine
+  without T3 gets one of its `ssh_runners` only. A host that doesn't say
+  `fixes-anywhere` (an older binary) gets only the fixes of its own machine
+  (`cluster_machine`'s for the cluster). The device probes those hosts at
+  once and stops 300 ms after one can take the fix, so a host that is off
+  costs it nothing.
 
 Only a live host is ever chosen, so a host that is down, unknown to the
 writer, or runs an older binary gets no answer or fix; the request is written
@@ -1697,7 +1705,9 @@ leader that just took over leaves unclaimed answers, fixes and agent requests
 alone until it has probed every registered host that runs requests once (at
 most 30 seconds): the leader before it may have handed one to a host in a
 write that hasn't reached its replica, and it routes the request to the same
-live host rather than run it itself.
+live host rather than run it itself. A host that leads never probes itself:
+it notes its own `/health` answer each round instead, or it would wait for
+that first probe forever.
 
 Every two seconds, and at once when one of the request tables changes in
 its replica (Rocky's observe on `agent_requests`, `agent_messages`,

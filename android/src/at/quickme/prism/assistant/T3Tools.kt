@@ -51,7 +51,7 @@ internal fun t3Tools(c: Context, launchFiles: LaunchFiles = { _, start -> start(
         Tools.START_T3,
         "Hand a request that needs a computer (coding, repositories, servers, the cluster, long research, anything beyond your tools) to a new T3 Code agent. The machine is chosen automatically. The chat shows its card (Open in T3), and its live status when you set status.",
         required = listOf(
-            stringParam("request", "The task for the agent, standing alone: what to do and every detail it needs"),
+            stringParam("request", "The task for the agent, in English and standing alone: what to do and every detail it needs"),
             stringParam("project", "A project ID from list_t3_projects, \"\" for no project (scratch folder), or \"auto\" to let Prism choose"),
         ),
         optional = listOf(

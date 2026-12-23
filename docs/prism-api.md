@@ -181,7 +181,7 @@ The one action takes `POST` with an optional JSON body.
 
 | Request | Body | What happens | Answer |
 | --- | --- | --- | --- |
-| `POST /v1/alerts/{id}/fix` | `{"instruction": "…"?, "requestId": "…"?}` | Starts an agent on the alert's machine (or the cluster). Without `instruction` it investigates the alert and fixes it where appropriate. With one, it follows the instruction. | `201 {"agent": Agent}` |
+| `POST /v1/alerts/{id}/fix` | `{"instruction": "…"?, "requestId": "…"?}` | Starts an agent for the alert on the least busy dev host that has its project (docs/worker.md, "Requests for a host"). Without `instruction` it investigates the alert and fixes it where appropriate. With one, it follows the instruction. | `201 {"agent": Agent}` |
 
 A `fix` without instruction on an alert that is no longer open answers `409`;
 with an instruction it is allowed on any alert the server still has.

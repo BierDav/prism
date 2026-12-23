@@ -113,3 +113,6 @@ counts every ConnectionService's calls): while Live's call is up, off hook is
 a phone call only with a managed call in Telecom, or Live would end itself as
 "On a call" as it starts (`AudioContext`; `Calls.kt` likewise doesn't bridge
 it to the Mac). Another call, or a hang up from a car or watch, ends Live.
+Live that ends while its call is still coming up ends the call once it is
+there: core-telecom doesn't when its coroutine is cancelled, and the call left
+dialing kept the phone from placing any other.

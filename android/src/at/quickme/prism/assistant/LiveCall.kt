@@ -136,6 +136,22 @@ internal object LiveCall {
     }
 }
 
+/**
+ * The notification's line for Live in [phase] (null: ended), as Gemini words it: muted first, then what the conversation does.
+ * [hearing]: unmuted, it listens already while its session still opens.
+ */
+internal fun liveState(phase: LiveConversation.Phase?, muted: Boolean, hearing: Boolean = false): String = when {
+    phase == null -> "Ending…"
+    muted -> "Mic muted"
+    hearing -> "Listening, connecting…"
+    phase == LiveConversation.Phase.Reconnecting -> "Reconnecting…"
+    phase == LiveConversation.Phase.Connecting -> "Starting up…"
+    phase == LiveConversation.Phase.Thinking -> "Thinking…"
+    phase == LiveConversation.Phase.Speaking -> "Responding…"
+    phase == LiveConversation.Phase.OnHold -> "On hold"
+    else -> "Listening…"
+}
+
 /** Keeps Live in the foreground with Gemini's call notification: "Live with Prism", its timer and state, Hang up and Mute. */
 class LiveCallService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -155,8 +171,9 @@ class LiveCallService : Service() {
         if (conversation != null) served = conversation
         when (intent?.action) {
             HANG_UP -> conversation?.end()
-            MUTE -> conversation?.toggleMute()
-            FOCUS -> conversation?.inbox?.let { it.changeFocus(!it.focus) }
+            // What the button said, not a toggle: a second tap doesn't undo the first.
+            MUTE -> conversation?.mute(true)
+            UNMUTE -> conversation?.mute(false)
         }
         if (!shown) {
             shown = true
@@ -176,7 +193,7 @@ class LiveCallService : Service() {
                 return START_NOT_STICKY
             }
             scope.launch {
-                snapshotFlow { LiveCall.current?.let { listOf(it.phase, it.muted, it.inbox.unread, it.inbox.focus) } }.collect { state ->
+                snapshotFlow { LiveCall.current?.let { listOf(it.phase, it.muted, it.hearing, it.inbox.unread, it.inbox.focus) } }.collect { state ->
                     val now = LiveCall.current
                     if (state == null || now == null) {
                         keepCpuAwake(false)
@@ -225,21 +242,11 @@ class LiveCallService : Service() {
         val muted = conversation?.muted == true
         val person = Person.Builder()
             .setName("Live with Prism")
-            .setIcon(Icon.createWithResource(this, R.drawable.ic_prism))
+            .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
             .setImportant(true)
             .build()
-        // As Gemini words it: muted first, then what the conversation does.
-        val state = when {
-            conversation == null -> "Ending…"
-            conversation.phase == LiveConversation.Phase.Reconnecting -> "Reconnecting…"
-            muted -> "Mic muted"
-            conversation.phase == LiveConversation.Phase.Connecting -> "Starting up…"
-            conversation.phase == LiveConversation.Phase.Thinking -> "Thinking…"
-            conversation.phase == LiveConversation.Phase.Speaking -> "Responding…"
-            conversation.phase == LiveConversation.Phase.OnHold -> "On hold"
-            else -> "Listening…"
-        }
-        // Watched threads' updates: a silent count, and Focus, which keeps them silent.
+        val state = liveState(conversation?.phase, muted, conversation?.hearing == true)
+        // Watched threads' updates: a silent count, and Focus, which keeps them silent (turned on and off by voice).
         val unread = conversation?.inbox?.unread ?: 0
         val focus = conversation?.inbox?.focus == true
         val extra = listOfNotNull(
@@ -256,16 +263,10 @@ class LiveCallService : Service() {
                 Notification.Action.Builder(
                     Icon.createWithResource(this, if (muted) R.drawable.ic_mic else R.drawable.ic_mic_off),
                     if (muted) "Unmute" else "Mute",
-                    action(MUTE),
+                    action(if (muted) UNMUTE else MUTE),
                 ).build(),
             )
-            .addAction(
-                Notification.Action.Builder(
-                    Icon.createWithResource(this, R.drawable.ic_prism),
-                    if (focus) "Unfocus" else "Focus",
-                    action(FOCUS),
-                ).build(),
-            )
+            // No third button: Android gives each the same width, and "Hang up" no longer fits its own.
             .setCategory(Notification.CATEGORY_CALL)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -287,7 +288,7 @@ class LiveCallService : Service() {
         const val ID = 0x11FE
         const val HANG_UP = "at.quickme.prism.live.HANG_UP"
         const val MUTE = "at.quickme.prism.live.MUTE"
-        const val FOCUS = "at.quickme.prism.live.FOCUS"
+        const val UNMUTE = "at.quickme.prism.live.UNMUTE"
     }
 }
 

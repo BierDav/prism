@@ -159,9 +159,9 @@ has played to the end, or after the `check_inbox` output carrying it was
 sent. An ack names a version, so a newer version of the same row is unread
 again, and a repeated ack writes nothing.
 
-Turn Focus on by voice ("focus mode" calls `set_attention`) or with the
-**Focus** action on Live's call notification. Focus is remembered on the
-phone.
+Turn Focus on and off by voice ("focus mode" and "normal mode" call
+`set_attention`); Live's call notification shows it while it is on. Focus is
+remembered on the phone.
 
 ## API
 

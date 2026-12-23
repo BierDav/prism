@@ -25,6 +25,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -72,6 +75,8 @@ internal class AssistantLevelCoordinator(
     /** Sends a new thread's pictures; false when they didn't get there (nothing was sent). */
     private val sendPictures: suspend (agentId: String, files: List<AssistAttachment>, requestId: String) -> Boolean,
     private val runKoog: suspend (turn: Turns.Turn, screen: String) -> Unit,
+    /** The owner's words in English, for a thread Level 1 starts (ThreadEnglish); as they are when that fails. */
+    private val inEnglish: suspend (String) -> String,
     private val onTurnError: (conversation: String, error: Throwable) -> Unit,
     private val onLocalError: (Throwable) -> Unit = {},
     /** Level 1 answered [said] with [answer]: Koog's history gets the exchange too, so a turn after it knows it. */
@@ -277,7 +282,7 @@ internal class AssistantLevelCoordinator(
     private fun answeredLocally(conversation: String, m: Steering) {
         val handled = m.level1 as? LocalRouteResult.Handled ?: return
         if (conversation != conversationId()) return
-        applyEvent(Event.Said(m.shown ?: m.text))
+        applyEvent(Event.Said(m.shown ?: m.text, sentId = m.requestId))
         showLocalCards(handled.cards)
         applyEvent(Event.Answer(handled.text))
         // The model's history gets the whole result, where the transcript has a line beside a card.
@@ -304,7 +309,7 @@ internal class AssistantLevelCoordinator(
             catchUp(mine)
             when (route) {
                 is AssistantRoute.Local -> {
-                    applyEvent(Event.Said(shown ?: text))
+                    applyEvent(Event.Said(shown ?: text, sentId = t.message.requestId))
                     showLocalCards(route.cards)
                     applyEvent(Event.Answer(route.answer))
                 }
@@ -315,11 +320,16 @@ internal class AssistantLevelCoordinator(
                     startedThreads(before)
                 }
                 AssistantRoute.StartThread -> {
-                    val previous = earlierConversation(transcript())
-                    val files = conversationFiles(withScreenshot(t.message), transcript(), keptFile)
+                    val before = transcript()
+                    val files = conversationFiles(withScreenshot(t.message), before, keptFile)
                     if (conversationId() != mine) return
-                    val prompt = formatForThread(text, screen, files) + previous
-                    applyEvent(Event.Said(shown ?: text, attachments.map { it.name }, attachments.mapNotNull { it.sentFile() }))
+                    applyEvent(Event.Said(shown ?: text, attachments.map { it.name }, attachments.mapNotNull { it.sentFile() }, t.message.requestId))
+                    // The thread gets the owner's words in English: these, and what they said before.
+                    val english = coroutineScope {
+                        (listOf(text) + ownerWords(before)).distinct().map { async { it to inEnglish(it) } }.awaitAll().toMap()
+                    }
+                    if (conversationId() != mine) return
+                    val prompt = formatForThread(english[text] ?: text, screen, files) + earlierConversation(before) { english[it] ?: it }
                     val hasPictures = files.isNotEmpty()
                     // No model decides here: the owner asked for T3 by name, so its status is attached.
                     val card = newHandoff(prompt, t.message.requestId, text, hasPictures, true)
@@ -457,18 +467,23 @@ internal class AssistantLevelCoordinator(
         /**
          * What a new thread Level 1 starts gets of the conversation before
          * the message (its last 8 lines, after the request): "T3" alone
-         * takes what was said before it to the thread.
+         * takes what was said before it to the thread. [said] puts the
+         * owner's words ([ownerWords]) into English; Prism's are already.
          */
-        internal fun earlierConversation(transcript: Transcript): String {
+        internal fun earlierConversation(transcript: Transcript, said: (String) -> String = { it }): String {
             val previous = transcript.entries.takeLast(8).mapNotNull { entry ->
                 when (entry) {
-                    is Entry.User -> "Owner: " + entry.text.take(1200)
+                    is Entry.User -> "Owner: " + said(entry.text.take(1200))
                     is Entry.Answer -> "Prism: " + entry.text.take(1200)
                     else -> null
                 }
             }
             return previous.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "\n\n[Earlier conversation]\n").orEmpty()
         }
+
+        /** What the owner said in [earlierConversation]'s lines. */
+        internal fun ownerWords(transcript: Transcript): List<String> =
+            transcript.entries.takeLast(8).filterIsInstance<Entry.User>().map { it.text.take(1200) }
 
         internal fun formatForThread(
             text: String,

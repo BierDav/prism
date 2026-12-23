@@ -288,7 +288,7 @@ pub(crate) async fn create_watch(
         Ok((w, _)) => w,
         Err(e) => return storage(e),
     };
-    let hub = crate::agent_attachments::hub_for_state(&state).await;
+    let hub = crate::agent_attachments::hub_for_thread(&state, &w.host, &w.client).await;
     let outcome = match dispatch(&state.client, &hub, &w, now).await {
         Ok(o) => o,
         Err(e) => return storage(e),
@@ -484,12 +484,15 @@ pub(crate) async fn read_thread_page(
     if let Some(before) = q.before {
         args["beforePosition"] = json!(before);
     }
-    let hub = crate::agent_attachments::hub_for_state(&state).await;
+    let hub = crate::agent_attachments::hub_for_thread(&state, &host, &client).await;
     let (source, environment) = hub.thread_route(&host, &client, &via);
     let raw = match hub.call(source, environment, "t3_thread_read", args).await {
         Ok(v) => v,
         Err(e) if e.code() == THREAD_NOT_FOUND => return error(StatusCode::NOT_FOUND, "T3 couldn't find that thread.", "not_found"),
-        Err(_) => return error(StatusCode::BAD_GATEWAY, "T3 couldn't read the thread.", "unavailable"),
+        Err(e) => {
+            eprintln!("prism-worker: reading thread {id} on {host} failed: {e}");
+            return error(StatusCode::BAD_GATEWAY, "T3 couldn't read the thread.", "unavailable");
+        }
     };
     let thread = raw.get("thread").cloned().unwrap_or(Value::Null);
     let mut matching: Vec<&Value> = raw

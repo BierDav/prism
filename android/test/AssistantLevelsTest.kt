@@ -108,6 +108,7 @@ class AssistantLevelsTest {
                     if (ok) picturesSent.add(agentId to files.filter { it.isImage }.map { it.name })
                 }
             },
+            inEnglish = { "EN($it)" },
             runKoog = { turn, screen ->
                 log.add("koog:${turn.message.text}")
                 koog(turn, screen)
@@ -206,6 +207,27 @@ class AssistantLevelsTest {
                 ),
                 h.onMain { h.localExchanges.toList() },
                 "Koog's history gets what Level 1 answered",
+            )
+        }
+    }
+
+    @Test
+    fun aThreadLevel1StartsGetsWhatTheOwnerSaidInEnglish() {
+        withHarness(
+            level1 = { text, _ ->
+                if (text == "Hallo") LocalRouteResult.Handled("Hi.") else LocalRouteResult.Fallback("agent", needsAgent = true)
+            },
+        ) { h ->
+            h.post("Hallo")
+            h.awaitUntil { h.log.contains("answer:Hi.") && !h.deciding }
+            h.post("T3 bau das um", requestId = "r1")
+            h.awaitIdle()
+
+            assertEquals("EN(T3 bau das um)\n\n[Earlier conversation]\nOwner: EN(Hallo)\nPrism: Hi.", h.onMain { h.card().request })
+            assertEquals(
+                listOf("Hallo", "T3 bau das um"),
+                h.onMain { h.transcript.entries.filterIsInstance<Entry.User>().map { it.text } },
+                "the chat keeps the owner's own words",
             )
         }
     }

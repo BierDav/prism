@@ -121,7 +121,9 @@ import androidx.compose.ui.layout.layout
 import kotlin.math.roundToInt
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.offset
 import at.quickme.prism.PrismApi
 import at.quickme.prism.Sample
 import at.quickme.prism.Settings
@@ -146,7 +148,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** The history screen's entry point. */
 object AssistHistory {
@@ -292,6 +296,8 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
             transcript = shown?.transcript ?: Transcript(),
             conversationId = shown?.conversationId,
             running = shown?.running == true,
+            waiting = shown?.waiting.orEmpty(),
+            busy = shown?.busy == true,
             loading = opening,
             error = openError,
             // Only the chat asked for, once it is there, takes what is typed.
@@ -586,6 +592,9 @@ internal fun HistoryChat(
     onPeek: (Boolean) -> Unit = {},
     /** Where it is on the screen as it goes (the overlay's halo follows it). */
     onBounds: (androidx.compose.ui.geometry.Rect) -> Unit = {},
+    /** What the owner sent and [transcript] doesn't have yet, and whether a turn is at work (AssistantSession.waiting, busy). */
+    waiting: List<Entry.User> = emptyList(),
+    busy: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     // The overlay's full-screen chat, as Gemini's: black in dark theme,
@@ -597,13 +606,14 @@ internal fun HistoryChat(
     val chatKey = TranscriptAutoFollow.conversationKey(conversationId, entries.firstOrNull()?.id)
     val list = androidx.compose.runtime.key(chatKey) { rememberLazyListState() }
     val surfaces = rememberSurfaceHost(entries, onAction, host)
-    val seen = androidx.compose.runtime.key(chatKey) { rememberSeenRows(transcript, running) }
+    val seen = androidx.compose.runtime.key(chatKey) { rememberSeenRows(transcript, running, waiting, busy) }
     var autoFollow by remember(chatKey) { mutableStateOf(true) }
     val userDragging by list.interactionSource.collectIsDraggedAsState()
     // Re-engage auto-follow when switching conversations or when the owner sends a new message.
     val conversationState = TranscriptConversationState(
         conversationKey = chatKey,
-        lastUserEntryId = entries.lastOrNull { it is Entry.User }?.id,
+        // The same while it waits and once it is read.
+        lastUserEntryId = (waiting.lastOrNull() ?: entries.lastOrNull { it is Entry.User } as Entry.User?)?.let { it.sentId.ifEmpty { it.id } },
     )
     var seenConversation by remember(chatKey) { mutableStateOf(conversationState) }
     LaunchedEffect(conversationState) {
@@ -712,7 +722,15 @@ internal fun HistoryChat(
     }
     val fieldInsets = WindowInsets.navigationBars.union(WindowInsets.ime)
         .union(if (arriving) WindowInsets.imeAnimationTarget else WindowInsets(0))
+    // Dragged down over the chat, the keyboard goes with the finger.
+    val keyboard = rememberKeyboardPull()
     var aboveBottom by remember { mutableIntStateOf(0) }
+    val insetsNow by androidx.compose.runtime.rememberUpdatedState(fieldInsets)
+    /**
+     * How much of the chat's bottom the bars and the keyboard cover (px).
+     * Going into the card, the chat's bottom rises above them.
+     */
+    fun covered(): Int = (maxOf(insetsNow.getBottom(density), keyboard.held) - (if (collapsing) aboveBottom else 0)).coerceAtLeast(0)
     // The keyboard up for a field in the chat itself (a question's own
     // words, a form on a card), not the field at the bottom: that field
     // steps aside (it covered the one being typed in), and the list ends
@@ -720,13 +738,48 @@ internal fun HistoryChat(
     // A field in the list has focus (not the bottom field): only then, not
     // while the keyboard lingers after the bottom field let go of it.
     var chatFocused by remember { mutableStateOf(false) }
-    val imeBottom = WindowInsets.ime.getBottom(density)
-    val inChatField = imeBottom > 0 && chatFocused && !arriving && !collapsing
+    val ime = WindowInsets.ime
+    fun keyboardUp(): Int = maxOf(ime.getBottom(density), keyboard.held)
+    val inChatField by remember(ime, density, keyboard) {
+        androidx.compose.runtime.derivedStateOf { keyboardUp() > 0 && chatFocused && !arriving && !collapsing }
+    }
     val aside by androidx.compose.animation.core.animateFloatAsState(if (inChatField) 1f else 0f, tween(200), label = "fieldAside")
     // The overlay's card lies over the chat at its bottom (as in the overlay),
     // and the list keeps clear of it.
     var cardHeight by remember { mutableIntStateOf(0) }
     val cardSpace = with(density) { cardHeight.toDp() }
+    // The keyboard pushes the chat up as it comes, and so does the field as
+    // it grows, and they let it down as they go: what is read stays where it
+    // was above the field, wherever in the chat the owner is. The room at the
+    // list's end ([lifted], read as the list measures) and its scroll change
+    // together.
+    var lifted by remember(chatKey) { mutableIntStateOf(covered() + cardHeight) }
+    LaunchedEffect(list) {
+        var field = cardHeight
+        var inField = inChatField
+        snapshotFlow { Triple(covered(), cardHeight, inChatField) }.collect { (bottom, height, typing) ->
+            val by = bottom + height - lifted
+            // Typing in the chat itself, the list ends at the keyboard and
+            // scrolls the field into view; and the field at the bottom only
+            // now measured pushes nothing.
+            val scrolls = !typing && !inField && !collapsing && field > 0
+            field = height
+            inField = typing
+            if (by == 0) return@collect
+            val before = list.layoutInfo
+            lifted += by
+            if (!scrolls || before.totalItemsCount == 0) return@collect
+            if (by > 0 && !list.isScrollInProgress) {
+                // In one layout with the room, which it stops at the end of.
+                list.requestScrollToItem(list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset + by)
+                return@collect
+            }
+            // Under a finger (that would end its drag): the list scrolls on
+            // only once it is laid out with the room.
+            if (by > 0) withTimeoutOrNull(100) { snapshotFlow { list.layoutInfo.afterContentPadding }.first { it != before.afterContentPadding } }
+            list.dispatchRawDelta(by.toFloat())
+        }
+    }
     // The pull down to the card: by the handle and the top bar, on an empty
     // chat anywhere, and by the list scrolled down past its top.
     val collapse by androidx.compose.runtime.rememberUpdatedState(onCollapse?.takeIf { pullDown })
@@ -771,9 +824,14 @@ internal fun HistoryChat(
     val pullDownDrag = if (onCollapse == null || !pullDown) Modifier else Modifier.draggable(
         drag, Orientation.Vertical, onDragStopped = { velocity -> release(velocity) },
     )
+    // An empty chat's: the keyboard first, then the chat, each a drag of its own.
+    val emptyDrag = rememberDraggableState { dy ->
+        val rest = dy - keyboard.drag(dy)
+        if (!keyboard.took && collapse != null) pull(rest)
+    }
     // The list's overscroll at its top goes into the pull, and a pull
     // started so is taken back first when the finger goes up again.
-    val overscrollPull = remember(chatKey, list) {
+    val overscrollPull = remember(chatKey, list, keyboard) {
         object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: androidx.compose.ui.input.nestedscroll.NestedScrollSource): Offset {
                 val userInput = source == androidx.compose.ui.input.nestedscroll.NestedScrollSource.UserInput
@@ -791,7 +849,8 @@ internal fun HistoryChat(
                 if (TranscriptAutoFollow.disablesOnPostScroll(userInput, consumed.y)) {
                     autoFollow = false
                 }
-                if (collapse == null || available.y <= 0f || !userInput) return Offset.Zero
+                // A drag that took the keyboard down doesn't take the chat with it.
+                if (collapse == null || available.y <= 0f || !userInput || keyboard.took) return Offset.Zero
                 pull(available.y)
                 return Offset(0f, available.y)
             }
@@ -861,28 +920,33 @@ internal fun HistoryChat(
                 when {
                     loading -> Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) { LoadingIndicator() }
                     error != null -> EmptyState(PrismIcons.Chat, "This chat did not open", error, Modifier.padding(padding))
-                    entries.isEmpty() && !running -> EmptyState(
+                    entries.isEmpty() && waiting.isEmpty() && !running -> EmptyState(
                         PrismIcons.Sparkle, "New chat",
                         if (configured) "Ask Prism anything; it can act on this phone and hand work to T3."
                         else "The assistant isn't set up on this phone (assistant_api_key).",
-                        Modifier.fillMaxSize().then(pullDownDrag).padding(padding).padding(bottom = cardSpace),
+                        Modifier.fillMaxSize()
+                            .draggable(emptyDrag, Orientation.Vertical, onDragStopped = { velocity -> if (!keyboard.release(velocity)) release(velocity) })
+                            .padding(padding)
+                            // The bars are in the padding already; the keyboard isn't.
+                            .above { (covered() - with(density) { padding.calculateBottomPadding().roundToPx() }).coerceAtLeast(0) }
+                            .padding(bottom = cardSpace),
                     )
                     else -> androidx.compose.runtime.key(chatKey) {
                         // Gone with a field focused, the list says nothing more.
                         DisposableEffect(Unit) { onDispose { chatFocused = false } }
+                        val top = padding.calculateTopPadding() + 8.dp
                         LazyColumn(
                             state = list,
-                            contentPadding = PaddingValues(
-                                start = 16.dp, end = 16.dp, top = padding.calculateTopPadding() + 8.dp,
-                                bottom = if (inChatField) 16.dp else padding.calculateBottomPadding() + cardSpace + 16.dp,
-                            ),
+                            contentPadding = remember(top, density, chatKey) {
+                                ListRoom(top) { if (inChatField) 16.dp else with(density) { lifted.toDp() } + 16.dp }
+                            },
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.fillMaxSize()
                                 .onFocusChanged { chatFocused = it.hasFocus }
-                                .padding(bottom = if (inChatField) with(density) { imeBottom.toDp() } else 0.dp)
-                                .nestedScroll(overscrollPull).fadeUnderBar(list, padding.calculateTopPadding()),
+                                .above { if (inChatField) keyboardUp() else 0 }
+                                .then(keyboard.drags).nestedScroll(overscrollPull).fadeUnderBar(list, padding.calculateTopPadding()),
                         ) {
-                            transcriptItems(transcript, running, surfaces, statuses, now, seen)
+                            transcriptItems(transcript, running, surfaces, statuses, now, seen, waiting, busy)
                         }
                     }
                 }
@@ -899,28 +963,30 @@ internal fun HistoryChat(
                 // growing), not jumping up by the keyboard's height.
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                     .windowInsetsPadding(fieldInsets.only(WindowInsetsSides.Horizontal))
-                    .padding(bottom = with(density) { (fieldInsets.getBottom(density) - (if (collapsing) aboveBottom else 0)).coerceAtLeast(0).toDp() })
+                    .above(::covered)
                     .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 12.dp)
                     .onSizeChanged { cardHeight = it.height }
                     // Aside (down off the screen, where no tap reaches it) while a field in the chat is typed in.
                     .graphicsLayer {
                         alpha = 1f - aside
-                        translationY = aside * (size.height + imeBottom)
+                        translationY = aside * (size.height + keyboardUp())
                     },
                 contentAlignment = Alignment.BottomCenter,
             ) {
-                if (composer != null) composer() else at.quickme.prism.AssistComposer(
-                    text = text,
-                    onText = onText,
-                    canSend = configured && canSend,
-                    sending = running,
-                    onSend = onSend,
-                    onStop = onStop,
-                    animate = true,
-                    flat = true,
-                    selectors = {},
-                    modifier = Modifier.fillMaxWidth().widthIn(max = 696.dp),
-                )
+                androidx.compose.runtime.CompositionLocalProvider(LocalKeyboardHeld provides remember(keyboard) { { keyboard.held } }) {
+                    if (composer != null) composer() else at.quickme.prism.AssistComposer(
+                        text = text,
+                        onText = onText,
+                        canSend = configured && canSend,
+                        sending = running,
+                        onSend = onSend,
+                        onStop = onStop,
+                        animate = true,
+                        flat = true,
+                        selectors = {},
+                        modifier = Modifier.fillMaxWidth().widthIn(max = 696.dp),
+                    )
+                }
             }
         }
     }
@@ -1010,6 +1076,21 @@ private fun pullDrop(pull: Float, threshold: Float): Float {
 @Composable
 internal fun DragHandle(modifier: Modifier = Modifier, color: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.outlineVariant) {
     Box(modifier.size(32.dp, 2.dp).background(color, RoundedCornerShape(1.dp)))
+}
+
+/** The list's padding, its bottom read as the list measures: the keyboard moving recomposes nothing. */
+private class ListRoom(private val top: androidx.compose.ui.unit.Dp, private val bottom: () -> androidx.compose.ui.unit.Dp) : PaddingValues {
+    override fun calculateLeftPadding(layoutDirection: androidx.compose.ui.unit.LayoutDirection) = 16.dp
+    override fun calculateTopPadding() = top
+    override fun calculateRightPadding(layoutDirection: androidx.compose.ui.unit.LayoutDirection) = 16.dp
+    override fun calculateBottomPadding() = bottom()
+}
+
+/** Ends [bottom] px above its place's bottom, read as it is laid out: with the keyboard, in the same frame. */
+private fun Modifier.above(bottom: () -> Int): Modifier = layout { measurable, constraints ->
+    val b = bottom()
+    val p = measurable.measure(constraints.offset(vertical = -b))
+    layout(p.width, constraints.constrainHeight(p.height + b)) { p.place(0, 0) }
 }
 
 /** The top [height] px of a layout. */

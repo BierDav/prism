@@ -93,10 +93,13 @@ The menu-bar popout's tabs:
 JDownloader does. It hands the links to Ferry, the owner's downloader, which
 adds them as a package right away, and a notification says what Ferry made
 of them. With it, Prism solves the captchas Ferry meets when it signs in to
-a hoster (`macos/FerryCaptcha.swift`), as JDownloader's browser solver does.
+a hoster (`macos/FerryCaptcha.swift`), as JDownloader's browser solver does,
+and downloads for Ferry what a file server gives only to a browser that
+passed its check (`macos/FerryDownload.swift`).
 It is on where fleet sets `fleet.prism.clickNLoad`. Prism for Android does
 the same Click'n'Load on the phone (`ClickNLoad.kt`), with the settings
-`ferry_url` and `ferry_token`; the captchas stay on the Mac.
+`ferry_url` and `ferry_token`; the captchas and browser downloads stay on the
+Mac.
 
 Approvals are generic (`shared/`: `Approvals.kt`): something asks, with a
 title, its source, a summary, details and optionally the T3 thread that asks,
@@ -251,7 +254,11 @@ above it, its bubbles and fading edges). Dragging the card up grows it with
 the finger and, past a threshold, into the conversation full screen in the
 same window (a shared transition; Back shrinks it into the card again), and
 from there the Chats screen (`assistant/AssistHistory.kt`) lists the
-conversations newest first, opens one, continues it and deletes it. Every
+conversations newest first, opens one, continues it and deletes it. Full
+screen, the keyboard pushes the chat up as it comes, and a drag down over the
+chat takes it down with the finger; let go, it is gone
+(`assistant/KeyboardPull.kt`). What is sent shows in the chat at once; while
+a turn is at work it waits at the end, marked, until the turn reads it. Every
 card in a conversation is an A2UI surface (a2ui.org, v1.0), drawn by Google's
 Compose renderer (androidx.a2ui) with Prism's catalog
 (`https://prism.quickme.at/a2ui/catalog/v1`: A2UI's basic components and the
@@ -351,18 +358,12 @@ What a build needs on the machine: the Kotlin Toolchain's wrapper fetches
 its own JDK and Android SDK; cargo (rustup, which adds the Android targets'
 standard libraries itself) for the Rust code; the NDK comes from the SDK.
 
-To look at the UI without a phone, the `@Preview` composables in
-`android/previews/` show every screen with the debug build's sample data
-(`Sample.kt`: shared/'s objects, which sample mode also serves as the
-server's JSON through a `PrismTransport`), light and dark: the tabs, the alert, an approval, a subscription
-opened and one ringing, shell access and an app's
-request for it, the assistant composer and a T3 question full screen. `nix build .#android-previews -o previews`
-renders them headless with layoutlib (through Paparazzi's renderer,
-`android/previews/render/Render.kt`), one PNG each at the Pixel 9 Pro's size,
-named `<Preview>-<name>.png` (`previews/Question-dark.png`,
-`previews/PhoneTab-whole.png` for the whole scrolling tab). Its libraries are
-pinned in `android/deps/previews-lock.json` (`android/deps/previews.txt`), and
-the previews never go into the APK.
+The `@Preview` composables in `android/previews/` show the screens with the
+debug build's sample data (`Sample.kt`: shared/'s objects, which sample mode
+also serves as the server's JSON through a `PrismTransport`). Nothing compiles
+or renders them now: the move to the Kotlin Toolchain dropped the Nix build
+that drew them headless as PNGs (`android/previews/render/Render.kt`,
+`android/deps/previews-lock.json`).
 
 ### Tests
 

@@ -101,7 +101,7 @@ Body:
 | `wifi` | the phone is on a Wi-Fi network (wireless debugging needs one) |
 | `netbird` | an interface has a NetBird address (100.64.0.0/10); `null` if unknown |
 | `adb_wifi` | `Settings.Global adb_wifi_enabled`; `null` if Prism may not read it |
-| `adb_port` | with `down` and `pair`: wireless debugging's TLS port, from `service.adb.tls.port` if readable, else from mDNS (`_adb-tls-connect._tcp`, this phone's own addresses only, as Shizuku's manager finds it); on the watch from loopback instead (`AdbdPort.kt`: the port that answers adb's CNXN with STLS), since the Pixel Watch app runs a watch's mDNS on the phone, where Android 17 opens its device picker for it; `null` if unknown (the cluster then scans), and always with `up` |
+| `adb_port` | with `down` and `pair`: wireless debugging's TLS port, from `service.adb.tls.port` if readable, else from mDNS (`_adb-tls-connect._tcp`, this phone's own addresses only, as Shizuku's manager finds it); on the watch from loopback instead (`AdbdPort.kt`: the port that answers adb's CNXN with STLS, looked for only while wireless debugging is on and at most as often as `core/PortSearch.kt` allows), since the Pixel Watch app runs a watch's mDNS on the phone, where Android 17 opens its device picker for it; `null` if unknown (the cluster then scans), and always with `up` |
 | `adb_tcp` | `5555` when `service.adb.tcp.port` reads 5555 (through the server when it runs, else SystemProperties or getprop if an app may read it), else `null` |
 | `app_version` | Prism's version code |
 | `time` | Unix seconds |
@@ -284,6 +284,9 @@ the TV, not `adb tcpip`), so a host uses that to start the server (fleet's
 device entry `"start": 5555`) and disconnects again once 15555 answers; while
 15555 doesn't (no `adb_keys` yet), it keeps 5555 so adb keeps working. The TV
 sends no signals (no relay token): the hosts check it every few minutes.
+Prism never turns Wireless debugging on there: nothing uses it, and Android
+would ask on the screen ("Allow wireless debugging on this network?") at
+every keepalive while the server is down.
 
 ## Shizuku's API for other apps
 

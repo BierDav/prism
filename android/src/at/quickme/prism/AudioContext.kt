@@ -81,13 +81,13 @@ object AudioContext {
      */
     @Volatile private var webRtcRecordingUntil = 0L
 
-    /** A WebRTC microphone of GPT-Live's own starts or stops (not a recorder it took over: [liveRecording]). Any thread. */
+    /** GPT-Live's WebRTC microphone starts or stops. Any thread. */
     internal fun liveWebRtcRecording(c: Context, active: Boolean) {
         webRtcRecordingUntil = if (active) Long.MAX_VALUE else SystemClock.uptimeMillis() + STREAM_RELEASE_MS
         if (!active) worker.postDelayed({ refresh(c.applicationContext) }, STREAM_RELEASE_MS)
     }
 
-    /** One of Live's own recorders ([session]) starts or stops. Any thread. */
+    /** One of Live's recorders ([session]) starts or stops; two overlap while one takes over from the other. Any thread. */
     internal fun liveRecording(c: Context, session: Int, active: Boolean) {
         val now = SystemClock.uptimeMillis()
         val until = if (active) Long.MAX_VALUE else now + STREAM_RELEASE_MS
