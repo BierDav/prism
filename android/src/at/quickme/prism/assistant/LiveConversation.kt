@@ -107,6 +107,9 @@ internal class LiveConversation(
      */
     var parked by mutableStateOf(false)
         private set
+    /** Unmuted, and the session isn't up yet: nothing is heard until it is. */
+    var waking by mutableStateOf(false)
+        private set
     /** Parks the conversation once a mute has been quiet long enough. */
     private var parking: Job? = null
     /** Whether the parked conversation ran on GPT-Live: waking, it tries that again. */
@@ -405,6 +408,7 @@ internal class LiveConversation(
     private fun liveReady(session: LiveRtc) {
         liveReadyAt = SystemClock.elapsedRealtime()
         ready = true
+        waking = false
         if (!held) startCommunicationAudio(output = false)
         if (undelivered.isNotEmpty()) {
             val late = undelivered.toList()
@@ -607,6 +611,7 @@ internal class LiveConversation(
                             deadline?.cancel()
                             retry = 0
                             ready = true
+                            waking = false
                             captureSocket = webSocket
                             val delayMs = LiveConversationProtocol.renewalDelayMs(session, System.currentTimeMillis() / 1000)
                             val now = SystemClock.elapsedRealtime()
@@ -775,6 +780,7 @@ internal class LiveConversation(
         rtc?.micEnabled(!muted && !held && announcing == null)
         active()
         if (muted) {
+            waking = false
             speechActive = false
             level = 0f
             if (phase != Phase.Speaking) audioLevel = 0f
@@ -784,6 +790,7 @@ internal class LiveConversation(
         } else {
             parking?.cancel()
             parking = null
+            waking = !ready
             wake()
         }
     }
