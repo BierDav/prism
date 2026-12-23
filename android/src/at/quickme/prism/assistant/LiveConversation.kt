@@ -708,7 +708,8 @@ internal class LiveConversation(
         }
         val asked = Task(words, session, item)
         tasks += asked
-        if (task.isNotBlank()) {
+        // (One from the chat, never begun until now, is written down already.)
+        if (task.isNotBlank() && liveSpeaker == true) {
             unwritten = task
             // Another session gets the task from the chat (liveLost), not to hear again.
             if (!late) backlog.forget(TURN_DONE)
@@ -1255,7 +1256,6 @@ internal class LiveConversation(
         stopAnnouncement()
         active()
         turnVersion++
-        liveHeard = text
         if (rtc == null) interrupt(cancel = true)
         if (!ready) return false
         val parts = buildList {
@@ -1274,8 +1274,9 @@ internal class LiveConversation(
         if (!send(message)) return false
         val names = files.map { if (it.screenshot) "screenshot" else it.name.ifBlank { "attachment" } }
         finishLiveLine()
-        transcript.addLast(Line(user = true, item = null,
-            text = listOf(text.trim()).filter { it.isNotEmpty() }.plus(names.map { "[$it]" }).joinToString(" ")))
+        val line = listOf(text.trim()).filter { it.isNotEmpty() }.plus(names.map { "[$it]" }).joinToString(" ")
+        liveHeard = line
+        transcript.addLast(Line(user = true, item = null, text = line))
         flushTranscript()
         // GPT-Live answers typed context by itself.
         if (rtc != null) {

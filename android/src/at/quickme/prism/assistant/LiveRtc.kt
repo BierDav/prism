@@ -597,6 +597,7 @@ internal class LiveRtc(
                 onArrived(gap, ((number(pair, "currentRoundTripTime")?.toDouble() ?: 0.0) * 1000).toLong() + LEVEL_MS + SEND_MS)
             }
             if (way.isNotEmpty()) {
+                if (way != path) Log.i(TAG, "gpt-live network=${stats[pair?.members?.get("localCandidateId")]?.members?.get("networkType")}")
                 path = way
                 answers = responses
             }
