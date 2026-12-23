@@ -66,6 +66,7 @@ import org.webrtc.MediaStream
 import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RTCStats
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
@@ -83,6 +84,11 @@ internal class LiveRtc(
     private val scope: CoroutineScope,
     private val onEvent: (JsonObject) -> Unit,
     private val onLost: (String) -> Unit,
+    /**
+     * The other side answered a check: what was sent until `unsureMs` ago has
+     * arrived, except what was sent while the network was [gone] just now (`gap`).
+     */
+    private val onArrived: (gap: Boolean, unsureMs: Long) -> Unit,
     /** The camera failed or another app took it. */
     private val onCameraLost: (String) -> Unit = {},
 ) {
@@ -130,18 +136,12 @@ internal class LiveRtc(
     var voiceLevel = 0f
         private set
     /**
-     * For how long nothing has come from Live, in ms. It sends all the time,
-     * also while it says nothing: a second without a packet is a network
-     * that is gone, long before WebRTC gives up on it (17 s).
+     * The network is gone: what is said now doesn't arrive. Noticed within
+     * about a second, long before WebRTC gives up on it (17 s). Until the
+     * other side answers again: after Wi-Fi was off, packets from Live came
+     * back while nothing got through to it.
      */
-    var silentMs = 0L
-        private set
-    /**
-     * Counts up whenever the other side has answered WebRTC's checks (every
-     * 2.5 s or less). Each answer proves that what this phone sends arrives,
-     * which a packet from Live doesn't: after Wi-Fi was off, only those came.
-     */
-    var answers = 0
+    var gone = false
         private set
     /**
      * Whether the sender can carry H.264 (the gateway relays nothing else):
@@ -200,6 +200,9 @@ internal class LiveRtc(
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
             rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+            // Often: they say what has arrived when the network goes (onArrived).
+            iceCheckIntervalStrongConnectivityMs = CHECK_MS
+            stableWritableConnectionPingIntervalMs = CHECK_MS
         }
         val pc = factory.createPeerConnection(config, observer) ?: error("WebRTC could not create a peer connection")
         peer = pc
@@ -560,34 +563,41 @@ internal class LiveRtc(
         }
     }
 
-    /** Live's voice level from the inbound audio's stats, a few times a second. */
+    /** Live's voice level and whether the network works, from WebRTC's stats, a few times a second. */
     private suspend fun readLevels() {
         var packets = 0L
-        var packetAt = 0L
-        var answered = 0L
+        var packetAt = SystemClock.elapsedRealtime()
+        var path = ""
+        var answers = 0L
+        var answeredAt = packetAt
         while (scope.isActive && !closed) {
             val pc = peer ?: return
-            val (level, received, responses) = suspendCancellableCoroutine { cont ->
-                pc.getStats { report ->
-                    val inbound = report.statsMap.values.firstOrNull { it.type == "inbound-rtp" && it.members["kind"] == "audio" }
-                    cont.resume(Triple(
-                        (inbound?.members?.get("audioLevel") as? Number)?.toFloat() ?: 0f,
-                        (inbound?.members?.get("packetsReceived") as? Number)?.toLong() ?: 0L,
-                        report.statsMap.values.filter { it.type == "candidate-pair" }
-                            .sumOf { (it.members["responsesReceived"] as? Number)?.toLong() ?: 0L },
-                    ))
-                }
-            }
-            voiceLevel = level * 32768f
+            val stats = suspendCancellableCoroutine { cont -> pc.getStats { cont.resume(it.statsMap) } }
+            fun number(stat: RTCStats?, name: String) = stat?.members?.get(name) as? Number
+            val inbound = stats.values.firstOrNull { it.type == "inbound-rtp" && it.members["kind"] == "audio" }
+            voiceLevel = (number(inbound, "audioLevel")?.toFloat() ?: 0f) * 32768f
             // The report's own times are two clocks, which drift apart as the phone sleeps.
             val now = SystemClock.elapsedRealtime()
-            // None yet: the session only begins.
-            if (received != packets || received == 0L) packetAt = now
+            val received = number(inbound, "packetsReceived")?.toLong() ?: 0L
+            if (received != packets) packetAt = now
             packets = received
-            silentMs = now - packetAt
-            // A pair WebRTC dropped takes its count along: less is no answer.
-            if (responses > answered) answers++
-            answered = responses
+            // The way the audio takes: WebRTC changes it, from Wi-Fi to mobile data, say.
+            val way = stats.values.firstOrNull { it.type == "transport" }?.members?.get("selectedCandidatePairId") as? String ?: ""
+            val pair = stats[way]
+            val responses = number(pair, "responsesReceived")?.toLong() ?: 0L
+            if (way != path) {
+                // Off a way that had stopped working: what took it since is lost.
+                if (path.isNotEmpty() && now - answeredAt > SWITCH_MS) gone = true
+                path = way
+            } else if (responses > answers) {
+                val gap = gone
+                gone = false
+                answeredAt = now
+                onArrived(gap, ((number(pair, "currentRoundTripTime")?.toDouble() ?: 0.0) * 1000).toLong() + LEVEL_MS + SEND_MS)
+            }
+            answers = responses
+            // Live sends all the time, also while it says nothing. A few checks alone can get lost.
+            if (now - packetAt > GONE_MS && now - answeredAt > GONE_MS) gone = true
             delay(LEVEL_MS)
         }
     }
@@ -651,6 +661,14 @@ internal class LiveRtc(
         private const val GATHER_MS = 500L
         private const val OPEN_MS = 10_000L
         private const val LEVEL_MS = 100L
+        /** How often WebRTC checks the connection; by itself, only every 2.5 s. */
+        private const val CHECK_MS = 250
+        /** What the microphone heard is on its way within this time. */
+        private const val SEND_MS = 100L
+        /** Nothing from the other side for this long: the network is gone. */
+        private const val GONE_MS = 1_000L
+        /** The way the audio took hasn't answered for this long as WebRTC leaves it: it had stopped working. */
+        private const val SWITCH_MS = 600L
         private const val CAMERA_WIDTH = 1280
         private const val CAMERA_HEIGHT = 720
         private const val CAMERA_FPS = 24
