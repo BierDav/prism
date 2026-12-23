@@ -103,24 +103,33 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
     /** Whether all there is to hear may be Prism's own sound: nothing stands out from the room before or after it. */
     @Synchronized
     fun onlyChime(): Boolean {
-        if (chimed <= next) return false
-        val before = levels(next, chimeFrom)
-        if (before.isNotEmpty() && quiet(before).let { quiet -> before.count { it > quiet } } >= MIN_SOUNDS) return false
+        if (chimed <= next || words(levels(next, chimeFrom))) return false
         val levels = levels(chimed, to)
         if (levels.isEmpty()) return true
         val quiet = quiet(levels)
         // Words that began over the sound may end right after it.
-        val wentOn = levels.size >= 10 && levels.take(3).count { it > quiet } >= 2
-        return !wentOn && levels.count { it > quiet } < MIN_SOUNDS
+        val wentOn = levels.size >= MIN_SOUNDS && levels.take(3).count { it > quiet } >= 2
+        return !wentOn && !words(levels)
     }
 
-    /** Whether someone speaks right now: the last 300 ms stand out from the 3 s they end. */
+    /** Whether nothing the owner said waits: nothing at all, only the room, or [onlyChime]. */
+    @Synchronized
+    fun wordless(): Boolean = if (chimed > next) onlyChime() else !words(levels(next, to))
+
+    /** Whether someone speaks right now: the last 300 ms stand out from the 3 s they end. Prism's own sound doesn't count. */
     @Synchronized
     fun speaking(): Boolean {
-        val levels = levels(maxOf(from, to - 3 * RATE), to)
-        if (levels.size < 2 * NOW_FRAMES) return false
+        val start = maxOf(from, to - 3 * RATE)
+        val sound = maxOf(start, chimed)
+        val now = levels(maxOf(sound, to - NOW), to)
+        val quiet = quiet((levels(start, minOf(chimeFrom, sound)) + levels(sound, to)).ifEmpty { return false })
+        return now.count { it > quiet } >= MIN_SOUNDS
+    }
+
+    private fun words(levels: List<Float>): Boolean {
+        if (levels.size < MIN_SOUNDS) return false
         val quiet = quiet(levels)
-        return levels.takeLast(NOW_FRAMES).count { it > quiet } >= 3
+        return levels.count { it > quiet } >= MIN_SOUNDS
     }
 
     /** The 20 ms frames' levels. Silence put in the microphone's place says nothing about the room: left out. */
@@ -202,7 +211,7 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
         /** Fewer 20 ms frames of sound than this are a click, not words. */
         private const val MIN_SOUNDS = 5
         /** 300 ms. */
-        private const val NOW_FRAMES = 15
+        private const val NOW = RATE * 3 / 10
     }
 }
 

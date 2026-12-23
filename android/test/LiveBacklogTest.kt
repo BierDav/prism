@@ -196,6 +196,37 @@ class LiveBacklogTest {
     }
 
     @Test
+    fun one_word_between_an_unmute_and_a_mute_counts_and_the_sounds_do_not() {
+        val backlog = LiveBacklog()
+        backlog.add(room(1.0))
+        backlog.skip(backlog.size)
+        backlog.add(tone(700, 0.7), chime = true)
+        assertFalse(backlog.speaking())
+        // The word began under the unmute's sound; the mute comes before it ends.
+        backlog.add(tone(200, 0.2))
+        assertTrue(backlog.speaking())
+        // Right after a reply, there is hardly any room to compare it with.
+        val after = LiveBacklog()
+        after.add(ShortArray(rate))
+        after.add(room(0.1))
+        after.add(tone(200, 0.2))
+        assertTrue(after.speaking())
+    }
+
+    @Test
+    fun a_room_that_waits_is_no_word() {
+        val backlog = LiveBacklog()
+        assertTrue(backlog.wordless())
+        backlog.add(room(2.0))
+        assertTrue(backlog.wordless())
+        backlog.add(tone(700, 0.4), chime = true)
+        backlog.add(room(0.3))
+        assertTrue(backlog.wordless())
+        backlog.add(tone(200, 0.3))
+        assertFalse(backlog.wordless())
+    }
+
+    @Test
     fun without_lives_start_sound_nothing_waits() {
         val backlog = LiveBacklog()
         assertFalse(backlog.onlyChime())
