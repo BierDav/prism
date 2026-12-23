@@ -64,6 +64,9 @@ internal class Earcons(private val context: Context) {
     fun mayBeAudible(frameStartedAt: Long, tailMs: Long): Boolean =
         active.get() > 0 || frameStartedAt < lastStoppedAt + tailMs
 
+    /** Whether this microphone frame may have a chime itself in it, not only its fading end. Any thread. */
+    fun mayBeLoud(frameStartedAt: Long): Boolean = frameStartedAt < loudUntil
+
     private val audio = context.getSystemService(AudioManager::class.java)
     private val google: Context? by lazy {
         try {
@@ -119,6 +122,7 @@ internal class Earcons(private val context: Context) {
     private fun play(names: () -> List<String>): Sound {
         val sound = Sound()
         active.incrementAndGet()
+        loudUntil = SystemClock.elapsedRealtime() + LOUD_MS
         worker.post {
             if (sound.stopped) return@post finish(sound)
             val player = try {
@@ -137,6 +141,7 @@ internal class Earcons(private val context: Context) {
             if (sound.stopped) return@post finish(sound)
             try {
                 player.start()
+                loudUntil = SystemClock.elapsedRealtime() + LOUD_MS
             } catch (e: IllegalStateException) {
                 Log.w("PrismEarcons", "could not start a sound", e)
                 finish(sound)
@@ -172,6 +177,9 @@ internal class Earcons(private val context: Context) {
         /** The sounds playing. [worker] only. */
         val playing = mutableSetOf<Sound>()
         @Volatile var lastStoppedAt = Long.MIN_VALUE
+        @Volatile var loudUntil = Long.MIN_VALUE
         const val LIVE_WAITING = 4
+        /** Live's start sound lasts 1.3 s but has faded after 0.6; the rest is for the way out of the speaker and the room. */
+        const val LOUD_MS = 1_000L
     }
 }

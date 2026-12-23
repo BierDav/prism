@@ -294,6 +294,8 @@ internal class LiveRtc(
             onDone = {
                 scope.launch {
                     if (closed || catchUp !== next) return@launch
+                    // A last frame of the recorder before this one, heard already: it would keep a muted Live from parking.
+                    backlog.clear()
                     // The track first: muted, only the hook keeps the microphone out of it.
                     mic?.setEnabled(next.open)
                     catchUp = null
