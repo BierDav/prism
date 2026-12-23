@@ -106,7 +106,9 @@ Kept small, so a later version can be taken over the same way:
   waits, at most one job per view is queued); `onRenderResult` tells the host a
   render was rejected (including main-thread segment application and deferred
   measurement/layout failures via `SegmentRenderGuard`), which the app then
-  shows as plain text; a `Throwable` doesn't end the render thread.
+  shows as plain text; a `Throwable` doesn't end the render thread;
+  `onLayoutRequest` tells the host of each layout the view asks for, which
+  Compose can lose (`AssistantMarkdown.kt`).
 - `MarkdownRenderDispatcher.kt`: a worker catches whatever a job throws, so a
   render error can't end the app's process.
 - `AppCompatTextView`/`AppCompatImageButton` → the platform's `TextView`/`ImageButton`
