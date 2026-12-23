@@ -62,10 +62,11 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
 
     /**
      * Cuts pauses down to [KEEP_FRAMES] around what stands out from the
-     * room's noise, so Live catches up sooner. False: nothing did.
+     * room's noise, so Live catches up sooner. Whether anything did in the
+     * last [recent] samples.
      */
     @Synchronized
-    fun trim(): Boolean {
+    fun trim(recent: Int = size): Boolean {
         val frames = (to - from) / FRAME
         if (frames == 0) return false
         val levels = FloatArray(frames) { level(from + it * FRAME) }
@@ -75,7 +76,7 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
         var sounds = 0
         levels.forEachIndexed { i, level ->
             if (level <= quiet) return@forEachIndexed
-            sounds++
+            if (frames - i <= recent / FRAME) sounds++
             for (near in maxOf(0, i - KEEP_FRAMES)..minOf(frames - 1, i + KEEP_FRAMES)) keep[near] = true
         }
         var end = from

@@ -261,13 +261,6 @@ internal class LiveRtc(
         micEnabled(false)
     }
 
-    /** On hold: the microphone stops at once, whatever is still to be heard. */
-    fun micOff() {
-        if (catchUp != null) capture = null
-        catchUp = null
-        micEnabled(false)
-    }
-
     private var catchUp: LiveCatchUp? = null
 
     /**
@@ -289,9 +282,10 @@ internal class LiveRtc(
             onDone = {
                 scope.launch {
                     if (closed || catchUp !== next) return@launch
+                    // The track first: muted, only the hook keeps the microphone out of it.
+                    mic?.setEnabled(next.open)
                     catchUp = null
                     capture = null
-                    mic?.setEnabled(next.open)
                 }
             },
         )
@@ -469,6 +463,7 @@ internal class LiveRtc(
         closed = true
         connecting?.cancel()
         connecting = null
+        mic?.setEnabled(false)
         if (catchUp != null) capture = null
         catchUp = null
         stats?.cancel()
