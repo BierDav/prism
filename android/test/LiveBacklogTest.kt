@@ -153,6 +153,49 @@ class LiveBacklogTest {
     }
 
     @Test
+    fun a_mute_after_words_live_already_got_drops_only_its_sound() {
+        val backlog = LiveBacklog()
+        backlog.add(tone(200, 0.6))
+        backlog.add(room(0.5))
+        backlog.skip(backlog.size)
+        backlog.add(tone(700, 0.4), chime = true)
+        backlog.add(room(0.4))
+        assertTrue(backlog.onlyChime())
+        // The network was gone: the words wait again, and count.
+        backlog.rewind()
+        assertFalse(backlog.onlyChime())
+        backlog.trim()
+        assertFalse(backlog.onlyChime())
+        // Dropped without that, the sound is gone and the words still wait again.
+        val other = LiveBacklog()
+        other.add(tone(200, 0.6))
+        other.skip(other.size)
+        other.add(tone(700, 0.4), chime = true)
+        other.add(room(0.4))
+        other.dropChime()
+        assertEquals(0.4 * rate, other.size.toDouble(), 1.0)
+        other.rewind()
+        val said = tone(200, 0.6).count { abs(it.toInt()) > 90 }
+        val left = ShortArray(other.size).also(other::take)
+        assertEquals(said, left.count { abs(it.toInt()) > 90 })
+        assertEquals(1.0 * rate, left.size.toDouble(), 1.0)
+    }
+
+    @Test
+    fun someone_who_speaks_right_now_is_told_from_a_quiet_room_and_from_words_before() {
+        val backlog = LiveBacklog()
+        backlog.add(room(2.0))
+        assertFalse(backlog.speaking())
+        backlog.add(tone(200, 0.2))
+        assertTrue(backlog.speaking())
+        // What Live already got counts too.
+        backlog.skip(backlog.size)
+        assertTrue(backlog.speaking())
+        backlog.add(room(0.5))
+        assertFalse(backlog.speaking())
+    }
+
+    @Test
     fun without_lives_start_sound_nothing_waits() {
         val backlog = LiveBacklog()
         assertFalse(backlog.onlyChime())

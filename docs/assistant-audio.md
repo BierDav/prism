@@ -108,15 +108,16 @@ GPT-Live listens in real time and loses most of a burst, so WebRTC sends it at
 1.5 times its speed, pitch kept, in the microphone's place until it has caught
 up. Muting again before the session is up doesn't take back what you said: Live
 still hears and answers it, unless no session comes within a minute, which it
-says in the chat. On the speaker, the unmute chime is in the recording too:
-neither model answers it alone, and both understand words over it. So is Live's
-start sound, but gpt-realtime took that one alone for "Oh" and answered. Until
-something is said after it, that part waits; it is dropped if nothing is said
-for a second once the session is up and the sound is over. After every mute,
-Live listens for one more second, because the mute often comes a little before
-the last word ends, chime included. Then it sends 5 s of silence, which tells
-the model that you are done: a muted WebRTC sends nothing, and GPT-Live then
-sometimes kept waiting for more.
+says in the chat. On the speaker, Prism's own sounds (Live's start, the mute and
+the unmute) are in the recording too. Both models understand words over them,
+and GPT-Live doesn't answer one alone. gpt-realtime often does: it took the
+start sound for "Oh", and more than half of the mutes for "you" or "Thank you."
+So unless you were speaking as it began, the sound waits until something is said
+after it, and is dropped if nothing is said for a second once the session is up
+and the sound is over. After every mute, Live listens for one more second,
+because the mute often comes a little before the last word ends, chime included.
+Then it sends 5 s of silence, which tells the model that you are done: a muted
+WebRTC sends nothing, and GPT-Live then sometimes kept waiting for more.
 
 Live keeps its call and chat open with the screen locked or when the gateway
 connection drops. The call
