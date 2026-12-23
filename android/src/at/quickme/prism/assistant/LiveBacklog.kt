@@ -120,9 +120,9 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
     @Synchronized
     fun speaking(): Boolean {
         val start = maxOf(from, to - 3 * RATE)
-        val sound = maxOf(start, chimed)
-        val now = levels(maxOf(sound, to - NOW), to)
-        val quiet = quiet((levels(start, minOf(chimeFrom, sound)) + levels(sound, to)).ifEmpty { return false })
+        val now = levels(maxOf(start, chimed, to - NOW), to)
+        // The room is heard under that sound too, before it begins and once it has faded: often nowhere else.
+        val quiet = quiet(levels(start, to).ifEmpty { return false })
         return now.count { it > quiet } >= MIN_SOUNDS
     }
 
