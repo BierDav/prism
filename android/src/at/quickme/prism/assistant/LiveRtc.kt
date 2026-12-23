@@ -137,6 +137,20 @@ internal class LiveRtc(
     var voiceLevel = 0f
         private set
     /**
+     * For how long nothing has come from Live, in ms. It sends all the time,
+     * also while it says nothing: a second without a packet is a network
+     * that is gone, long before WebRTC gives up on it (17 s).
+     */
+    var silentMs = 0.0
+        private set
+    /**
+     * How often the other side has answered WebRTC's checks (every 2.5 s or
+     * less). Each answer proves that what this phone sends arrives, which a
+     * packet from Live doesn't: after Wi-Fi was off, only those came.
+     */
+    var answers = 0L
+        private set
+    /**
      * Whether the sender can carry H.264 (the gateway relays nothing else):
      * the camera button's. Known as the session is set up, before it has
      * connected, and the camera can start from then on.
@@ -245,28 +259,38 @@ internal class LiveRtc(
 
     /** Whether the microphone reaches Live (off while muted, held, or Prism's own voice speaks). */
     fun micEnabled(on: Boolean) {
-        val behind = catchUp
-        if (behind == null) mic?.setEnabled(on)
-        else {
-            // The track stays on until the backlog is out, whatever the microphone does.
-            behind.open = on
-            mic?.setEnabled(true)
-        }
+        catchUp?.open = on
+        if (on) ending = false
+        // The track stays on until nothing waits any more, whatever the microphone does.
+        mic?.setEnabled(on || ending || waits())
         if (!on) micLevel = 0f
     }
 
-    /** Muted: Live still hears what was said until now, and that it has ended. */
+    /** Muted: Live still hears what was said until now, and that it has ended ([LiveCatchUp] turns the track off then). */
     fun mute() {
-        if (catchUp == null && mic?.enabled() == true) hear(LiveBacklog(), open = false) {}
-        micEnabled(false)
+        catchUp?.open = false
+        ending = mic?.enabled() == true
+        micLevel = 0f
+    }
+
+    /** What Live got never arrived, and waits again. */
+    fun hearAgain() {
+        if (!waits()) return
+        ending = catchUp?.open == false
+        mic?.setEnabled(true)
     }
 
     private var catchUp: LiveCatchUp? = null
+    private var backlog: LiveBacklog? = null
+    /** Muted, and Live has yet to hear the silence that says so. */
+    private var ending = false
+
+    private fun waits() = (backlog?.size ?: 0) > 0
 
     /**
      * Live hears [backlog] first, sped up, then the microphone if it is [open].
      * [onTakeOver]: this session's microphone runs, and goes on where the
-     * backlog ends.
+     * backlog ends. The backlog keeps what Live gets from then on.
      */
     fun hear(backlog: LiveBacklog, open: Boolean, onTakeOver: () -> Unit) {
         lateinit var next: LiveCatchUp
@@ -281,19 +305,18 @@ internal class LiveRtc(
             },
             onDone = {
                 scope.launch {
-                    if (closed || catchUp !== next) return@launch
-                    // The track first: muted, only the hook keeps the microphone out of it.
-                    mic?.setEnabled(next.open)
-                    catchUp = null
-                    capture = null
+                    if (closed) return@launch
+                    ending = false
+                    micEnabled(next.open)
                 }
             },
         )
-        next.open = open
+        this.backlog = backlog
         catchUp = next
         capture = next
+        ending = !open && waits()
         // The track last: muted, only the hook keeps the microphone out of it.
-        mic?.setEnabled(true)
+        micEnabled(open)
     }
 
     /** Whether Live's voice plays (off while held). */
@@ -496,6 +519,11 @@ internal class LiveRtc(
             val level = suspendCancellableCoroutine { cont ->
                 pc.getStats { report ->
                     val inbound = report.statsMap.values.firstOrNull { it.type == "inbound-rtp" && it.members["kind"] == "audio" }
+                    (inbound?.members?.get("lastPacketReceivedTimestamp") as? Number)?.let {
+                        silentMs = report.timestampUs / 1_000 - it.toDouble()
+                    }
+                    answers = report.statsMap.values.filter { it.type == "candidate-pair" }
+                        .sumOf { (it.members["responsesReceived"] as? Number)?.toLong() ?: 0L }
                     cont.resume((inbound?.members?.get("audioLevel") as? Number)?.toFloat() ?: 0f)
                 }
             }
