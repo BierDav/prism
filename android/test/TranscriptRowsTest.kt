@@ -62,6 +62,26 @@ fun transcriptRowsChecks() {
     check((TranscriptRows.of(plain.entries, running = true).last() as? TranscriptRows.Work)?.lines?.isEmpty() == true, "a turn without tools thinks")
     check(TranscriptRows.of(plain.after(Event.Answer("Hi!")).entries, running = false).none { it is TranscriptRows.Work }, "and leaves no fold")
 
+    // What the owner sends shows at once, before a turn has read it.
+    fun sent(id: String, text: String) = Entry.User(id, text, sentId = id)
+    fun keys(rows: List<TranscriptRows.Row>) = rows.map { it.key }
+    val first1 = TranscriptRows.of(emptyList(), running = true, waiting = listOf(sent("a", "hi")), busy = false)
+    check(first1.first() is TranscriptRows.One && first1.last() is TranscriptRows.Work, "the first message shows as said, Prism thinking below it")
+    val begun = Transcript().after(Event.Said("hi", sentId = "a"))
+    check(keys(TranscriptRows.of(begun.entries, true, emptyList(), busy = true)) == keys(first1), "read, both rows stay the ones they were")
+    val steer = listOf(sent("b", "and tomorrow?"), sent("c", "in Graz"))
+    val behind = TranscriptRows.of(begun.entries, true, steer, busy = true)
+    check(behind.map { it::class.simpleName } == listOf("One", "Work", "Waiting", "Waiting"), "sent while a turn works, they wait at the end, in order")
+    val taken = begun.after(Event.Said("and tomorrow?", sentId = "b"))
+    val after = TranscriptRows.of(taken.entries, true, steer, busy = true)
+    check(after.filterIsInstance<TranscriptRows.Waiting>().map { it.entry.text } == listOf("in Graz"), "one the turn read waits no more, also before it leaves the list")
+    check(behind[2].key in keys(after) && keys(after).distinct().size == after.size, "it keeps its row")
+    val next = TranscriptRows.of(taken.entries, true, listOf(sent("c", "in Graz"), sent("d", "or Linz")), busy = false)
+    check(next.takeLast(3).map { it::class.simpleName } == listOf("One", "Work", "Waiting"), "the one the next turn begins with shows as said, the rest waits")
+    val twice = begun.after(Event.Said("hi", sentId = "a"))
+    check(keys(TranscriptRows.of(twice.entries, true, listOf(sent("d", "x"), sent("d", "x")), busy = true)).let { it.distinct().size == it.size }, "a send that came twice never shares a row's key")
+    check("sentId" !in Json.encodeToString(Entry.serializer(), begun.entries.first()), "the send's ID isn't stored")
+
     // Old cards (shown before) still show.
     val old = Entry.Ui("tool:x", Tools.WEATHER, card.surface, trusted = true)
     check(TranscriptRows.of(listOf(old), running = false).single() is TranscriptRows.One, "a card stored before shows as it did")
