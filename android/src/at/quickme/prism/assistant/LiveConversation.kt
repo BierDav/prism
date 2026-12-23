@@ -129,6 +129,20 @@ internal class LiveConversation(
     private var spoken = false
     /** gpt-realtime gets the [backlog], and what is said meanwhile behind it. */
     private var sending: Job? = null
+    /** How many samples gpt-realtime's session got: the clock of its turns' ends. */
+    private var sent = 0L
+    /** Where in [sent] each turn ended that gpt-realtime has yet to write down, by Realtime item. */
+    private val turnEnds = HashMap<String, Long>()
+    /** Where the last turn ended, and the last one it was asked to answer. */
+    private var turnEnd = 0L
+    private var askedEnd = 0L
+    /** The last turn that ran a tool: it is never asked again. */
+    private var toolTurn = -1
+    /** The session dropped before Live answered what the chat has: the next one does. */
+    private var unanswered = false
+    /** When a muted gpt-realtime was last asked whether all has arrived (elapsed realtime, ms; 0: not since it connected), and whether it said so. */
+    private var checkedAt = 0L
+    private var inTouch = false
     /** Parks the conversation once a mute has been quiet long enough. */
     private var parking: Job? = null
     /** Whether the parked conversation ran on GPT-Live: waking, it tries that again. */
@@ -159,8 +173,12 @@ internal class LiveConversation(
     /** When the GPT-Live session in use became ready: one that held a while counts no drop against the next. */
     private var liveReadyAt = 0L
     private var liveLevels: Job? = null
-    /** GPT-Live's session is up, but the network isn't: what it gets now doesn't arrive. */
-    private var gone = false
+    /** GPT-Live's voice hasn't been heard since the network was gone: an answer that ends now was lost. */
+    private var unheardVoice = false
+    /** What GPT-Live says now may have waited for the network: it is late. */
+    private val late get() = unheardVoice || rtc?.gone == true
+    /** Asks GPT-Live for a lost answer again. */
+    private var askingAgain: Job? = null
     /** Who speaks in GPT-Live's turn under way: the owner (true), Live (false), or no one. */
     private var liveSpeaker: Boolean? = null
     private var gatewayUrl: okhttp3.HttpUrl? = null
@@ -184,6 +202,17 @@ internal class LiveConversation(
     private val delegations = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
     /** Results that found no session to go to (a reconnect under way): the next session gets them. */
     private val undelivered = ArrayList<LiveDelegate.Done>()
+    /** The call's tasks. A new session may hand one on again, from the chat it starts with. */
+    private val tasks = ArrayList<Task>()
+    /** What the owner last said or typed in GPT-Live's session: a task in other words is one from the chat. */
+    private var liveHeard = ""
+    /** The words of a task whose turn GPT-Live has yet to write down. */
+    private var unwritten: String? = null
+
+    /** A task GPT-Live handed on in the owner's [words]; its result goes to [item] of [session]. */
+    private class Task(val words: String, var session: LiveRtc, var item: String) {
+        var done: LiveDelegate.Done? = null
+    }
     private var announcedToolTurn: Int? = null
     private var waiting: Job? = null
     /** Gemini Live's sounds (Earcons.kt). */
@@ -395,13 +424,14 @@ internal class LiveConversation(
         // The microphone records from now on; the session hears it once it is up.
         if (listens) hear()
         val session = try {
-            LiveRtc(context, scope, onEvent = { receiveLive(it) }, onLost = { liveLost(it) }, onCameraLost = ::cameraLost)
+            LiveRtc(context, scope, onEvent = { receiveLive(it) }, onLost = { liveLost(it) }, onArrived = ::liveArrived, onCameraLost = ::cameraLost)
         } catch (e: RuntimeException) {
             log("gpt-live couldn't start WebRTC $e", warning = true)
             useRealtime("GPT-Live couldn't start on this phone: Live uses gpt-realtime, without video.")
             return
         }
         rtc = session
+        liveHeard = ""
         // The camera that was on (a session that dropped) or is turned on
         // while this one connects shows as soon as the session can carry it,
         // not once it has connected: the overlay shows its picture at once.
@@ -462,10 +492,17 @@ internal class LiveConversation(
         liveReadyAt = SystemClock.elapsedRealtime()
         ready = true
         if (!held) startCommunicationAudio(output = false)
-        if (undelivered.isNotEmpty()) {
+        if (undelivered.isNotEmpty()) scope.launch {
+            // Live often asks for them itself first, from the chat (runDelegation).
+            delay(ASKS_AGAIN_MS)
+            if (rtc !== session || !ready) return@launch
             val late = undelivered.toList()
             undelivered.clear()
             late.filterNot { deliver(session, null, it) }.let(undelivered::addAll)
+        }
+        if (unanswered) {
+            unanswered = false
+            active()
         }
         backlogWaits()
         session.hear(backlog, open = listens && !held && announcing == null, onTakeOver = ::stopHearing)
@@ -485,27 +522,14 @@ internal class LiveConversation(
         liveLevels?.cancel()
         liveLevels = scope.launch {
             var quietSince = 0L
-            var answers = session.answers
             while (rtc === session) {
-                if (session.silentMs > GONE_MS) gone = true
-                else if (session.answers != answers) {
-                    answers = session.answers
-                    if (gone) {
-                        // Back before WebRTC gave up: what was said meanwhile never arrived.
-                        gone = false
-                        backlog.rewind()
-                        val said = backlog.trim()
-                        log("gpt-live back after a gap, unheard ms=${if (said) backlog.size * 1000L / LiveBacklog.RATE else 0}")
-                        if (said) session.hearAgain() else backlog.clear()
-                        active()
-                    } else if (liveSpeaker != true) backlog.forget(UNSURE)
-                }
                 val mic = if (muted || held) 0f else session.micLevel
                 val voice = session.voiceLevel
                 level = (mic / 32768f * 5f).coerceIn(0f, 1f)
                 audioLevel = if (phase == Phase.Speaking) voice else mic
                 val now = SystemClock.elapsedRealtime()
                 if (voice > VOICE_FLOOR) {
+                    if (!session.gone) unheardVoice = false
                     quietSince = 0L
                     if (phase == Phase.Listening || phase == Phase.Thinking) phase = Phase.Speaking
                     active()
@@ -518,6 +542,24 @@ internal class LiveConversation(
         }
     }
 
+    /** GPT-Live's network works ([LiveRtc.onArrived]); after a [gap], Live hears what never arrived. */
+    private fun liveArrived(gap: Boolean, unsureMs: Long) {
+        val session = rtc ?: return
+        if (!ready) return
+        if (!gap) {
+            backlog.arrived((unsureMs * LiveBacklog.RATE / 1000).toInt())
+            if (liveSpeaker != true) backlog.forget(UNSURE)
+            return
+        }
+        // Back before WebRTC gave up.
+        unheardVoice = true
+        backlog.rewind(newSession = false)
+        val said = backlog.trim()
+        log("gpt-live back after a gap, unheard ms=${if (said) backlog.size * 1000L / LiveBacklog.RATE else 0}")
+        if (said) session.hearAgain() else backlog.skip(backlog.size)
+        active()
+    }
+
     /** GPT-Live's session dropped: a new one (its context comes from the chat), or gpt-realtime after two tries. */
     private fun liveLost(reason: String) {
         val session = rtc ?: return
@@ -528,14 +570,18 @@ internal class LiveConversation(
         rtc = null
         ready = false
         liveLevels?.cancel()
-        gone = false
+        unheardVoice = false
+        askingAgain?.cancel()
         // A task under way goes on: its result goes to the next session (runDelegation).
+        unwritten?.let { liveTurn(user = true, it) }
+        unwritten = null
         finishLiveLine()
         // The next session hears what this one may not have, and what is said until then.
         if (!ended && listens) hear()
         session.close()
         if (ended) return
         unheard()
+        unanswered = started && toolCall?.isActive != true && history().lastOrNull()?.first == "user"
         if (!started || liveDrops >= 2) {
             useRealtime(
                 if (started) "GPT-Live dropped: Live goes on with gpt-realtime, without video."
@@ -584,6 +630,26 @@ internal class LiveConversation(
         flushTranscript()
     }
 
+    /**
+     * GPT-Live answered into a gap in the network: it says that again, and
+     * the chat gets it then. (What the gap held back comes at once, so this
+     * waits for the last of it. A new session answers the chat's last
+     * question by itself.)
+     */
+    private fun sayAgain(session: LiveRtc) {
+        liveSpeaker = null
+        askingAgain?.cancel()
+        askingAgain = scope.launch {
+            delay(SAY_AGAIN_MS)
+            if (rtc !== session || !ready) return@launch
+            log("gpt-live's answer was lost in the gap, asked again")
+            // Should it hand the task on again instead, that is no new one.
+            liveHeard = ""
+            session.send(LiveConversationProtocol.liveUserMessage(listOf(LiveConversationProtocol.Part.Text(SAY_AGAIN))))
+            active()
+        }
+    }
+
     /** Ends the turn under way (a hold, a lost session): its words come no more. */
     private fun finishLiveLine() {
         liveSpeaker = null
@@ -596,16 +662,21 @@ internal class LiveConversation(
         when (type) {
             // Who speaks now; the words come whole with turn.done.
             "turn.created" -> if (!held) {
-                val user = (event["turn"] as? JsonObject)?.string("role") == "user"
+                val turn = event["turn"] as? JsonObject
+                val user = turn?.string("role") == "user"
                 liveSpeaker = user
+                if (user) liveHeard = turn.string("transcript")
                 phase = if (user) Phase.Listening else Phase.Speaking
             }
+            "turn.delta" -> if (liveSpeaker == true) liveHeard += event.string("delta")
             "turn.done" -> if (!held) {
                 val turn = event["turn"] as? JsonObject ?: return
                 val user = turn.string("role") == "user"
-                // Late, after a gap, it says nothing about what was said since.
-                if (user && !gone) backlog.forget(UNSURE)
-                liveTurn(user, turn.string("transcript"))
+                // Late, it says nothing about what was said since.
+                if (user && !late) backlog.forget(TURN_DONE)
+                if (user) unwritten = null
+                // (With a task under way, what matters is still to come.)
+                if (!user && late && toolCall?.isActive != true) sayAgain(session) else liveTurn(user, turn.string("transcript"))
             }
             "output_transcript.added" -> if (!held && phase != Phase.Speaking) phase = Phase.Speaking
             // A task for Prism: the assistant model does it (runDelegation).
@@ -621,9 +692,30 @@ internal class LiveConversation(
      * Does a task GPT-Live handed on, after the ones before it, on the
      * assistant model (with the camera's view while it is on). Its steps
      * reach GPT-Live as commentary, its result as what to say. A session
-     * lost meanwhile gets the result in the next one.
+     * lost meanwhile gets the result in the next one. That one often hands
+     * the task on again as it starts, from the chat: it gets the result of
+     * the first, and nothing is done twice.
      */
     private fun runDelegation(session: LiveRtc, item: String, task: String) {
+        // A typed task comes without its words.
+        val words = words(task.ifBlank { history().lastOrNull { it.first == "user" }?.second.orEmpty() })
+        val heard = words(liveHeard)
+        val fromChat = heard.isEmpty() || !words.startsWith(heard) && !heard.startsWith(words)
+        if (fromChat && words.isNotEmpty()) tasks.lastOrNull { it.words == words }?.let { same ->
+            log("gpt-live delegation again, from the chat done=${same.done != null}")
+            same.session = session
+            same.item = item
+            same.done?.let { if (deliver(session, item, it)) undelivered -= it }
+            return
+        }
+        val asked = Task(words, session, item)
+        tasks += asked
+        // (One from the chat, never begun until now, is written down already.)
+        if (task.isNotBlank() && liveSpeaker == true) {
+            unwritten = task
+            // Another session gets the task from the chat (liveLost), not to hear again.
+            if (!late) backlog.forget(TURN_DONE)
+        }
         val previous = toolCall
         toolCall = delegations.launch {
             previous?.join()
@@ -633,7 +725,7 @@ internal class LiveConversation(
             val camera = if (videoOn && rtc === session) session.snapshot()?.let { AssistAttachment(it, "image/jpeg", "camera.jpg") } else null
             val done = try {
                 delegate.run(LiveConversationProtocol.delegationTask(task, history()), camera) { step ->
-                    if (rtc === session && !ended) LiveConversationProtocol.liveDelegationReply(item, step, commentary = true).forEach(session::send)
+                    if (rtc === asked.session && !ended) LiveConversationProtocol.liveDelegationReply(asked.item, step, commentary = true).forEach(asked.session::send)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -642,11 +734,15 @@ internal class LiveConversation(
                 LiveDelegate.Done("Prism's assistant couldn't do that.")
             }
             if (ended) return@launch
+            asked.done = done
             val now = rtc
-            if (now == null || !ready || !deliver(now, item.takeIf { now === session }, done)) undelivered += done
+            if (now == null || !ready || !deliver(now, asked.item.takeIf { now === asked.session }, done)) undelivered += done
             active()
         }
     }
+
+    /** [text] without what the same words can differ in: case, punctuation, spaces. */
+    private fun words(text: String) = text.lowercase().filter { it.isLetterOrDigit() }
 
     /** Sends [done] to [session]: as [item]'s result, or (null: its session is gone) as a result to say now. */
     private fun deliver(session: LiveRtc, item: String?, done: LiveDelegate.Done): Boolean {
@@ -660,6 +756,11 @@ internal class LiveConversation(
     private fun connect() {
         val connectingAt = SystemClock.elapsedRealtime()
         connectionAttempt++
+        sent = 0
+        turnEnds.clear()
+        turnEnd = 0
+        askedEnd = 0
+        checkedAt = 0
         log("gateway connecting retry=$retry")
         deadline = scope.launch {
             delay(15_000)
@@ -677,8 +778,9 @@ internal class LiveConversation(
                             session = event["session"] as? JsonObject
                             send(LiveConversationProtocol.configure(instructions, tools.schemas))
                         }
-                        "session.updated" -> if (!ready) {
-                            for ((role, line) in history()) {
+                        "session.updated" -> if (ready) inTouch = true else {
+                            val lines = history()
+                            for ((role, line) in lines) {
                                 if (!send(LiveConversationProtocol.text(role, line))) return@launch
                             }
                             deadline?.cancel()
@@ -700,6 +802,15 @@ internal class LiveConversation(
                             else if (playing?.isActive == true) phase = Phase.Speaking
                             else finishPlayback()
                             if (backlogWaits()) sendBacklog(webSocket)
+                            // Said more since, the owner interrupts this and gets one answer to all.
+                            // (Not a task of GPT-Live's: it would be done twice.)
+                            val asked = lines.lastOrNull()?.takeIf { unanswered && it.first == "user" }?.second
+                            unanswered = false
+                            if (asked != null && tasks.none { it.words == words(asked) }) {
+                                needsResponse = true
+                                if (!held) phase = Phase.Thinking
+                                respondWhenReady()
+                            }
                             sendTypedWhileParked()
                         }
                         else -> receive(event)
@@ -748,6 +859,8 @@ internal class LiveConversation(
             // The next session hears what this one may not have, and what is said until then.
             if (scheduled) backlog.forget(UNSURE)
             unheard()
+            // Never one that ran a tool: that would run again.
+            unanswered = toolTurn != turnVersion && (needsResponse || responseRequested || responseActive)
         }
         socket = null
         ready = false
@@ -893,7 +1006,11 @@ internal class LiveConversation(
 
     /** Muted, gpt-realtime hears the pause that ends a turn: what was said until now counts. */
     private fun endSpeech() {
-        for (frame in 1..TURN_END_FRAMES) if (!sendAudio(silenceFrame)) return
+        for (frame in 1..TURN_END_FRAMES) {
+            backlog.add(ShortArray(LiveBacklog.FRAME))
+            backlog.skip(LiveBacklog.FRAME)
+            if (!sendAudio(silenceFrame, LiveBacklog.FRAME)) return
+        }
     }
 
     /** Records into [backlog] until the session's own microphone takes over ([stopHearing]). */
@@ -957,7 +1074,7 @@ internal class LiveConversation(
 
     /** The session is lost: what it may not have heard waits for the next one. */
     private fun unheard() {
-        backlog.rewind()
+        backlog.rewind(newSession = true)
         // Muted, only words are worth it.
         if (!listens && !backlog.trim()) backlog.clear()
     }
@@ -1008,7 +1125,7 @@ internal class LiveConversation(
                     val count = if (ws.queueSize() < MAX_SEND_QUEUE_BYTES / 2) backlog.take(frame) else 0
                     if (count > 0) {
                         words = true
-                        if (!sendAudio(Base64.encodeToString(pcmBytes(frame, count), Base64.NO_WRAP))) break
+                        if (!sendAudio(Base64.encodeToString(pcmBytes(frame, count), Base64.NO_WRAP), count)) break
                     } else if (backlog.size == 0 && hearingJob == null) break
                     else delay(20)
                 }
@@ -1021,8 +1138,14 @@ internal class LiveConversation(
         job.start()
     }
 
-    private fun sendAudio(encoded: String) =
-        send(LiveConversationProtocol.event("input_audio_buffer.append") { put("audio", encoded) })
+    /** Sends gpt-realtime [count] samples. */
+    private fun sendAudio(encoded: String, count: Int): Boolean {
+        sent += count
+        return send(LiveConversationProtocol.event("input_audio_buffer.append") { put("audio", encoded) })
+    }
+
+    /** gpt-realtime is done with what it got up to [end] (in [sent]). */
+    private fun doneUntil(end: Long) = backlog.forget((sent - end).toInt())
 
     /** While muted: parks the conversation each time it has been quiet for [PARK_AFTER_MS] (after a typed turn, again). */
     private fun parkWhenQuiet() {
@@ -1030,13 +1153,14 @@ internal class LiveConversation(
         parking = scope.launch {
             while (muted && !ended) {
                 val quietFor = SystemClock.elapsedRealtime() - lastActivityMs
-                if (quietFor >= BACKLOG_WAIT_MS && backlog.size > 0) {
+                if (quietFor >= BACKLOG_WAIT_MS && (backlog.size > 0 || unanswered)) {
                     backlog.clear()
                     spoken = false
-                    onNotice("No connection for a minute: Live didn't hear what you said before you muted it.")
+                    unanswered = false
+                    onNotice("No connection for a minute: Live couldn't answer what you said before you muted it.")
                     earcons.liveError()
                 }
-                if (!parked && started && quietFor >= PARK_AFTER_MS && quiet()) park()
+                if (!parked && started && quietFor >= PARK_AFTER_MS && quiet() && allArrived()) park()
                 delay(if (parked) PARK_AFTER_MS else (PARK_AFTER_MS - quietFor).coerceIn(250L, PARK_AFTER_MS))
             }
         }
@@ -1046,8 +1170,24 @@ internal class LiveConversation(
     private fun quiet() = !speechActive && !needsResponse && !responseRequested && !responseActive &&
         playback == null && playing?.isActive != true && toolCall?.isActive != true &&
         undelivered.isEmpty() && typedWhileParked.isEmpty() && transcript.isEmpty() && backlog.size == 0 &&
-        !gone &&
+        !unanswered && rtc?.gone != true &&
         liveSpeaker == null && phase != Phase.Speaking
+
+    /**
+     * Whether gpt-realtime has got everything, and Live everything from it: it
+     * is asked for something of no effect, and its answer comes behind all
+     * else. On a network that is gone, none comes, and the socket fails
+     * instead ([connectionLost]): the next session hears what was said.
+     * GPT-Live's network is watched all the time ([LiveRtc.gone]).
+     */
+    private fun allArrived(): Boolean {
+        if (rtc != null || !ready) return true
+        if (checkedAt > lastActivityMs) return inTouch
+        checkedAt = SystemClock.elapsedRealtime()
+        inTouch = false
+        send(LiveConversationProtocol.CHECK)
+        return false
+    }
 
     /** Ends the session and every stream with it (microphone, camera, voice); the call stays. */
     private fun park() {
@@ -1137,8 +1277,9 @@ internal class LiveConversation(
         if (!send(message)) return false
         val names = files.map { if (it.screenshot) "screenshot" else it.name.ifBlank { "attachment" } }
         finishLiveLine()
-        transcript.addLast(Line(user = true, item = null,
-            text = listOf(text.trim()).filter { it.isNotEmpty() }.plus(names.map { "[$it]" }).joinToString(" ")))
+        val line = listOf(text.trim()).filter { it.isNotEmpty() }.plus(names.map { "[$it]" }).joinToString(" ")
+        liveHeard = line
+        transcript.addLast(Line(user = true, item = null, text = line))
         flushTranscript()
         // GPT-Live answers typed context by itself.
         if (rtc != null) {
@@ -1177,6 +1318,7 @@ internal class LiveConversation(
         ) {
             needsResponse = false
             requestedTurn = turnVersion
+            askedEnd = turnEnd
             responseRequested = send(LiveConversationProtocol.event("response.create"))
         }
     }
@@ -1198,6 +1340,10 @@ internal class LiveConversation(
             }
             "input_audio_buffer.speech_stopped" -> {
                 speechActive = false
+                (event["audio_end_ms"] as? JsonPrimitive)?.intOrNull?.let {
+                    turnEnd = it.toLong() * LiveBacklog.RATE / 1000
+                    turnEnds[event.string("item_id")] = turnEnd
+                }
                 if (!held) phase = Phase.Thinking
             }
             "input_audio_buffer.committed" -> if (!held) {
@@ -1224,7 +1370,9 @@ internal class LiveConversation(
                     ?: transcript.firstOrNull { it.user && it.text == null }.takeIf { item.isEmpty() }
                 line?.text = value
                 flushTranscript()
-                backlog.forget(UNSURE)
+                // In the chat, the next session knows it.
+                val end = turnEnds.remove(item)
+                if (end != null && value.isNotEmpty()) doneUntil(end)
             }
             "response.created" -> {
                 responseRequested = false
@@ -1242,7 +1390,7 @@ internal class LiveConversation(
             "response.done" -> {
                 responseActive = false
                 // Answered: a lost session mustn't bring the question back.
-                if (!speechActive) backlog.forget(UNSURE)
+                doneUntil(askedEnd)
                 val response = event["response"] as? JsonObject
                 playback?.finish()
                 if (response?.string("status") == "completed" && !held && !discardAudio) {
@@ -1281,6 +1429,7 @@ internal class LiveConversation(
         val calls = tools.completedCalls(response).filter { handledCalls.add(it.id) }
         if (calls.isEmpty()) return
         val version = turnVersion
+        toolTurn = version
         val ws = socket
         val replyPlayback = playing
         fun current() = socket === ws && version == turnVersion && !held && !ended
@@ -1576,7 +1725,7 @@ internal class LiveConversation(
                                             // Behind what still waits, or right away.
                                             if (!ready || sending != null) continue
                                             backlog.skip(count / 2)
-                                            sendAudio(if (frame === silence && fullFrame) silenceFrame else Base64.encodeToString(frame, 0, count, Base64.NO_WRAP))
+                                            sendAudio(if (frame === silence && fullFrame) silenceFrame else Base64.encodeToString(frame, 0, count, Base64.NO_WRAP), count / 2)
                                         }
                                     } else interruption.reset()
                                     audible
@@ -1842,10 +1991,15 @@ internal class LiveConversation(
                 "Put everything Prism needs into the task, in the owner's words. While Prism works, say at most one short sentence. " +
                 "Then tell the owner what Prism found, confirmed or couldn't do, in your own words; never claim more than it said. " +
                 "Updates from watched threads never interrupt you; when the owner asks for them, delegate."
-        /** Nothing from GPT-Live for this long: the network is gone, and what is said now doesn't arrive. */
-        private const val GONE_MS = 1_000L
         /** 2 s: Live says only after a while that it hears the owner speak. */
         private const val UNSURE = 2 * LiveBacklog.RATE
+        /** 1 s: GPT-Live says that the owner's turn is done 1.4 s after its last word at the earliest. */
+        private const val TURN_DONE = LiveBacklog.RATE
+        /** What a gap held back comes within this time once the first of it is there. */
+        private const val SAY_AGAIN_MS = 500L
+        private const val SAY_AGAIN = "(The connection was gone while you answered: the owner didn't hear it. Say that answer again now, without mentioning this.)"
+        /** A new GPT-Live session hands a task from the chat on within about 2 s. */
+        private const val ASKS_AGAIN_MS = 3_000L
         /** GPT-Live's voice above this (16-bit RMS) counts as speaking. */
         private const val VOICE_FLOOR = 300f
         /** How long Live still listens after a mute. */
@@ -1891,7 +2045,8 @@ internal class LiveConversation(
          */
         private const val WAIT_START_MS = 3_000L
         private const val WAIT_PERIOD_MS = 5_000L
-        private val client = OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).build()
+        /** A dead network is noticed after two of these at the latest. */
+        private val client = OkHttpClient.Builder().pingInterval(10, TimeUnit.SECONDS).build()
 
         /** How much of an attached text file goes to the model. */
         private const val MAX_FILE_CHARS = 20_000
