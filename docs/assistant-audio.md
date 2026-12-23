@@ -100,8 +100,24 @@ Live keeps its call and chat open with the screen locked or when the gateway
 connection drops. The call
 notification shows reconnecting while Prism opens a fresh session and restores
 recent messages from the chat. Near session expiry Prism renews the connection
-between turns when it can. Speech while an unmuted Live reconnects is dropped,
-and interrupted tool calls are never automatically retried.
+between turns when it can. Interrupted tool calls are never automatically
+retried.
+
+What you say while the network is gone isn't lost. WebRTC gives up on a dead
+network only after about 17 s, and until then what you say goes nowhere. So Live
+keeps what it sends in the same memory until the model has surely heard it:
+
+- On GPT-Live, that is what you said since 2 s before its side last answered
+  WebRTC's checks (every 2.5 s), or since the turn you are speaking began.
+  GPT-Live also sends 50 packets a second, even while it is silent: a second
+  without one means that the network is gone.
+- On gpt-realtime, it is what you said since the last turn it transcribed or
+  answered.
+
+A new session hears that first, and what you say until it is up. If the network
+is back before WebRTC gives up, the same session hears it. Live may hear the last
+words before the cut twice. Not covered: muting on gpt-realtime after the network
+is gone but before Prism has noticed, which can take 20 s and more.
 
 Reply audio plays on a background worker. It keeps unplayed audio until Android
 reports playback progress, so a stalled output track can be rebuilt and resume
