@@ -20,6 +20,7 @@ import at.quickme.prism.assistant.core.Matrix
 import at.quickme.prism.assistant.core.ProjectPick
 import at.quickme.prism.assistant.core.SystemPrompt
 import at.quickme.prism.assistant.core.T3AssistantPrompt
+import at.quickme.prism.assistant.core.ThreadEnglish
 import at.quickme.prism.assistant.core.Transcript
 import at.quickme.prism.shared.CatalogProject
 import java.io.File
@@ -127,12 +128,21 @@ class PromptsTest {
             ),
             "level3/t3-thread.md" to md(
                 "Level 3: what a new T3 thread gets",
-                "A thread Level 1 starts (the owner named T3, or the router said `agent`) gets the owner's words, the " +
-                    "screen under the overlay, the files (the screenshot, what was attached, what was attached earlier " +
-                    "in the conversation), and the conversation's last 8 lines; its live status is attached to the chat. " +
+                "A thread Level 1 starts (the owner named T3, or the router said `agent`) gets the owner's words " +
+                    "in English (level3/english.md), the screen under the overlay, the files (the screenshot, what was " +
+                    "attached, what was attached earlier in the conversation), and the conversation's last 8 lines; its live status is attached to the chat. " +
                     "One Koog starts with `escalate_to_t3` gets the request Koog wrote instead of the owner's words. " +
                     "Either way the chat stays the assistant's: the thread gets a card in it, nothing more is sent into it.",
                 "First message" to handoff,
+            ),
+            "level3/english.md" to md(
+                "Level 3: the owner's words in English",
+                "T3 threads are written to in English, whatever language the owner speaks. Where the assistant's model " +
+                    "writes to one, its own prompt says so. A thread Level 1 starts gets the owner's words as they are, so " +
+                    "a fast model translates them first: the message and what the owner said in the lines before it, each " +
+                    "in a call of its own, for at most ten seconds. Without an answer the thread gets them untranslated.",
+                "System prompt" to ThreadEnglish.SYSTEM,
+                "User message" to "Mach im Prism-Repo die Schrift im Chat größer",
             ),
             "chat-labels.md" to md(
                 "Chat labels",

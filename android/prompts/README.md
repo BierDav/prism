@@ -23,7 +23,7 @@ the levels again.
 1. **Level 1** (`LocalRouter`), on the phone, in about 200 ms. It decides in
    this order:
    - **The owner names T3** ("T3", "T3 thread", "Exam t3", "hand it off"):
-     a new T3 thread starts at once, photos or not, without a model
+     a new T3 thread starts at once, photos or not, without asking a model
      (`ExplicitThread` in `core/LocalWords.kt`).
    - **A smart-home request it reads itself** ("LED an", "Turn LED off and
      main light on", naming devices it knows): it switches them, without a
@@ -58,6 +58,11 @@ the levels again.
    live status attached when Level 1 starts it (no model to decide).
    [`level3/project-pick.md`](level3/project-pick.md) picks its project;
    [`level3/t3-thread.md`](level3/t3-thread.md) is what it gets first.
+
+Threads are written to in English, whatever language the owner speaks: the
+prompts of level 2 and Live say so (`SystemPrompt.THREAD_ENGLISH`), and
+[`level3/english.md`](level3/english.md) translates the owner's words for a
+thread Level 1 starts.
 
 [`chat-labels.md`](chat-labels.md) names each chat in the recent-chats strip.
 
