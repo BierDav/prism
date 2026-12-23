@@ -1,24 +1,32 @@
-// What the owner says while unmuting still opens a session: kept in memory,
-// then heard by Live before the microphone itself. gpt-realtime takes it in
-// one burst. GPT-Live listens in real time and loses most of a burst, so
-// WebRTC sends it sped up in the microphone's place until it has caught up.
+// What the owner says while Live has no session, or while its network is
+// gone: kept in memory, then heard by Live before the microphone itself.
+// gpt-realtime takes it in one burst. GPT-Live listens in real time and loses
+// most of a burst, so WebRTC sends it sped up in the microphone's place until
+// it has caught up.
 
 package at.quickme.prism.assistant
 
 import java.nio.FloatBuffer
 import kotlin.math.sqrt
 
-/** Mono 16-bit samples at [RATE], the oldest dropped beyond [seconds]. Any thread. */
+/**
+ * Mono 16-bit samples at [RATE], the oldest dropped beyond [seconds]: what
+ * waits for Live, and what Live got but may never have heard. Any thread.
+ */
 internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
     private val limit = seconds * RATE
     private var samples = ShortArray(RATE)
+    /** What Live got since here can still wait again ([rewind]). */
     private var from = 0
+    /** What waits begins here. */
+    private var next = 0
     private var to = 0
     /** Up to here, it may be only Live's start sound. */
     private var chimed = 0
 
+    /** How much waits. */
     @get:Synchronized
-    val size: Int get() = to - from
+    val size: Int get() = to - next
 
     /** [chime]: until the end of [pcm], it may be only Live's start sound. */
     @Synchronized
@@ -28,6 +36,7 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
             val room = if ((kept + count) * 2 > samples.size) ShortArray((kept + count) * 2) else samples
             samples.copyInto(room, 0, from, to)
             samples = room
+            next -= from
             chimed = maxOf(0, chimed - from)
             from = 0
             to = kept
@@ -36,37 +45,61 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
         to += count
         if (chime) chimed = to
         from = maxOf(from, to - limit)
+        next = maxOf(next, from)
     }
 
     /** Copies the oldest samples into [out] without taking them; false if fewer wait. */
     @Synchronized
     fun peek(out: ShortArray): Boolean {
-        if (to - from < out.size) return false
-        samples.copyInto(out, 0, from, from + out.size)
+        if (to - next < out.size) return false
+        samples.copyInto(out, 0, next, next + out.size)
         return true
     }
 
     /** Takes up to [out]'s size of the oldest samples; how many. */
     @Synchronized
     fun take(out: ShortArray): Int {
-        val count = minOf(out.size, to - from)
-        samples.copyInto(out, 0, from, from + count)
-        skip(count)
+        val count = minOf(out.size, to - next)
+        samples.copyInto(out, 0, next, next + count)
+        next += count
         return count
     }
 
     @Synchronized
     fun skip(count: Int) {
-        from = minOf(to, from + count)
+        next = minOf(to, next + count)
+    }
+
+    /** Takes all that waits, unless that is more than [atMost]: then something came to wait again. */
+    @Synchronized
+    fun pass(atMost: Int): Boolean {
+        if (to - next > atMost) return false
+        next = to
+        return true
+    }
+
+    /** Live heard what it got, except perhaps the last [unsure] samples of it. */
+    @Synchronized
+    fun forget(unsure: Int) {
+        from = maxOf(from, next - unsure)
+    }
+
+    /** Live never heard what it got since [forget]: that waits again. */
+    @Synchronized
+    fun rewind() {
+        next = from
     }
 
     @Synchronized
-    fun clear() = skip(to - from)
+    fun clear() {
+        from = to
+        next = to
+    }
 
     /** Whether all there is to hear may be Live's start sound: nothing stands out from the room after it. */
     @Synchronized
     fun onlyChime(): Boolean {
-        if (chimed <= from) return false
+        if (chimed <= next) return false
         // Silence put in the microphone's place says nothing about the room.
         val levels = List((to - chimed) / FRAME) { level(chimed + it * FRAME) }.filter { it > 0f }
         if (levels.isEmpty()) return true
@@ -85,9 +118,12 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
         if (onlyChime()) chimed = to
     }
 
-    /** Drops what may be only Live's start sound. */
+    /** Drops what may be only Live's start sound; it doesn't wait again either. */
     @Synchronized
-    fun dropChime() = skip(chimed - from)
+    fun dropChime() {
+        next = maxOf(next, chimed)
+        from = next
+    }
 
     /**
      * Cuts pauses down to [KEEP_FRAMES] around what stands out from the
@@ -95,9 +131,9 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
      */
     @Synchronized
     fun trim(): Boolean {
-        val frames = (to - from) / FRAME
+        val frames = (to - next) / FRAME
         if (frames == 0) return false
-        val levels = List(frames) { level(from + it * FRAME) }
+        val levels = List(frames) { level(next + it * FRAME) }
         val quiet = quiet(levels)
         val keep = BooleanArray(frames) { it >= frames - KEEP_FRAMES }
         var sounds = 0
@@ -106,17 +142,18 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
             sounds++
             for (near in maxOf(0, i - KEEP_FRAMES)..minOf(frames - 1, i + KEEP_FRAMES)) keep[near] = true
         }
-        var end = from
-        var chimeEnd = from
+        var end = next
+        // Before what waits, nothing moves.
+        var chimeEnd = minOf(chimed, next)
         for (i in 0 until frames) if (keep[i]) {
-            samples.copyInto(samples, end, from + i * FRAME, from + (i + 1) * FRAME)
+            samples.copyInto(samples, end, next + i * FRAME, next + (i + 1) * FRAME)
             end += FRAME
-            if (from + i * FRAME < chimed) chimeEnd = end
+            if (next + i * FRAME < chimed) chimeEnd = end
         }
         // Past the last whole frame, the rest moves up with it.
-        chimed = if (chimed > from + frames * FRAME) end + (chimed - from - frames * FRAME) else chimeEnd
-        samples.copyInto(samples, end, from + frames * FRAME, to)
-        to = end + (to - from - frames * FRAME)
+        chimed = if (chimed > next + frames * FRAME) end + (chimed - next - frames * FRAME) else chimeEnd
+        samples.copyInto(samples, end, next + frames * FRAME, to)
+        to = end + (to - next - frames * FRAME)
         return sounds >= MIN_SOUNDS
     }
 
@@ -148,7 +185,7 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
  * at a time, each piece joined where it fits the one before it best.
  */
 internal class LiveSpeedUp(private val backlog: LiveBacklog) {
-    private val window = ShortArray(SEARCH + HOP + OVERLAP)
+    private val window = ShortArray(WINDOW)
     private val piece = ShortArray(HOP)
     private var played = HOP
     /** What followed the last piece where it was said: the next one fades in over it. */
@@ -216,20 +253,25 @@ internal class LiveSpeedUp(private val backlog: LiveBacklog) {
         private const val OVERLAP = SLICE
         /** 15 ms: more than one period of the deepest voice. */
         private const val SEARCH = SLICE * 3 / 2
+        /** Less than this can't be sped up any more. */
+        const val WINDOW = SEARCH + HOP + OVERLAP
     }
 }
 
 /**
- * Stands in for the microphone in WebRTC's capture (10 ms frames of
- * samples in 16-bit units) until [backlog] is out: meanwhile, what the
- * microphone hears goes behind it. Muted, only the backlog still goes out,
- * then the silence that tells Live the owner is done: a muted WebRTC sends
- * nothing at all, and Live sometimes kept waiting for more.
+ * Sits behind the microphone in WebRTC's capture (10 ms frames of samples in
+ * 16-bit units). While something waits in [backlog], that goes out in the
+ * microphone's place, and what the microphone hears goes behind it. Caught
+ * up, the microphone goes out as it is, and the backlog only keeps it, in case
+ * it never arrives. Muted, only what waits still goes out, then the silence
+ * that tells Live the owner is done: a muted WebRTC sends nothing at all, and
+ * Live sometimes kept waiting for more.
  */
 internal class LiveCatchUp(
     private val backlog: LiveBacklog,
     /** WebRTC's microphone runs: whoever filled the backlog can stop, then sets [live]. */
     private val onFirst: () -> Unit,
+    /** Muted, and Live has heard the silence too. */
     private val onDone: () -> Unit,
 ) {
     /** Whether the microphone is on (not muted). */
@@ -239,7 +281,8 @@ internal class LiveCatchUp(
     private val speedUp = LiveSpeedUp(backlog)
     private val slice = ShortArray(LiveSpeedUp.SLICE)
     private var begun = false
-    private var done = false
+    /** The microphone goes out as it is. */
+    private var direct = false
     private var quiet = 0
     private var last: Short = 0
 
@@ -248,32 +291,39 @@ internal class LiveCatchUp(
             begun = true
             onFirst()
         }
-        if (!done && open && live) {
+        if (open && live) {
             read(frame, count)
             backlog.add(slice)
         }
-        if (open) quiet = 0
+        val silent = !open
         when {
-            done -> if (!open) silence(frame, count)
-            speedUp.read(slice) -> write(frame, count)
-            !open -> if (speedUp.rest(slice)) write(frame, count) else {
+            speedUp.read(slice) || silent && speedUp.rest(slice) -> {
+                write(frame, count)
+                direct = false
+                quiet = 0
+            }
+            silent -> {
                 silence(frame, count)
-                if (++quiet == TURN_END) finish()
+                // Time passes for what Live got, too.
+                slice.fill(0)
+                backlog.add(slice)
+                backlog.skip(slice.size)
+                direct = false
+                if (++quiet == TURN_END) onDone()
             }
             // Caught up but for a few ms: the microphone itself from here.
-            else -> {
-                read(frame, count)
-                speedUp.join(slice)
-                write(frame, count)
-                finish()
+            backlog.pass(LiveSpeedUp.WINDOW) -> {
+                if (!direct) {
+                    read(frame, count)
+                    speedUp.join(slice)
+                    write(frame, count)
+                }
+                direct = true
+                quiet = 0
             }
+            // Something came to wait again just now.
+            else -> silence(frame, count)
         }
-    }
-
-    private fun finish() {
-        done = true
-        backlog.clear()
-        onDone()
     }
 
     private fun silence(frame: FloatBuffer, count: Int) {

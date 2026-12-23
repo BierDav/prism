@@ -134,6 +134,25 @@ class LiveBacklogTest {
     }
 
     @Test
+    fun lives_start_sound_is_told_apart_in_what_waits_again_too() {
+        val backlog = LiveBacklog()
+        backlog.add(tone(500, 0.8), chime = true)
+        backlog.add(room(1.0))
+        // GPT-Live got it, but is lost: gpt-realtime hears it next.
+        backlog.take(ShortArray(backlog.size))
+        assertFalse(backlog.onlyChime())
+        backlog.rewind()
+        assertTrue(backlog.onlyChime())
+        backlog.trim()
+        assertTrue(backlog.onlyChime())
+        // Dropped, it doesn't come back.
+        backlog.dropChime()
+        backlog.rewind()
+        val left = ShortArray(backlog.size).also(backlog::take)
+        assertTrue(left.all { abs(it.toInt()) <= 90 })
+    }
+
+    @Test
     fun without_lives_start_sound_nothing_waits() {
         val backlog = LiveBacklog()
         assertFalse(backlog.onlyChime())
@@ -171,17 +190,35 @@ class LiveBacklogTest {
     fun the_microphone_follows_what_was_said_before_it_and_ends_up_live() {
         val backlog = LiveBacklog()
         backlog.add(tone(150, 1.0))
-        var done = false
         lateinit var catchUp: LiveCatchUp
-        catchUp = LiveCatchUp(backlog, onFirst = { catchUp.live = true }, onDone = { done = true })
+        catchUp = LiveCatchUp(backlog, onFirst = { catchUp.live = true }, onDone = {})
         catchUp.open = true
         val mic = tone(400, 4.0, at = 48_000)
         val sent = catchUp.sends(mic)
         assertEquals(150.0, pitch(sent.subList(0, 28_800), 48_000).toDouble(), 5.0)
         assertEquals(400.0, pitch(sent.subList(48_000, 86_400), 48_000).toDouble(), 5.0)
-        assertTrue(done)
         // A second of speech at half a second gained per second: caught up after two.
         assertEquals(mic.toList().subList(106_000, 192_000).map { it.toFloat() }, sent.subList(106_000, 192_000))
+    }
+
+    @Test
+    fun what_never_arrived_is_heard_again_and_what_live_heard_is_not() {
+        val backlog = LiveBacklog()
+        lateinit var catchUp: LiveCatchUp
+        catchUp = LiveCatchUp(backlog, onFirst = { catchUp.live = true }, onDone = {})
+        catchUp.open = true
+        catchUp.sends(tone(150, 3.0, at = 48_000))
+        backlog.forget(unsure = rate / 2)
+        // The network is gone for a second, and back.
+        catchUp.sends(tone(400, 1.0, at = 48_000))
+        assertEquals(0, backlog.size)
+        backlog.rewind()
+        assertEquals(1.5 * rate, backlog.size.toDouble(), rate * 0.05)
+        val sent = catchUp.sends(tone(250, 5.0, at = 48_000))
+        assertEquals(150.0, pitch(sent.subList(0, 15_000), 48_000).toDouble(), 10.0)
+        assertEquals(400.0, pitch(sent.subList(17_000, 46_000), 48_000).toDouble(), 10.0)
+        assertEquals(250.0, pitch(sent.takeLast(48_000), 48_000).toDouble(), 5.0)
+        assertEquals(0, backlog.size)
     }
 
     @Test

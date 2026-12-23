@@ -117,7 +117,11 @@ internal class LiveConversation(
     var hearing by mutableStateOf(false)
         private set
     private var hearingJob: Job? = null
-    /** What was said before the session was up, in memory only; it goes out also when muted again since. */
+    /**
+     * What was said before the session was up, in memory only; it goes out
+     * also when muted again since. And what Live got, until it has surely
+     * heard it: a network that is gone is noticed only seconds later.
+     */
     private val backlog = LiveBacklog()
     /** Whether an earlier unmute left words in the [backlog]. */
     private var spoken = false
@@ -153,11 +157,12 @@ internal class LiveConversation(
     /** When the GPT-Live session in use became ready: one that held a while counts no drop against the next. */
     private var liveReadyAt = 0L
     private var liveLevels: Job? = null
+    /** GPT-Live's session is up, but the network isn't: what it gets now doesn't arrive. */
+    private var gone = false
     /** Who speaks in GPT-Live's turn under way: the owner (true), Live (false), or no one. */
     private var liveSpeaker: Boolean? = null
     private var gatewayUrl: okhttp3.HttpUrl? = null
     private var gatewayKey = ""
-    @Volatile private var captureSocket: WebSocket? = null
     private var deadline: Job? = null
     private var renewal: Job? = null
     private var reconnecting: Job? = null
@@ -460,8 +465,8 @@ internal class LiveConversation(
             undelivered.clear()
             late.filterNot { deliver(session, null, it) }.let(undelivered::addAll)
         }
-        val open = listens && !held && announcing == null
-        if (backlogWaits()) session.hear(backlog, open, onTakeOver = ::stopHearing) else sendMicrophone()
+        backlogWaits()
+        session.hear(backlog, open = listens && !held && announcing == null, onTakeOver = ::stopHearing)
         session.voiceEnabled(!held)
         if (videoOn && (held || !session.camera(true, back = !frontCamera))) videoOn = false
         // Turned on before the session connected: GPT-Live hears of it now.
@@ -478,7 +483,21 @@ internal class LiveConversation(
         liveLevels?.cancel()
         liveLevels = scope.launch {
             var quietSince = 0L
+            var answers = session.answers
             while (rtc === session) {
+                if (session.silentMs > GONE_MS) gone = true
+                else if (session.answers != answers) {
+                    answers = session.answers
+                    if (gone) {
+                        // Back before WebRTC gave up: what was said meanwhile never arrived.
+                        gone = false
+                        backlog.rewind()
+                        val said = backlog.trim()
+                        log("gpt-live back after a gap, unheard ms=${if (said) backlog.size * 1000L / LiveBacklog.RATE else 0}")
+                        if (said) session.hearAgain() else backlog.clear()
+                        active()
+                    } else if (liveSpeaker != true) backlog.forget(UNSURE)
+                }
                 val mic = if (muted || held) 0f else session.micLevel
                 val voice = session.voiceLevel
                 level = (mic / 32768f * 5f).coerceIn(0f, 1f)
@@ -507,12 +526,14 @@ internal class LiveConversation(
         rtc = null
         ready = false
         liveLevels?.cancel()
+        gone = false
         // A task under way goes on: its result goes to the next session (runDelegation).
         finishLiveLine()
+        // The next session hears what this one may not have, and what is said until then.
+        if (!ended && listens) hear()
         session.close()
         if (ended) return
-        // What the owner says until the next session is up isn't lost.
-        if (listens) hear()
+        unheard()
         if (!started || liveDrops >= 2) {
             useRealtime(
                 if (started) "GPT-Live dropped: Live goes on with gpt-realtime, without video."
@@ -579,7 +600,10 @@ internal class LiveConversation(
             }
             "turn.done" -> if (!held) {
                 val turn = event["turn"] as? JsonObject ?: return
-                liveTurn(turn.string("role") == "user", turn.string("transcript"))
+                val user = turn.string("role") == "user"
+                // Late, after a gap, it says nothing about what was said since.
+                if (user && !gone) backlog.forget(UNSURE)
+                liveTurn(user, turn.string("transcript"))
             }
             "output_transcript.added" -> if (!held && phase != Phase.Speaking) phase = Phase.Speaking
             // A task for Prism: the assistant model does it (runDelegation).
@@ -658,7 +682,6 @@ internal class LiveConversation(
                             deadline?.cancel()
                             retry = 0
                             ready = true
-                            captureSocket = webSocket
                             val delayMs = LiveConversationProtocol.renewalDelayMs(session, System.currentTimeMillis() / 1000)
                             val now = SystemClock.elapsedRealtime()
                             log("gateway ready setupMs=" + (now - connectingAt) +
@@ -718,13 +741,18 @@ internal class LiveConversation(
 
     private fun connectionLost(reason: String, scheduled: Boolean = false) {
         val old = socket ?: return
-        if (ready) disconnectedAt = SystemClock.elapsedRealtime()
-        captureSocket = null
+        if (ready) {
+            disconnectedAt = SystemClock.elapsedRealtime()
+            // The next session hears what this one may not have, and what is said until then.
+            if (scheduled) backlog.forget(UNSURE)
+            unheard()
+        }
         socket = null
         ready = false
         deadline?.cancel()
         renewal?.cancel()
         if (scheduled) old.close(1000, null) else old.cancel()
+        if (started && listens && !held) if (recording?.isActive == true) hearing = true else hear()
         log("gateway disconnected reason=$reason phase=$phase replyActive=$responseActive " +
             "speechActive=$speechActive output=" + playback?.diagnostics())
         if (responseActive) {
@@ -895,7 +923,7 @@ internal class LiveConversation(
                                     // The mute's or unmute's chime may be in it too: the models hear past it, and don't answer it alone.
                                     // Live's start sound alone, gpt-realtime does answer ([sendBacklog]).
                                     backlog.add(frame, count, chime = onlyChimes(frameStartedAt))
-                                    if (!ready && !muted) {
+                                    if ((!ready || rtc == null) && !muted) {
                                         audioLevel = pcmRms(frame, count)
                                         level = (audioLevel / 32768f * 5f).coerceIn(0f, 1f)
                                     }
@@ -923,6 +951,13 @@ internal class LiveConversation(
 
     /** Whether the microphone may have heard only [chimes] until then, so that they don't count as words. */
     private fun onlyChimes(at: Long) = earcons.mayBeStart(at) || chimes(at) && backlog.onlyChime()
+
+    /** The session is lost: what it may not have heard waits for the next one. */
+    private fun unheard() {
+        backlog.rewind()
+        // Muted, only words are worth it.
+        if (!listens && !backlog.trim()) backlog.clear()
+    }
 
     private fun stopHearing() {
         hearingJob?.cancel()
@@ -958,7 +993,8 @@ internal class LiveConversation(
                 while (socket === ws && ready) {
                     if (!words && backlog.onlyChime()) {
                         val now = SystemClock.elapsedRealtime()
-                        if (chimes(now)) chimeAt = now
+                        // The second begins once the session's own recorder hears the owner.
+                        if (chimes(now) || hearingJob != null) chimeAt = now
                         if (now - chimeAt < CHIME_WAIT_MS) {
                             delay(20)
                             continue
@@ -1007,6 +1043,7 @@ internal class LiveConversation(
     private fun quiet() = !speechActive && !needsResponse && !responseRequested && !responseActive &&
         playback == null && playing?.isActive != true && toolCall?.isActive != true &&
         undelivered.isEmpty() && typedWhileParked.isEmpty() && transcript.isEmpty() && backlog.size == 0 &&
+        !gone &&
         liveSpeaker == null && phase != Phase.Speaking
 
     /** Ends the session and every stream with it (microphone, camera, voice); the call stays. */
@@ -1027,9 +1064,9 @@ internal class LiveConversation(
         videoOn = false
         val ws = socket
         socket = null
-        captureSocket = null
         ws?.close(1000, null)
         ready = false
+        backlog.clear()
         stopOutput()
         flushTranscript(all = true)
         level = 0f
@@ -1182,6 +1219,7 @@ internal class LiveConversation(
                     ?: transcript.firstOrNull { it.user && it.text == null }.takeIf { item.isEmpty() }
                 line?.text = value
                 flushTranscript()
+                backlog.forget(UNSURE)
             }
             "response.created" -> {
                 responseRequested = false
@@ -1198,6 +1236,8 @@ internal class LiveConversation(
             "response.audio_transcript.done" -> if (!discardAudio && !held) answer = value
             "response.done" -> {
                 responseActive = false
+                // Answered: a lost session mustn't bring the question back.
+                if (!speechActive) backlog.forget(UNSURE)
                 val response = event["response"] as? JsonObject
                 playback?.finish()
                 if (response?.string("status") == "completed" && !held && !discardAudio) {
@@ -1456,10 +1496,10 @@ internal class LiveConversation(
                                 }
                                 renderReference?.resync()
                                 softwareEcho.reset()
+                                settled = 0
                                 interruption.reset()
                                 log("realigned echo reference after microphone stall")
                             }
-                            val capturedFor = captureSocket
                             val frameStartedAt = SystemClock.elapsedRealtime()
                             lastReadAt = frameStartedAt
                             val count = mic.read(bytes, 0, bytes.size, AudioRecord.READ_BLOCKING)
@@ -1469,6 +1509,7 @@ internal class LiveConversation(
                                 if (source != null && (source !== previousSource || source.track != previousTrack)) {
                                     // A new speaker track plays with a new output delay.
                                     softwareEcho.reset()
+                                    settled = 0
                                     interruption.reset()
                                     previousSource = source
                                     previousTrack = source.track
@@ -1488,9 +1529,10 @@ internal class LiveConversation(
                                     // would count as words after Live's start sound. The backlog's recorder goes on meanwhile.
                                     val settling = hearingJob != null && settled++ < SETTLE_FRAMES && backlog.onlyChime()
                                     if (settling) interruption.reset()
-                                    else if (capturedFor != null && socket === capturedFor && !held && listens) {
+                                    // Without a session, it is only kept for the next one.
+                                    else if ((ready || hearingJob == null) && !held && listens) {
                                         if (hearingJob != null) backlog.takenOver()
-                                        stopHearing()
+                                        if (ready) stopHearing()
                                         val now = SystemClock.elapsedRealtime()
                                         // The owner speaks over the mute's and the unmute's chime, and the model hears past it.
                                         val muteChime = phase == Phase.Listening && now - muteChimeAt < MUTE_CHIME_MS
@@ -1521,13 +1563,13 @@ internal class LiveConversation(
                                         val micLevel = if (frames.isEmpty() || muted) 0f else rms
                                         level = (micLevel / 32768f * 5f).coerceIn(0f, 1f)
                                         if (phase != Phase.Speaking) audioLevel = micLevel
-                                        if (sending != null) {
-                                            val chime = onlyChimes(frameStartedAt)
-                                            for (frame in frames.ifEmpty { listOf(silence) }) backlog.add(pcmShorts(frame, count), chime = chime)
-                                        } else if (frames.isEmpty()) {
-                                            sendAudio(if (fullFrame) silenceFrame else Base64.encodeToString(silence, 0, count, Base64.NO_WRAP))
-                                        } else for (frame in frames) {
-                                            if (!sendAudio(Base64.encodeToString(frame, 0, count, Base64.NO_WRAP))) break
+                                        val chime = onlyChimes(frameStartedAt)
+                                        for (frame in frames.ifEmpty { listOf(silence) }) {
+                                            backlog.add(pcmShorts(frame, count), chime = chime)
+                                            // Behind what still waits, or right away.
+                                            if (!ready || sending != null) continue
+                                            backlog.skip(count / 2)
+                                            sendAudio(if (frame === silence && fullFrame) silenceFrame else Base64.encodeToString(frame, 0, count, Base64.NO_WRAP))
                                         }
                                     } else interruption.reset()
                                     audible
@@ -1741,7 +1783,6 @@ internal class LiveConversation(
         backlog.clear()
         // Its start played with the tap (start()): the end plays as the field turns back.
         if (message == null) earcons.liveEnd() else earcons.liveError()
-        captureSocket = null
         deadline?.cancel()
         renewal?.cancel()
         reconnecting?.cancel()
@@ -1794,6 +1835,10 @@ internal class LiveConversation(
                 "Put everything Prism needs into the task, in the owner's words. While Prism works, say at most one short sentence. " +
                 "Then tell the owner what Prism found, confirmed or couldn't do, in your own words; never claim more than it said. " +
                 "Updates from watched threads never interrupt you; when the owner asks for them, delegate."
+        /** Nothing from GPT-Live for this long: the network is gone, and what is said now doesn't arrive. */
+        private const val GONE_MS = 1_000L
+        /** 2 s: Live says only after a while that it hears the owner speak. */
+        private const val UNSURE = 2 * LiveBacklog.RATE
         /** GPT-Live's voice above this (16-bit RMS) counts as speaking. */
         private const val VOICE_FLOOR = 300f
         /** How long Live still listens after a mute. */
