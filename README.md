@@ -270,6 +270,11 @@ alarms in Clock, …), and the model hears of it in its next turn; anything on
 a surface the model composed is only ever the next turn, and `show_ui` can't
 change a tool's card. The surfaces are what a conversation stores (old typed cards
 open as surfaces).
+`show_map` puts places on a map in the chat, with pins, lines and circles
+(`assistant/a2ui/MapUi.kt`, Google's Maps SDK for Android, which is free).
+Its key comes from the `PRISM_MAPS_API_KEY` secret of the APK build; a build
+without it lists the places instead. The places themselves come from the
+gateway's `maps__search_places`.
 Android launches the overlay in its assistant layer so it doesn't appear in
 the app switcher. If Android sends another assistant invocation from a
 diagonal corner swipe while Prism is in focus, that swipe closes the overlay.

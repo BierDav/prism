@@ -104,6 +104,8 @@ dependencies:
   # Data Layer to and from the phone, and the watch's own screens.
   - $libs.play.services.wearable
   - $libs.coroutines.play.services
+  # The map in the assistant's chat (assistant/a2ui/MapUi.kt).
+  - $libs.play.services.maps
   - $libs.wear.compose.material3
   - $libs.wear.compose.foundation
   - $libs.wear.input

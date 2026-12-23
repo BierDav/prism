@@ -235,6 +235,9 @@ jobs:
 
       - name: Build release APK
         id: apk
+        env:
+          # The map in the assistant's chat (android/res/values/maps.xml).
+          PRISM_MAPS_API_KEY: ${{ secrets.PRISM_MAPS_API_KEY }}
         run: |
           set -euo pipefail
           mapfile -t out < <(.github/maven-retry.sh python3 -I android/build.py)

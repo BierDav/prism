@@ -1,0 +1,108 @@
+// The Map component of Prism's catalog (PrismCatalog.map): what show_ui may
+// put on a map, checked by PrismCatalog.validate, and what is drawn of it
+// (MapParts).
+//
+//   ./kotlin test -m android
+
+package at.quickme.prism
+
+import at.quickme.prism.assistant.core.MapParts
+import at.quickme.prism.assistant.core.MapParts.Point
+import at.quickme.prism.assistant.core.PrismCatalog
+import at.quickme.prism.assistant.core.Surface
+import at.quickme.prism.assistant.core.ThreadStatus
+import at.quickme.prism.assistant.core.UiError
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class MapPartsTest {
+    private fun errors(properties: String): List<String> {
+        val raw = """{"surfaceId":"m","catalogId":"${PrismCatalog.ID}","components":[{"id":"root","component":"Map",$properties}],"dataModel":{}}"""
+        return PrismCatalog.validate(Json.decodeFromJsonElement(Surface.serializer(), Json.parseToJsonElement(raw) as JsonObject))
+    }
+
+    private val lentos = """{"latitude":48.3085,"longitude":14.2888,"label":"Lentos","detail":"10–18","badge":"🖼️","color":"purple"}"""
+
+    @Test
+    fun takesMarkersLinesAndCirclesOrBindings() {
+        assertEquals(emptyList(), errors(""""markers":[$lentos,{"latitude":48.3,"longitude":14.3,"label":"Hotel"}],
+            "lines":[{"points":[{"latitude":48.3,"longitude":14.3},{"latitude":48.31,"longitude":14.28}],"color":"blue","dashed":true}],
+            "circles":[{"latitude":48.3,"longitude":14.3,"radius":500}]"""))
+        assertEquals(emptyList(), errors(""""markers":{"@path":"/places"}"""))
+    }
+
+    @Test
+    fun saysWhatTheModelCanFix() {
+        for ((properties, want) in listOf(
+            """"lines":[]""" to "needs \"markers\"",
+            """"markers":[]""" to "at least one marker",
+            """"markers":[{"latitude":48.3,"longitude":14.3}]""" to "markers[0] needs a \"label\"",
+            """"markers":[{"latitude":98.3,"longitude":14.3,"label":"x"}]""" to "latitude 98.3 must be from -90 to 90",
+            """"markers":[{"latitude":"48.3","longitude":14.3,"label":"x"}]""" to "markers[0].latitude must be a number",
+            """"markers":[{"lat":48.3,"longitude":14.3,"label":"x"}]""" to "has no \"lat\"; it takes latitude, longitude, label",
+            """"markers":[{"latitude":48.3,"longitude":14.3,"label":"x","color":"pink"}]""" to "red, orange, yellow, green, blue, purple",
+            """"markers":"Linz"""" to "a list of {latitude",
+            """"markers":[$lentos],"lines":[{"points":[{"latitude":1,"longitude":1}]}]""" to "at least two points",
+            """"markers":[$lentos],"circles":[{"latitude":1,"longitude":1,"radius":0}]""" to "radius must be above 0",
+        )) assertTrue(errors(properties).any { want in it }, "$want: ${errors(properties)}")
+    }
+
+    @Test
+    fun showMapPutsASurfaceInTheChat() {
+        fun args(json: String) = Json.parseToJsonElement(json) as JsonObject
+        val shown = MapParts.show(args("""{"markers":[$lentos]}"""), "map1")
+        assertEquals("map1", shown.created?.surfaceId)
+        assertEquals(emptyList(), PrismCatalog.validate(shown.created!!))
+        assertFalse(shown.trusted, "show_ui may change it")
+        val e = assertFailsWith<UiError> { MapParts.show(args("""{"markers":[{"latitude":1,"label":"x"}],"zoom":3}"""), "map2") }
+        assertTrue("needs a \"longitude\"" in e.message!! && "no property \"zoom\"" in e.message!!, e.message)
+    }
+
+    @Test
+    fun aThreadsStatusHasNoMap() = assertFalse(PrismCatalog.map.name in ThreadStatus.DISPLAY_ONLY)
+
+    @Test
+    fun theModelIsToldWhatAMarkerTakes() =
+        assertTrue("Map(markers*: [{latitude*, longitude*, label*, detail, badge, color: red|orange" in PrismCatalog.describe(), PrismCatalog.describe())
+
+    private fun at(latitude: Any?, longitude: Any?, vararg more: Pair<String, Any?>) = mapOf("latitude" to latitude, "longitude" to longitude, *more)
+
+    @Test
+    fun boundValuesWithoutAPlaceAreLeftOut() {
+        val c = MapParts.read(
+            listOf(at(48.3, 14.3, "label" to "A", "badge" to 1.0), at(null, 14.3, "label" to "B"), at(100, 0, "label" to "C"), at(1, 2, "badge" to "long", "color" to "pink"), "D"),
+            listOf(mapOf("points" to listOf(at(1, 1), at(200, 1)))), listOf(at(1, 1, "radius" to -5)),
+        )
+        assertEquals(listOf(Point(48.3, 14.3), Point(1.0, 2.0)), c.markers.map { it.at })
+        assertEquals(listOf("1", ""), c.markers.map { it.badge }, "a number is a badge, a word isn't")
+        assertEquals("red", c.markers[1].color)
+        assertTrue(c.lines.isEmpty() && c.circles.isEmpty())
+        assertTrue(MapParts.read(null, null, null).isEmpty)
+    }
+
+    @Test
+    fun anEmojiOfSeveralCodePointsIsABadge() =
+        assertEquals("🖼️", MapParts.read(listOf(at(1, 1, "badge" to "🖼️")), null, null).markers.single().badge)
+
+    @Test
+    fun allOfItIsInView() {
+        assertNull(MapParts.bounds(MapParts.read(null, null, null)))
+        val b = MapParts.bounds(MapParts.read(listOf(at(48.30, 14.30)), listOf(mapOf("points" to listOf(at(48.2, 14.1), at(48.3, 14.2)))), listOf(at(60, 14.3, "radius" to 1113.2))))!!
+        assertEquals(48.2, b.southWest.latitude)
+        assertEquals(14.1, b.southWest.longitude)
+        assertEquals(60.01, b.northEast.latitude, 1e-6)
+        assertEquals(14.32, b.northEast.longitude, 1e-4, "at 60° north a degree of longitude is half as long")
+    }
+
+    @Test
+    fun saysInWordsWhatItShows() = assertEquals(
+        "1 Lentos 10–18; Hotel",
+        MapParts.summary(MapParts.read(listOf(at(1, 1, "label" to "Lentos", "detail" to "10–18", "badge" to "1"), at(1, 1, "label" to "Hotel")), null, null)),
+    )
+}

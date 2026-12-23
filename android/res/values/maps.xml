@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The key of Google's Maps SDK for the map in the assistant's chat
+         (assistant/a2ui/MapUi.kt). Empty here: build.py fills it in from
+         PRISM_MAPS_API_KEY; without it the chat lists the places instead.
+         It is in every APK, so it is restricted to Prism's package,
+         its signing certificate and this SDK. -->
+    <string name="maps_api_key" translatable="false"></string>
+</resources>
