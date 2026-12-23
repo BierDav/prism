@@ -28,6 +28,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import java.io.IOException
 
 object Calls {
@@ -41,11 +42,15 @@ object Calls {
 
     @Volatile private var bridging = false
 
+    /** A request stays pending until its call is placed, which takes seconds: read again meanwhile, it would be dialed twice. */
+    private val dialing = Mutex()
+
     /** Picks up pending outgoing call requests written by a Mac and dials them. */
     @JvmStatic
     fun handleDialRequests(c: Context) {
         val app = c.applicationContext
         dialScope.launch {
+            dialing.lock()
             try {
                 val pending = PrismApi.call(app) { pendingCallRequests() }
                 for (req in pending) {
@@ -72,6 +77,8 @@ object Calls {
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "handleDialRequests: ${e.message}")
+            } finally {
+                dialing.unlock()
             }
         }
     }

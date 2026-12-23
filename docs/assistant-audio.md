@@ -256,8 +256,8 @@ assistant places it, you tap a card's call button, or your Mac asks for it:
    made, so it neither places it again nor says "Calling Anna" after it.
 
 Mute and Hang up in Live's notification work during the call, without a sound:
-a Live you muted, before or during the call, comes back muted, and one you
-ended stays ended. The confirmation for a call during a call is unchanged.
+a Live you muted, before or during the call, comes back muted (it still says
+that a call didn't go through), and one you ended stays ended. The confirmation for a call during a call is unchanged.
 
 A call you dial in the phone app while Live runs still brings up that dialog:
 Prism isn't asked. Confirming it ends Live.

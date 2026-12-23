@@ -31,6 +31,8 @@ class PhoneHandoffTest {
         val dials: Boolean = true,
         /** For how long after a call Android keeps the audio focus. */
         val focusBackAfter: Long = 0,
+        /** How long the phone takes to say whether it is in a call. */
+        val answersAfter: Long = 0,
     ) : PhoneLine, LiveSide {
         var clock = 1_000L
         val log = ArrayList<String>()
@@ -51,7 +53,8 @@ class PhoneHandoffTest {
             if (!liveInTelecom()) call?.let { calls += clock + it.first..clock + it.last }
         }
 
-        override suspend fun state() = if (liveInTelecom() || onCall() && dials) LineState.Calling else if (onCall()) LineState.Connecting else LineState.Idle
+        override suspend fun state() = (if (liveInTelecom() || onCall() && dials) LineState.Calling else if (onCall()) LineState.Connecting else LineState.Idle)
+            .also { clock += answersAfter }
         override suspend fun microphoneBusy() = clock < microphoneFreeAt
         override fun now() = clock
         override suspend fun changed(ms: Long) {
@@ -153,6 +156,12 @@ class PhoneHandoffTest {
         assertTrue(phone.handOver().getCompleted())
         assertFalse("resume" in phone.log)
         assertFalse(phone.listening)
+    }
+
+    @Test
+    fun a_live_the_owner_ends_at_any_moment_stays_ended() {
+        // Phone.resume fails for an ended Live.
+        for (at in 1_000L..8_000L step 20) Phone(call = 200L..2_000L, answersAfter = 60).apply { ownerEndsLiveAt = at }.handOver()
     }
 
     @Test
