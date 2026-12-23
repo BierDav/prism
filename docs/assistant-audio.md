@@ -126,21 +126,42 @@ recent messages from the chat. Near session expiry Prism renews the connection
 between turns when it can. Interrupted tool calls are never automatically
 retried.
 
-What you say while the network is gone isn't lost. WebRTC gives up on a dead
-network only after about 17 s, and until then what you say goes nowhere. So Live
-keeps what it sends in the same memory until the model has surely heard it:
+What you say while the network is gone isn't lost, and Live hears it only once.
+WebRTC gives up on a dead network only after about 17 s, and until then what you
+say goes nowhere. So Live keeps what it sends in the same memory until it no
+longer needs it (`LiveBacklog.kt`):
 
-- On GPT-Live, that is what you said since 2 s before its side last answered
-  WebRTC's checks (every 2.5 s), or since the turn you are speaking began.
-  GPT-Live also sends 50 packets a second, even while it is silent: a second
-  without one means that the network is gone.
-- On gpt-realtime, it is what you said since the last turn it transcribed or
-  answered.
+- **What has arrived:** on GPT-Live, WebRTC checks the connection four times a
+  second. Each answer proves that what was sent before the check got there. Only
+  the way that the audio really takes counts: when Wi-Fi goes, mobile data
+  answers at once, while the audio still goes to Wi-Fi. Once WebRTC takes the
+  other way, the network is back. No answer and no packet
+  for a second means that the network is gone (GPT-Live sends 50 packets a
+  second, even while it is silent).
+- **What Live is done with:** the turns that it has written down. gpt-realtime
+  says where in the audio each turn ended. GPT-Live doesn't in a usable way (its
+  times run on through gaps), but says that a turn is done 1.4 s after its last
+  word at the earliest, so all but the last second is done then.
 
-A new session hears that first, and what you say until it is up. If the network
-is back before WebRTC gives up, the same session hears it. Live may hear the last
-words before the cut twice. Not covered: muting on gpt-realtime after the network
-is gone but before Prism has noticed, which can take 20 s and more.
+If the network is back before WebRTC gives up, or WebRTC goes on over mobile data,
+the same session hears only what never arrived, with at most a word twice. A new
+session hears the whole sentence that was under way, and what you say until it is
+up. It knows what came before from the chat.
+
+An answer that falls into the gap comes again. GPT-Live's events for it arrive
+late, without its voice having been heard: Live is asked to say it again, and only
+that is in the chat. A new session answers the chat's last line by itself, and
+gpt-realtime is asked to, unless that turn ran a tool.
+
+A new GPT-Live session also hands on the chat's last task again. In a test it did
+so in five of seven cases, although it was told not to. Prism recognizes it: the
+same words as a task of this call, which aren't what you said last in the new
+session. It gets the first one's result, and nothing is done twice.
+
+Muted, gpt-realtime's session closes only after a round trip: Prism asks for
+something of no effect, and the answer comes behind everything else. Without an
+answer, the socket's pings fail within 20 s, and the next session hears what you
+said before the mute.
 
 Reply audio plays on a background worker. It keeps unplayed audio until Android
 reports playback progress, so a stalled output track can be rebuilt and resume

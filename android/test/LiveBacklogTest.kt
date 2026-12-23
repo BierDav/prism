@@ -141,13 +141,13 @@ class LiveBacklogTest {
         // GPT-Live got it, but is lost: gpt-realtime hears it next.
         backlog.take(ShortArray(backlog.size))
         assertFalse(backlog.onlyChime())
-        backlog.rewind()
+        backlog.rewind(newSession = true)
         assertTrue(backlog.onlyChime())
         backlog.trim()
         assertTrue(backlog.onlyChime())
         // Dropped, it doesn't come back.
         backlog.dropChime()
-        backlog.rewind()
+        backlog.rewind(newSession = true)
         val left = ShortArray(backlog.size).also(backlog::take)
         assertTrue(left.all { abs(it.toInt()) <= 90 })
     }
@@ -162,7 +162,7 @@ class LiveBacklogTest {
         backlog.add(room(0.4))
         assertTrue(backlog.onlyChime())
         // The network was gone: the words wait again, and count.
-        backlog.rewind()
+        backlog.rewind(newSession = true)
         assertFalse(backlog.onlyChime())
         backlog.trim()
         assertFalse(backlog.onlyChime())
@@ -174,7 +174,7 @@ class LiveBacklogTest {
         other.add(room(0.4))
         other.dropChime()
         assertEquals(0.4 * rate, other.size.toDouble(), 1.0)
-        other.rewind()
+        other.rewind(newSession = true)
         val said = tone(200, 0.6).count { abs(it.toInt()) > 90 }
         val left = ShortArray(other.size).also(other::take)
         assertEquals(said, left.count { abs(it.toInt()) > 90 })
@@ -281,24 +281,46 @@ class LiveBacklogTest {
         assertEquals(mic.toList().subList(106_000, 192_000).map { it.toFloat() }, sent.subList(106_000, 192_000))
     }
 
-    @Test
-    fun what_never_arrived_is_heard_again_and_what_live_heard_is_not() {
+    /** A sentence is under way, half a second of quiet before it; then the network is gone for a second. */
+    private fun cutInTheMiddle(): Pair<LiveBacklog, LiveCatchUp> {
         val backlog = LiveBacklog()
         lateinit var catchUp: LiveCatchUp
         catchUp = LiveCatchUp(backlog, onFirst = { catchUp.live = true }, onDone = {})
         catchUp.open = true
         catchUp.sends(tone(150, 3.0, at = 48_000))
         backlog.forget(unsure = rate / 2)
-        // The network is gone for a second, and back.
+        catchUp.sends(tone(200, 1.0, at = 48_000))
+        // What is still on its way as the network goes may be lost, too.
+        backlog.arrived(unsure = rate / 10)
         catchUp.sends(tone(400, 1.0, at = 48_000))
         assertEquals(0, backlog.size)
-        backlog.rewind()
-        assertEquals(1.5 * rate, backlog.size.toDouble(), rate * 0.05)
+        return backlog to catchUp
+    }
+
+    @Test
+    fun the_same_session_hears_only_what_never_arrived() {
+        val (backlog, catchUp) = cutInTheMiddle()
+        backlog.rewind(newSession = false)
+        assertEquals(1.1 * rate, backlog.size.toDouble(), rate * 0.05)
         val sent = catchUp.sends(tone(250, 5.0, at = 48_000))
-        assertEquals(150.0, pitch(sent.subList(0, 15_000), 48_000).toDouble(), 10.0)
-        assertEquals(400.0, pitch(sent.subList(17_000, 46_000), 48_000).toDouble(), 10.0)
+        assertEquals(400.0, pitch(sent.subList(5_000, 34_000), 48_000).toDouble(), 10.0)
         assertEquals(250.0, pitch(sent.takeLast(48_000), 48_000).toDouble(), 5.0)
         assertEquals(0, backlog.size)
+        // Gone again before Live was done: the sentence is whole for a new session.
+        backlog.rewind(newSession = true)
+        assertEquals((0.5 + 1 + 1 + 5) * rate, backlog.size.toDouble(), rate * 0.05)
+    }
+
+    @Test
+    fun a_new_session_hears_all_that_live_wasnt_done_with() {
+        val (backlog, catchUp) = cutInTheMiddle()
+        backlog.rewind(newSession = true)
+        assertEquals(2.5 * rate, backlog.size.toDouble(), rate * 0.05)
+        val sent = catchUp.sends(tone(250, 8.0, at = 48_000))
+        assertEquals(150.0, pitch(sent.subList(0, 15_000), 48_000).toDouble(), 10.0)
+        assertEquals(200.0, pitch(sent.subList(17_000, 46_000), 48_000).toDouble(), 10.0)
+        assertEquals(400.0, pitch(sent.subList(49_000, 78_000), 48_000).toDouble(), 10.0)
+        assertEquals(250.0, pitch(sent.takeLast(48_000), 48_000).toDouble(), 5.0)
     }
 
     @Test
