@@ -369,7 +369,7 @@ internal fun rememberBorealisFrames(
 }
 
 /** Borealis's mode for where the conversation is; Dormant once it has ended. */
-internal fun LiveConversation?.borealisMode(): LiveBorealis.Mode = when (this?.phase) {
+internal fun LiveConversation?.borealisMode(): LiveBorealis.Mode = if (this?.hearing == true) LiveBorealis.Mode.Listening else when (this?.phase) {
     null -> LiveBorealis.Mode.Dormant
     LiveConversation.Phase.Listening -> LiveBorealis.Mode.Listening
     LiveConversation.Phase.Thinking -> LiveBorealis.Mode.Thinking

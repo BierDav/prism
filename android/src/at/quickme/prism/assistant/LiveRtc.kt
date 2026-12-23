@@ -15,6 +15,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -46,6 +47,7 @@ import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
+import org.webrtc.ExternalAudioProcessingFactory
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
@@ -102,6 +104,7 @@ internal class LiveRtc(
         .createAudioDeviceModule()
     private val factory: PeerConnectionFactory = PeerConnectionFactory.builder()
         .setAudioDeviceModule(adm)
+        .setAudioProcessingFactory(processing)
         .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, true))
         .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl.eglBaseContext))
         .createPeerConnectionFactory()
@@ -242,8 +245,60 @@ internal class LiveRtc(
 
     /** Whether the microphone reaches Live (off while muted, held, or Prism's own voice speaks). */
     fun micEnabled(on: Boolean) {
-        mic?.setEnabled(on)
+        val behind = catchUp
+        if (behind == null) mic?.setEnabled(on)
+        else {
+            // The track stays on until the backlog is out, whatever the microphone does.
+            behind.open = on
+            mic?.setEnabled(true)
+        }
         if (!on) micLevel = 0f
+    }
+
+    /** Muted: Live still hears what was said until now, and that it has ended. */
+    fun mute() {
+        if (catchUp == null && mic?.enabled() == true) hear(LiveBacklog(), open = false) {}
+        micEnabled(false)
+    }
+
+    /** On hold: the microphone stops at once, whatever is still to be heard. */
+    fun micOff() {
+        if (catchUp != null) capture = null
+        catchUp = null
+        micEnabled(false)
+    }
+
+    private var catchUp: LiveCatchUp? = null
+
+    /**
+     * Live hears [backlog] first, sped up, then the microphone if it is [open].
+     * [onTakeOver]: this session's microphone runs, and goes on where the
+     * backlog ends.
+     */
+    fun hear(backlog: LiveBacklog, open: Boolean, onTakeOver: () -> Unit) {
+        lateinit var next: LiveCatchUp
+        next = LiveCatchUp(
+            backlog,
+            onFirst = {
+                scope.launch {
+                    if (closed) return@launch
+                    onTakeOver()
+                    next.live = true
+                }
+            },
+            onDone = {
+                scope.launch {
+                    if (closed || catchUp !== next) return@launch
+                    catchUp = null
+                    capture = null
+                    mic?.setEnabled(next.open)
+                }
+            },
+        )
+        next.open = open
+        mic?.setEnabled(true)
+        catchUp = next
+        capture = next
     }
 
     /** Whether Live's voice plays (off while held). */
@@ -414,6 +469,8 @@ internal class LiveRtc(
         closed = true
         connecting?.cancel()
         connecting = null
+        if (catchUp != null) capture = null
+        catchUp = null
         stats?.cancel()
         // Before the factory goes: the camera's source and track are its.
         stopCamera(wait = true)
@@ -523,6 +580,26 @@ internal class LiveRtc(
             EglBase.create()
         }
         private var appContext: Context? = null
+
+        /** What takes the microphone's place in WebRTC's capture (its audio thread); one session runs at a time. */
+        @Volatile private var capture: LiveCatchUp? = null
+
+        /**
+         * WebRTC's usual audio processing, and after it [capture]. One for
+         * all sessions: natively it is a singleton, which destroying leaves
+         * dangling.
+         */
+        private val processing by lazy {
+            ExternalAudioProcessingFactory().apply {
+                setCapturePostProcessing(object : ExternalAudioProcessingFactory.AudioProcessing {
+                    override fun initialize(sampleRateHz: Int, numChannels: Int) {}
+                    override fun reset(newRate: Int) {}
+                    override fun process(numBands: Int, numFrames: Int, buffer: ByteBuffer) {
+                        capture?.process(buffer.order(ByteOrder.nativeOrder()).asFloatBuffer(), numFrames)
+                    }
+                })
+            }
+        }
 
         /** Loads WebRTC once, before the first session. */
         fun init(context: Context) {
