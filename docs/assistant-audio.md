@@ -133,7 +133,8 @@ longer needs it (`LiveBacklog.kt`):
 - **What has arrived:** on GPT-Live, WebRTC checks the connection four times a
   second. Each answer proves that what was sent before the check got there. Only
   the way that the audio really takes counts: when Wi-Fi goes, mobile data
-  answers at once, while the audio still goes to Wi-Fi. No answer and no packet
+  answers at once, while the audio still goes to Wi-Fi. Once WebRTC takes the
+  other way, the network is back. No answer and no packet
   for a second means that the network is gone (GPT-Live sends 50 packets a
   second, even while it is silent).
 - **What Live is done with:** the turns that it has written down. gpt-realtime
@@ -152,9 +153,9 @@ that is in the chat. A new session answers the chat's last line by itself, and
 gpt-realtime is asked to, unless that turn ran a tool.
 
 A new GPT-Live session also hands on the chat's last task again. In a test it did
-so in five of seven cases although it was told not to. Prism recognizes it: the same words as a
-task of this call, before you have said anything in the new session. It gets the
-first one's result, and nothing is done twice.
+so in five of seven cases, although it was told not to. Prism recognizes it: the
+same words as a task of this call, which aren't what you said last in the new
+session. It gets the first one's result, and nothing is done twice.
 
 Muted, gpt-realtime's session closes only after a round trip: Prism asks for
 something of no effect, and the answer comes behind everything else. Without an
