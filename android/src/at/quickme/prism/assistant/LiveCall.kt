@@ -124,27 +124,20 @@ internal object LiveCall {
     }
 }
 
-/** The notification's line for Live in [phase] (null: ended), as Gemini words it: muted first, then what the conversation does. */
-internal fun liveState(phase: LiveConversation.Phase?, muted: Boolean): String = when {
+/**
+ * The notification's line for Live in [phase] (null: ended), as Gemini words it: muted first, then what the conversation does.
+ * [hearing]: unmuted, it listens already while its session still opens.
+ */
+internal fun liveState(phase: LiveConversation.Phase?, muted: Boolean, hearing: Boolean = false): String = when {
     phase == null -> "Ending…"
     muted -> "Mic muted"
+    hearing -> "Listening, connecting…"
     phase == LiveConversation.Phase.Reconnecting -> "Reconnecting…"
     phase == LiveConversation.Phase.Connecting -> "Starting up…"
     phase == LiveConversation.Phase.Thinking -> "Thinking…"
     phase == LiveConversation.Phase.Speaking -> "Responding…"
     phase == LiveConversation.Phase.OnHold -> "On hold"
     else -> "Listening…"
-}
-
-/**
- * The notification's mic button: its label, and whether a tap mutes. While
- * unmuting still opens a new session ([waking], seconds) it stays an unmute:
- * as "Mute", a second tap for one that seemed lost muted Live again.
- */
-internal fun liveMicButton(muted: Boolean, waking: Boolean): Pair<String, Boolean> = when {
-    muted -> "Unmute" to false
-    waking -> "Unmuting…" to false
-    else -> "Mute" to true
 }
 
 /** Keeps Live in the foreground with Gemini's call notification: "Live with Prism", its timer and state, Hang up and Mute. */
@@ -188,7 +181,7 @@ class LiveCallService : Service() {
                 return START_NOT_STICKY
             }
             scope.launch {
-                snapshotFlow { LiveCall.current?.let { listOf(it.phase, it.muted, it.waking, it.inbox.unread, it.inbox.focus) } }.collect { state ->
+                snapshotFlow { LiveCall.current?.let { listOf(it.phase, it.muted, it.hearing, it.inbox.unread, it.inbox.focus) } }.collect { state ->
                     val now = LiveCall.current
                     if (state == null || now == null) {
                         keepCpuAwake(false)
@@ -240,8 +233,7 @@ class LiveCallService : Service() {
             .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
             .setImportant(true)
             .build()
-        val state = liveState(conversation?.phase, muted)
-        val (micLabel, mutes) = liveMicButton(muted, conversation?.waking == true)
+        val state = liveState(conversation?.phase, muted, conversation?.hearing == true)
         // Watched threads' updates: a silent count, and Focus, which keeps them silent (turned on and off by voice).
         val unread = conversation?.inbox?.unread ?: 0
         val focus = conversation?.inbox?.focus == true
@@ -257,9 +249,9 @@ class LiveCallService : Service() {
             .setStyle(Notification.CallStyle.forOngoingCall(person, action(HANG_UP)))
             .addAction(
                 Notification.Action.Builder(
-                    Icon.createWithResource(this, if (mutes) R.drawable.ic_mic_off else R.drawable.ic_mic),
-                    micLabel,
-                    action(if (mutes) MUTE else UNMUTE),
+                    Icon.createWithResource(this, if (muted) R.drawable.ic_mic else R.drawable.ic_mic_off),
+                    if (muted) "Unmute" else "Mute",
+                    action(if (muted) UNMUTE else MUTE),
                 ).build(),
             )
             // No third button: Android gives each the same width, and "Hang up" no longer fits its own.

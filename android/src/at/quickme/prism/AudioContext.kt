@@ -85,7 +85,8 @@ object AudioContext {
         if (!active) main.postDelayed({ refresh(c) }, STREAM_RELEASE_MS)
     }
 
-    /** Live serializes updates to its recorder across conversations. */
+    /** One of Live's recorders starts or stops; two overlap while one takes over from the other. */
+    @Synchronized
     internal fun liveRecording(c: Context, session: Int, active: Boolean) {
         val now = SystemClock.uptimeMillis()
         val until = if (active) Long.MAX_VALUE else now + STREAM_RELEASE_MS
