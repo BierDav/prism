@@ -113,7 +113,7 @@ class LiveBacklogTest {
         backlog.add(room(0.4))
         // As LiveConversation marks the mute's and the unmute's chime.
         repeat(2) {
-            tone(700, 0.8).toList().chunked(LiveBacklog.FRAME).forEach { backlog.add(it.toShortArray(), chime = backlog.onlyChime()) }
+            tone(700, 0.8).toList().chunked(LiveBacklog.FRAME).forEach { backlog.add(it.toShortArray(), chime = backlog.wordless()) }
             backlog.add(room(0.4))
             backlog.trim()
         }
@@ -126,7 +126,7 @@ class LiveBacklogTest {
         backlog.add(tone(500, 0.8), chime = true)
         listOf(tone(200, 0.6), room(0.5)).forEach(backlog::add)
         repeat(2) {
-            tone(700, 0.8).toList().chunked(LiveBacklog.FRAME).forEach { backlog.add(it.toShortArray(), chime = backlog.onlyChime()) }
+            tone(700, 0.8).toList().chunked(LiveBacklog.FRAME).forEach { backlog.add(it.toShortArray(), chime = backlog.wordless()) }
             backlog.add(room(1.0))
             backlog.trim()
         }
@@ -150,6 +150,86 @@ class LiveBacklogTest {
         backlog.rewind(newSession = true)
         val left = ShortArray(backlog.size).also(backlog::take)
         assertTrue(left.all { abs(it.toInt()) <= 90 })
+    }
+
+    @Test
+    fun a_mute_after_words_live_already_got_drops_only_its_sound() {
+        val backlog = LiveBacklog()
+        backlog.add(tone(200, 0.6))
+        backlog.add(room(0.5))
+        backlog.skip(backlog.size)
+        backlog.add(tone(700, 0.4), chime = true)
+        backlog.add(room(0.4))
+        assertTrue(backlog.onlyChime())
+        // The network was gone: the words wait again, and count.
+        backlog.rewind(newSession = true)
+        assertFalse(backlog.onlyChime())
+        backlog.trim()
+        assertFalse(backlog.onlyChime())
+        // Dropped without that, the sound is gone and the words still wait again.
+        val other = LiveBacklog()
+        other.add(tone(200, 0.6))
+        other.skip(other.size)
+        other.add(tone(700, 0.4), chime = true)
+        other.add(room(0.4))
+        other.dropChime()
+        assertEquals(0.4 * rate, other.size.toDouble(), 1.0)
+        other.rewind(newSession = true)
+        val said = tone(200, 0.6).count { abs(it.toInt()) > 90 }
+        val left = ShortArray(other.size).also(other::take)
+        assertEquals(said, left.count { abs(it.toInt()) > 90 })
+        assertEquals(1.0 * rate, left.size.toDouble(), 1.0)
+    }
+
+    @Test
+    fun someone_who_speaks_right_now_is_told_from_a_quiet_room_and_from_words_before() {
+        val backlog = LiveBacklog()
+        backlog.add(room(2.0))
+        assertFalse(backlog.speaking())
+        backlog.add(tone(200, 0.2))
+        assertTrue(backlog.speaking())
+        // What Live already got counts too.
+        backlog.skip(backlog.size)
+        assertTrue(backlog.speaking())
+        backlog.add(room(0.5))
+        assertFalse(backlog.speaking())
+    }
+
+    @Test
+    fun one_word_between_an_unmute_and_a_mute_counts_and_the_sounds_do_not() {
+        val backlog = LiveBacklog()
+        backlog.add(room(1.0))
+        backlog.skip(backlog.size)
+        backlog.add(tone(700, 0.7), chime = true)
+        assertFalse(backlog.speaking())
+        // The word began under the unmute's sound; the mute comes before it ends.
+        backlog.add(tone(200, 0.2))
+        assertTrue(backlog.speaking())
+        // After a long mute, the room is heard only under the sound.
+        val parked = LiveBacklog()
+        listOf(room(0.1), tone(700, 0.4), room(0.2)).forEach { parked.add(it, chime = true) }
+        assertFalse(parked.speaking())
+        parked.add(tone(200, 0.2))
+        assertTrue(parked.speaking())
+        // Right after a reply, there is hardly any room to compare it with.
+        val after = LiveBacklog()
+        after.add(ShortArray(rate))
+        after.add(room(0.1))
+        after.add(tone(200, 0.2))
+        assertTrue(after.speaking())
+    }
+
+    @Test
+    fun a_room_that_waits_is_no_word() {
+        val backlog = LiveBacklog()
+        assertTrue(backlog.wordless())
+        backlog.add(room(2.0))
+        assertTrue(backlog.wordless())
+        backlog.add(tone(700, 0.4), chime = true)
+        backlog.add(room(0.3))
+        assertTrue(backlog.wordless())
+        backlog.add(tone(200, 0.3))
+        assertFalse(backlog.wordless())
     }
 
     @Test
