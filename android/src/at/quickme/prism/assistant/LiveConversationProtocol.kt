@@ -114,6 +114,21 @@ internal object LiveConversationProtocol {
         put("content", textContent(text.take(MAX_LIVE_APPEND_CHARS)))
     }
 
+    /** What a task that placed a phone call came to, once Live is back from that call: [text] said so as it began. */
+    fun callOver(text: String) =
+        "The phone call was placed and is over by now: nothing is left to do, don't place it again. (What Prism reported as the call began: $text)"
+
+    /**
+     * A phone call the owner asked for is over, for the session after it: its
+     * chat ends with the owner asking for that call, which Live mustn't place
+     * again. [done]: what Prism's tasks came to meanwhile ("Calling Anna"),
+     * no longer news.
+     */
+    fun liveAfterCall(done: List<String>): String = liveContext(
+        "The phone call the owner asked for was placed and is over; you were paused during it. Don't place it again, and don't announce this." +
+            if (done.isEmpty()) "" else " What Prism reported meanwhile, for when the owner asks: " + done.joinToString(" "),
+    )
+
     /** A delegation's result whose session is gone, for the session now: GPT-Live says it. */
     fun liveLateResult(text: String): List<String> = utf8Chunks(text, MAX_DELEGATION_APPEND_BYTES).map { chunk ->
         event("session.context.append") {
