@@ -27,8 +27,8 @@ recordings passed the reply's own voice through almost unreduced: when a
 streamed reply ran dry, and at the start of each new reply. `android/live/audio-demo/build.sh` builds the
 lab app that made those recordings. It records the raw microphone, the
 reference and the cleaned signal, and runs Live's detector during playback.
-Once its session is up, Live also suppresses microphone audio during chimes and
-local announcements.
+Once its session is up, Live also suppresses microphone audio during local
+announcements and chimes, except the mute's and the unmute's while it listens.
 Live's spoken replies are in English. You can type into the same session,
 attach photos, files or the screen with the + (images go to the model as
 images, text files as their text), or mute the microphone, whose button

@@ -103,6 +103,8 @@ internal class LiveConversation(
     private var lastWords: Job? = null
     /** Whether what the microphone hears counts. */
     private val listens get() = !muted || lastWords != null
+    /** When the mute's or unmute's chime last began (elapsed realtime, ms). */
+    private var muteChimeAt = 0L
     /**
      * Muted and quiet, Live has no session: no WebRTC or socket, no
      * microphone, no camera, so a long mute uses no voice minutes or tokens.
@@ -789,6 +791,7 @@ internal class LiveConversation(
         muted = on
         log("muted=$on parked=$parked")
         if (on) earcons.liveMute() else earcons.liveUnmute()
+        muteChimeAt = SystemClock.elapsedRealtime()
         active()
         lastWords?.cancel()
         lastWords = null
@@ -1396,9 +1399,10 @@ internal class LiveConversation(
                                     if (capturedFor != null && socket === capturedFor && !held && listens) {
                                         stopHearing()
                                         val now = SystemClock.elapsedRealtime()
+                                        // The owner speaks over the mute's and the unmute's chime, and the model hears past it.
+                                        val muteChime = phase == Phase.Listening && now - muteChimeAt < MUTE_CHIME_MS
                                         val localAudio = !announcementGate.allowsInput(frameStartedAt, now, announcing != null) ||
-                                            // The mute's own chime doesn't cover the last words: the model hears past it.
-                                            (lastWords == null && earcons.mayBeAudible(frameStartedAt, LiveMicGate.TAIL_MS))
+                                            (!muteChime && earcons.mayBeAudible(frameStartedAt, LiveMicGate.TAIL_MS))
                                         val player = playback
                                         // A possible interruption paused the reply: the speaker is quiet.
                                         val paused = player?.paused == true
@@ -1695,6 +1699,8 @@ internal class LiveConversation(
         private const val VOICE_FLOOR = 300f
         /** How long Live still listens after a mute. */
         private const val LAST_WORDS_MS = 1_000L
+        /** Longer than the mute's and the unmute's chime (0.8 s) and its echo. */
+        private const val MUTE_CHIME_MS = 1_500L
         /** How long a muted conversation stays connected with nothing going on before it parks (closes its session). */
         const val PARK_AFTER_MS = 10_000L
         /** How long what was said before muting again waits for a session. */
