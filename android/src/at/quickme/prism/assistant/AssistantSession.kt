@@ -1565,7 +1565,8 @@ internal fun buildPrismRunTool(delegates: List<AssistantTool>): AssistantTool {
                 anyFailed -> "ERROR: batch stopped after step failure\n$formatted"
                 else -> formatted
             }
-            return ToolOutput(text, card = card, image = image, ui = ui)
+            // So does a surface the producer made (show_map), which the chat would drop for the card (Transcript.after).
+            return ToolOutput(text, card = card.takeIf { ui?.created == null }, image = image, ui = ui)
         }
     }
 }

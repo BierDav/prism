@@ -208,6 +208,19 @@ class PrismScriptToolTest {
             run.run(args("""[{"call":"phone.call"},{"call":"phone.call"}]"""))
         }
     }
+
+    @Test
+    fun aMapBatchedWithALookupIsInTheChat() = runBlocking<Unit> {
+        val contacts = object : at.quickme.prism.assistant.AssistantTool(Tools.FIND_CONTACTS, "") {
+            override suspend fun run(args: Args) = at.quickme.prism.assistant.ToolOutput("found", card = ContactsCard(emptyList()))
+        }
+        val run = at.quickme.prism.assistant.buildPrismRunTool(listOf(contacts, at.quickme.prism.assistant.mapTool()))
+        val batch = """[{"call":"contacts.find"},{"call":"map.show","args":{"markers":[{"latitude":48.3,"longitude":14.3,"label":"Linz"}]}}]"""
+        val out = run.run(Args(kotlinx.serialization.json.buildJsonObject { put("calls", kotlinx.serialization.json.JsonPrimitive(batch)) }))
+        val shown = Transcript().after(Event.ToolFinished("1", Tools.PRISM_RUN, out.text, card = out.card, ui = out.ui)).entries.single()
+        assertEquals("Map", (shown as? Entry.Ui)?.surface?.components?.single()?.get("component")?.let { (it as kotlinx.serialization.json.JsonPrimitive).content }, "$shown")
+        assertTrue("badge?" in run.description && "dashed?" in run.description, "the model is told what a map takes: ${run.description}")
+    }
     @Test
     fun guessedCallNamesReachTheirToolsAndUnknownOnesNameTheClosest() = runBlocking {
         // "calls.call" once ended a turn with "I can't place calls".

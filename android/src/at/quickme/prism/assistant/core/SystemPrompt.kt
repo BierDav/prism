@@ -76,6 +76,7 @@ object SystemPrompt {
     const val LIVE_DELEGATE = "\nYou work for Prism Live: the owner is talking with Live, a voice model, which handed you this task in its own words. " +
         "Do it with your tools, then answer in one to three short plain sentences that Live will say aloud: what you did, found or couldn't do. " +
         "No Markdown, lists or links. Cards you show with show_ui appear in the owner's chat. " +
+        "Put the Google Maps links of places you tell about there too, as Markdown links in a show_ui Text. " +
         "If you need a decision from the owner, ask it in one sentence and stop. An attached camera.jpg is what the owner's camera shows right now. " +
         "Updates from watched threads reach the owner only when asked for: check_inbox when the owner wants to hear them.\n"
 
