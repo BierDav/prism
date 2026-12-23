@@ -10,6 +10,7 @@ package at.quickme.prism.assistant
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaRecorder
+import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -141,14 +142,14 @@ internal class LiveRtc(
      * also while it says nothing: a second without a packet is a network
      * that is gone, long before WebRTC gives up on it (17 s).
      */
-    var silentMs = 0.0
+    var silentMs = 0L
         private set
     /**
-     * How often the other side has answered WebRTC's checks (every 2.5 s or
-     * less). Each answer proves that what this phone sends arrives, which a
-     * packet from Live doesn't: after Wi-Fi was off, only those came.
+     * Counts up whenever the other side has answered WebRTC's checks (every
+     * 2.5 s or less). Each answer proves that what this phone sends arrives,
+     * which a packet from Live doesn't: after Wi-Fi was off, only those came.
      */
-    var answers = 0L
+    var answers = 0
         private set
     /**
      * Whether the sender can carry H.264 (the gateway relays nothing else):
@@ -259,7 +260,8 @@ internal class LiveRtc(
 
     /** Whether the microphone reaches Live (off while muted, held, or Prism's own voice speaks). */
     fun micEnabled(on: Boolean) {
-        catchUp?.open = on
+        val hook = catchUp ?: return // not ready yet: nothing would keep a muted microphone out
+        hook.open = on
         if (on) ending = false
         // The track stays on until nothing waits any more, whatever the microphone does.
         mic?.setEnabled(on || ending || waits())
@@ -514,20 +516,32 @@ internal class LiveRtc(
 
     /** Live's voice level from the inbound audio's stats, a few times a second. */
     private suspend fun readLevels() {
+        var packets = 0L
+        var packetAt = 0L
+        var answered = 0L
         while (scope.isActive && !closed) {
             val pc = peer ?: return
-            val level = suspendCancellableCoroutine { cont ->
+            val (level, received, responses) = suspendCancellableCoroutine { cont ->
                 pc.getStats { report ->
                     val inbound = report.statsMap.values.firstOrNull { it.type == "inbound-rtp" && it.members["kind"] == "audio" }
-                    (inbound?.members?.get("lastPacketReceivedTimestamp") as? Number)?.let {
-                        silentMs = report.timestampUs / 1_000 - it.toDouble()
-                    }
-                    answers = report.statsMap.values.filter { it.type == "candidate-pair" }
-                        .sumOf { (it.members["responsesReceived"] as? Number)?.toLong() ?: 0L }
-                    cont.resume((inbound?.members?.get("audioLevel") as? Number)?.toFloat() ?: 0f)
+                    cont.resume(Triple(
+                        (inbound?.members?.get("audioLevel") as? Number)?.toFloat() ?: 0f,
+                        (inbound?.members?.get("packetsReceived") as? Number)?.toLong() ?: 0L,
+                        report.statsMap.values.filter { it.type == "candidate-pair" }
+                            .sumOf { (it.members["responsesReceived"] as? Number)?.toLong() ?: 0L },
+                    ))
                 }
             }
             voiceLevel = level * 32768f
+            // The report's own times are two clocks, which drift apart as the phone sleeps.
+            val now = SystemClock.elapsedRealtime()
+            // None yet: the session only begins.
+            if (received != packets || received == 0L) packetAt = now
+            packets = received
+            silentMs = now - packetAt
+            // A pair WebRTC dropped takes its count along: less is no answer.
+            if (responses > answered) answers++
+            answered = responses
             delay(LEVEL_MS)
         }
     }

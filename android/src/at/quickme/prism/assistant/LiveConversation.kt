@@ -1174,6 +1174,8 @@ internal class LiveConversation(
             "response.audio_transcript.done" -> if (!discardAudio && !held) answer = value
             "response.done" -> {
                 responseActive = false
+                // Answered: a lost session mustn't bring the question back.
+                if (!speechActive) backlog.forget(UNSURE)
                 val response = event["response"] as? JsonObject
                 playback?.finish()
                 if (response?.string("status") == "completed" && !held && !discardAudio) {
@@ -1734,7 +1736,7 @@ internal class LiveConversation(
                 "Then tell the owner what Prism found, confirmed or couldn't do, in your own words; never claim more than it said. " +
                 "Updates from watched threads never interrupt you; when the owner asks for them, delegate."
         /** Nothing from GPT-Live for this long: the network is gone, and what is said now doesn't arrive. */
-        private const val GONE_MS = 1_000.0
+        private const val GONE_MS = 1_000L
         /** 2 s: Live says only after a while that it hears the owner speak. */
         private const val UNSURE = 2 * LiveBacklog.RATE
         /** GPT-Live's voice above this (16-bit RMS) counts as speaking. */
