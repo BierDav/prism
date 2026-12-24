@@ -118,6 +118,52 @@ struct ChatMessage {
     content: String,
 }
 
+/// Has the configured OpenAI-compatible text-generation model answer `user`
+/// as `system` says. `None`: it isn't configured. An error is for the log or
+/// the owner: it holds no part of the texts or the answer.
+pub(crate) async fn generate(
+    cfg: &Config,
+    secrets: &Secrets,
+    system: &str,
+    user: &str,
+    timeout: Duration,
+) -> Option<Result<String, String>> {
+    let tg = &cfg.text_generation;
+    if tg.url.is_empty() || tg.model.is_empty() {
+        return None;
+    }
+    let ask = async {
+        let http = reqwest::Client::builder().timeout(timeout).build()?;
+        let mut req = http
+            .post(format!("{}/chat/completions", tg.url.trim_end_matches('/')))
+            .json(&json!({
+                "model": tg.model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+            }));
+        if let Some(key) = secrets("PRISM_TEXT_GENERATION_KEY").filter(|key| !key.is_empty()) {
+            req = req.bearer_auth(key);
+        }
+        req.send().await?.error_for_status()?.json().await
+    };
+    let answer: Result<ChatResponse, reqwest::Error> = ask.await;
+    Some(match answer {
+        Ok(out) => Ok(out
+            .choices
+            .into_iter()
+            .next()
+            .map(|c| c.message.content)
+            .unwrap_or_default()),
+        Err(e) => Err(match e.status() {
+            Some(status) => format!("The text model answered HTTP {}.", status.as_u16()),
+            None if e.is_timeout() => "The text model did not answer in time.".into(),
+            None => "The text model could not be reached.".into(),
+        }),
+    })
+}
+
 /// Asks the configured OpenAI-compatible text-generation model which project a
 /// request is about. Returns `Ok(project_id)`, or `Ok("")` for scratch: `none`,
 /// or an answer that names no project in the catalog (a task about no
@@ -138,12 +184,6 @@ pub async fn pick_project(
     if no_projects {
         return Ok(String::new());
     }
-    if tg.url.is_empty() || tg.model.is_empty() {
-        return Err(
-            "Picking the project needs text generation on the Prism server. Choose a project."
-                .into(),
-        );
-    }
     let mut list = String::new();
     for p in catalog {
         if p.project_id.is_empty() {
@@ -161,37 +201,22 @@ pub async fn pick_project(
     let system = "You route a task to the software project it is about. Reply with exactly one project ID (the first column of the list) as written, and nothing else: no name, no machines. Reply none when the task is about no project in the list.";
     let user = format!("Projects (ID, name, machines):\n{list}\nTask:\n{request}");
 
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut req = http
-        .post(format!("{}/chat/completions", tg.url.trim_end_matches('/')))
-        .json(&json!({
-            "model": tg.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-        }));
-    if let Some(key) = key {
-        req = req.bearer_auth(key);
-    }
-    let out: ChatResponse = match async { req.send().await?.error_for_status()?.json().await }.await
-    {
-        Ok(out) => out,
-        Err(_) if tg.requires_key => return Ok(DEFAULT_PROJECT.into()),
-        Err(_) => {
+    let answer = match generate(cfg, secrets, system, &user, Duration::from_secs(10)).await {
+        Some(Ok(answer)) => answer,
+        None => {
+            return Err(
+                "Picking the project needs text generation on the Prism server. Choose a project."
+                    .into(),
+            );
+        }
+        Some(Err(_)) if tg.requires_key => return Ok(DEFAULT_PROJECT.into()),
+        Some(Err(_)) => {
             return Err(
                 "The model that picks the project did not answer. Choose a project.".into(),
             );
         }
     };
-    let answer = out
-        .choices
-        .first()
-        .map(|c| c.message.content.as_str())
-        .unwrap_or("");
+    let answer = answer.as_str();
     if answer.trim().is_empty() {
         return Err("The request did not tell which project it is about. Choose a project.".into());
     }

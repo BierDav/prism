@@ -3,7 +3,8 @@
 // words, its urgency and how its last run went, and below them the
 // notifications they sent. Tapping one opens it in a sheet: what it watches,
 // its schedule and time zone, its last log and error, its script, and pause,
-// Run now, Delete and how loud it is. New ones come from the assistant
+// Run now, Delete, how loud it is, and what it proposes to do or may do
+// without asking (ActionsSection.kt). New ones come from the assistant
 // ("Notify me when …", assistant/SubscriptionTools.kt); their notifications
 // are PrismPush's, ringing ones RingActivity's.
 
@@ -73,6 +74,7 @@ import at.quickme.prism.shared.Rules
 import at.quickme.prism.shared.SpaceOverview
 import at.quickme.prism.shared.SpaceThread
 import at.quickme.prism.shared.Subscription
+import at.quickme.prism.shared.SubscriptionAction
 import at.quickme.prism.shared.SubscriptionDraft
 import at.quickme.prism.shared.SubscriptionEvent
 import at.quickme.prism.shared.subscriptionNotificationTag
@@ -172,6 +174,30 @@ class SubscriptionsState {
         }
     }
 
+    /** The owner's opt-in: [s] does the access [allowed] names without asking, and nothing else. */
+    suspend fun allow(c: Context, s: Subscription, allowed: List<String>, show: (String) -> Unit) =
+        act(c, s, show, null) { allowAccess(s, allowed) }
+
+    /** Approves and dismisses what subscriptions proposed; what changed since it was shown is said and shown anew. */
+    suspend fun decide(c: Context, approve: List<SubscriptionAction>, dismiss: List<SubscriptionAction>, show: (String) -> Unit) {
+        try {
+            val d = PrismApi.call(c) { decideActions(approve, dismiss) }
+            list = list?.let { l ->
+                l.copy(actions = l.actions.mapNotNull { a ->
+                    when (a.id) {
+                        in d.approved -> a.copy(state = "approved", error = "")
+                        in d.dismissed -> null
+                        else -> a
+                    }
+                })
+            }
+            if (d.changed.isNotEmpty()) show("That changed meanwhile. Look at it again.")
+            load(c)
+        } catch (e: PrismError) {
+            show(e.message ?: "That didn't work.")
+        }
+    }
+
     suspend fun delete(c: Context, s: Subscription, show: (String) -> Unit) =
         act(c, s, show, "Deleted \"${s.displayTitle}\"") {
             deleteSubscription(s.id)
@@ -205,6 +231,9 @@ fun SubscriptionsTab(
                 onRun = { scope.launch { state.runNow(context, s, show) } },
                 onDelete = { confirmDelete = true },
                 onUrgency = { u -> scope.launch { state.setUrgency(context, s, u, show) } },
+                actions = state.list?.actionsOf(s.id).orEmpty(),
+                onDecide = { approve, dismiss -> scope.launch { state.decide(context, approve, dismiss, show) } },
+                onAllow = { allowed -> scope.launch { state.allow(context, s, allowed, show) } },
             )
         }
         if (confirmDelete) {
@@ -300,7 +329,7 @@ internal fun SubscriptionsContent(
             else -> {
                 rulesItems(
                     rules = rules,
-                    watchRow = { s, shape -> SubscriptionRow(s, shape, now) { onOpen(s) } },
+                    watchRow = { s, shape -> SubscriptionRow(s, shape, now, asks = list?.asks.orEmpty().count { it.subscriptionId == s.id }) { onOpen(s) } },
                 )
                 if (rules.isNotEmpty()) {
                     item(key = "hint") {
@@ -377,7 +406,7 @@ private fun runStatus(s: Subscription, now: Long): String = listOfNotNull(
 ).joinToString(" · ").replaceFirstChar { it.uppercase() }
 
 @Composable
-private fun SubscriptionRow(s: Subscription, shape: Shape, now: Long, onClick: () -> Unit) {
+private fun SubscriptionRow(s: Subscription, shape: Shape, now: Long, asks: Int, onClick: () -> Unit) {
     val c = MaterialTheme.colorScheme
     Surface(onClick = onClick, modifier = Modifier.fillMaxWidth(), shape = shape, color = c.surfaceContainerLow) {
         Row(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -394,6 +423,10 @@ private fun SubscriptionRow(s: Subscription, shape: Shape, now: Long, onClick: (
                     UrgencyChip(s.urgency)
                     Text(runStatus(s, now), style = MaterialTheme.typography.labelMedium, color = c.onSurfaceVariant, maxLines = 1,
                         overflow = TextOverflow.Ellipsis)
+                }
+                if (asks > 0) {
+                    Text(if (asks == 1) "1 action to approve" else "$asks actions to approve", style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.prism.warning.color)
                 }
                 if (s.failing && s.lastError.isNotBlank()) {
                     Text(s.lastError.lineSequence().first(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.prism.critical.color,
@@ -448,6 +481,9 @@ internal fun SubscriptionDetail(
     onUrgency: (String) -> Unit,
     modifier: Modifier = Modifier,
     now: Long = System.currentTimeMillis() / 1000,
+    actions: List<SubscriptionAction> = emptyList(),
+    onDecide: Decide = { _, _ -> },
+    onAllow: (List<String>) -> Unit = {},
 ) {
     val c = MaterialTheme.colorScheme
     Column(
@@ -463,6 +499,7 @@ internal fun SubscriptionDetail(
             if (busy) LoadingIndicator(Modifier.size(36.dp))
         }
         if (s.description.isNotBlank()) Text(s.description, style = MaterialTheme.typography.bodyLarge)
+        ActionsSection(actions, now, onDecide)
 
         SettingToggle(
             "Active",
@@ -470,6 +507,8 @@ internal fun SubscriptionDetail(
             checked = s.enabled,
             onCheckedChange = { if (!busy) onEnabled(it) },
         )
+
+        AccessSection(s, busy, onAllow)
 
         SectionHeader("How loud")
         UrgencyPicker(s.urgency, enabled = !busy, onPick = onUrgency)
@@ -496,6 +535,10 @@ internal fun SubscriptionDetail(
         if (s.lastLog.isNotBlank()) {
             SectionHeader("Last log")
             Well(s.lastLog, maxHeight = 200)
+        }
+        if (s.config.isNotEmpty()) {
+            SectionHeader("Settings")
+            Well(SubscriptionAction.describe(s.config, separator = "\n"), maxHeight = 200)
         }
         if (s.script.isNotBlank()) {
             SectionHeader("Script")

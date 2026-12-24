@@ -422,6 +422,44 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
     }
 
     /**
+     * The owner's decision on what subscriptions proposed: [approve] each as it was shown (its revision),
+     * [dismiss] others for good. What changed meanwhile is left alone and named in the answer.
+     */
+    @Throws(Exception::class)
+    suspend fun decideActions(approve: List<SubscriptionAction>, dismiss: List<SubscriptionAction>): ActionDecision =
+        decode(
+            send(
+                "POST",
+                "/v1/subscriptions/actions/decide",
+                buildJsonObject {
+                    put("approve", JsonArray(approve.map { a ->
+                        buildJsonObject {
+                            put("id", a.id)
+                            put("revision", a.revision)
+                        }
+                    }))
+                    put("dismiss", JsonArray(dismiss.map { JsonPrimitive(it.id) }))
+                },
+            ),
+            ActionDecisionAnswer.serializer(),
+        ).decision
+
+    /** The owner's opt-in: [s] does exactly the access [allowed] names (ids) without asking, until its script, config or access changes. */
+    @Throws(Exception::class)
+    suspend fun allowAccess(s: Subscription, allowed: List<String>): Subscription =
+        decode(
+            send(
+                "PUT",
+                "/v1/subscriptions/${T3Links.encode(s.id)}/access",
+                buildJsonObject {
+                    put("accessDigest", s.accessDigest)
+                    put("allowed", JsonArray(allowed.map { JsonPrimitive(it) }))
+                },
+            ),
+            SubscriptionAnswer.serializer(),
+        ).subscription
+
+    /**
      * Dismisses the notifications [eventIds] names (subscriptions' and machines'): they leave the
      * Inbox on every device. Returns how many there were.
      */

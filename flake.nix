@@ -32,6 +32,8 @@
           ./Cargo.lock
           ./cli
           ./ereader
+          # The worker's tests run the example automations.
+          ./examples
           ./rocky-prism
           ./rocky-prism-ffi
           ./uniffi-bindgen
