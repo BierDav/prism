@@ -14,7 +14,8 @@
 // ephemeral range, and answers an adb CNXN with STLS (it wants TLS next),
 // which nothing else does. A scan of the range (some 28,000 ports) costs the
 // watch seconds of CPU, so core/PortSearch.kt decides when one may run: never
-// while wireless debugging is off, and rarely after one that found nothing.
+// while wireless debugging is off or there is no Wi-Fi (the setting can stay
+// on, but adbd doesn't listen), and rarely after one that found nothing.
 
 package at.quickme.prism.shell
 
@@ -54,6 +55,7 @@ internal object AdbdPort {
     fun search(c: Context): PortSearch = search ?: synchronized(this) {
         search ?: PortSearch(
             on = { Signal.wirelessDebugging(c.applicationContext) },
+            link = { Signal.wifi(c.applicationContext)?.networkHandle },
             told = { Shell.property("service.adb.tls.port")?.toIntOrNull() },
             answers = ::isAdbdTls,
             scan = ::scan,
@@ -73,6 +75,7 @@ internal object AdbdPort {
                 port = prefs.getInt("port", 0).takeIf { it != 0 },
                 scanFrom = prefs.getLong("scan_from", 0),
                 misses = prefs.getInt("misses", 0),
+                link = prefs.getLong("link", 0),
             )
         }
 
@@ -81,6 +84,7 @@ internal object AdbdPort {
             .putInt("port", state.port ?: 0)
             .putLong("scan_from", state.scanFrom)
             .putInt("misses", state.misses)
+            .putLong("link", state.link)
             .apply()
     }
 

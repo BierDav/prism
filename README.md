@@ -26,7 +26,7 @@ workers behind them and the `prism` CLI machines report with.
 | `android/netbird/` | NetBird's client library (github.com/netbirdio/netbird v0.83.1, `client/android`, BSD-3-Clause; notice in `android/netbird/NOTICE`, also in the APK), built with gobind and the NDK; the app joins the owner's NetBird network itself (`netbird/NetbirdVpn.kt`, a VpnService), enrolled once by the setting `netbird_setup_key`, which only enrollment over USB writes; it routes the NetBird peers, the resources (networks and domains) switched on on the Phone tab's "Resources" page (none by default), and everything through an exit node if one is picked there (`Client.networks()` / `selectRoute` / `deselectRoute`, kept in the app's preferences and applied again on every connect and route change) |
 | `android/publish.py` | Signs the APKs and uploads them to the Prism workers, where the phone updates itself from (CI, on every push to `main`: `.github/workflows/android.yaml`), and uploads the phone's settings (`--settings-only`, fleet); builds the release APK first (`android/build.py`) unless given one |
 | `android/enroll.py` | Enrolls the phone over USB: installs Prism, makes it the Device Owner, writes its settings (fleet's `prism-phone-enroll` on david-mb; `docs/android-enrollment.md`) |
-| `flake.nix` | `packages.<system>.prism` (the CLI, also `default`), `prism-worker`, `android-prebuilts` and `netbird-android` (the app's prebuilt native code), `prism-shared-framework` and `prism-macos-app` (Apple Silicon); `lib.macosApp`; checks |
+| `flake.nix` | `packages.<system>.prism` (the CLI, also `default`), `prism-worker`, `android-prebuilts` and `netbird-android` (the app's prebuilt native code), `prism-shared-framework` and `prism-macos-app` (Apple Silicon); `lib.macosApp`; checks. The CLI, `prism-worker` and the framework are downloaded where CI has built these sources (`host-programs.json`), else compiled |
 
 Both apps have a generic **approval** queue (`shared/`, `Approvals.kt`):
 something asks the owner to approve, the app shows what is asked, and Approve
@@ -55,7 +55,10 @@ CI builds, signs and publishes it on every push to `main`
 When `main` changes `cli/`, `macos/`, `shared/`, `android/`, the cargo
 workspace or `flake.*`, the
 `fleet-prism` CronJob in `selfhosted-platform` bumps that pin automatically
-every five minutes, and every host then deploys `main` on its own.
+within five minutes, and every host then deploys `main` on its own. For a
+change to the cargo workspace or `shared/` it first waits until CI has tested
+and built it, as the hosts download that build (`host-programs.json`,
+`scripts/host-programs.py`).
 
 ## The apps
 
@@ -325,9 +328,9 @@ the assistant.
   phone, which pushes them (`instance="david-watch"`).
 - **adb:** the cluster reaches the watch through the phone: the phone's
   NetBird ports 5557-5558 go over a Data Layer channel to the watch's
-  loopback (`AdbBridge.kt`): to adbd while wireless debugging is on, else to the
+  loopback (`AdbBridge.kt`): to adbd while it listens (wireless debugging, on Wi-Fi), else to the
   shell server's own adb endpoint. So the watch needs no NetBird, and Wi-Fi only
-  until the shell server runs (after a reboot or an update of Prism). Nothing
+  until the shell server runs (after a reboot). Nothing
   runs while nothing is connected.
 
 Enrolling it: `docs/android-enrollment.md`, "Enrolling the watch".
@@ -728,7 +731,8 @@ and the T3 credential renewal script (`scripts/setup-alerting-t3.py`).
 Every five minutes, the `fleet-prism` CronJob in selfhosted-platform
 (`manifests/bots/fleet-bump.yaml`) checks `main` for changes to what fleet
 builds (the CLI, the apps, `shared/`, the cargo workspace, `flake.*`;
-skipping `deploy/`-only image-pin commits), runs `fleet`'s Nix checks and
+skipping `deploy/`-only image-pin commits), waits until CI has published the
+hosts' programs of that commit (`lib.hostProgramsReady`), runs `fleet`'s Nix checks and
 host evaluations, and pushes the updated `prism` input to `fleet`'s `main`.
 Every managed host then pulls and deploys `fleet` on its own schedule
 (`nixos-cluster-deploy` on NixOS, `fleet-deploy` on Macs).

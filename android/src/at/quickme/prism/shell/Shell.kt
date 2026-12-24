@@ -1,9 +1,10 @@
 // Commands as the adb shell user (uid 2000) for the rest of Prism, through
 // Prism's embedded shell server (Server.kt, derived from Shizuku).
 //
-// The server can't start itself: after every reboot (and after each Prism
-// update) the cluster starts it over adb when Prism reports it down on the
-// relay (Signal.kt; the contract is android/shizuku/README.md). Once it runs,
+// Prism can't start the server: after every reboot the cluster starts it over
+// adb when Prism reports it down on the relay (Signal.kt; the contract is
+// android/shizuku/README.md); after an update of Prism the old server starts
+// the new one (Server.kt). Once it runs,
 // it hands its binder to Prism (ShellProvider). The binder is Shizuku's
 // (Protocol.kt): Prism uses it as Shizuku's manager would, and other apps
 // get it through their ShizukuProvider once the owner allowed them
@@ -476,7 +477,7 @@ object Shell {
         val context = app ?: return null
         val ourApk = context.applicationInfo?.sourceDir ?: return null
         if (ourApk != extras.getString(Protocol.EXTRA_APK)) {
-            // A server from an older APK: let it go; the cluster starts a new one.
+            // A server from an older APK that didn't notice (Server.deliver looks before it calls us): the cluster starts a new one.
             Log.i(TAG, "the shell server runs from " + extras.getString(Protocol.EXTRA_APK) + ", not " + ourApk + "; stopping it")
             try {
                 transact(binder, Protocol.DESCRIPTOR, Protocol.EXIT, {}) {}
