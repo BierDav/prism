@@ -66,6 +66,8 @@ data class Around(
     /** When another app last took the focus from what plays, and whether for good: it may have given it up again by now. */
     val focusTakenAt: Long? = null,
     val focusTakenForGood: Boolean = false,
+    /** When anything else last asked for the focus, also a sound that music plays on under, such as a chime. */
+    val soundAt: Long? = null,
     /** When the assistant itself last paused or stopped the app. */
     val agentAt: Long? = null,
     /** When the phone was last seen in a call, or ringing. */
@@ -230,7 +232,12 @@ class MediaWatch(private val before: MediaNow, private val askedAt: Long = Long.
         fun Long?.since() = this?.takeIf { it >= askedAt }
         val found = PauseCause.of(playing.copy(positionMs = lastPosition(stoppedAt)), now, stoppedAt,
             around.copy(agentAt = around.agentAt.since(), focusTakenAt = around.focusTakenAt.since()))
-        if (found == PauseCause.Owner) return Step.PausedByOwner
+        if (found == PauseCause.Owner) {
+            // Speech stops even for a chime, and goes on as that is over: looked at in between, nothing shows of it.
+            val chime = around.soundAt.since()?.let { it >= stoppedAt - PauseCause.NEAR_MS } == true && !now.remote
+            val left = stoppedAt + CHIME_MS - at
+            return if (chime && left > 0) Step.Settle(left) else Step.PausedByOwner
+        }
         if (!found.passes) return Step.Over(found.name)
         cause = found
         interrupted = around
@@ -281,6 +288,8 @@ class MediaWatch(private val before: MediaNow, private val askedAt: Long = Long.
         const val SETTLE_MS = 800L
         /** The same while the owner drags the seek bar, from the last move on. */
         const val SEEK_SETTLE_MS = 3_000L
+        /** The same when something sounded as it stopped. */
+        const val CHIME_MS = 2_500L
         /** A pause this far from where it played is a seek. */
         const val SEEK_MS = 2_500L
         /** How long the next episode or track may take to start by itself, and what a call or a prompt interrupted to go on. */

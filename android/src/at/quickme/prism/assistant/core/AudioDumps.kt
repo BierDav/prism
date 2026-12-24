@@ -59,6 +59,9 @@ class FocusDump private constructor(private val stack: List<Entry>, private val 
     /** The last request of another app that stops what [pkg] plays. Given up again since, [fate] doesn't show it any more. */
     fun lastTaken(pkg: String, own: String): Request? = requests.lastOrNull { it.pkg != pkg && it.pkg != own && !it.ducks }
 
+    /** The last request of anything but [pkg], also a chime's or Prism's own. */
+    fun lastOther(pkg: String): Request? = requests.lastOrNull { it.pkg != pkg }
+
     companion object {
         private const val DUCKING = "GAIN_TRANSIENT_MAY_DUCK"
         private val ENTRY = Regex("""source:.* -- pack: (\S+) -- client: .* -- gain: (\S+) -- flags: .* -- loss: (\S+) -- notified: (true|false)""")

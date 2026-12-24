@@ -203,6 +203,7 @@ internal object LiveCall {
             val conversation = current?.takeIf { inTheWay } ?: return@withContext null
             val line = AppMedia(c, app)
             if (elsewhere) {
+                val askedAt = line.now()
                 val before = try {
                     line.read().also { ask() }
                 } catch (e: Throwable) {
@@ -210,7 +211,7 @@ internal object LiveCall {
                     throw e
                 }
                 // Paused already, Live goes on following what plays here.
-                if (current === conversation && conversation.away == null) follow(c, conversation) { it.join(line, before) } else line.close()
+                if (current === conversation && conversation.away == null) follow(c, conversation) { it.join(line, before, askedAt) } else line.close()
                 return@withContext PlayOutcome.Unseen
             }
             val outcome = CompletableDeferred<PlayOutcome>()
