@@ -2,7 +2,8 @@
 // requests reach the phone without opening the app first; as the Device
 // Owner, grants a new version's permissions, and schedules the update check;
 // applies the hotspot's mode (Hotspot.kt) and starts the wake word's
-// listening (wake/WakeWord.kt). On the watch, only the watch's
+// listening (wake/WakeWord.kt); brings back a Live that the update cut off
+// (assistant/LiveKeep.kt). On the watch, only the watch's
 // part (watch/WatchSide.kt) and the update check.
 
 package at.quickme.prism
@@ -25,6 +26,7 @@ class BootReceiver : BroadcastReceiver() {
         Dpc.setUp(context, packageReplaced = action == Intent.ACTION_MY_PACKAGE_REPLACED)
         at.quickme.prism.remote.RemoteButtons.apply(context)
         PushService.start(context)
+        at.quickme.prism.assistant.LiveCall.resume(context, updated = action == Intent.ACTION_MY_PACKAGE_REPLACED)
         Metrics.schedule(context)
         at.quickme.prism.healthdata.HealthExport.schedule(context)
         Netbird.start(context)

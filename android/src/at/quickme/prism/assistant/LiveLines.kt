@@ -144,6 +144,13 @@ internal class LiveLines(private val chat: LiveChat, private val now: () -> Long
         flush()
     }
 
+    /** Prism says [text] itself, while Live has no session: no words of a reply. */
+    fun prism(text: String) {
+        if (text.isBlank()) return
+        lines.addLast(Line(user = false, text = text.trim()))
+        flush()
+    }
+
     /** The reply under way stops here: what was heard of it stays. */
     fun cut() {
         val open = reply ?: return

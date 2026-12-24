@@ -117,14 +117,39 @@ is also a call in Telecom (`assistant/LiveTelecom.kt`), so headsets treat it
 as one: the Pixel Buds' tap mutes and unmutes it (docs/pixel-buds.md, "Tap
 to mute in Live"), and a car's or watch's hang up ends it.
 
-Muted, Live keeps its session only while something is still under way (a
-reply playing, a task Prism does for it, a line being written down). Once
-it has been quiet for 10 s it closes the session and every stream with it:
-GPT-Live's WebRTC connection or gpt-realtime's socket, the microphone, the
-camera. A long mute costs no voice minutes or tokens. The call stays
-(notification, audio route, announcements of watched threads in Android's
-own voice). Unmuting opens a new session with the chat as context. Typing
-while muted opens one for that turn, which closes again once it is quiet.
+Muting stops the microphone, not Prism. The phone's microphone is free again,
+and Android's indicator goes, about a second after a mute on gpt-realtime. On
+GPT-Live it takes about 6 s: WebRTC sends the silence that ends your turn only
+while its recorder runs, though nothing the microphone hears is sent any more.
+An unmute turns it on again; what you say until it runs waits in memory, as it
+does before a session is up. Muted, Live keeps its session only
+while something still needs it (a reply playing, a line being written down, a
+tool that gpt-realtime called). Once it has been quiet for 10 s it closes the
+session and every stream with it: GPT-Live's WebRTC connection or
+gpt-realtime's socket, the microphone, the camera. A session that drops while
+muted isn't replaced, unless something you said before the mute has yet to be
+heard or answered. A long mute costs no voice minutes or tokens. The call
+stays (notification, audio route).
+
+Without a session, Prism speaks itself, in Android's own voice and with the
+microphone off (`assistant/LiveMuted.kt`):
+
+- **What tasks come to.** A task GPT-Live handed on goes on without the session.
+  Its result shows in the chat and is said a sentence or two at a time.
+- **Answers to what you type.** The assistant model answers, as it does
+  GPT-Live's tasks. Opening a session for it would open the microphone, too,
+  although nothing of it would be sent.
+- **Updates of watched threads,** by the same rules as ever
+  ([Live watches](live-watches.md#attention)). Focus and Do Not Disturb keep
+  these silent. They don't silence answers to what you asked for, as they don't
+  with a session either.
+
+Unmuting stops that voice at once, so the microphone hears only you, and opens
+a new session with the chat as context. Live then says what was left, from the
+piece that was cut off on. A result that comes while the session opens is
+Live's to say, too, and Live is told of a task still under way, so that it
+doesn't answer the same thing itself. If the phone has no voice, the result is
+in the chat, and Live says it after the unmute.
 
 The session takes seconds to open, longer on a bad network. Live listens from
 the unmute on all the same (`assistant/LiveBacklog.kt`): the notification says
@@ -215,6 +240,46 @@ For a code walk, ask for a T3 thread by title or project, discuss its messages, 
 ask Prism to forward a decision or answer a pending question. Those actions
 keep the chat in Prism, and so does starting a new thread: it gets a card in
 the chat, and Live goes on.
+
+### Updates and restarts
+
+Live goes on after an update, a reinstall over the app, or Android ending
+Prism's process (`assistant/LiveKeep.kt`). From its start to its end the phone
+keeps what that takes: the chat, when Live began, whether it is muted, and what
+tasks have yet to say. The session to the gateway dies with the process, so Live
+opens a new one with the chat as context, as after a lost network. Audio is
+never kept, so a sentence you were in the middle of is lost.
+
+- **Muted, it comes back muted:** no session, no microphone, no sound. Updates
+  and answers to typed text are said as before.
+- **Unmuted, it comes back listening,** with the unmute's sound, because the
+  microphone opens.
+- **A task cut off by the restart isn't run again.** It may have done what you
+  asked already. Prism says that it was cut off and asks whether to check or try
+  again. A result that you hadn't heard yet is said, a reply cut off in the
+  middle from that piece on.
+- **Paused for media, it comes back paused,** without a sound, and still waits for
+  you to pause that app. If the media stopped while Prism was gone, Live stays
+  paused until you tap Resume: nobody saw what stopped it.
+- **A question Live was still answering is answered again.** Muted, that waits
+  for the unmute.
+
+After an update, Android's `MY_PACKAGE_REPLACED` brings Live back
+(`BootReceiver.kt`), else Android's restart of Prism's services. The wake lock
+and the notification ("Coming back…", with Hang up and Mute) hold meanwhile. A
+phone call that is on by then comes first.
+
+Live stays ended after you ended it, a force stop, a reboot, more than 10 minutes
+without the process (a microphone that opens by itself would be a surprise), or a
+crash within 2 minutes of coming back. Android may refuse to start a microphone
+service from the background. It allows that to the Device Owner and to the
+assistant app, and Prism is both on the enrolled phone. Elsewhere, a
+notification asks you to tap, and the same Live goes on, muted if it was.
+
+Uninstalling Prism deletes all of this with the app's data. A fresh install has no
+Live to go back to, and has to be enrolled again
+([android-enrollment.md](android-enrollment.md)). The chats are Prism's, so they
+are back once it is, and Live can be started in one again.
 
 ## What Prism knows (`AudioContext.kt`, `core/AudioState.kt`)
 

@@ -537,4 +537,27 @@ class MediaHandoffTest {
         assertTrue(phone.listening)
         assertTrue(series.closed)
     }
+
+    @Test
+    fun back_after_an_update_live_waits_for_the_owners_pause_as_before() {
+        val phone = Phone().apply { listening = false; paused = true }
+        val film = phone.App().apply { set(MediaState.Playing) }
+        phone.at(60_000) { film.set(MediaState.Paused) }
+        runBlocking { phone.handoff.goOn(film) }
+        assertEquals(listOf("resume"), phone.log)
+        assertTrue(phone.clock >= 60_000, "back at ${phone.clock}")
+        assertTrue(film.closed)
+    }
+
+    @Test
+    fun what_stopped_while_prism_was_gone_leaves_live_paused_until_reopened() {
+        val phone = Phone().apply { listening = false; paused = true }
+        val film = phone.App().apply { set(MediaState.Paused) }
+        runBlocking { phone.handoff.goOn(film) }
+        assertEquals(listOf("stays paused: stopped while Prism was gone"), phone.log)
+        assertFalse(phone.listening)
+        assertTrue(film.closed)
+        assertTrue(runBlocking { phone.handoff.reopen() })
+        assertTrue(phone.listening)
+    }
 }
