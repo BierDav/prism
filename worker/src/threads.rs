@@ -372,6 +372,13 @@ pub async fn track_thread_finishes(
             continue;
         }
         let mut row = row.clone();
+        // Prism's agent, moved here before its row reached this replica.
+        if matches!(client.get_agent(&row.thread_id).await, Ok(Some(_))) {
+            row.state = THREAD_SKIPPED.into();
+            row.updated_at = now;
+            replace_finish(client, None, &row, now).await?;
+            continue;
+        }
         row.client = source.into();
         row.via = via.into();
         conclude(client, t3, row, None, false, now).await?;
@@ -914,6 +921,7 @@ pub(crate) async fn read_conversation(
         ));
     }
     conversation_id(&id)?;
+    let id = crate::thread_reach::current_id(&state, id).await;
     let args = json!({
         "threadId": id, "view": "messages", "limit": 8, "maxCharsPerItem": 1500,
     });
@@ -979,6 +987,7 @@ pub(crate) async fn send_conversation_message(
         ));
     }
     conversation_id(&id)?;
+    let id = crate::thread_reach::current_id(&state, id).await;
     let (route, hub) = crate::thread_reach::route(&state, &id)
         .await
         .map_err(unreached)?;
@@ -1060,6 +1069,10 @@ async fn prepare_again(
     };
     // Prism's own agents first: once ended, no scan lists them.
     let agent = state.client.get_agent(&id).await.map_err(unavailable)?;
+    // T3 may have moved it since: its ID is another one there.
+    let id = agent
+        .as_ref()
+        .map_or_else(|| id.clone(), |a| a.thread_id.clone());
     let (host, machine, via, hub) = match &agent {
         Some(a) => {
             let hub = crate::agent_attachments::hub_for_thread(state, &a.host, &a.client).await;

@@ -740,7 +740,7 @@ class AssistantSession(
         val project = if (card.queued) card.project else pickedProject(mine, entryId, card)
         val agent: Agent = AssistantLevelCoordinator.launchUntilStarted({ conversationId == mine }, queued) { wait ->
             PrismApi.call(app, wait) {
-                startAgent("do", AUTO, card.request, card.requestId, model, project)
+                startAgent("do", card.machine.ifEmpty { AUTO }, card.request, card.requestId, model, project)
             }.takeIf { it.id.isNotBlank() }
         } ?: return null
         transcript = transcript.bindHandoff(entryId, agent.id, agent.title)
@@ -759,7 +759,7 @@ class AssistantSession(
     private suspend fun pickedProject(mine: String, entryId: String, card: HandoffCard): String {
         if (card.project != AUTO) return card.project
         val started = android.os.SystemClock.elapsedRealtime()
-        val picked = withTimeoutOrNull(PICK_MS) { pickProject(card.request) }
+        val picked = withTimeoutOrNull(PICK_MS) { pickProject(card.request, card.machine) }
         Log.i(TAG, "project pick: ${if (picked == null) "left to the leader" else "picked"} in ${android.os.SystemClock.elapsedRealtime() - started} ms")
         if (picked == null) return AUTO
         if (conversationId == mine) {
@@ -794,8 +794,9 @@ class AssistantSession(
     }
 
     /** Asks the assistant's gateway which project [request] is about (ProjectPick); null when it can't tell. */
-    private suspend fun pickProject(request: String): String? = try {
-        val catalog = catalogFetch?.await() ?: PrismApi.call(app) { projects() }.projects
+    private suspend fun pickProject(request: String, machine: String): String? = try {
+        val all = catalogFetch?.await() ?: PrismApi.call(app) { projects() }.projects
+        val catalog = ProjectPick.on(machine, all)
         ProjectPick.prompt(catalog, request)
             ?.let { askFastModel(ProjectPick.SYSTEM, it, PICK_MS, maxTokens = 100) }
             ?.let { ProjectPick.parse(it, catalog) }

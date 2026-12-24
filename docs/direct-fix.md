@@ -67,12 +67,14 @@ request (`android/src/at/quickme/prism/assistant/core/ProjectPick.kt`): the
 same prompt over the project catalog in its replica and the same reading of
 the answer, through its own assistant gateway with the phone's text model
 (else dictation's, a fast one), for at most 2 seconds. A project on one
-machine (`host:<machine>/<id>`) makes target `auto` that machine
-(`agent_target` in `rocky-prism-ffi/src/api.rs`), so the request is written
-pre-claimed for that machine's live host and the leader never sees it. A
-repository project or scratch still goes to the leader, which picks the
-machine (without a model call); so does `auto` when the phone's pick fails
-or takes too long. The picked project is kept on the thread's card in the
+machine (`host:<machine>/<id>`) sends target `auto` to that machine first
+(`first_machine` in `rocky-prism/src/hosts.rs`): the request is written
+pre-claimed for its live host, which asks its T3 where Auto starts the
+thread and hands the request on when that is another machine
+([worker.md](worker.md), "The machine of an `auto` agent"). A repository
+project or scratch still goes to the leader, which asks T3 the same (without
+a model call); so does `auto` when the phone's pick fails or takes too
+long. The picked project is kept on the thread's card in the
 chat, so a retried start sends the same request.
 
 While the request runs, the chat already shows the thread's card as

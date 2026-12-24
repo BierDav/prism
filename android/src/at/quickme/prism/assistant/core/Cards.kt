@@ -170,6 +170,8 @@ data class HandoffCard(
     val followUp: Boolean = false,
     /** Why the start failed; empty while it starts or once it runs. */
     val failed: String = "",
+    /** The machine the owner named for the agent; empty: T3 picks one. */
+    val machine: String = "",
     /** The T3 placement profile (id or label) the owner named for the agent; empty: T3's own default. */
     val profile: String = "",
     /** Pictures from the initial request still need to be sent once [agentId] is bound. */

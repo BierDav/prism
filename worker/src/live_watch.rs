@@ -456,6 +456,7 @@ pub(crate) async fn read_thread_page(
     if !valid_thread_id(&id) {
         return error(StatusCode::BAD_REQUEST, "Invalid thread ID.", "invalid");
     }
+    let id = thread_reach::current_id(&state, id).await;
     let changes = match q.view.as_deref().unwrap_or("messages") {
         "messages" => false,
         "changes" => true,

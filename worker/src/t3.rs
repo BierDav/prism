@@ -18,7 +18,7 @@
 //! is gone.
 
 use crate::config::{CLUSTER_TARGET, Config, MachineConfig};
-use crate::magic::{DEFAULT_PROJECT, host_project};
+use crate::magic::{DEFAULT_PROJECT, Placed, host_project};
 use rocky_prism::{Advance, AlertRow, LaunchRecord, LaunchState, PrismClient, truncate, with_id};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -208,6 +208,10 @@ impl T3Error {
 /// How long a T3 whose tool call succeeded counts as up, so a launch sends
 /// no `orchestrator_capabilities` check first ([`T3Hub::launch_recorded`]).
 const T3_ANSWERED_FOR: Duration = Duration::from_secs(30);
+
+/// How long a T3 has to say where Auto starts a thread. It asks its linked
+/// machines, and gives each 8 seconds.
+const PLACE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// An MCP client of one machine's T3.
 pub struct McpClient {
@@ -566,6 +570,80 @@ impl T3Hub {
         }
     }
 
+    /// Whether this process calls `machine`'s T3 itself.
+    pub(crate) fn reaches(&self, machine: &str) -> bool {
+        match &self.local_machine {
+            Some(local) => local.eq_ignore_ascii_case(machine),
+            None => self.has_client(machine),
+        }
+    }
+
+    /// The T3 ID on the cluster machine of a project named without one, ""
+    /// for a scratch folder, and the workspace an agent gets in it.
+    pub(crate) async fn cluster_project(
+        &self,
+        project_id: &str,
+    ) -> Result<(String, Option<Value>), T3Error> {
+        if project_id.is_empty() {
+            return Ok((String::new(), None));
+        }
+        let project = self
+            .launch_project(&self.cluster_target(), project_id)
+            .await?;
+        let id = project["id"].as_str().unwrap_or_default().into();
+        Ok((id, Some(workspace_strategy(&project))))
+    }
+
+    /// Where T3's Auto starts a thread for `message` now, asked of
+    /// `machine`'s T3, where its project is `project` ("" for a scratch
+    /// folder).
+    pub(crate) async fn place(
+        &self,
+        machine: &str,
+        project: &str,
+        message: &str,
+        model: Option<&Value>,
+    ) -> Result<Placed, T3Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Place {
+            /// Unset for the T3 that answers.
+            label: Option<String>,
+            project_id: Option<String>,
+            auto_placed: bool,
+            model_selection: Option<Value>,
+            placement_profile: Option<Value>,
+        }
+        let mut args = model_args(model);
+        args.insert("message".into(), message.into());
+        if !project.is_empty() {
+            args.insert("projectId".into(), project.into());
+        }
+        let placing = self.call(machine, "", "t3_thread_place", Value::Object(args));
+        let raw = tokio::time::timeout(PLACE_TIMEOUT, placing)
+            .await
+            .map_err(|_| T3Error::unavailable("it took too long"))??;
+        let place: Place =
+            serde_json::from_value(raw).map_err(|err| T3Error::Other(err.to_string()))?;
+        let machine = place
+            .label
+            .map_or_else(|| machine.to_string(), |label| self.link_host(&label));
+        Ok(Placed {
+            project_id: place
+                .project_id
+                .map_or_else(String::new, |id| format!("host:{machine}/{id}")),
+            machine,
+            auto: place.auto_placed,
+            launch: [
+                ("modelSelection", place.model_selection),
+                ("placementProfile", place.placement_profile),
+            ]
+            .into_iter()
+            .filter_map(|(name, value)| Some((name.to_string(), value?)))
+            .collect(),
+        })
+    }
+
     /// Calls a T3 MCP tool on `machine` (optionally routed through `environment_id`).
     pub async fn call(
         &self,
@@ -738,16 +816,26 @@ impl T3Hub {
     /// arguments with `prompt` as the message (its marker is added per
     /// attempt, [`T3Hub::launch_recorded`]). `key` is the first attempt's
     /// `clientRequestId`. The caller fills in the request and the runner.
+    ///
+    /// A machine T3's Auto picked is that T3 itself, which only its own host
+    /// may reach: nothing is asked of it.
     pub async fn plan_agent(
         &self,
-        target_name: &str,
+        placed: &Placed,
         title: &str,
         prompt: &str,
         key: &str,
-        model: Option<Value>,
-        project_id: &str,
+        model: Option<&Value>,
     ) -> Result<LaunchRecord, LaunchError> {
-        let target = if target_name == CLUSTER_TARGET || target_name.is_empty() {
+        let (target_name, project_id) = (placed.machine.as_str(), placed.project_id.as_str());
+        let target = if placed.auto {
+            Target {
+                name: target_name.into(),
+                client: target_name.into(),
+                host: target_name.into(),
+                ..Target::default()
+            }
+        } else if target_name == CLUSTER_TARGET || target_name.is_empty() {
             Target {
                 name: CLUSTER_TARGET.into(),
                 client: self.cfg.cluster_machine.clone(),
@@ -773,17 +861,14 @@ impl T3Hub {
                 self.t3_target(&name, &m, configured.is_some()).await?
             }
         };
-        let mut args = json!({"title": title, "message": prompt});
-        // {"instanceId": "placement", "model": <profile>} launches in a
-        // placement profile, as Go's StartAgent does; anything else is T3's
-        // model selection.
-        match model {
-            Some(m) if m.get("instanceId").and_then(Value::as_str) == Some("placement") => {
-                let profile = m.get("model").and_then(Value::as_str).unwrap_or_default();
-                args["placementProfile"] = json!(profile);
+        let mut args = Value::Object(model_args(model));
+        args["title"] = title.into();
+        args["message"] = prompt.into();
+        if placed.auto {
+            for (name, value) in &placed.launch {
+                args[name] = value.clone();
             }
-            Some(m) => args["modelSelection"] = m,
-            None => {}
+            args["autoPlaced"] = true.into();
         }
         if project_id.is_empty() || (project_id == DEFAULT_PROJECT && target.workspace.is_empty()) {
             args["scratch"] = json!(true);
@@ -1401,6 +1486,58 @@ impl T3Hub {
         request_id: &str,
     ) -> Result<LaunchRecord, LaunchError> {
         let target = self.alert_target(row).await?;
+        let args = self.fix_args(&target).await?;
+        Ok(self.fix_attempt(&target, args, row, instruction, requested_by, request_id))
+    }
+
+    /// `first`, a fix planned for the T3 it names, on the one of `machines`
+    /// that T3's Auto picks instead. None leaves it as planned.
+    pub async fn place_fix(
+        &self,
+        first: &LaunchRecord,
+        machines: &[String],
+        row: &AlertRow,
+        instruction: &str,
+        requested_by: &str,
+        request_id: &str,
+    ) -> Result<Option<LaunchRecord>, T3Error> {
+        let arg = |name: &str| first.args[name].as_str().unwrap_or_default();
+        let placed = self
+            .place(&first.client, arg("projectId"), arg("message"), None)
+            .await?;
+        if !placed.auto || !machines.contains(&placed.machine) {
+            return Ok(None);
+        }
+        let mut args = first.args.clone();
+        for (name, value) in placed.launch {
+            args[name] = value;
+        }
+        args["autoPlaced"] = true.into();
+        if let Some((_, id)) = host_project(&placed.project_id) {
+            args["projectId"] = id.into();
+        }
+        let target = self.alert_target_on(&placed.machine, row.alert().label("machine"))?;
+        let args = args.as_object().cloned().unwrap_or_default();
+        Ok(Some(self.fix_attempt(
+            &target,
+            args,
+            row,
+            instruction,
+            requested_by,
+            request_id,
+        )))
+    }
+
+    /// The first attempt of a fix's launch on `target`, with [`T3Hub::fix_args`].
+    fn fix_attempt(
+        &self,
+        target: &Target,
+        mut args: Map<String, Value>,
+        row: &AlertRow,
+        instruction: &str,
+        requested_by: &str,
+        request_id: &str,
+    ) -> LaunchRecord {
         let name = with_id(row.number, row.alert().name());
         let (task, title) = if instruction.is_empty() {
             ("investigate", format!("Investigate: {name}"))
@@ -1410,10 +1547,12 @@ impl T3Hub {
                 truncate(&format!("{name}: {instruction}"), 200),
             )
         };
-        let prompt = self.agent_prompt(&target, task, instruction, row);
+        args.insert(
+            "message".into(),
+            self.agent_prompt(target, task, instruction, row).into(),
+        );
         let key = fix_key(instruction, requested_by, request_id);
-        let args = self.fix_args(&prompt, &target).await?;
-        Ok(first_attempt(&target, &title, &key, "", args))
+        first_attempt(target, &title, &key, "", Value::Object(args))
     }
 
     /// The thread the launch `record` describes, looked for on the T3 it
@@ -1595,13 +1734,12 @@ impl T3Hub {
     }
 
     /// A fix's `t3_thread_launch` arguments (no `clientRequestId`: each
-    /// attempt adds its own). It names no model or profile: T3 places the
-    /// thread with its own default.
-    async fn fix_args(&self, prompt: &str, t: &Target) -> Result<Value, LaunchError> {
+    /// attempt adds its own) but its message. It names no model or profile:
+    /// T3 places the thread with its own default.
+    async fn fix_args(&self, t: &Target) -> Result<Map<String, Value>, LaunchError> {
         let mut args = Map::new();
         args.insert("title".into(), "New thread".into());
         args.insert("generateTitle".into(), true.into());
-        args.insert("message".into(), prompt.into());
         args.insert("runtimeMode".into(), "full-access".into());
         args.insert("interactionMode".into(), "default".into());
         if t.workspace.is_empty() {
@@ -1653,8 +1791,26 @@ impl T3Hub {
             );
             args.insert("workspaceStrategy".into(), workspace_strategy(&project));
         }
-        Ok(Value::Object(args))
+        Ok(args)
     }
+}
+
+/// The model a launch names, as T3's tools take it.
+/// `{"instanceId": "placement", "model": <profile>}` is a placement profile,
+/// as Go's StartAgent does; anything else is T3's model selection.
+fn model_args(model: Option<&Value>) -> Map<String, Value> {
+    let mut args = Map::new();
+    match model {
+        Some(m) if m.get("instanceId").and_then(Value::as_str) == Some("placement") => {
+            let profile = m.get("model").and_then(Value::as_str).unwrap_or_default();
+            args.insert("placementProfile".into(), profile.into());
+        }
+        Some(m) => {
+            args.insert("modelSelection".into(), m.clone());
+        }
+        None => {}
+    }
+    args
 }
 
 /// A launch's first attempt on `t`: the route, title, key, project and

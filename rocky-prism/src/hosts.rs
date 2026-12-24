@@ -84,6 +84,24 @@ use std::collections::BTreeMap;
 /// (`prism_worker::magic::AUTO_CHOICE`).
 pub const AUTO_PROJECT: &str = "auto";
 
+/// The machine and T3 ID in a project's catalog ID (`host:<machine>/<id>`):
+/// one machine's copy of the project.
+pub fn host_project(id: &str) -> Option<(&str, &str)> {
+    let (host, project) = id.strip_prefix("host:")?.split_once('/')?;
+    (!project.is_empty()).then_some((host, project))
+}
+
+/// The machine a new agent's request goes to first: its target, or for the
+/// target `auto` the machine its project is listed on. That machine's host
+/// asks its T3 where Auto starts the thread, and hands the request on when
+/// that is elsewhere (`prism_worker::agents`).
+pub fn first_machine<'a>(target: &'a str, project_id: &'a str) -> &'a str {
+    match host_project(project_id) {
+        Some((machine, _)) if normalize_target(target) == AUTO_PROJECT => machine,
+        _ => target,
+    }
+}
+
 /// The `settings` key prefix of the registered hosts.
 pub const HOST_SETTING_PREFIX: &str = "prism.host.";
 /// The `settings` key prefix of the leader's marks for hosts that have been
@@ -1043,18 +1061,18 @@ impl PrismClient {
     /// A host whose binary runs only its own machine's fixes
     /// ([`RUNS_FIXES_ANYWHERE`]) counts for those alone. None leaves the fix
     /// to the leader. The shared writer needs only the public routing config.
+    ///
+    /// That host asks its T3 where Auto starts the thread, and hands the fix
+    /// on when that is another of them (`prism_worker::leader`): a writer
+    /// that reaches no T3 can still give the fix to a live host.
     pub async fn alert_action_host(
         &self,
         row: &crate::AlertRow,
         now: i64,
     ) -> Result<Option<HostEntry>, PrismError> {
-        let (own, any) = self.fix_hosts(row).await?;
-        let own = own.into_iter().filter(|h| self.host_runs_fixes(h, now));
-        let any = any.into_iter().filter(|h| {
-            self.host_runs_fixes(h, now) && self.host_scans(&h.machine, RUNS_FIXES_ANYWHERE)
-        });
+        let (own, any) = self.live_fix_hosts(row, now).await?;
         let mut best: Option<(HostEntry, Option<MachineLoad>)> = None;
-        for host in own.chain(any) {
+        for host in own.into_iter().chain(any) {
             let load = self.host_load(&host.machine).map(|l| l.machine_load());
             let better = match (&best, &load) {
                 (None, _) => true,
@@ -1067,6 +1085,34 @@ impl PrismClient {
             }
         }
         Ok(best.map(|(host, _)| host))
+    }
+
+    /// The machines whose hosts can take a fix of `row` now, when it may run
+    /// on any that has its project. Empty for one only its own runners reach.
+    pub async fn fix_anywhere_hosts(
+        &self,
+        row: &crate::AlertRow,
+        now: i64,
+    ) -> Result<Vec<String>, PrismError> {
+        let (own, any) = self.live_fix_hosts(row, now).await?;
+        if any.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(own.into_iter().chain(any).map(|h| h.machine).collect())
+    }
+
+    /// [`PrismClient::fix_hosts`], those that run fixes now.
+    async fn live_fix_hosts(
+        &self,
+        row: &crate::AlertRow,
+        now: i64,
+    ) -> Result<(Vec<HostEntry>, Vec<HostEntry>), PrismError> {
+        let (mut own, mut any) = self.fix_hosts(row).await?;
+        own.retain(|h| self.host_runs_fixes(h, now));
+        any.retain(|h| {
+            self.host_runs_fixes(h, now) && self.host_scans(&h.machine, RUNS_FIXES_ANYWHERE)
+        });
+        Ok((own, any))
     }
 
     /// The registered hosts a fix of `row` may run on, whatever their
@@ -1184,6 +1230,27 @@ impl PrismClient {
              WHERE request_id = ? AND claimed_by = ? AND done_at IS NULL",
             params![target, project_id, host_claim(machine), request_id, worker],
         ).await
+    }
+
+    /// `holder` (a host's claim, or a worker) gives the unfinished request
+    /// it holds to `machine`'s host. No-op once someone else holds it.
+    pub async fn hand_over(
+        &self,
+        table: crate::RequestTable,
+        request_id: &str,
+        holder: &str,
+        machine: &str,
+    ) -> Result<(), PrismError> {
+        let _guard = self.alerts_lock.lock().await;
+        self.exec_one(
+            &format!(
+                "UPDATE {} SET claimed_by = ?, claimed_at = requested_at \
+                 WHERE request_id = ? AND claimed_by = ? AND done_at IS NULL",
+                table.name()
+            ),
+            params![host_claim(machine), request_id, holder],
+        )
+        .await
     }
 
     /// The claim a follow-up or stop for `agent_id` is written with: the

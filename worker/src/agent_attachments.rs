@@ -323,7 +323,8 @@ pub(crate) async fn upload(
     let size = body.len();
     match stage(&hub, source, kind, &name, &mime, body).await {
         Ok(attachment_id) => {
-            let Some(signed_ref) = sign_attachment_ref(event_key, &id, &attachment_id) else {
+            let Some(signed_ref) = sign_attachment_ref(event_key, &agent.thread_id, &attachment_id)
+            else {
                 return error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "T3 returned an invalid attachment reference.",

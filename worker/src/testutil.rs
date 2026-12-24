@@ -271,6 +271,10 @@ pub type Upload = (String, String, Vec<u8>);
 pub struct FakeT3 {
     /// Every `t3_thread_launch` call, as sent, duplicates included.
     pub launches: Arc<Mutex<Vec<Value>>>,
+    /// What `t3_thread_place` answers (None: a T3 without the tool).
+    pub place: Arc<Mutex<Option<Value>>>,
+    /// `t3_thread_place` calls, as sent.
+    pub places: Arc<Mutex<Vec<Value>>>,
     /// Thread per `<session>\0<clientRequestId>`.
     pub threads: Arc<Mutex<BTreeMap<String, String>>>,
     /// Sessions handed out so far (`s1`, `s2`, ...).
@@ -705,6 +709,13 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
         "t3_thread_interrupt" => {
             f.interrupts.lock().expect("interrupts").push(args.clone());
             json!({"interrupted": true})
+        }
+        "t3_thread_place" => {
+            f.places.lock().expect("places").push(args.clone());
+            match f.place.lock().expect("place").clone() {
+                Some(place) => place,
+                None => return tool_error("unknown tool t3_thread_place"),
+            }
         }
         "t3_thread_launch" => {
             let project = args["projectId"].as_str().is_some_and(|id| !id.is_empty());

@@ -210,8 +210,9 @@ catalog and placement profiles (docs/placement.md). A launch in a T3 profile
 sends the model `{"instanceId": "placement", "model": "<profile id or
 label>"}`, which reaches T3 as `placementProfile`, and T3 picks the account.
 
-`GET /v1/agent-options?target=auto` answers for the machine Prism would
-pick now, named in `picked` (see `"target": "auto"` below).
+`GET /v1/agent-options?target=auto` answers for the cluster machine, named
+in `picked`: the machine is picked when the agent starts (`"target": "auto"`
+below).
 
 `GET /v1/projects` lists every project on every machine Prism reaches, the
 same whichever machine an agent will run on: `{"projects": [{"id", "name",
@@ -232,7 +233,7 @@ projects of one name are told apart by the repository's owner
 | Field | Meaning |
 | --- | --- |
 | `task` | `"do"`. Kept for the apps that send it; the request alone says what the agent does. |
-| `target` | A machine name or alias from `GET /v1/machines`, or `"cluster"` / omitted for the cluster, or `"auto"`: a folder's own machine, else among the machines with T3 that answer, the strongest tier (cores × GiB of memory, by powers of two) with one under 60 % CPU and 85 % memory, and in it the least used one. `"via/machine"` picks the machine whose T3 link to use, or the SSH runner. |
+| `target` | A machine name or alias from `GET /v1/machines`, or `"cluster"` / omitted for the cluster, or `"auto"`: the machine T3's own Auto picks among those that have the project or can get it, the one a folder's ID names being only where T3 is asked. With no answer from T3 the agent starts on the folder's machine, else on the cluster. T3 may move it to another machine later. `"via/machine"` picks the machine whose T3 link to use, or the SSH runner. |
 | `request` | What to do, at most 10,000 characters. Required. |
 | `model` | Optional `{instanceId, model}` from the target's options, or a T3 placement profile as `{"instanceId": "placement", "model": "<profile id or label>"}`. Used only for this launch, with the model's default reasoning. When omitted, use the saved model and reasoning. |
 | `projectId` | Optional project ID from the target's options, or `"auto"`: the server's text generation model (`text_generation` in its config: an OpenAI-compatible `url` and a `model`, with the key PRISM_TEXT_GENERATION_KEY) reads the request and picks one of `GET /v1/projects`, or a scratch folder when its answer names none of them. An empty string starts in scratch; omitting it uses the configured workspace. Picking another project on the cluster host targets the machine rather than the cluster. |
@@ -243,7 +244,8 @@ answers `503` with an `error` that says so. No agent is started.
 A target that runs `prism host` (a dev host; docs/worker.md, "prism host")
 runs the request itself: unless `projectId` is `"auto"`, the request row is
 written claimed as `host:<machine>`, and so are the agent's follow-ups and
-stops. Only that host runs them, also while the workers are down.
+stops. An `"auto"` target with a folder on one machine goes to that
+machine's host, which hands it on to the host of the machine T3 picks. Only that host runs them, also while the workers are down.
 
 ### The Agent object
 
