@@ -29,17 +29,17 @@ class LiveModeTest {
     @Test
     fun a_live_asked_for_long_ago_no_longer_opens_the_microphone() {
         val asked = LiveMode.Asked("chat", saidAt = 1_000)
-        assertTrue(asked.holds(1_000, closedAt = 0))
-        assertTrue(asked.holds(1_000 + LiveMode.WAIT_MS - 1, closedAt = 0))
-        assertFalse(asked.holds(1_000 + LiveMode.WAIT_MS, closedAt = 0))
+        assertTrue(asked.holds(1_000, leftAt = 0))
+        assertTrue(asked.holds(1_000 + LiveMode.WAIT_MS - 1, leftAt = 0))
+        assertFalse(asked.holds(1_000 + LiveMode.WAIT_MS, leftAt = 0))
     }
 
     @Test
-    fun closing_the_overlay_takes_back_what_was_asked_for_before() {
+    fun leaving_the_chat_takes_back_what_was_asked_for_before() {
         // Also when the turn asks for Live only after that.
-        assertFalse(LiveMode.Asked("chat", saidAt = 1_000).holds(now = 3_000, closedAt = 2_000))
+        assertFalse(LiveMode.Asked("chat", saidAt = 1_000).holds(now = 3_000, leftAt = 2_000))
         // Said since, on the watch or in the app, with the overlay closed.
-        assertTrue(LiveMode.Asked("chat", saidAt = 2_500).holds(now = 3_000, closedAt = 2_000))
+        assertTrue(LiveMode.Asked("chat", saidAt = 2_500).holds(now = 3_000, leftAt = 2_000))
     }
 
     @Test
