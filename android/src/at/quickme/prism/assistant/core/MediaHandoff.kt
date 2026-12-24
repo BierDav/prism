@@ -72,7 +72,7 @@ class MediaHandoff(private val live: LiveSide, private val waitsFor: (app: Strin
                 live.pause()
                 live.leaveTelecom()
             }
-            if ((before != null || freed(line)) && live.runs) watch = begins(line, ask)
+            if ((before != null || freed(line).also { if (it) quiet(line) }) && live.runs) watch = begins(line, ask)
             if (watch != null) follows(line, watch)
             outcome.complete(if (watch != null) PlayOutcome.Playing else PlayOutcome.NotPlaying)
         } catch (e: CancellationException) {
@@ -132,10 +132,11 @@ class MediaHandoff(private val live: LiveSide, private val waitsFor: (app: Strin
      * For playback on another device, already asked for: once the app's
      * session shows that it plays, Live makes way and follows it as [run]
      * does. False if none does within [ELSEWHERE_MS]: Live, which couldn't
-     * hear of a pause, stays as it is.
+     * hear of a pause, stays as it is. [before] is what the app did as it was
+     * asked, at [askedAt].
      */
-    suspend fun join(line: MediaLine, before: MediaNow): Boolean {
-        val watch = MediaWatch(before)
+    suspend fun join(line: MediaLine, before: MediaNow, askedAt: Long): Boolean {
+        val watch = MediaWatch(before, askedAt)
         val until = line.now() + ELSEWHERE_MS
         var media = line.read()
         try {
@@ -241,6 +242,17 @@ class MediaHandoff(private val live: LiveSide, private val waitsFor: (app: Strin
         return true
     }
 
+    /**
+     * What Live had paused gets the audio back for a moment as Live's call
+     * ends, and plays until Android tells it that Prism has it now, after a
+     * fade of 2 s. Asked before that, it would seem to play what was asked for.
+     */
+    private suspend fun quiet(line: MediaLine) {
+        val from = line.now()
+        while (line.now() < from + BRIEF_MS) line.changed(POLL_MS)
+        while (line.read().on && line.now() < from + QUIET_MS) line.changed(POLL_MS)
+    }
+
     private suspend fun comeBack(line: MediaLine) {
         try {
             val until = line.now() + BACK_MS
@@ -260,6 +272,9 @@ class MediaHandoff(private val live: LiveSide, private val waitsFor: (app: Strin
         const val FOLLOW_POLL_MS = 15_000L
         /** How long Telecom may take to let go of the focus: with LE Audio headphones it took 4 s. */
         const val FREE_MS = 8_000L
+        /** How soon what gets the audio back for a moment plays, and until when it has heard that it lost it again. */
+        const val BRIEF_MS = 300L
+        const val QUIET_MS = 3_000L
         /** How long the app may take to answer. */
         const val ASK_MS = 60_000L
         /** How long it may take from the answer until it plays: a search, and a film's start. */
