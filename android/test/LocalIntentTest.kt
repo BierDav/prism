@@ -103,7 +103,7 @@ class LocalIntentTest {
         val route = questions["route"]!!.jsonObject
         assertEquals("choice", route["type"]!!.jsonPrimitive.content)
         assertEquals(
-            listOf("call", "message", "smarthome", "weather", "open_app", "device_setting", "timer", "multi", "agent", "other"),
+            listOf("call", "message", "smarthome", "weather", "open_app", "device_setting", "timer", "live_on", "live_off", "multi", "agent", "other"),
             route["criteria"]!!.jsonObject.keys.toList(),
         )
         assertEquals("noul", questions["setting_on"]!!.jsonObject["type"]!!.jsonPrimitive.content)
