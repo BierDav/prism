@@ -12,9 +12,9 @@
 # pin. Tags carry the run id, so a rerun never retags (and orphans) a pinned
 # digest.
 #
-# The Linux hosts install the same binaries: once the same jobs pass, host
-# publishes them for flake.nix (scripts/host-programs.py). mac-programs.yaml
-# builds the Macs'.
+# The Linux hosts install the same binaries: once those jobs and the x64
+# tests pass, host publishes them for flake.nix (scripts/host-programs.py).
+# mac-programs.yaml builds the Macs', which takes longer than all of these.
 name: Worker image
 on:
   push:
@@ -229,7 +229,7 @@ jobs:
           done
           exit 1
   host:
-    needs: [test, build]
+    needs: [test, test-amd64, build]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
