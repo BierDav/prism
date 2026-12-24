@@ -47,7 +47,7 @@ the levels again.
    - When a local action can't finish (no contact, no location, a length it
      can't read), the message goes on to Koog.
 2. **Level 2: Koog**, the quick tier: general knowledge, cooking, lookups
-   and managing the phone (calls, timers, alarms, apps, flashlight, volume,
+   and managing the phone (calls, timers, alarms, apps, driving directions, flashlight, volume,
    the smart home, the owner's accounts). [`level2/quick.md`](level2/quick.md)
    is its prompt; it starts a T3 thread for work that needs a computer with
    `escalate_to_t3`, and decides whether the owner needs its live status
