@@ -56,9 +56,10 @@ internal fun shellStartChecks() {
     // An update: the successor waits for the old server, then starts the new version's.
     FakeDevice().run {
         File(dir, "old").writeText("running")
-        val old = run("sleep 1; echo gone > $dir/old")
+        val old = run("echo \$\$; sleep 1; echo gone > $dir/old")
+        val pid = old.inputStream.bufferedReader().readLine().toInt() // Android's Process, which this compiles against, has no pid()
         val began = System.nanoTime()
-        output(ShellStart.successor(old.pid().toInt(), PRISM, "armeabi-v7a", dir.path))
+        output(ShellStart.successor(pid, PRISM, "armeabi-v7a", dir.path))
         val ms = (System.nanoTime() - began) / 1_000_000
         check(
             log == listOf(
