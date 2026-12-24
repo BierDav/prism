@@ -30,6 +30,10 @@ import kotlinx.coroutines.launch
  * sent to the model, or the sentence played to its end. An interruption leaves it
  * unread. Acknowledgements name the item's version, so a reconnect, a
  * duplicate wake or a replay never marks newer news read.
+ *
+ * While Live makes way for media or a phone call, one short tone takes the
+ * sentence's place (UpdateTones.kt); what it told of stays unread, and isn't
+ * said later.
  */
 internal class LiveInbox(
     private val context: Context,
@@ -133,15 +137,39 @@ internal class LiveInbox(
 
     private fun maybeAnnounce() {
         val now = SystemClock.elapsedRealtime()
-        val why = LiveAttention.blocker(floor(), LiveAttention.Policy(focus, dnd()), lastAnnouncedMs, now)
+        val waiting = items.filter { told[it.key] != it.version }
+        if (waiting.isEmpty()) return
+        val floor = floor()
+        val policy = LiveAttention.Policy(focus, dnd())
+        if (floor.away) return signal(LiveAttention.toSignal(waiting, policy, lastAnnouncedMs, now), now)
+        val why = LiveAttention.blocker(floor, policy, lastAnnouncedMs, now)
         if (why != null) return
-        val item = LiveAttention.next(items) ?: return
+        val item = LiveAttention.next(waiting) ?: return
         lastAnnouncedMs = now
         announce(LiveAttention.phrase(item)) { played -> if (played) delivered(listOf(item)) }
     }
 
+    private var signalling: Job? = null
+    private var signalAgainMs = 0L
+
+    /** One tone for all of [waiting]; where it can't be played, they go on waiting for one, or for Live. */
+    private fun signal(waiting: List<LiveInboxItem>, now: Long) {
+        if (waiting.isEmpty() || now < signalAgainMs || signalling?.isActive == true) return
+        signalAgainMs = now + SIGNAL_RETRY_MS
+        signalling = scope.launch {
+            if (!UpdateTones.play(context)) return@launch
+            lastAnnouncedMs = now
+            waiting.forEach { told[it.key] = it.version }
+            Log.i(TAG, "a tone told of ${waiting.size} update${if (waiting.size == 1) "" else "s"}")
+        }
+    }
+
     companion object {
         private const val TAG = "PrismLive"
+        /** How soon a tone that couldn't be played is tried again (the owner may take the phone to the ear). */
+        private const val SIGNAL_RETRY_MS = 5_000L
+        /** What a tone told of, by key and version; for every inbox, as one follows another. Main thread. */
+        private val told = HashMap<String, Long>()
         private const val POLL_MS = 15_000L
         private const val FOCUS = "focus"
 

@@ -170,6 +170,8 @@ class PushService : Service() {
             Calls.watch(this)
             // The calls and audio the assistant minds (AudioContext.kt).
             AudioContext.start(this)
+            // A tone for updates that come while the owner is on a call (docs/live-watches.md).
+            at.quickme.prism.assistant.CallUpdates.start(this)
             // The Google Messages bridge's phone side (docs/gmessages-bridge.md).
             Gmessages.start(this)
             // Click'n'Load into Ferry on 127.0.0.1:9666 (docs/click-n-load.md).
