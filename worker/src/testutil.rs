@@ -533,6 +533,18 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
             let query = args["query"].as_str().unwrap_or("");
             json!({"matches": searches.get(query).cloned().unwrap_or_default()})
         }
+        // The open threads, two to a page, as T3 cuts a page that grows too large.
+        "t3_thread_list" if args["settled"] == false && args["snoozed"] == false => {
+            let listed = f.listed.lock().expect("listed");
+            let open: Vec<&Value> = listed
+                .iter()
+                .filter(|t| t["settled"] != true && t["snoozed"] != true)
+                .collect();
+            let from = args["cursor"].as_u64().unwrap_or(0) as usize;
+            let next = (from + 2 < open.len()).then_some(from + 2);
+            let page: Vec<&&Value> = open.iter().skip(from).take(2).collect();
+            json!({"threads": page, "nextCursor": next, "total": open.len()})
+        }
         "t3_thread_list" => {
             f.thread_lists
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

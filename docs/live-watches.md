@@ -49,6 +49,15 @@ itself would use, in English. The answer adds the
 status the phone's replica knows, names the machines that weren't searched,
 and falls back to the titles in the replica when the search fails.
 
+With an empty query it answers what needs the owner: every open thread on
+every machine, first all that ask something or whose turn ended, with what
+they last said, then those still working. T3 is asked for them, not the
+replica, which only knows running threads, Prism's own agents and the ends
+its scans saw, not what the owner settled or snoozed. The list is never cut
+short, and says which machines are missing from it. `list_questions` and
+`check_inbox` cover less (formal questions, watched threads), so their
+descriptions and the prompts point here for "what needs me?".
+
 `read_thread` needs only the thread's ID. The worker finds its machine from
 what the scans saw, or else asks every T3 (`worker/src/thread_reach.rs`), so
 neither an old thread nor a busy replica hides it.
@@ -227,7 +236,7 @@ remembered on the phone.
 | `DELETE /v1/live/watches/{id}` | device, replica | Cancel. |
 | `GET /v1/live/inbox?cursor=&limit=` | device, replica | Unread rows, oldest first: `{items, nextCursor, unread}`. |
 | `POST /v1/live/inbox/ack` `{acks: [{key, version}]}` | device, replica | Mark rows read. |
-| `GET /v1/threads/search?q=&limit=` | device | Threads on every machine by title, branch, project or message (docs/prism-api.md, "Threads"). |
+| `GET /v1/threads/search?q=&limit=` | device | Threads on every machine by title, branch, project or message; without `q`, every open thread, those that wait for the owner first (docs/prism-api.md, "Threads"). |
 | `GET /v1/threads/{id}/read?view=messages\|changes&before=&limit=` | device | One page of a thread, newest first, with `earlierPosition` to read older items. `changes` shows file changes, diffs and commands. |
 | `POST /v1/threads/{id}/conversation` `{text, requestId, mode?}` | device | Send the owner's message. `mode` is `queue`, `steer`, `restart`, or `auto` (the default for older apps). The answer includes T3's `delivery`. |
 | `POST /v1/threads/{id}/retry` `{requestId}` | device | Have T3 prepare the thread's workspace again after that failed or was stopped, as Retry in T3 does ([prism-api.md](prism-api.md), "Threads"). |
