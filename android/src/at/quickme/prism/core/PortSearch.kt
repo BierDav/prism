@@ -68,7 +68,20 @@ class PortSearch(
         return port
     }
 
-    /** What is known about the service on this Wi-Fi connection; null (and all is forgotten) while it can't have a port. */
+    /**
+     * We may be on another Wi-Fi connection: notes it, so that its first scan
+     * is due [STARTS_MS] from now and not from when somebody first asks.
+     */
+    @Synchronized
+    fun joined() {
+        current()
+    }
+
+    /**
+     * What is known about the service on this Wi-Fi connection: on a new one
+     * nothing, and a scan may run once the service had [STARTS_MS] to listen.
+     * Null (and all is forgotten) while it can't have a port.
+     */
     private fun current(): State? {
         val state = store.load()
         val link = if (on() == false) null else link()
@@ -76,7 +89,7 @@ class PortSearch(
             if (state != State()) store.save(State())
             return null
         }
-        return if (state.link == link) state else State(link = link)
+        return if (state.link == link) state else State(scanFrom = clock() + STARTS_MS, link = link).also(store::save)
     }
 
     /** The service was turned on or off: what was known is void, and a scan may run once it had [STARTS_MS] to listen. */

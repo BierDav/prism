@@ -255,12 +255,12 @@ class Server private constructor() : Binder() {
     private fun handOver() {
         try {
             val nothing = File("/dev/null")
-            val abi = Hidden.getProperty("ro.product.cpu.abi", "") ?: ""
+            val abi = if (Process.is64Bit()) "arm64-v8a" else "armeabi-v7a" // what this server runs as
             // A session of its own, and no pipes: both would end with this process.
             ProcessBuilder("setsid", "sh", "-c", ShellStart.successor(Process.myPid(), prismPackage, abi))
                 .redirectInput(nothing).redirectOutput(nothing).redirectError(nothing)
                 .start()
-        } catch (e: Exception) {
+        } catch (e: Throwable) { // an Error too: this server must end, or no host starts another
             Log.w(TAG, "can't start the next server; a dev host will", e)
         }
     }

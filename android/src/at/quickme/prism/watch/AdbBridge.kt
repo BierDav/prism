@@ -15,9 +15,9 @@
 // (shizuku-bootstrap) uses them as it uses the phone's wireless-debugging
 // port: the watch's Signal reports "down" on the relay as the phone's does
 // (phone: david-watch), the cluster connects to 5557 (serial
-// david-watch:5557) and starts the shell server. Android turns wireless
-// debugging off whenever the watch leaves Wi-Fi, which it does while the phone
-// is near. The shell server outlives that, so 5557 then leads to its own adb
+// david-watch:5557) and starts the shell server. adbd stops listening for
+// wireless debugging whenever the watch leaves Wi-Fi, which it does while the
+// phone is near. The shell server outlives that, so 5557 then leads to its own adb
 // endpoint (shell/adb/AdbEndpoint.kt), as port 15555 does on the phone on
 // cellular: the hosts connect again on the same port. adbd goes first while it
 // listens: it can start a new server, and each connection renews the cluster's

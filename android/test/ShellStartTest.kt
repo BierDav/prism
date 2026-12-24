@@ -11,7 +11,7 @@ import java.util.concurrent.TimeUnit
 private const val PRISM = "at.quickme.prism"
 
 /** The shell user's folder and the commands the script calls; what they did is in [log]. */
-private class FakeDevice {
+private class FakeDevice : AutoCloseable {
     val dir: File = Files.createTempDirectory("shell-start").toFile()
     val bin = File(dir, "bin").apply { mkdir() }
     private val out = File(dir, "log")
@@ -39,6 +39,10 @@ private class FakeDevice {
     fun run(script: String): Process = ProcessBuilder("sh", "-c", script).redirectErrorStream(true)
         .apply { environment()["PATH"] = "$bin:" + System.getenv("PATH") }.start()
 
+    override fun close() {
+        dir.deleteRecursively()
+    }
+
     fun output(script: String): String = run(script).run {
         val text = inputStream.bufferedReader().readText().trim()
         check(waitFor(20, TimeUnit.SECONDS)) { "the script doesn't end" }
@@ -47,14 +51,14 @@ private class FakeDevice {
 }
 
 internal fun shellStartChecks() {
-    // One contract, two callers: the hosts' command in the README is this one.
+    // The README's command, which the hosts run (`starter_command` in worker/src/shizuku.rs), is this one.
     val readme = File("shizuku/README.md").readLines().single { it.startsWith("sh -c 'l=") }
     check(readme == "sh -c '" + ShellStart.command(PRISM, "arm64-v8a") + "'") { "the start command and android/shizuku/README.md differ" }
     check("lib/armeabi-v7a/" in ShellStart.command(PRISM, "armeabi-v7a")) { "the watch's 32-bit starter" }
     check('\'' !in ShellStart.command(PRISM, "arm64-v8a")) { "a quote would end the hosts' sh -c '…'" }
 
     // An update: the successor waits for the old server, then starts the new version's.
-    FakeDevice().run {
+    FakeDevice().use { it.run {
         File(dir, "old").writeText("running")
         val old = run("echo \$\$; sleep 1; echo gone > $dir/old")
         val pid = old.inputStream.bufferedReader().readLine().toInt() // Android's Process, which this compiles against, has no pid()
@@ -70,17 +74,17 @@ internal fun shellStartChecks() {
         ) { "after an update: $log" }
         check(ms >= 900) { "it didn't wait for the old server: $ms ms" }
         check(!lock.exists()) { "the lock stays" }
-    }
+    } }
 
     // Prism was removed: nothing is started.
-    FakeDevice().run {
+    FakeDevice().use { it.run {
         installed(false)
         output(ShellStart.successor(Int.MAX_VALUE, PRISM, "arm64-v8a", dir.path))
         check(log.isEmpty()) { "after a removal: $log" }
-    }
+    } }
 
     // A host was faster: its server stays (the starter would kill it), and so does a start under way.
-    FakeDevice().run {
+    FakeDevice().use { it.run {
         server(true)
         output(ShellStart.successor(Int.MAX_VALUE, PRISM, "arm64-v8a", dir.path))
         check(log == listOf("log the next server, after an update: running") && !lock.exists()) { "a server runs: $log" }
@@ -89,6 +93,6 @@ internal fun shellStartChecks() {
         check(output(ShellStart.command(PRISM, "arm64-v8a", dir.path)) == "busy" && lock.exists()) { "another start is under way" }
         lock.setLastModified(System.currentTimeMillis() - 130_000)
         check(output(ShellStart.command(PRISM, "arm64-v8a", dir.path)) == "info: prism_shell pid is 4711" && !lock.exists()) { "a stale lock" }
-    }
+    } }
     println("all shell start checks passed")
 }
