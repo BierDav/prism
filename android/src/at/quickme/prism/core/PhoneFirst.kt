@@ -56,13 +56,14 @@ class PhoneTask<C, I, O>(
 /** No phone took the task, and the watch can't do it itself. */
 class PhoneAway : IOException("The phone isn't connected.")
 
-/** The task ran on the phone, and failed there. */
+/** The phone took the task and failed, or, for one only it can do, didn't answer in time: it may be done all the same. */
 class PhoneTaskFailed(message: String) : IOException(message)
 
 /**
  * [isWatch]: whether this is the watch, else the task just runs. [phone] has
  * the phone run a task on a payload: its answer's, or null when no phone took
- * it or none answered in time; throws [PhoneTaskFailed] when it failed there.
+ * it or, for one the watch can do too, answered in time; else throws
+ * [PhoneTaskFailed].
  */
 class PhoneFirst<C>(
     private val isWatch: (C) -> Boolean,
