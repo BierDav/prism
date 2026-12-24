@@ -26,6 +26,7 @@ import at.quickme.prism.Settings
 import at.quickme.prism.Updater
 import at.quickme.prism.shared.Approval
 import at.quickme.prism.shared.Question
+import at.quickme.prism.shell.Pairing
 import com.google.android.gms.wearable.DataEvent
 import com.google.android.gms.wearable.DataEventBuffer
 import com.google.android.gms.wearable.MessageEvent
@@ -41,6 +42,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
@@ -231,6 +234,8 @@ object WatchSide {
                 }
                 Watch.ASSIST_UPDATE -> assist.tryEmit(WireJson.decodeFromString(AssistUpdate.serializer(), text))
                 Watch.VOICE_EVENT -> voice.tryEmit(WireJson.decodeFromString(VoiceEvent.serializer(), text))
+                Watch.PAIRING_CODE -> Pairing.code(c, text)
+                Watch.PAIRING_CANCEL -> Pairing.cancel(c)
                 Watch.METRICS_RESULT -> metricsReply?.complete(WireJson.decodeFromString(MetricsResult.serializer(), text))
             }
         } catch (e: IllegalArgumentException) {
@@ -268,6 +273,20 @@ object WatchSide {
         } catch (e: Exception) {
             Log.w(TAG, "can't reach the phone on $path: ${e.message}")
             false
+        }
+    }
+
+    private val pairingOrder = Mutex()
+
+    /** Pairing went on here (shell/Pairing.kt): the phone shows it and asks for the code (PhonePairing). */
+    internal fun pairing(c: Context) {
+        scope.launch {
+            // In order, and each the latest: an older one never goes last.
+            pairingOrder.withLock {
+                val s = Pairing.state
+                val p = WatchPairing(s.phase.name, s.text, open = s.port != null)
+                if (!send(c, Watch.PAIRING, WireJson.encodeToString(WatchPairing.serializer(), p).toByteArray())) Pairing.noPhone()
+            }
         }
     }
 

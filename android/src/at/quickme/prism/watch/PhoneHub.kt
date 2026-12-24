@@ -229,14 +229,15 @@ object PhoneHub {
         false
     }
 
-    private suspend fun reply(app: Context, node: String, path: String, data: ByteArray) {
-        try {
-            Wearable.getMessageClient(app).sendMessage(node, path, data).await()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "can't answer the watch on $path: ${e.message}")
-        }
+    /** Sends the watch a message; false when it didn't go. */
+    internal suspend fun reply(app: Context, node: String, path: String, data: ByteArray): Boolean = try {
+        Wearable.getMessageClient(app).sendMessage(node, path, data).await()
+        true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "can't answer the watch on $path: ${e.message}")
+        false
     }
 
     private suspend fun result(app: Context, node: String, id: String, error: String?) =
@@ -280,6 +281,7 @@ object PhoneHub {
                     speech?.cancel()
                 }
             }
+            Watch.PAIRING -> decode(data, WatchPairing.serializer())?.let { PhonePairing.onState(app, node, it) }
             Watch.METRICS -> scope.launch(Dispatchers.IO) {
                 val (code, error) = Metrics.post(app, data)
                 reply(app, node, Watch.METRICS_RESULT, WireJson.encodeToString(MetricsResult.serializer(), MetricsResult(error, code)).toByteArray())
