@@ -90,6 +90,8 @@ internal class MapInk(private val dark: Boolean, private val px: Float, private 
         )
         if (next == plan) return
         plan = next
+        // The one the owner has just tapped keeps its window; the markers come first, always in the same order.
+        val open = shown.indexOfFirst { it.isInfoWindowShown }
         shown.forEach { it.remove() }
         shown.clear()
         for (p in next.pins) {
@@ -108,6 +110,7 @@ internal class MapInk(private val dark: Boolean, private val px: Float, private 
             val box = MapLayout.time(t.side, bubble.size)
             shown += map.show(t.at, listOf(box, Box(-1.0, -1.0, 1.0, 1.0)), 3f) { time(bubble, box, t.side) }
         }
+        if (open in next.pins.indices) shown[open].showInfoWindow()
     }
 
     private fun line(points: List<MapParts.Point>, color: Int, width: Float) = PolylineOptions().addAll(points.map(::latLng)).color(color)
