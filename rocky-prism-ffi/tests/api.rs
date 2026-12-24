@@ -723,6 +723,75 @@ async fn bad_requests_get_the_servers_errors() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_owner_decides_what_subscriptions_propose_and_may_do() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let replica = rocky_prism_ffi::open_replica(dir.path().display().to_string(), false)
+        .await
+        .expect("open");
+    let draft = json!({
+        "title": "Lists", "script": "propose({})", "schedule": "0 8 * * *", "timezone": "Europe/Vienna",
+        "config": {"list": "home"}, "access": [{"kind": "ring"}, {"kind": "read", "tool": "list__items"}],
+    });
+    let (status, body) = call(&replica, "POST", "/v1/subscriptions", Some(draft.clone())).await;
+    assert_eq!(status, 200, "{body}");
+    let sub = &body["subscription"];
+    let id = sub["id"].as_str().unwrap().to_string();
+    assert_eq!(sub["config"], json!({"list": "home"}));
+    let read = sub["access"][1]["id"].clone();
+    let path = format!("/v1/subscriptions/{id}/access");
+    let allow =
+        |digest: Value, allowed: Value| Some(json!({"accessDigest": digest, "allowed": allowed}));
+
+    let (status, body) = call(&replica, "PUT", &path, allow(json!("older"), json!([read]))).await;
+    assert_eq!(status, 409, "{body}");
+    let digest = sub["accessDigest"].clone();
+    let (status, body) = call(
+        &replica,
+        "PUT",
+        &path,
+        allow(digest.clone(), json!(["other"])),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = call(&replica, "PUT", &path, allow(digest, json!([read]))).await;
+    assert_eq!(status, 200, "{body}");
+    let allowed = |s: &Value| {
+        [
+            s["access"][0]["allowed"].clone(),
+            s["access"][1]["allowed"].clone(),
+        ]
+    };
+    assert_eq!(allowed(&body["subscription"]), [json!(false), json!(true)]);
+
+    // An older app's save knows neither: they stay as they are.
+    let mut old = draft.clone();
+    old["id"] = json!(id);
+    old["urgency"] = json!("silent");
+    old.as_object_mut()
+        .unwrap()
+        .retain(|k, _| k != "config" && k != "access");
+    let (_, body) = call(&replica, "POST", "/v1/subscriptions", Some(old)).await;
+    assert_eq!(
+        allowed(&body["subscription"]),
+        [json!(false), json!(true)],
+        "{body}"
+    );
+
+    let (_, list) = call(&replica, "GET", "/v1/subscriptions", None).await;
+    assert_eq!(list["actions"], json!([]));
+    let decide = "/v1/subscriptions/actions/decide";
+    let (status, body) = call(&replica, "POST", decide, Some(json!({}))).await;
+    assert_eq!(status, 400, "{body}");
+    let gone = json!({"approve": [{"id": "gone", "revision": "r"}], "dismiss": ["gone2"]});
+    let (status, body) = call(&replica, "POST", decide, Some(gone)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["decision"],
+        json!({"approved": [], "dismissed": [], "changed": ["gone", "gone2"]})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn subscriptions_are_saved_changed_tested_and_deleted() {
     let dir = tempfile::tempdir().expect("temp dir");
     let replica = rocky_prism_ffi::open_replica(dir.path().display().to_string(), false)

@@ -1,0 +1,31 @@
+{
+  "title": "School week",
+  "description": "Buses, alarms, online classes and study to-dos from the timetable",
+  "schedule": "5 6-21 * * *",
+  "timezone": "Europe/Vienna",
+  "config": {
+    "timetable": { "tool": "timetable__lessons", "arguments": {}, "maxAgeHours": 36 },
+    "calendar": { "readTool": "google__get_events", "writeTool": "google__manage_event", "id": "primary" },
+    "transit": {
+      "tool": "oebb__search_connections", "home": "1001", "school": "1002",
+      "marginMinutes": 10, "getReadyMinutes": 60
+    },
+    "rides": { "query": "Sam", "title": "\\b(ride|drive|driving) with sam\\b" },
+    "askOnline": {
+      "subject": "^IoT\\b", "sendAt": "09:00", "withinHours": 8,
+      "tool": "matrix__send_text_message", "arguments": { "room_id": "!iot-teacher:school.example" }, "textArgument": "body",
+      "text": "Hello, {subject} on {date} at {time} is my only class on site that day. Could I join it online?"
+    },
+    "study": { "daysBefore": 14, "list": "school-list", "listTool": "google__list_tasks", "writeTool": "google__manage_task" }
+  },
+  "access": [
+    { "kind": "read", "tool": "timetable__lessons" },
+    { "kind": "read", "tool": "google__get_events" },
+    { "kind": "read", "tool": "oebb__search_connections" },
+    { "kind": "read", "tool": "google__list_tasks" },
+    { "kind": "apply", "tool": "google__manage_event", "arguments": { "action": "create", "calendar_id": "primary" } },
+    { "kind": "apply", "tool": "matrix__send_text_message", "arguments": { "room_id": "!iot-teacher:school.example" } },
+    { "kind": "apply", "tool": "google__manage_task", "arguments": { "action": "create", "task_list_id": "school-list" } },
+    { "kind": "ring" }
+  ]
+}
