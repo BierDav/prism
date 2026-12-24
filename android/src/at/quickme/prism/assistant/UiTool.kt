@@ -9,6 +9,7 @@
 
 package at.quickme.prism.assistant
 
+import android.content.Context
 import ai.koog.agents.core.tools.ToolParameterDescriptor
 import ai.koog.agents.core.tools.ToolParameterType
 import at.quickme.prism.assistant.core.Args
@@ -19,13 +20,15 @@ import at.quickme.prism.assistant.core.Surface
 import at.quickme.prism.assistant.core.ToolArgumentException
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.UiError
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * show_ui; [shown] is the model's own surface with that surfaceId, if any,
  * [taken] says whether a tool's card has it (show_ui can't touch those), and
  * [card] whether a tool's card has the name a ToolResult gives.
  */
-internal fun uiTools(shown: (String) -> Surface?, taken: (String) -> Boolean, card: (String) -> Boolean): List<AssistantTool> = listOf(
+internal fun uiTools(maps: MapCheck, shown: (String) -> Surface?, taken: (String) -> Boolean, card: (String) -> Boolean): List<AssistantTool> = listOf(
     object : AssistantTool(
         Tools.SHOW_UI,
         "Show the owner an interactive surface in the chat (A2UI v1.0, catalog ${PrismCatalog.ID}) when tapping beats typing: " +
@@ -50,7 +53,10 @@ internal fun uiTools(shown: (String) -> Surface?, taken: (String) -> Boolean, ca
             } catch (e: UiError) {
                 throw ToolArgumentException(e.message ?: "The surface wasn't shown.")
             }
-            return ToolOutput(change.summary(), ui = change)
+            val routes = (listOfNotNull(change.created) + change.updated).flatMap { it.components }
+                .filter { (it["component"] as? JsonPrimitive)?.content == "Map" }
+                .flatMap { maps.routes(MapParts.read(it["markers"], it["lines"], it["circles"])) }
+            return ToolOutput((listOf(change.summary()) + routes).joinToString("\n"), ui = change)
         }
     },
 )
@@ -63,14 +69,15 @@ private fun objects(name: String, description: String) =
  * marker takes is in the description: prism_run's catalog shows the model
  * only that and the parameters' names.
  */
-internal fun mapTool(): AssistantTool = object : AssistantTool(
+internal fun mapTool(maps: MapCheck): AssistantTool = object : AssistantTool(
     Tools.SHOW_MAP,
     "Show a map in the chat with places marked on it: a trip, several places to choose from, what is near what. " +
         "It opens no app and starts no navigation. Take coordinates from a tool's result, never from memory. " +
-        "markers: [{latitude, longitude, label, detail?, badge? (in the pin: a number, a letter or an emoji, at most ${MapParts.MAX_BADGE} characters), color?}]; " +
-        "number them when the order matters, else mark kinds with emoji and groups with colors. " +
-        "lines (through points in order, no routes): [{points: [{latitude, longitude}], color?, dashed? (true or false)}]. " +
-        "circles (areas): [{latitude, longitude, radius (metres), color?}]. Colors: ${MapParts.COLORS.joinToString(", ")}.",
+        "markers: [{latitude, longitude, label, detail?, icon? (in the pin: a Material Symbols name for what the place is, such as museum, restaurant, church, park, hotel or train), " +
+        "badge? (instead of the icon: a number or a letter, at most ${MapParts.MAX_BADGE} characters)}]; give each an icon, or number them when the order matters. " +
+        "lines: [{points: [{latitude, longitude}], route? (${MapParts.TRAVEL.joinToString(" or ")})}]: with route the line follows the streets through its points in order " +
+        "(2 to ${MapParts.MAX_STOPS}), and the result says how far it is and how long it takes; without, it joins them straight, dotted. For a walk or a drive use route. " +
+        "circles (areas): [{latitude, longitude, radius (metres)}].",
     required = listOf(objects("markers", "The places")),
     optional = listOf(objects("lines", "Lines between places"), objects("circles", "Areas")),
 ) {
@@ -80,6 +87,28 @@ internal fun mapTool(): AssistantTool = object : AssistantTool(
         } catch (e: UiError) {
             throw ToolArgumentException(e.message ?: "The map wasn't shown.")
         }
-        return ToolOutput("The map is in the chat (surface \"${change.created?.surfaceId}\").", ui = change)
+        val routes = maps.routes(MapParts.read(args.json["markers"], args.json["lines"], args.json["circles"]))
+        return ToolOutput((listOf("The map is in the chat (surface \"${change.created?.surfaceId}\").") + routes).joinToString("\n"), ui = change)
+    }
+}
+
+/** What the model is told about a map it shows, by show_map or show_ui: [icons] are the names a pin can have, [route] finds a line's way. */
+internal class MapCheck(private val icons: suspend () -> Set<String>, private val route: suspend (MapParts.Line) -> MapParts.Route) {
+    constructor(app: Context) : this({ ChatLabeler.iconNames(app).toSet() }, { MapRoutes.of(app, it) })
+
+    /** A sentence for each route on [content]; throws when a pin's icon doesn't exist. */
+    suspend fun routes(content: MapParts.Content): List<String> {
+        val named = content.markers.map { it.icon }.filter { it.isNotEmpty() }
+        val unknown = if (named.isEmpty()) named else named - icons()
+        if (unknown.isNotEmpty()) throw ToolArgumentException("There is no Material Symbols icon called ${unknown.joinToString(", ")}: use another name, or a badge.")
+        return content.lines.filter { it.route != null }.map { line ->
+            try {
+                "Route: ${route(line).summary}."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                "A route wasn't found (${e.message}): its points are joined by a dotted straight line instead. Tell the owner."
+            }
+        }
     }
 }

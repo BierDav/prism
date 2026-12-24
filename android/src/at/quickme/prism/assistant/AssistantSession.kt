@@ -278,9 +278,9 @@ class AssistantSession(
         val phone = phoneTools(context, ScreenCapture.None, guard).filterNot { it.name == Tools.SCREENSHOT }
         val delegates = phone + homeTools(app) + matrixTools(m) +
             t3Agents { requestId, start -> coordinator.withLaunchFiles(id, requestId, coordinator.liveFiles(files), start) } + webTools(app) +
-            waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app) + mapTool() + appActions(guard)
+            waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app) + mapTool(MapCheck(app)) + appActions(guard)
         val tools = listOf(prismRunTool(delegates), statusTool()) + appTools(guard) + liveTools + browserTools(app) { context } +
-            uiTools({ ref -> transcript.modelSurface(ref) }, { ref -> transcript.surface(ref)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
+            uiTools(MapCheck(app), { ref -> transcript.modelSurface(ref) }, { ref -> transcript.surface(ref)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
         val harness = Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
             tools = tools,
@@ -469,10 +469,10 @@ class AssistantSession(
                 coordinator.withLaunchFiles(turn.conversation, requestId, coordinator.handoffFiles(turn), start)
             }
             val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + home + chat + t3Agents(launchFiles) + webTools(app) +
-                waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app) + mapTool() + appActions(guard)
+                waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app) + mapTool(MapCheck(app)) + appActions(guard)
             listOf(prismRunTool(delegates), statusTool()) + appTools(guard) + ThreadTools(app).chatTools() +
                 browserTools(app) { context } +
-                uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
+                uiTools(MapCheck(app), { id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
         } else {
             val delegates = (phone + chat).filter { it.name in quickTools } +
                 // The smart home is the quick tier's too: a request the local
@@ -484,7 +484,7 @@ class AssistantSession(
                 // The owner's accounts through CLIProxy MCP: "make me an
                 // appointment and email Papa" is the quick tier's to do,
                 // not something to refuse as read-only.
-                gatewayTools(app) + mapTool() +
+                gatewayTools(app) + mapTool(MapCheck(app)) +
                 // What the phone's apps offer: "play the one where the boy is
                 // left home alone" is found on the web, then in the app.
                 appActions(guard)
