@@ -1,0 +1,42 @@
+// Live mode turned on and off in words ("Start live mode"): by Level 1
+// (LocalActionExecutor) or by the live_mode tool, both through LiveCall.ask
+// and LiveCall.turnOff. What the owner and the model hear of it, without
+// Android (android/test/LiveModeTest.kt).
+
+package at.quickme.prism.assistant.core
+
+object LiveMode {
+    // What the owner reads.
+    const val STARTING = "Starting Live."
+    const val ON_ALREADY = "Live is on already."
+    const val BACK = "Live is back on."
+    const val OFF = "Live is off."
+    const val NOT_ON = "Live isn't on."
+    const val TOO_LATE = "Live didn't start: you left the chat meanwhile, or it took too long. Ask again to start it."
+    const val NOT_ASSISTANT = "Live opens in Prism's overlay, which needs Prism as the phone's digital assistant."
+
+    // What the model gets of live_mode, where that is more.
+    /** The turn that asked still runs, and Live needs the chat to itself. */
+    const val STARTS_AFTER = "Live starts by itself as soon as you have answered. Say only that you're starting it, in a few words."
+    const val ENDS_NOW = "Live ends now. Say nothing more."
+    /** For a session that takes up a request of the chat it began with. */
+    const val STAYS_ON = "Live is on, and nothing is left to do. Answer only: \"I'm listening.\""
+
+    /** How long after the owner's words Live may still start: later, they no longer expect the microphone to go on. */
+    const val WAIT_MS = 120_000L
+
+    /** Live asked for in chat [conversation], in what the owner sent at [saidAt] (elapsed realtime, ms). */
+    data class Asked(val conversation: String, val saidAt: Long) {
+        /** Whether it may start [now]: not once the owner left the chat ([leftAt]) after those words. */
+        fun holds(now: Long, leftAt: Long): Boolean = saidAt > leftAt && now - saidAt < WAIT_MS
+    }
+
+    /**
+     * The chat's [lines] (role to text) as Live's session gets them: without
+     * the exchanges that only started Live, which it would take up as a task.
+     */
+    fun forSession(lines: List<Pair<String, String>>): List<Pair<String, String>> = lines.filterIndexed { i, (role, text) ->
+        val started = if (role == "user") lines.getOrNull(i + 1) else role to text
+        started != "assistant" to STARTING
+    }
+}

@@ -54,6 +54,8 @@ enum class LocalCapability(val id: String) {
     OPEN_APP("is_open_app"),
     DEVICE_SETTING("is_device_setting"),
     TIMER("is_timer"),
+    LIVE_ON("is_live_on"),
+    LIVE_OFF("is_live_off"),
 }
 
 sealed class RouteDecision {
@@ -129,6 +131,10 @@ object JevProtocol {
         // Narrow on purpose: "ditch this permanent notification" was read as a setting (0.81) and switched DND.
         LocalCapability.DEVICE_SETTING to "Switch the phone's flashlight or Do Not Disturb, make it louder or quieter, mute or unmute it (\"Lauter\", \"Ton wieder an\"); nothing else (not notifications, Bluetooth, Wi-Fi, the screen, or how Prism behaves)",
         LocalCapability.TIMER to "Start a timer that runs for a length of time",
+        // Two options, not one and a second question: one call decides it.
+        LocalCapability.LIVE_ON to "Turn on Prism's own Live mode, a live, spoken conversation with Prism (\"Start live mode\", \"Go live\", \"Talk live with me\", \"Live-Modus an\"); " +
+            "not a live stream, broadcast, concert or score, and not a question about Live mode or a change to it",
+        LocalCapability.LIVE_OFF to "Turn off or end Prism's own Live mode (\"Stop live mode\", \"End Live\", \"Live-Modus aus\"); not other playback, streams or calls",
     )
 
     /**
@@ -136,7 +142,7 @@ object JevProtocol {
      * each other in one pass. `agent` is a T3 thread at once, `other` the
      * quick assistant (Koog): general knowledge, cooking, lookups and
      * the phone's own management stay on the phone. On the owner's labelled
-     * utterances (android/prompts/eval) this routes 164/165; the options
+     * utterances (android/prompts/eval) this routes 205/206; the options
      * before it routed 82%, sending "T3 thread" and "Change the wake word in
      * Prism" to Koog and every timer to `other`.
      */
@@ -167,6 +173,8 @@ object JevProtocol {
         JevQuestion.Bool(LocalCapability.OPEN_APP.id, "Does the user want to open or launch an app on the phone?"),
         JevQuestion.Bool(LocalCapability.DEVICE_SETTING.id, "Does the user want to change a phone setting like flashlight, volume, or do not disturb?"),
         JevQuestion.Bool(LocalCapability.TIMER.id, "Does the user want to start a timer?"),
+        JevQuestion.Bool(LocalCapability.LIVE_ON.id, "Does the user want to turn on Prism's Live mode, the spoken conversation with the assistant?"),
+        JevQuestion.Bool(LocalCapability.LIVE_OFF.id, "Does the user want to turn off Prism's Live mode, the spoken conversation with the assistant?"),
     )
 
     /** Call 2 (Smart Home): action, kind, whole-home, plus optional device/room choice. */

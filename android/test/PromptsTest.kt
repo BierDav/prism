@@ -115,11 +115,13 @@ class PromptsTest {
                     "didn't send it to a T3 thread. Its tools: `prism_run` (the phone's lookups and phone management, the " +
                     "smart home, the web, the owner's accounts), `take_screenshot` when the screen may be read, the T3 " +
                     "thread tools (ThreadTools: read, message and watch the owner's threads), `escalate_to_t3` (a new thread, " +
-                    "the chat staying Koog's) and `show_thread_status` (a thread's live status in the chat, or not). " +
+                    "the chat staying Koog's), `show_thread_status` (a thread's live status in the chat, or not) and " +
+                    "`live_mode` (Live on or off). " +
                     "The last lines change with the phone (time, battery, screen, a call).",
                 "System prompt" to SystemPrompt.quickAnswer(sample),
                 "escalate_to_t3 (tool description)" to SystemPrompt.ESCALATE_T3,
                 "status (the start tools' parameter)" to SystemPrompt.STATUS_PARAM,
+                "live_mode (tool description)" to SystemPrompt.LIVE_MODE,
             ),
             "level2/background.md" to md(
                 "Level 2: Koog in the background",

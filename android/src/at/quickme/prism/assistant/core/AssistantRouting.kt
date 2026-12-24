@@ -120,6 +120,7 @@ object LocalExecution {
                 LocalCapability.OPEN_APP -> "local_open_app"
                 LocalCapability.DEVICE_SETTING -> "local_setting"
                 LocalCapability.TIMER -> "local_timer"
+                LocalCapability.LIVE_ON, LocalCapability.LIVE_OFF -> "local_live"
             }
             else -> "local_multi"
         }

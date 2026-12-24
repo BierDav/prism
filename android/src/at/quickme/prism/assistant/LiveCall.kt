@@ -24,6 +24,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,6 +35,7 @@ import at.quickme.prism.AudioContext
 import at.quickme.prism.MediaSessions
 import at.quickme.prism.PrismAssistantService
 import at.quickme.prism.R
+import at.quickme.prism.assistant.core.LiveMode
 import at.quickme.prism.assistant.core.LiveSide
 import at.quickme.prism.assistant.core.MediaHandoff
 import at.quickme.prism.assistant.core.OwnerPlay
@@ -170,6 +172,61 @@ internal object LiveCall {
         coming = null
     }
 
+    /** Live asked for in words, until the overlay starts it. */
+    private var wanted by mutableStateOf<LiveMode.Asked?>(null)
+    /** The chat Live was asked for in ([ask]) and has yet to start in. */
+    val asked: String? get() = wanted?.takeIf { it.holds(SystemClock.elapsedRealtime(), leftAt) }?.conversation
+    /** When the owner last closed the overlay or went to another chat in it (elapsed realtime, ms): what they said until then opens no microphone any more. */
+    private var leftAt = 0L
+
+    /**
+     * The owner asked for Live in chat [conversation] ("Start live mode":
+     * Level 1, or live_mode in a turn). The overlay starts it, as from its
+     * button (the unlock, the microphone's permission), once no turn runs in
+     * the chat; not open (asked on the watch, in the app), it opens for it.
+     * Returns what to tell the owner. Main thread.
+     */
+    fun ask(context: Context, conversation: String): String {
+        val paused = current?.away == Away.Media
+        if (!paused && (current != null || resuming != null)) return LiveMode.ON_ALREADY
+        LiveConversation.setupProblem(context)?.let { return it }
+        AudioContext.now(context).voiceOff()?.let { return "$it." }
+        val asking = LiveMode.Asked(conversation, AssistantSession.live(conversation)?.saidAt ?: 0)
+        // The turn went on after the owner left: Live doesn't open over what they do now.
+        if (!asking.holds(SystemClock.elapsedRealtime(), leftAt)) return LiveMode.TOO_LATE
+        if (paused) {
+            reopen()
+            return LiveMode.BACK
+        }
+        wanted = asking
+        if (PrismAssistantService.openForLive()) return LiveMode.STARTING
+        forgetAsked()
+        return LiveMode.NOT_ASSISTANT
+    }
+
+    /** The overlay starts the Live asked for in [conversation] now; false when it is no longer wanted. */
+    fun takeAsked(conversation: String): Boolean = (asked == conversation).also { if (it) forgetAsked() }
+
+    /** The overlay closes, however it does, or shows another chat: also a turn still running there can't start Live any more. */
+    fun chatLeft() {
+        leftAt = SystemClock.elapsedRealtime()
+        forgetAsked()
+    }
+
+    /** The Live asked for doesn't start any more: the owner stopped the turn. */
+    fun forgetAsked() {
+        wanted = null
+    }
+
+    /** The owner asked, in the chat or on the watch, to turn Live off. Returns what to tell them. Main thread. */
+    fun turnOff(context: Context): String {
+        val on = current != null || resuming != null || asked != null
+        forgetAsked()
+        current?.end()
+        if (resuming != null) giveUp(context)
+        return if (on) LiveMode.OFF else LiveMode.NOT_ON
+    }
+
     /** Starts Live for [target]'s conversation, or goes on with [saved]; null while one runs already. */
     fun start(context: Context, target: AssistantSession, instructions: String, saved: LiveSaved? = null): LiveConversation? {
         if (current != null) return null
@@ -221,6 +278,7 @@ internal object LiveCall {
             },
         )
         tools.inbox = conversation.inbox
+        tools.endLive = { withContext(Dispatchers.Main.immediate) { current === conversation && conversation.endAsked() } }
         current = conversation
         conversationId = id
         endedWith = null
