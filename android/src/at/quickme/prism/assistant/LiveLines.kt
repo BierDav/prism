@@ -64,6 +64,9 @@ internal class LiveLines(private val chat: LiveChat, private val now: () -> Long
     /** Something the owner said isn't written down yet. */
     val ownerPending get() = lines.any { it.user && it.text == null }
 
+    /** How many of the owner's lines the chat has yet to get. */
+    val owners get() = lines.count { it.user }
+
     /** The owner said or [typed] [text]. A reply still coming goes on below it. */
     fun owner(text: String, typed: Boolean = false) {
         cutOff = false

@@ -225,6 +225,12 @@ late, without its voice having been heard: Live is asked to say it again, and on
 that is in the chat. A new session answers the chat's last line by itself, and
 gpt-realtime is asked to, unless that turn ran a tool.
 
+A result that Live had but didn't get to say before its session dropped is said
+by the next one, or by Prism while Live is muted (`assistant/LiveGiven.kt`).
+Nothing tells what a reply was about, so each counts for one result, and only for
+one that Live had as it began. The others count as said once Live has been silent
+for 5 s.
+
 A new GPT-Live session also hands on the chat's last task again. In a test it did
 so in five of seven cases, although it was told not to. Prism recognizes it: the
 same words as a task of this call, which aren't what you said last in the new
@@ -279,16 +285,19 @@ never kept, so a sentence you were in the middle of is lost.
   again. A result that you hadn't heard yet is said, a reply cut off in the
   middle from that piece on.
 - **Paused for media, it comes back paused,** without a sound, and still waits for
-  you to pause that app. If the media stopped while Prism was gone, Live stays
-  paused until you tap Resume: nobody saw what stopped it. Paused for something
-  you started yourself, it waits for no pause then either.
-- **A question Live was still answering is answered again.** Muted, that waits
-  for the unmute.
+  you to pause that app, also if it only loads just then. If the media stopped
+  while Prism was gone, Live stays paused until you tap Resume: nobody saw what
+  stopped it. Paused for something you started yourself, it waits for no pause
+  then either.
+- **A question Live was still answering is answered again,** also one that you
+  asked while a task ran. Muted, that waits for the unmute, or for what you type
+  instead.
 
 After an update, Android's `MY_PACKAGE_REPLACED` brings Live back
 (`BootReceiver.kt`), else Android's restart of Prism's services. The wake lock
-and the notification ("Coming back…", with Hang up and Mute) hold meanwhile. A
-phone call that is on by then comes first.
+and the notification ("Coming back…", with Hang up and Mute) hold meanwhile.
+Tapped, it opens Live as soon as it is back. A phone call that is on by then
+comes first.
 
 Live stays ended after you ended it, a force stop, a reboot, more than 10 minutes
 without the process (a microphone that opens by itself would be a surprise), or a

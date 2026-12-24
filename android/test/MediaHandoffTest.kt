@@ -651,6 +651,27 @@ class MediaHandoffTest {
     }
 
     @Test
+    fun what_only_loads_as_prism_is_back_is_followed_too() {
+        val phone = Phone().apply { listening = false; paused = true }
+        val film = phone.App().apply { set(MediaState.Loading) }
+        phone.at(4_000) { film.set(MediaState.Playing) }
+        phone.at(60_000) { film.set(MediaState.Paused) }
+        runBlocking { phone.handoff.goOn(film) }
+        assertEquals(listOf("resume"), phone.log)
+        assertTrue(phone.clock >= 60_000, "back at ${phone.clock}")
+    }
+
+    @Test
+    fun what_never_loads_leaves_live_paused() {
+        val phone = Phone().apply { listening = false; paused = true }
+        val film = phone.App().apply { set(MediaState.Loading) }
+        phone.at(4_000) { film.set(MediaState.Stopped) }
+        runBlocking { phone.handoff.goOn(film) }
+        assertFalse(phone.listening)
+        assertTrue(phone.log.single().startsWith("stays paused"), "${phone.log}")
+    }
+
+    @Test
     fun what_stopped_while_prism_was_gone_leaves_live_paused_until_reopened() {
         val phone = Phone().apply { listening = false; paused = true }
         val film = phone.App().apply { set(MediaState.Paused) }
