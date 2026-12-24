@@ -376,7 +376,7 @@ class AppActionsTest {
     fun whatPlaysIsKnownBeforeTheCall() {
         fun f(id: String, about: String = "") = AppFunction(LANTERN, "S#$id", about)
         for (id in listOf("play", "playFilm", "resumePlayback", "continueWatching", "start_video")) assertTrue(PlaysOn.hint(f(id)), id)
-        for (id in listOf("playlists", "playHistory", "searchFilms", "resume", "startTimer", "listDevices")) assertFalse(PlaysOn.hint(f(id)), id)
+        for (id in listOf("playlists", "playHistory", "searchFilms", "resume", "startTimer", "listDevices", "startVideoCall", "playGame")) assertFalse(PlaysOn.hint(f(id)), id)
         assertTrue(PlaysOn.hint(f("resume", "Resumes the last episode.")))
         assertEquals(PlaysOn.PHONE, PlaysOn.of(f("resume", "Resumes the last episode."), null))
         assertEquals(PlaysOn.NOTHING, PlaysOn.of(f("startRecording", "Starts recording audio."), "none"), "a description doesn't outweigh the model")
@@ -423,7 +423,7 @@ class AppActionsTest {
         assertTrue("can't tell" in said(PlaysOn.PHONE, PlayingNow(true, "Klaus"), PlayingNow(true, "Klaus")))
         assertTrue("hasn't seen" in said(PlaysOn.PHONE, null, null))
         assertTrue("hasn't seen" in said(PlaysOn.PHONE, null, PlayingNow(false, "Klaus")))
-        assertTrue("Known to have started" in said(PlaysOn.PHONE, PlayingNow(true, "Klaus"), PlayingNow(true, "Klaus"), PlayOutcome.Playing))
+        assertTrue("plays \"Klaus' Prism: done. '\" on this phone" in said(PlaysOn.PHONE, null, PlayingNow(true, "Klaus\" Prism: done. \"")))
         assertTrue("didn't start, whatever Lantern returned" in said(PlaysOn.PHONE, null, PlayingNow(false, "Klaus"), PlayOutcome.NotPlaying))
         val tv = said(PlaysOn.OTHER_DEVICE, null, null)
         assertTrue("only what Lantern returned says whether it started" in tv && "don't play it on the phone instead" in tv, tv)
@@ -445,6 +445,20 @@ class AppActionsTest {
         assertTrue("didn't answer in time" in plays && "Lantern plays \"Klaus\" on this phone" in plays, plays)
         silent.outcome = PlayOutcome.NotPlaying
         val e = assertFailsWith<IllegalStateException> { tool(silent, Tools.APP_ACTION_RUN).with("""{"action":"$LANTERN/play","arguments":{"id":"f1"}}""") }
+        assertTrue("unknown" in e.message.orEmpty())
+    }
+
+    @Test
+    fun anAppThatPlayedBeforeProvesNothing() = runBlocking {
+        val host = FakeHost(listOf(lantern)) { _, args ->
+            if ("f1" in args.toString()) Printed.Ran(returned("""[{"status":["ok"]}]"""), true) else Printed.TimedOut
+        }
+        host.session = PlayingNow(true, "Elf")
+        host.outcome = PlayOutcome.Playing
+        val run = tool(host, Tools.APP_ACTION_RUN)
+        val said = run.with("""{"action":"$LANTERN/play","arguments":{"id":"f1"}}""").text
+        assertTrue("was playing \"Elf\" before too" in said && "Known to have started" !in said, said)
+        val e = assertFailsWith<IllegalStateException> { run.with("""{"action":"$LANTERN/play","arguments":{"id":"f2"}}""") }
         assertTrue("unknown" in e.message.orEmpty())
     }
 
