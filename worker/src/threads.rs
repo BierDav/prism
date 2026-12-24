@@ -433,7 +433,7 @@ async fn replace_finish(
     now: i64,
 ) -> Result<(), String> {
     match prior {
-        Some(p) if p.state == THREAD_SENT && p.run_id != row.run_id => {
+        Some(p) if p.state == THREAD_SENT && turn(p) != turn(row) => {
             client
                 .save_thread_finish_with_push(row, &cleared_notification(p, now), now)
                 .await
@@ -1044,6 +1044,18 @@ pub(crate) async fn retry_preparation(
     axum::extract::Path(id): axum::extract::Path<String>,
     device: Option<axum::Extension<crate::authorize::DeviceIdentity>>,
     axum::Json(request): axum::Json<RetryRequest>,
+) -> Result<axum::Json<Value>, (axum::http::StatusCode, axum::Json<Value>)> {
+    // The phone shows the owner why.
+    prepare_again(&state, id, device, request)
+        .await
+        .map_err(|(status, error)| (status, axum::Json(json!({"error": error}))))
+}
+
+async fn prepare_again(
+    state: &crate::http::AppState,
+    id: String,
+    device: Option<axum::Extension<crate::authorize::DeviceIdentity>>,
+    request: RetryRequest,
 ) -> ConversationReply {
     use axum::http::StatusCode;
     const NOTHING: (StatusCode, &str) = (
@@ -1074,9 +1086,9 @@ pub(crate) async fn retry_preparation(
     let agent = state.client.get_agent(&id).await.map_err(unavailable)?;
     let (host, machine, via) = match &agent {
         Some(a) => (a.host.clone(), a.client.clone(), a.environment_id.clone()),
-        None => conversation_route(&state, &id).await?,
+        None => conversation_route(state, &id).await?,
     };
-    let hub = crate::agent_attachments::hub_for_thread(&state, &host, &machine).await;
+    let hub = crate::agent_attachments::hub_for_thread(state, &host, &machine).await;
     let (source, environment) = hub.thread_route(&host, &machine, &via);
     let raw = hub
         .call(
@@ -1140,12 +1152,36 @@ pub(crate) async fn retry_preparation(
         });
     }
     // T3 is at it: a failure to note that here only delays what Prism shows.
-    if let Some(agent) = agent
-        && let Err(err) = crate::agents::finish_retry(&state.client, agent, now).await
-    {
+    let noted = match agent {
+        Some(agent) => crate::agents::finish_retry(&state.client, agent, now).await,
+        None => follow_again(&state.client, &id, &run.run_id, now).await,
+    };
+    if let Err(err) = noted {
         eprintln!("prism-worker: noting the retry of {id} failed: {err}");
     }
     Ok(axum::Json(json!({"ok": true})))
+}
+
+/// T3 runs `run` of thread `id` again, after its end was dealt with: the
+/// next scan follows it, or concludes it if it has ended by then.
+async fn follow_again(client: &PrismClient, id: &str, run: &str, now: i64) -> Result<(), String> {
+    let rows = client
+        .list_thread_finishes(&[])
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(prior) = rows.iter().find(|r| r.thread_id == id) else {
+        return Ok(());
+    };
+    let row = ThreadFinishRow {
+        run_id: run.into(),
+        state: THREAD_ACTIVE.into(),
+        status: String::new(),
+        body: String::new(),
+        finished_at: 0,
+        updated_at: now,
+        ..prior.clone()
+    };
+    replace_finish(client, Some(prior), &row, now).await
 }
 
 fn conversation_error(error: crate::t3::T3Error) -> (axum::http::StatusCode, &'static str) {
@@ -1554,35 +1590,39 @@ mod tests {
     #[tokio::test]
     async fn a_failed_turn_retried_as_the_same_run_notifies_again() {
         let r = rig().await;
-        for t in ["t1", "t2"] {
-            r.list(t, "running", "run-1", NOW, json!({}));
-        }
+        r.list("t1", "running", "run-1", NOW, json!({}));
         r.scan(NOW).await;
-        for t in ["t1", "t2"] {
-            r.ended(t, "failed", "run-1", NOW + 20, "");
-        }
+        r.ended("t1", "failed", "run-1", NOW + 20, "");
         r.scan(NOW + 30).await;
-        assert_eq!(r.sent().len(), 2);
 
-        // Dealt with in T3: the push that takes it back names the same turn.
-        r.set_read("t2", "settled", json!(true));
-        r.list("t1", "running", "run-1", NOW + 40, json!({}));
+        // Prism's Retry: it fails again before a scan sees it running.
+        follow_again(&r.client, "t1", "run-1", NOW + 40)
+            .await
+            .unwrap();
+        r.ended("t1", "failed", "run-1", NOW + 50, "");
         r.scan(NOW + 60).await;
-        let turn = format!("t2:run-1:{}", NOW + 20);
-        let cleared = r.cleared();
-        assert_eq!(cleared.len(), 1, "{cleared:?}");
-        assert_eq!(cleared[0]["key"], format!("thread.cleared:{turn}"));
-        assert!(
-            r.sent()
-                .iter()
-                .any(|m| m["key"] == format!("thread.finished:{turn}"))
-        );
 
-        r.ended("t1", "completed", "run-1", NOW + 70, "Done.");
+        // T3's own.
+        r.list("t1", "running", "run-1", NOW + 70, json!({}));
         r.scan(NOW + 90).await;
-        let sent = r.sent();
-        assert_eq!(sent.len(), 3);
-        assert_eq!(sent[2]["key"], "thread.finished:t1:run-1");
+        r.ended("t1", "completed", "run-1", NOW + 100, "Done.");
+        r.scan(NOW + 120).await;
+
+        let keys = |pushes: Vec<Value>| -> Vec<String> {
+            pushes
+                .iter()
+                .map(|m| m["key"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let failures = [NOW + 20, NOW + 50].map(|at| format!("t1:run-1:{at}"));
+        let finished = failures
+            .clone()
+            .map(|turn| format!("thread.finished:{turn}"));
+        assert_eq!(keys(r.sent())[..2], finished);
+        assert_eq!(keys(r.sent())[2..], ["thread.finished:t1:run-1"]);
+        // Each failure is taken back by its own turn once it runs again.
+        let cleared = failures.map(|turn| format!("thread.cleared:{turn}"));
+        assert_eq!(keys(r.cleared()), cleared);
     }
 
     #[tokio::test]
