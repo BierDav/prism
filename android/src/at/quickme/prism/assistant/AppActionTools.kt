@@ -28,12 +28,16 @@ import at.quickme.prism.assistant.core.AppType
 import at.quickme.prism.assistant.core.Args
 import at.quickme.prism.assistant.core.DirectAction
 import at.quickme.prism.assistant.core.DirectActions
+import at.quickme.prism.assistant.core.PlayOutcome
 import at.quickme.prism.assistant.core.PlayingNow
 import at.quickme.prism.assistant.core.PlaysOn
 import at.quickme.prism.assistant.core.ToolArgumentException
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.withoutPrisms
 import kotlinx.serialization.json.JsonObject
+
+/** What an app answered when it was asked to play, and whether this phone saw it play. */
+internal data class Played(val printed: AppActionResults.Printed, val outcome: PlayOutcome)
 
 /** What [AppActionRunner] needs of the phone. */
 internal interface AppActionHost {
@@ -55,7 +59,7 @@ internal interface AppActionHost {
      * plays or didn't in time; what [ask] throws is thrown here, and what was
      * let go comes back. [elsewhere]: it is to play on another device.
      */
-    suspend fun play(pkg: String, elsewhere: Boolean, ask: suspend () -> AppActionResults.Printed): AppActionResults.Printed
+    suspend fun play(pkg: String, elsewhere: Boolean, ask: suspend () -> AppActionResults.Printed): Played
 
     /** Lets a playback start ([mark] names this very call, AppActionArgs.mark), or throws what the model must do first. */
     fun guard(mark: String, app: String)
@@ -79,7 +83,7 @@ internal class AppActionRunner(private val host: AppActionHost) {
     }
 
     suspend fun run(app: ActionApp, f: AppFunction, given: JsonObject, said: String?, open: Boolean?): ToolOutput {
-        if (!app.allowed && !app.androidAsks) return ask(app)
+        if (!app.allowed) return ask(app)
         if (!f.enabled) throw IllegalStateException("${app.name} has ${f.ref} switched off right now.")
         if (!f.callable) throw IllegalStateException("Prism can't run ${f.ref}: it needs an argument Prism has no way to give.")
         val args = AppActionArgs.check(f, given)
@@ -90,11 +94,15 @@ internal class AppActionRunner(private val host: AppActionHost) {
         // During a phone call, wherever it plays: "on the TV" is only the model's word.
         host.guard(AppActionArgs.mark(f, args), app.name)
         val before = host.playing(app.pkg)
-        val printed = host.play(app.pkg, elsewhere = on == PlaysOn.OTHER_DEVICE) {
+        val (printed, outcome) = host.play(app.pkg, elsewhere = on == PlaysOn.OTHER_DEVICE) {
             host.run(f, args, screen).also { if (it is AppActionResults.Printed.Failed) throw failure(app, f, it) }
         }
         val after = if (on == PlaysOn.PHONE) host.playing(app.pkg) else null
-        return ToolOutput(tell(app, f, printed, screen, AppActionResults.playback(app.name, on, before, after)))
+        val playback = AppActionResults.playback(app.name, on, outcome, before, after)
+        if (printed == AppActionResults.Printed.TimedOut && outcome == PlayOutcome.Playing) {
+            return ToolOutput("${app.name} didn't answer in time for ${f.ref}, but it plays. $playback")
+        }
+        return ToolOutput(tell(app, f, printed, screen, playback))
     }
 
     private fun tell(app: ActionApp, f: AppFunction, printed: AppActionResults.Printed, screen: AppScreen?, playback: String?): String = when (printed) {
@@ -137,7 +145,7 @@ internal fun appActionTools(host: AppActionHost): List<AssistantTool> = listOf(
             val app = args.optString("app")
             args.optString("action")?.trim()?.takeIf { it.isNotEmpty() }?.let { ref ->
                 val one = AppActionSearch.one(host.apps(), ref)
-                return ToolOutput(if (one.app.allowed || one.app.androidAsks) AppActionSearch.full(one) else AppActionSearch.list(listOf(one)))
+                return ToolOutput(if (one.app.allowed) AppActionSearch.full(one) else AppActionSearch.list(listOf(one)))
             }
             val query = args.optString("query").orEmpty()
             val apps = host.apps()
@@ -149,7 +157,7 @@ internal fun appActionTools(host: AppActionHost): List<AssistantTool> = listOf(
                     else "No app action matches. Apps that offer some: ${names.take(40).joinToString(", ")}. Search by one of them, or with other words.",
                 )
             }
-            found.singleOrNull()?.takeIf { it.app.allowed || it.app.androidAsks }?.let { return ToolOutput(AppActionSearch.full(it)) }
+            found.singleOrNull()?.takeIf { it.app.allowed }?.let { return ToolOutput(AppActionSearch.full(it)) }
             return ToolOutput(AppActionSearch.list(found))
         }
     },

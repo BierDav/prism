@@ -284,13 +284,15 @@ object AppActionText {
         }
     }
 
-    /** What [f] returns, in a line: its description and the fields it has. */
-    fun returns(f: AppFunction): String {
-        val t = f.resolve(f.returns)
-        val said = line(f.returnsDescription.ifEmpty { t.description }, FIELD)
-        val shape = shape(f, t, 0)
-        return listOf(shape, said).filter { it.isNotEmpty() }.joinToString(": ")
+    /** What the app says [f] does and returns: its own words, in quotes they can't end. */
+    fun quoted(f: AppFunction): String {
+        val returned = line(f.returnsDescription.ifEmpty { f.resolve(f.returns).description }, FIELD)
+        val said = line(f.description, LONG).ifEmpty { f.name } + if (returned.isEmpty()) "" else " Returns: $returned"
+        return "\"" + said.replace('"', '\'') + "\""
     }
+
+    /** What [f] returns: the fields it has. */
+    fun returns(f: AppFunction): String = shape(f, f.returns, 0)
 
     private fun shape(f: AppFunction, type: AppType, depth: Int): String {
         val t = f.resolve(type)

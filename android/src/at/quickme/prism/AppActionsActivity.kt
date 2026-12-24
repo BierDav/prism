@@ -5,8 +5,6 @@
 
 package at.quickme.prism
 
-import android.app.AppInteractionManager
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
@@ -21,7 +19,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
@@ -29,7 +26,6 @@ import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -96,17 +92,6 @@ private fun AppActionsScreen(onBack: () -> Unit) {
                 problem = e.message
             }
         },
-        onAndroid = {
-            // Android's own page of the apps this one may use (37.2, with Android's own way only).
-            try {
-                context.startActivity(
-                    Intent(AppInteractionManager.ACTION_MANAGE_INTERACTOR_ACCESS)
-                        .putExtra(AppInteractionManager.EXTRA_INTERACTOR_PACKAGE_NAME, context.packageName),
-                )
-            } catch (_: ActivityNotFoundException) {
-                problem = "Android has no page for this"
-            }
-        },
         onBack = onBack,
     )
 }
@@ -119,7 +104,6 @@ internal fun AppActionsContent(
     throughShell: Boolean,
     onThroughShell: (Boolean) -> Unit,
     onAllow: (ActionApp, Boolean) -> Unit,
-    onAndroid: () -> Unit,
     onBack: () -> Unit,
 ) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -159,12 +143,6 @@ internal fun AppActionsContent(
                 problem != null -> item { Panel { Text(problem, style = MaterialTheme.typography.bodyMedium, color = quiet) } }
                 apps == null -> item { Panel { LoadingIndicator(Modifier.size(36.dp).align(Alignment.CenterHorizontally)) } }
                 apps.isEmpty() -> item { Panel { Text("No app on this phone offers actions.", style = MaterialTheme.typography.bodyMedium, color = quiet) } }
-                apps.any { it.androidAsks } -> item {
-                    Panel {
-                        Text("Android asks you before Prism uses an app the first time, and keeps your answers.", style = MaterialTheme.typography.bodyMedium, color = quiet)
-                        TextButton(onClick = onAndroid, shapes = ButtonDefaults.shapes()) { Text("See them in Android's settings") }
-                    }
-                }
                 else -> {
                     item {
                         SettingGroup(apps.size) { i, shape ->

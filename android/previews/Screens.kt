@@ -114,7 +114,7 @@ private fun AppActionsPreview() = Themed {
             app("Lantern", "com.example.lantern", true, "searchFilms", "play", "continueWatching", "listDevices", "pause"),
             app("Paper Notes", "com.example.notes", false, "addNote", "searchNotes"),
         ),
-        problem = null, throughShell = true, onThroughShell = {}, onAllow = { _, _ -> }, onAndroid = {}, onBack = {},
+        problem = null, throughShell = true, onThroughShell = {}, onAllow = { _, _ -> }, onBack = {},
     )
 }
 
@@ -125,7 +125,7 @@ private fun AppActionsOffPreview() = Themed {
     AppActionsContent(
         null,
         problem = "Android lets only the assistants on its own list use other apps' actions, and Prism isn't on it.",
-        throughShell = false, onThroughShell = {}, onAllow = { _, _ -> }, onAndroid = {}, onBack = {},
+        throughShell = false, onThroughShell = {}, onAllow = { _, _ -> }, onBack = {},
     )
 }
 

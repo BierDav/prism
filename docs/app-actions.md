@@ -8,7 +8,7 @@ Why it works this way is in [ADR 0008](decisions/0008-app-actions.md).
 
 ## Switching it on
 
-On the **Phone** tab, **App actions** (Android 16 and later):
+On the **Phone** tab, **App actions** (Android 17 and later):
 
 1. **Go around Android's agent list**: off by default. Android lets only the
    assistants on its own list use other apps' actions, and Prism isn't on it.
@@ -49,7 +49,8 @@ it or one failed.
 
 `AppActionRunner` (`assistant/AppActionTools.kt`) does, in this order:
 
-1. The owner allowed the app, else its card and nothing runs.
+1. The owner allowed the app, else its card and nothing runs. This is checked
+   once more just before the app is asked.
 2. The arguments fit the declared parameters, else the model gets every
    problem at once (`AppActionArgs`). Numbers keep the kind the app declared:
    Android tells a whole number from a decimal one by its decimal point.
@@ -70,7 +71,9 @@ starts playback, or when the model asks (`open_screen`); of several, none is.
 
 Whether an action plays is known before it runs: the model says so
 (`playback`), and an action whose name says so (`play`, `resumePlayback`,
-`continueWatching`) counts even if the model doesn't.
+`continueWatching`) counts even if the model says it doesn't. A description
+that speaks of media (`resume`: "Resumes the last episode") counts only while
+the model says nothing.
 
 Such a call goes through `MediaPlaybacks.play` (`assistant/MediaPlaybacks.kt`),
 as `media_control`'s play does: Live makes way before the app is asked, and
@@ -79,7 +82,8 @@ comes back when the owner pauses, or when nothing plays in time
 device Live stays, unless the app shows that playback on this phone too.
 
 "Known to have started" is said only when the app's media session on this phone
-plays something it didn't before (Prism's notification listener reads it). For
+plays something it didn't before (Prism's notification listener reads it). When
+nothing began in time, the model is told to say so, whatever the app returned. For
 another device there may be no session, so only the app's own result counts, and
 the model is told so.
 

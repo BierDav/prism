@@ -76,8 +76,8 @@ internal object AppActions {
         version.update { it + 1 }
     }
 
-    /** Whether this Android has app actions at all (16 and later). */
-    val supported: Boolean = Build.VERSION.SDK_INT >= 36
+    /** Whether this Android can list and run them for others (17 and later; 16 has them, but neither way to them). */
+    val supported: Boolean = Build.VERSION.SDK_INT >= 37
 
     /** How many apps the owner lets Prism use. */
     fun allowed(c: Context): Int = consent(c).allowed.size
@@ -130,7 +130,7 @@ internal object AppActions {
     private fun named(c: Context, read: Read, allowed: Boolean = false): List<ActionApp> {
         val consent = consent(c)
         return read.byPackage.filterKeys { !allowed || it in consent.allowed }.map { (pkg, functions) ->
-            ActionApp(pkg, label(c, pkg), consent.allows(pkg, certificate(c, pkg)), functions, androidAsks = read.route.androidAsks)
+            ActionApp(pkg, label(c, pkg), consent.allows(pkg, certificate(c, pkg)), functions)
         }.sortedWith(compareByDescending<ActionApp> { it.allowed }.thenBy { it.name.lowercase() })
     }
 
@@ -172,23 +172,18 @@ internal object AppActions {
 
             override suspend fun run(f: AppFunction, args: JsonObject, screen: AppScreen?): AppActionResults.Printed {
                 val route = read(c, FRESH_MS).route
+                // As it is now: making way for a playback and reading the apps take time, and the owner may have switched it off.
+                check(consent(c).allows(f.pkg, certificate(c, f.pkg))) { "Not run: the owner no longer lets Prism use ${label(c, f.pkg)}." }
                 return running.async {
-                    val printed = route.run(f, args, screen)
-                    when (printed) {
-                        is AppActionResults.Printed.Failed -> stale = true
-                        // The owner agreed in Android's question: from now on Prism offers the app's actions directly.
-                        is AppActionResults.Printed.Ran -> if (route.androidAsks && !consent(c).allows(f.pkg, certificate(c, f.pkg))) allow(c, f.pkg, true)
-                        AppActionResults.Printed.TimedOut -> Unit
-                    }
-                    printed
+                    route.run(f, args, screen).also { if (it is AppActionResults.Printed.Failed) stale = true }
                 }.await()
             }
 
-            override suspend fun play(pkg: String, elsewhere: Boolean, ask: suspend () -> AppActionResults.Printed): AppActionResults.Printed {
+            override suspend fun play(pkg: String, elsewhere: Boolean, ask: suspend () -> AppActionResults.Printed): Played {
                 // On its own: play stops waiting once the app plays, and that may be before the app has answered.
                 val answer = running.async(start = CoroutineStart.LAZY) { ask() }
                 var asked = false
-                try {
+                val outcome = try {
                     MediaPlaybacks.play(c, pkg, elsewhere) {
                         asked = true
                         answer.await()
@@ -197,7 +192,7 @@ internal object AppActions {
                     if (!asked) answer.cancel()
                 }
                 check(asked) { "${label(c, pkg)} wasn't asked to play: the phone's sound wasn't free, or Live ended first." }
-                return answer.await()
+                return Played(answer.await(), outcome)
             }
 
             override fun playing(pkg: String): PlayingNow? = MediaSessions.list(c).map { it.info }.filter { it.pkg == pkg }
