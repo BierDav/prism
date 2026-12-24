@@ -174,8 +174,11 @@ enum class PlaysOn(val word: String) {
         }
 
         private val STARTS = setOf("play", "resume", "continue", "shuffle", "stream", "listen", "watch", "start", "cast")
-        /** "playList", "playStoreOpen", "playCount": not a verb there; "playGame", "playMove": no media. */
-        private val NOT_PLAYING = setOf("list", "lists", "store", "count", "history", "status", "services", "game", "games", "move")
+        /** "playList", "playStoreOpen", "playCount": not a verb there. */
+        private val NOT_PLAYING = setOf("list", "lists", "store", "count", "history", "status", "services")
+        /** "playGame", "startMove": no media, unlike "watchGame". */
+        private val GAMES = setOf("game", "games", "move")
+        private val WATCHING = setOf("watch", "stream", "listen", "cast")
         private val MEDIA = Regex(
             "\\b(play(s|ing|back)?|media|music|songs?|albums?|podcasts?|radio|audio|videos?|films?|movies?|episodes?|series|streams?|streaming|watching|listening)\\b",
             RegexOption.IGNORE_CASE,
@@ -193,7 +196,8 @@ enum class PlaysOn(val word: String) {
         private fun inName(f: AppFunction): Boolean? {
             val words = f.name.replace(Regex("([a-z0-9])([A-Z])"), "$1 $2").split(Regex("[^A-Za-z0-9]+")).map { it.lowercase() }.filter { it.isNotEmpty() }
             val verb = words.firstOrNull() ?: return false
-            if (verb !in STARTS || words.getOrNull(1) in NOT_PLAYING || "call" in words) return false
+            val what = words.getOrNull(1)
+            if (verb !in STARTS || what in NOT_PLAYING || what in GAMES && verb !in WATCHING || words.last() == "call") return false
             return if (verb == "play" || MEDIA.containsMatchIn(words.drop(1).joinToString(" "))) true else null
         }
     }
@@ -269,12 +273,13 @@ object AppActionResults {
             on == PlaysOn.OTHER_DEVICE ->
                 "Prism can't see playback on another device: only what $app returned says whether it started and where. " +
                     "Say that it plays only if the result says so; if the result names a problem (not reachable, several match, a code needed), tell the owner that, and don't play it on the phone instead."
+            // Before its session: one that still loads counts as playing there.
+            outcome == PlayOutcome.NotPlaying ->
+                "Nothing began to play on this phone in time. Say that it didn't start, whatever $app returned, unless that names another device it plays on."
             outcome == PlayOutcome.Playing || after?.playing == true && (before?.playing != true || before.title != after.title) ->
                 "Known to have started: $app plays ${what ?: "now"} ${if (after?.cast == true) "on another device (cast)" else "on this phone"}."
             after?.playing == true ->
                 "$app was playing ${what ?: "already"} before too, so Prism can't tell whether this changed it: go by what $app returned."
-            outcome == PlayOutcome.NotPlaying ->
-                "Nothing began to play on this phone in time. Say that it didn't start, whatever $app returned, unless that names another device it plays on."
             else ->
                 "Prism hasn't seen $app play on this phone. Say that it plays only if what $app returned says so; else say that you asked $app to play it."
         }

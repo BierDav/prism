@@ -306,7 +306,7 @@ object AppActionText {
                 else -> ""
             } }
             AppType.Kind.LIST -> "list of " + (t.item?.let { shape(f, it, depth + 1) } ?: "values")
-            AppType.Kind.PARCELABLE -> if (t.name == AppScreens.PENDING_INTENT) "a screen of the app to open" else t.name.substringAfterLast('.')
+            AppType.Kind.PARCELABLE -> if (t.name == AppScreens.PENDING_INTENT) "a screen of the app to open" else name(t.name.substringAfterLast('.'))
             AppType.Kind.TEXT -> "text"
             AppType.Kind.BOOLEAN -> "true or false"
             AppType.Kind.UNKNOWN, AppType.Kind.ONE_OF, AppType.Kind.BYTES -> "data"
