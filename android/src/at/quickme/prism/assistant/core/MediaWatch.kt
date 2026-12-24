@@ -195,6 +195,8 @@ class MediaWatch(private val before: MediaNow, private val askedAt: Long = Long.
 
     /** Where it stands, with [now] seen at [at]. */
     fun at(now: MediaNow, at: Long): Step {
+        // Not judged since (what plays is only looked at while something else is asked for): it no longer counts.
+        again = false
         if (now.on) return goesOn(now, at)
         val was = stopped
         if (was == null) {
