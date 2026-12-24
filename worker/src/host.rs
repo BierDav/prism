@@ -2595,6 +2595,10 @@ pub async fn main() -> Result<(), Failure> {
         None
     };
     let network = rocky_sdk::Network::Borrowed(attachment.transport());
+    if env("PRISM_HOST_ROUTINE_SEALS").as_deref() == Some("off") {
+        eprintln!("prism-worker: host: leaves routine seals to the other admins");
+        rocky_prism::seal_routinely(false);
+    }
     let client = Arc::new(open_replica(&settings.data_dir, network, env).await?);
     let status = client.admin_status().await?;
     eprintln!(
