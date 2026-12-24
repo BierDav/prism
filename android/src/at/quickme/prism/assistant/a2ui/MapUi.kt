@@ -63,6 +63,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import at.quickme.prism.R
 import at.quickme.prism.assistant.MapRoutes
+import at.quickme.prism.assistant.core.MapLayout
 import at.quickme.prism.assistant.core.MapParts
 import at.quickme.prism.assistant.core.PrismCatalog
 import at.quickme.prism.ui.BrandFamily
@@ -136,7 +137,7 @@ internal fun PlacesMap(content: MapParts.Content, modifier: Modifier = Modifier)
 /** Google wants this shown, in these words, with every walking route. */
 @Composable
 private fun WalkWarning(content: MapParts.Content, modifier: Modifier) {
-    if (content.lines.any { it.route == "walk" && it.path != null }) Text(
+    if (content.lines.any { it.route == "walk" && it.way != null }) Text(
         "Walking routes are in beta and might sometimes be missing clear sidewalks or pedestrian paths.",
         modifier, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
@@ -185,8 +186,8 @@ private fun MapCanvas(content: MapParts.Content, interactive: Boolean, modifier:
             }
             lifecycle.addObserver(observer)
             view.getMapAsync { map ->
-                ink.draw(map, content)
-                show(view, map, content, lite = !interactive)
+                ink.ground(map, content)
+                show(view, map, content, ink, interactive)
             }
             onDispose {
                 lifecycle.removeObserver(observer)
@@ -199,17 +200,26 @@ private fun MapCanvas(content: MapParts.Content, interactive: Boolean, modifier:
     }
 }
 
-/** Puts all of [content] in view. */
-private fun show(view: MapView, map: GoogleMap, content: MapParts.Content, lite: Boolean) {
+/** Puts all of [content] in view, with its markers, names and times where they fit there. */
+private fun show(view: MapView, map: GoogleMap, content: MapParts.Content, ink: MapInk, interactive: Boolean) {
     val density = view.resources.displayMetrics.density.toDouble()
     val bounds = MapParts.bounds(content) ?: return
+    fun markers() {
+        val (width, height) = view.width / density to view.height / density
+        val logo = MapLayout.Box(0.0, height - 30, 78.0, height)
+        val close = MapLayout.Box(0.0, 0.0, 60.0, 60.0)
+        ink.markers(map, content, width, height, if (interactive) listOf(logo, close) else listOf(logo))
+    }
     fun fit() {
         // The world is 256 dp wide at zoom 0, but in lite mode less on most screens, so it is measured: a degree at zoom 10.
         map.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(0.0, 0.0), 10f))
         fun x(longitude: Double) = map.projection.toScreenLocation(LatLng(0.0, longitude)).x
         val world = (x(1.0) - x(0.0)) * 360 / 1024 / density
-        val camera = MapParts.camera(bounds, view.width / density, view.height / density, world, whole = lite)
+        val camera = MapParts.camera(bounds, view.width / density, view.height / density, world, whole = !interactive)
         map.moveCamera(CameraUpdateFactory.newLatLngZoom(latLng(camera.center), camera.zoom.toFloat()))
+        markers()
+        // Closer up there is room for more.
+        if (interactive) map.setOnCameraIdleListener(::markers)
     }
     // How close it can look depends on the view's size.
     if (view.width > 0 && view.height > 0) fit()

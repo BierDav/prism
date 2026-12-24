@@ -35,11 +35,11 @@ object MapParts {
     /** A pin: its [label] and [detail], and what stands in it: [badge] (a number or a letter), else [icon] (a Material Symbols name). */
     data class Marker(val at: Point, val label: String, val detail: String, val badge: String, val icon: String)
 
-    /** Joins [points] straight, or by [route] (one of [TRAVEL]) along [path], once that is known (assistant/MapRoutes.kt). */
-    data class Line(val points: List<Point>, val route: String?, val path: List<Point>? = null)
+    /** Joins [points] straight, or by [route] (one of [TRAVEL]) on its [way], once that is known (assistant/MapRoutes.kt). */
+    data class Line(val points: List<Point>, val route: String?, val way: Route? = null)
 
-    /** A route as the gateway's compute_route tells it; [summary] is for the model, with the link Google wants shown. */
-    data class Route(val path: List<Point>, val summary: String)
+    /** A route as the gateway's compute_route tells it: its [path], how many [minutes] it takes, and a [summary] for the model, with the link Google wants shown. */
+    data class Route(val path: List<Point>, val minutes: Int, val summary: String)
 
     /** A circle around [center], [radius] metres wide on each side. */
     data class Circle(val center: Point, val radius: Double)
@@ -87,7 +87,7 @@ object MapParts {
 
     /** The smallest box around all of [content]; null when it is empty. */
     fun bounds(content: Content): Bounds? {
-        val points = content.markers.map { it.at } + content.lines.flatMap { it.points + it.path.orEmpty() } + content.circles.flatMap { c ->
+        val points = content.markers.map { it.at } + content.lines.flatMap { it.points + it.way?.path.orEmpty() } + content.circles.flatMap { c ->
             val north = c.radius / METERS_PER_DEGREE
             // A degree of longitude is shorter away from the equator.
             val east = north / cos(c.center.latitude * PI / 180).coerceAtLeast(0.01)
@@ -136,7 +136,8 @@ object MapParts {
         val km = String.format(Locale.ROOT, "%.1f km", number(o["distance_meters"])!! / 1000)
         val path = decode(text(o["polyline"]))
         require(path.size > 1) { "The route has no shape." }
-        return Route(path, "$km, ${(number(o["duration_seconds"])!! / 60).roundToInt()} min $by, without live traffic ([Google Maps](${text(o["url"])}))")
+        val minutes = (number(o["duration_seconds"])!! / 60).roundToInt()
+        return Route(path, minutes, "$km, $minutes min $by, without live traffic ([Google Maps](${text(o["url"])}))")
     }
 
     /** Google's encoded polyline: each point's latitude and longitude as steps from the one before, in 1e-5 degrees. */
@@ -165,9 +166,9 @@ object MapParts {
 
     private const val METERS_PER_DEGREE = 111_320.0
 
-    /** A pin's size in dp (a2ui/MapInk.kt); its tip is on its place. */
-    private const val PIN_WIDTH = 27.0
-    private const val PIN_HEIGHT = 40.0
+    /** The size of the largest marker in dp (MapLayout.Look); its tip is on its place. */
+    private const val PIN_WIDTH = 26.0
+    private const val PIN_HEIGHT = 34.0
 
     private fun items(raw: Any?): List<Map<*, *>> = (raw as? List<*>).orEmpty().mapNotNull { it as? Map<*, *> }
 
