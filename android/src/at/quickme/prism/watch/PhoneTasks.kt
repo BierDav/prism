@@ -71,7 +71,7 @@ internal object PhoneTasks {
     /** What the watch asked, by the request's id. */
     private val asked = ConcurrentHashMap<String, CompletableDeferred<Answer>>()
 
-    /** The watch asks: the phone's answer, or null when no phone took the task. */
+    /** The watch asks: the phone's answer, or null when no phone took the task or, for one the watch can do too, answered in time. */
     private suspend fun ask(c: Context, task: PhoneTask<Context, *, *>, payload: ByteArray): ByteArray? {
         val id = PrismClient.requestId()
         val answer = CompletableDeferred<Answer>()
@@ -80,7 +80,11 @@ internal object PhoneTasks {
             // Through Google's servers it costs the watch no less than doing it.
             if (!Link.send(c, "${Watch.TASK}${task.name}/$id", payload, near = task.alsoHere)) return null
             val a = withTimeoutOrNull(task.timeoutMs) { answer.await() }
-            if (a == null) Log.w(TAG, "the phone didn't answer ${task.name}")
+            if (a == null) {
+                Log.w(TAG, "the phone didn't answer ${task.name}")
+                // It may have done it all the same.
+                if (!task.alsoHere) throw PhoneTaskFailed("The phone didn't answer in time.")
+            }
             return when (a?.outcome) {
                 DONE -> a.data
                 FAILED -> throw PhoneTaskFailed(String(a.data))

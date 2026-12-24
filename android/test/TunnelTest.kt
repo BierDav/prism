@@ -48,7 +48,7 @@ internal fun tunnelChecks() {
             thread(isDaemon = true) { s.use { it.getInputStream().copyTo(it.getOutputStream()) } }
         }
     }
-    // Where the client connects, as the cluster's adb or the watch's Rocky does.
+    // Where the client connects, as the cluster's adb does.
     val opened = AtomicInteger()
     val connected = AtomicInteger()
     val ends = ArrayList<End>()
