@@ -15,7 +15,8 @@
 // that sends, so this opens the way for the cluster's adb connection.
 //
 // Android turns Wireless debugging off at every boot and when the phone leaves
-// a Wi-Fi network. Like Shizuku's start on boot, Prism turns it back on when
+// a Wi-Fi network (the watch, on Android 17, leaves the setting on, but adbd
+// doesn't listen without Wi-Fi). Like Shizuku's start on boot, Prism turns it back on when
 // it is down and on Wi-Fi, with WRITE_SECURE_SETTINGS, which enrollment
 // grants (enroll.py, `pm grant`; the network must have been allowed once with
 // "Always allow on this network"). Never on a TV: the hosts reach its adbd over
@@ -145,11 +146,13 @@ internal object Signal {
                     // Give NetBird a moment to come up on the new network.
                     handler.removeCallbacks(WIFI_JOINED)
                     handler.postDelayed(WIFI_JOINED, 10_000)
+                    if (at.quickme.prism.watch.Watch.on(app)) AdbdPort.search(app).joined()
                     Shell.changed()
                 }
 
                 override fun onLost(n: Network) {
-                    Shell.changed()
+                    // The screen asks hasWifi(), which may still know the network during the callback.
+                    handler.postDelayed({ Shell.changed() }, 1_000)
                 }
             },
             handler,

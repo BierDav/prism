@@ -253,7 +253,8 @@ an allowed Wi-Fi once.
 ### Wireless debugging after a reboot
 
 Android turns Wireless debugging off at every boot and whenever the phone
-leaves the Wi-Fi network. As Shizuku's start-on-boot does, Prism turns it back
+leaves the Wi-Fi network (the watch, on Android 17, leaves the setting on, but
+adbd stops listening until the next allowed Wi-Fi, then on another port). As Shizuku's start-on-boot does, Prism turns it back
 on (`adb_wifi_enabled` = 1) when the server is down and the phone is on Wi-Fi,
 with `WRITE_SECURE_SETTINGS`, which enrollment grants (`android/enroll.py`,
 `pm grant`). Android re-enables it only on networks allowed once with "Always
@@ -287,7 +288,7 @@ connects on 5557 in place of the reported `adb_port` (serial
 the starter from `lib/armeabi-v7a/` (the watch's userspace is 32-bit). The watch says "down" every 30 minutes, not every 5.
 
 **Without Wi-Fi.** The watch keeps Wi-Fi off while the phone is near, and
-Android turns wireless debugging off with it. The shell server keeps running,
+adbd doesn't listen for wireless debugging without it. The shell server keeps running,
 so 5557 then leads to its adb endpoint, over Bluetooth: a host's connection
 breaks with Wi-Fi and its adb server connects again on the same port. To the
 hosts it stays `adbd` on 5557 (`shizuku` stays `null`). The phone hands the watch

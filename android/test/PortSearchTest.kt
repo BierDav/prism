@@ -22,7 +22,7 @@ private class FakeWatch(var on: Boolean? = true, @Volatile var port: Int? = null
     var told: Int? = null
     val probes = AtomicInteger()
     @Volatile var duringScan: () -> Unit = {}
-    var kept = PortSearch.State()
+    var kept = PortSearch.State(link = 101) // on this Wi-Fi for a while
     var search = process()
 
     fun process() = PortSearch(
@@ -109,8 +109,11 @@ internal fun portSearchChecks() {
     repeat(1_000) { away.search.find(); away.now += 60_000 }
     check(away.search.scans == 0L && away.probes.get() == 0, "no Wi-Fi: scans and probes nothing")
     away.wifi = 102
+    away.now += 1_000 // a host asks before adbd listens
+    check(away.search.find() == null && away.search.scans == 0L, "Wi-Fi is back: a host that connects doesn't use up the scan")
+    away.now += PortSearch.STARTS_MS
     away.port = 40_010
-    check(away.search.find() == 40_010, "Wi-Fi is back: found at once")
+    check(away.search.find() == 40_010, "Wi-Fi is back: found once adbd listens")
 
     // Another Wi-Fi connection after long misses, though nobody asked in between and the process is a new one.
     val joined = FakeWatch()
@@ -118,7 +121,9 @@ internal fun portSearchChecks() {
     joined.wifi = 103
     joined.port = 40_011
     joined.search = joined.process()
-    check(joined.search.find() == 40_011, "another Wi-Fi connection: found at once, not in six hours")
+    joined.search.joined()
+    joined.now += PortSearch.STARTS_MS
+    check(joined.search.find() == 40_011, "another Wi-Fi connection: found once adbd listens, not in six hours")
     joined.port = null
     repeat(100) { joined.search.find(); joined.now += 1_000 }
     check(joined.search.scans == 2L, "the same connection: the waits go on")
