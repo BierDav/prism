@@ -849,6 +849,12 @@ struct ReadMeta {
 struct ReadRun {
     #[serde(default, deserialize_with = "null_default")]
     run_id: String,
+    #[serde(default)]
+    ordinal: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    status: String,
+    #[serde(default, deserialize_with = "null_default")]
+    started_at: String,
     #[serde(default, deserialize_with = "null_default")]
     completed_at: String,
 }
@@ -986,14 +992,7 @@ pub(crate) async fn send_conversation_message(
     };
     let text = message.text.trim();
     let request_id = &message.request_id;
-    if text.is_empty()
-        || text.chars().count() > 10_000
-        || request_id.is_empty()
-        || request_id.len() > 100
-        || !request_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
+    if text.is_empty() || text.chars().count() > 10_000 || !valid_request_id(request_id) {
         return Err((
             StatusCode::BAD_REQUEST,
             "A message and request ID are required.",
@@ -1024,6 +1023,127 @@ pub(crate) async fn send_conversation_message(
     // What T3 did with it: started, queued, steered or restarted.
     let delivery = sent.get("delivery").and_then(Value::as_str).unwrap_or("");
     Ok(axum::Json(json!({"ok": true, "delivery": delivery})))
+}
+
+fn valid_request_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 100 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RetryRequest {
+    request_id: String,
+}
+
+/// `POST /v1/threads/{id}/retry`: has T3 prepare the thread's workspace
+/// again after that failed or was stopped, as the Retry button in T3 does
+/// (the same command, `prepared-run.retry`, through T3's client API: its MCP
+/// has no tool for it). T3 decides whether the run can be retried.
+pub(crate) async fn retry_preparation(
+    axum::extract::State(state): axum::extract::State<crate::http::AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    device: Option<axum::Extension<crate::authorize::DeviceIdentity>>,
+    axum::Json(request): axum::Json<RetryRequest>,
+) -> ConversationReply {
+    use axum::http::StatusCode;
+    const NOTHING: (StatusCode, &str) = (
+        StatusCode::CONFLICT,
+        "This thread has no failed workspace preparation to retry now.",
+    );
+    let Some(axum::Extension(crate::authorize::DeviceIdentity(device))) = device else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "A configured Prism device is required.",
+        ));
+    };
+    if !crate::agent_status::valid_thread_id(&id) || !valid_request_id(&request.request_id) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "A thread ID and request ID are required.",
+        ));
+    }
+    let now = (state.now_fn)();
+    let unavailable = |err: rocky_prism::PrismError| {
+        eprintln!("prism-worker: retrying thread {id}: storage failed: {err}");
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Prism's storage is unavailable; try again.",
+        )
+    };
+    // Prism's own agents first: once ended, no scan lists them.
+    let agent = state.client.get_agent(&id).await.map_err(unavailable)?;
+    let (host, machine, via) = match &agent {
+        Some(a) => (a.host.clone(), a.client.clone(), a.environment_id.clone()),
+        None => conversation_route(&state, &id).await?,
+    };
+    let hub = crate::agent_attachments::hub_for_thread(&state, &host, &machine).await;
+    let (source, environment) = hub.thread_route(&host, &machine, &via);
+    let raw = hub
+        .call(
+            source,
+            environment,
+            "t3_thread_read",
+            json!({"threadId": id, "view": "messages", "limit": 1, "runLimit": 50}),
+        )
+        .await
+        .map_err(conversation_error)?;
+    let read: ThreadRead = serde_json::from_value(raw).map_err(|_| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "T3 returned an invalid conversation.",
+        )
+    })?;
+    // Messages sent since wait behind the failed run, so it needn't be the latest.
+    let Some(run) = read
+        .recent_runs
+        .iter()
+        .filter(|r| {
+            matches!(r.status.as_str(), "failed" | "interrupted") && r.started_at.is_empty()
+        })
+        .max_by_key(|r| r.ordinal)
+    else {
+        return Err(NOTHING);
+    };
+    let runs_on = if host.is_empty() { &machine } else { &host };
+    let Some(session) = state
+        .t3_client_session(runs_on, now)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Prism has no T3 client session for the thread's machine now.",
+        ));
+    };
+    if let Err(err) = crate::approvals::T3Rpc::new(&session.origin, &session.token)
+        .call(
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "prepared-run.retry",
+                "commandId": format!("prism:retry:{device}:{}", request.request_id),
+                "threadId": id,
+                "runId": run.run_id,
+            }),
+        )
+        .await
+    {
+        eprintln!("prism-worker: retrying thread {id} on {runs_on} failed: {err}");
+        return Err(if err == crate::approvals::T3_REFUSED {
+            NOTHING
+        } else {
+            (
+                StatusCode::BAD_GATEWAY,
+                "T3 couldn't confirm the retry. Check the thread before trying again.",
+            )
+        });
+    }
+    // T3 is at it: a failure to note that here only delays what Prism shows.
+    if let Some(agent) = agent
+        && let Err(err) = crate::agents::finish_retry(&state.client, agent, now).await
+    {
+        eprintln!("prism-worker: noting the retry of {id} failed: {err}");
+    }
+    Ok(axum::Json(json!({"ok": true})))
 }
 
 fn conversation_error(error: crate::t3::T3Error) -> (axum::http::StatusCode, &'static str) {
