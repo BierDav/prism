@@ -246,6 +246,8 @@ object PhoneHub : LinkEnd {
 
     /** Answers an approval as the watch (PhoneTasks.APPROVAL); returns what went wrong, or null. */
     internal suspend fun approval(app: Context, a: ApprovalAnswer): String? {
+        // Prism just started here: not loaded isn't "no longer pending".
+        if (approvals == null) Approver.load(app)
         val approval = Approver.queue(app).pending.value.firstOrNull { it.id == a.id }
             ?: approvals?.firstOrNull { it.id == a.id }
             ?: return "This approval is no longer pending."
