@@ -165,13 +165,13 @@ again, and a repeated ack writes nothing.
 
 ### The tone
 
-While media plays that the assistant started, and in a phone call, updates
+While media plays that the assistant or you started, and in a phone call, updates
 aren't spoken. A short soft tone of two notes (`UpdateTones.kt`,
 `core/UpdateTone.kt`) says that there is one. It follows the same rules as a
 sentence: only watches you asked to hear about, never progress, not in Focus or
 Do Not Disturb, and once a minute at most. All updates waiting by then share one
 tone. It takes no audio focus, so nothing pauses or ducks for it. The updates
-stay unread and counted, and Live doesn't say them later: pause the media and ask.
+stay unread and counted, and Live doesn't say them later: bring it back and ask.
 
 In a phone call, only you may hear it. Android's telephony mixes an app's sound
 into what the other side hears only when that is played to the phone line itself,

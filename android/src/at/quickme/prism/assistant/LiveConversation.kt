@@ -71,7 +71,7 @@ internal fun interface LiveDelegate {
     class Done(val text: String, val read: List<LiveInboxItem> = emptyList())
 }
 
-/** What Live makes way for: a phone call the owner asked Prism for, or media the assistant started. */
+/** What Live makes way for: a phone call the owner asked Prism for, or media the assistant or the owner started. */
 internal enum class Away { PhoneCall, Media }
 
 /** One foreground voice call. Socket events and call state are consumed on Main. */
@@ -303,6 +303,8 @@ internal class LiveConversation(
     private var lastAway = Away.PhoneCall
     /** One was made since the last session: the next one hears of it, with [duringCall]. */
     private var afterCall = false
+    /** What Live makes way for is media the owner started by hand: no task's doing, and nothing the next session has to know. */
+    private var ownersMedia = false
     /** What tasks came to while the call or media they started went on: old news once Live is back. */
     private val duringCall = ArrayList<String>()
     private var needsResponse = false
@@ -385,7 +387,7 @@ internal class LiveConversation(
         announcing = announcing != null,
         lastActivityMs = lastActivityMs,
         // (Not yet while the app or the phone is only asked.)
-        away = away != null && afterCall,
+        away = away != null && (afterCall || ownersMedia),
     )
 
     /**
@@ -1168,7 +1170,7 @@ internal class LiveConversation(
     }
 
     /**
-     * The owner asked for a phone call, or for media: Live lets go of everything
+     * The owner asked for a phone call or for media, or plays some: Live lets go of everything
      * it could hear or say over it, at once and without a sound, and closes its
      * session. The conversation, its chat and its notification stay.
      */
@@ -1176,6 +1178,7 @@ internal class LiveConversation(
         if (ended || this.away != null) return
         log("paused for $away muted=$muted parked=$parked")
         this.away = away
+        ownersMedia = false
         // First: a send that fails below then can't open the microphone again (connectionLost).
         held = true
         stopAnnouncement()
@@ -1204,8 +1207,10 @@ internal class LiveConversation(
         AssistFocus.release()
     }
 
-    /** The phone took the call Live is paused for, or the media plays. */
-    fun awayBegan() {
+    /** The phone took the call Live is paused for, or the media plays; [byOwner]: media they started by hand. */
+    fun awayBegan(byOwner: Boolean) {
+        ownersMedia = byOwner
+        if (byOwner) return
         lastAway = away ?: return
         phoneCalls++
         afterCall = true

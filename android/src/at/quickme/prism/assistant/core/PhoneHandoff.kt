@@ -97,8 +97,8 @@ interface LiveSide {
     fun pause()
     /** Ends Live's own call in Telecom, and waits until Telecom has let go of it. */
     suspend fun leaveTelecom()
-    /** The phone took the call, or the media plays. */
-    fun began()
+    /** The phone took the call, or the media plays; [byOwner]: media they started by hand. */
+    fun began(byOwner: Boolean = false)
     /** Live goes on as the owner left it (muted stays muted); false while Android keeps the audio focus from it. */
     suspend fun resume(): Boolean
     /** Live doesn't come back by itself: after a call it ends, after media it stays paused. */

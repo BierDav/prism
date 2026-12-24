@@ -8,8 +8,10 @@ import at.quickme.prism.assistant.core.FocusFate
 import java.time.LocalDateTime
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class AudioDumpsTest {
     private val own = "at.quickme.prism"
@@ -77,6 +79,25 @@ class AudioDumpsTest {
         assertNull(dump(log = since).lastTaken(music, own))
         assertEquals("com.example.maps", dump.lastOther(music)?.pkg, "a chime, for what stops even for that")
         assertEquals(false, dump(log = listOf(asked("12-24 00:00:00:000", "com.example.recorder", 2))).lastTaken(music, own)?.forGood)
+    }
+
+    @Test
+    fun a_play_pressed_since_live_took_the_focus_shows_in_the_log_whatever_android_answered() {
+        fun asked(pkg: String, gain: Int) = "  12-24 00:18:14:751 requestAudioFocus() from uid/pid 10123/4567 AA=USAGE_MEDIA/CONTENT_TYPE_MUSIC " +
+            "clientId=android.media.AudioManager@5d6e7f8 callingPack=$pkg req=$gain flags=0x0 sdk=37"
+        val live = listOf(asked(own, 4), asked("com.android.server.telecom", 2))
+        // What it had asked for before is what Live paused.
+        assertFalse(dump(log = listOf(asked(music, 1)) + live).askedSince(music, own))
+        assertTrue(dump(log = listOf(asked(music, 1)) + live + asked(music, 1)).askedSince(music, own))
+        assertFalse(dump(log = live + asked(music, 1)).askedSince("com.example.video", own))
+        // A voice message or a prompt is over in a moment.
+        for (moment in 2..4) assertFalse(dump(log = live + asked(music, moment)).askedSince(music, own), "$moment")
+        // Prism's own speech over the music doesn't start anything anew.
+        assertTrue(dump(log = live + asked(music, 1) + asked(own, 3)).askedSince(music, own))
+        // Live back since: played before that, it was paused again.
+        assertFalse(dump(log = live + asked(music, 1) + asked(own, 1)).askedSince(music, own))
+        // Live's own request has left the short log by now.
+        assertTrue(dump(log = listOf(asked(music, 1))).askedSince(music, own))
     }
 
     @Test

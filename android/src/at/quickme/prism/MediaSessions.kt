@@ -24,7 +24,7 @@ import at.quickme.prism.assistant.core.MediaSessionInfo
 object MediaSessions {
     private const val TAG = "PrismMedia"
     /** Its session is a headset's button during a call, Live's too, and comes first then. Nothing plays in it. */
-    private const val TELECOM = "com.android.server.telecom"
+    internal const val TELECOM = "com.android.server.telecom"
 
     /** A session as MediaPick sees it, and its controller to act on. */
     class Session(val info: MediaSessionInfo, val controller: MediaController)
