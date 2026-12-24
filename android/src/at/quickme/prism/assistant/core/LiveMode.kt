@@ -12,6 +12,7 @@ object LiveMode {
     const val BACK = "Live is back on."
     const val OFF = "Live is off."
     const val NOT_ON = "Live isn't on."
+    const val TOO_LATE = "Live didn't start: Prism was closed meanwhile, or took too long. Ask again to start it."
     const val NOT_ASSISTANT = "Live opens in Prism's overlay, which needs Prism as the phone's digital assistant."
 
     // What the model gets of live_mode, where that is more.
@@ -21,12 +22,13 @@ object LiveMode {
     /** For a session that takes up a request of the chat it began with. */
     const val STAYS_ON = "Live is on, and nothing is left to do. Answer only: \"I'm listening.\""
 
-    /** How long Live asked for waits for the overlay to start it: longer, the owner no longer expects the microphone to go on. */
+    /** How long after the owner's words Live may still start: later, they no longer expect the microphone to go on. */
     const val WAIT_MS = 120_000L
 
-    /** Live asked for in chat [conversation], at [at] (elapsed realtime, ms). */
-    data class Asked(val conversation: String, val at: Long) {
-        fun holds(now: Long): Boolean = now - at in 0 until WAIT_MS
+    /** Live asked for in chat [conversation], in what the owner sent at [saidAt] (elapsed realtime, ms). */
+    data class Asked(val conversation: String, val saidAt: Long) {
+        /** Whether it may start [now]: not once the overlay closed ([closedAt]) after those words. */
+        fun holds(now: Long, closedAt: Long): Boolean = saidAt > closedAt && now - saidAt < WAIT_MS
     }
 
     /**

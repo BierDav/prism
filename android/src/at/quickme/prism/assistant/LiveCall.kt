@@ -175,7 +175,9 @@ internal object LiveCall {
     /** Live asked for in words, until the overlay starts it. */
     private var wanted by mutableStateOf<LiveMode.Asked?>(null)
     /** The chat Live was asked for in ([ask]) and has yet to start in. */
-    val asked: String? get() = wanted?.takeIf { it.holds(SystemClock.elapsedRealtime()) }?.conversation
+    val asked: String? get() = wanted?.takeIf { it.holds(SystemClock.elapsedRealtime(), closedAt) }?.conversation
+    /** When the overlay last closed (elapsed realtime, ms): what was said until then opens no microphone any more. */
+    private var closedAt = 0L
 
     /**
      * The owner asked for Live in chat [conversation] ("Start live mode":
@@ -192,7 +194,12 @@ internal object LiveCall {
         if (current != null || resuming != null) return LiveMode.ON_ALREADY
         LiveConversation.setupProblem(context)?.let { return it }
         AudioContext.now(context).voiceOff()?.let { return "$it." }
-        wanted = LiveMode.Asked(conversation, SystemClock.elapsedRealtime())
+        wanted = LiveMode.Asked(conversation, AssistantSession.live(conversation)?.saidAt ?: 0)
+        // The turn went on after the owner closed the overlay: it doesn't open again over what they do now.
+        if (asked == null) {
+            forgetAsked()
+            return LiveMode.TOO_LATE
+        }
         if (PrismAssistantService.openForLive()) return LiveMode.STARTING
         forgetAsked()
         return LiveMode.NOT_ASSISTANT
@@ -201,7 +208,12 @@ internal object LiveCall {
     /** The overlay starts the Live asked for in [conversation] now; false when it is no longer wanted. */
     fun takeAsked(conversation: String): Boolean = (asked == conversation).also { if (it) forgetAsked() }
 
-    /** The Live asked for doesn't start any more: the owner stopped the turn or closed the overlay. */
+    /** The overlay closes, however it does. */
+    fun overlayClosed() {
+        closedAt = SystemClock.elapsedRealtime()
+    }
+
+    /** The Live asked for doesn't start any more: the owner stopped the turn or went to another chat. */
     fun forgetAsked() {
         wanted = null
     }

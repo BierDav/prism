@@ -108,12 +108,15 @@ Level 1 recognizes it (`live_on`, `live_off`), and what it leaves to the
 assistant, the assistant does with its `live_mode` tool. Both ask
 `LiveCall.ask`, and the overlay then starts Live as its button does, once the
 answer is in the chat. If the overlay isn't open (you asked on the watch or in
-the app), it opens on that chat; a locked phone asks to be unlocked first. A
-request that the overlay couldn't take up within two minutes is dropped, as is
-one whose turn you stopped, so the microphone never goes on unexpectedly.
+the app), it opens on that chat; a locked phone asks to be unlocked first. So
+that the microphone never goes on unexpectedly, a request is dropped two minutes
+after you made it, and when you close the overlay, go to another chat or stop
+the turn, on the watch too. That holds as well for a turn that asks for Live only
+after you closed the overlay.
 
 "Stop Live" ends it, said in Live too: Live finishes its sentence first. GPT-Live
-hands that on as a task, gpt-realtime calls `live_mode` itself. A new session
+hands that on as a task, which waits for the one before it (the field's × doesn't);
+gpt-realtime calls `live_mode` itself. A new session
 often takes up the chat's last request, so a call in which you haven't said
 anything yet can't be ended that way, and "Start live mode" isn't in what the
 session gets of the chat (`core/LiveMode.kt`).

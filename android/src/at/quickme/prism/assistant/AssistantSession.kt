@@ -650,6 +650,7 @@ class AssistantSession(
     private fun submit(m: Steering, background: Boolean = false, tap: OwnerTap? = null): Turns.Sent {
         // A met wait's turn isn't the owner's words.
         if (background) return turns.post(m, true, tap)
+        saidAt = android.os.SystemClock.elapsedRealtime()
         waiting = waiting + Entry.User(
             m.requestId, m.shown ?: m.text, m.attachments.map { it.name }, files = m.attachments.mapNotNull { it.sentFile() }, sentId = m.requestId,
         )
@@ -660,6 +661,10 @@ class AssistantSession(
         }
         return sent
     }
+
+    /** When the owner last sent something here (elapsed realtime, ms), 0 before. */
+    internal var saidAt = 0L
+        private set
 
     /** The transcript has the send [sentId] now, or never will. */
     private fun read(sentId: String) {

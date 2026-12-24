@@ -17,6 +17,7 @@ import at.quickme.prism.PrismApi
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.AssistantRouteSource
 import at.quickme.prism.assistant.AssistantSession
+import at.quickme.prism.assistant.LiveCall
 import at.quickme.prism.assistant.Turns
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.Tools
@@ -271,6 +272,8 @@ object PhoneHub {
             }
             Watch.ASSIST_STOP -> scope.launch(Dispatchers.Main) {
                 if (assistId == String(data)) {
+                    // As in the chat (AssistantSession.stop): a Live it asked for doesn't start.
+                    if (assistSent != null) LiveCall.forgetAsked()
                     assistSent?.cancel()
                     assistJob?.cancel()
                     speech?.cancel()
@@ -396,6 +399,7 @@ object PhoneHub {
      * the assistant's words, not the thread's.
      */
     private fun assist(app: Context, node: String, r: AssistRequest) {
+        if (assistSent != null) LiveCall.forgetAsked()
         assistSent?.cancel()
         assistSent = null
         assistJob?.cancel()

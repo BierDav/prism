@@ -398,6 +398,7 @@ class AssistActivity : ComponentActivity() {
      */
     internal fun close(slide: Boolean = false) {
         if (isFinishing) return
+        LiveCall.overlayClosed()
         finishAndRemoveTask()
         if (!slide) noWindowAnimation(open = false)
     }
@@ -905,6 +906,7 @@ private fun Assist(
     /** Shows a different conversation without interrupting the one that was open. */
     fun showSession(s: AssistantSession) {
         live?.end()
+        LiveCall.forgetAsked()
         s.attach(context, capture)
         sendError = null
         session = s
@@ -1027,7 +1029,6 @@ private fun Assist(
         }
         if (leaving) return
         leaving = true
-        LiveCall.forgetAsked()
         keyboard?.hide()
         voice.cancel()
         // As Gemini: the window slides down and away (AssistActivity.close).
