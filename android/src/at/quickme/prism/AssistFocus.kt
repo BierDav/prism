@@ -8,6 +8,11 @@
 // focus. There is only ever one request, abandoned with the same object that
 // asked. Typed turns take no focus.
 //
+// Live takes it for good ([take]'s forGood) when it comes back from media the
+// owner paused, and holds it so while it makes way for media (LiveCall.makeWay):
+// Android then never gives it back to a player that had it before, so nothing
+// plays again by itself.
+//
 // Prism never sends a play key to bring back what it paused: the app that
 // lost focus transiently resumes itself when it gets focus back. Playback the
 // model asks for (media_control's play, next, previous) waits until Prism let
@@ -60,10 +65,11 @@ object AssistFocus {
      * Takes focus for listening, [onLoss] stopping it should another app
      * take it. [forLiveCall] ties the hold to the call's lifecycle. While
      * focus is held, a second take updates the callback and expiry policy.
+     * [forGood]: the players that had it don't get it back afterwards.
      * Returns false when Android refuses the request.
      * Main thread.
      */
-    fun take(c: Context, forLiveCall: Boolean = false, onLoss: () -> Unit): Boolean {
+    fun take(c: Context, forLiveCall: Boolean = false, forGood: Boolean = false, onLoss: () -> Unit): Boolean {
         this.onLoss = onLoss
         if (request != null) {
             if (forLiveCall) main.removeCallbacks(expire)
@@ -71,7 +77,7 @@ object AssistFocus {
             return true
         }
         val am = c.applicationContext.getSystemService(AudioManager::class.java)
-        val r = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+        val r = AudioFocusRequest.Builder(if (forGood) AudioManager.AUDIOFOCUS_GAIN else AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
             .setAudioAttributes(AudioContext.ASSISTANT)
             .setOnAudioFocusChangeListener(listener, main)
             .setAcceptsDelayedFocusGain(false)
