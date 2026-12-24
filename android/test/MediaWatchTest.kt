@@ -61,6 +61,24 @@ class MediaWatchTest {
     }
 
     @Test
+    fun focus_taken_and_given_up_again_before_prism_looks_is_not_the_owners_pause() {
+        val taken = kept.copy(focusTakenAt = PAUSE - 100)
+        assertEquals(Step.Over("OtherApp"), pausedWith(taken.copy(focusTakenForGood = true)))
+        // For a moment only: the app may go on by itself.
+        assertEquals(Step.Follow, pausedWith(taken))
+        // A prompt that has long passed explains nothing.
+        assertEquals(Step.PausedByOwner, pausedWith(kept.copy(focusTakenAt = PAUSE - 60_000, focusTakenForGood = true)))
+    }
+
+    @Test
+    fun a_pause_the_assistant_itself_makes_is_not_the_owners() {
+        assertEquals(Step.Over("Agent"), pausedWith(kept.copy(agentAt = PAUSE - 300)))
+        // On a TV too, which takes longer to pause.
+        assertEquals(Step.Over("Agent"), playing(remote = true).settled(media(Paused, at = 90_000, remote = true), kept.copy(agentAt = PAUSE - 5_000)))
+        assertEquals(Step.PausedByOwner, pausedWith(kept.copy(agentAt = PAUSE - 60_000)))
+    }
+
+    @Test
     fun buffering_a_seek_and_a_stutter_are_no_pause() {
         val watch = playing()
         assertEquals(Step.Follow, watch.at(media(Loading), PAUSE))
@@ -140,12 +158,37 @@ class MediaWatchTest {
             val watch = playing()
             assertEquals(Step.Follow, watch.settled(media(Paused, at = 90_000), why))
             val later = PAUSE + 3_600_000
-            assertEquals(Step.Follow, watch.at(media(Paused, at = 90_000), later), "however long it takes")
+            assertEquals(Step.Judge, watch.at(media(Paused, at = 90_000), later))
+            assertEquals(Step.Follow, watch.judge(media(Paused, at = 90_000), later, why.copy(callAt = why.callAt?.let { later })), "however long it lasts")
             assertEquals(Step.Judge, watch.at(media(Playing, at = 90_000), later + 1_000))
             // The app got its focus back without asking for it.
             assertEquals(Step.Follow, watch.judge(media(Playing, at = 90_000), later + 1_000, kept))
             assertEquals(Step.PausedByOwner, watch.settled(media(Paused, at = 100_000), kept, from = later + 11_000))
         }
+    }
+
+    @Test
+    fun media_that_doesnt_go_on_after_a_call_or_a_prompt_isnt_waited_for_forever() {
+        val paused = media(Paused, at = 90_000)
+        for ((why, cause) in listOf(kept.copy(callAt = PAUSE + 100) to "Call", kept.copy(focus = FocusFate.Lent) to "OtherAppForNow")) {
+            val watch = playing()
+            watch.settled(paused, why)
+            // An hour later it is over; from when Prism sees that, the app has a moment.
+            val over = PAUSE + 3_600_000
+            for ((at, step) in listOf(over to Step.Settle(MediaWatch.NEXT_MS), over + 15_000 to Step.Settle(MediaWatch.NEXT_MS - 15_000), over + MediaWatch.NEXT_MS to Step.Over(cause))) {
+                assertEquals(Step.Judge, watch.at(paused, at))
+                assertEquals(step, watch.judge(paused, at, kept.copy(callAt = why.callAt?.let { over - 5_000 })))
+            }
+        }
+    }
+
+    @Test
+    fun a_play_the_owner_presses_is_theirs_also_when_the_apps_first_request_has_left_androids_log() {
+        val watch = playing()
+        watch.settled(media(Paused, at = 90_000), Around(focus = FocusFate.Lent, focusAsked = null))
+        val later = PAUSE + 10_000
+        assertEquals(Step.Judge, watch.at(media(Playing, at = 90_000), later))
+        assertEquals(Step.Over("played by the owner"), watch.judge(media(Playing, at = 90_000), later, kept.copy(focusAsked = "10:05")))
     }
 
     @Test

@@ -310,9 +310,12 @@ waits until the app plays.
    meanwhile.
 2. The app is asked. It has a minute to answer, then 12 s to play (30 s while it
    says that it loads). If it doesn't play, or refuses, Live is back at once and
-   the assistant says so.
+   the assistant says so. A Live that already stayed paused stays so.
 3. While it plays, Live is "Paused while Spotify plays". A watched thread's
    update gives a short tone and nothing else (docs/live-watches.md, "The tone").
+   In a phone call the tone plays only at your ear. Wired and USB headsets count as
+   that by the type Android gives them. A USB speakerphone may report the same type
+   as a USB headset, and then the other side may hear the tone through it.
 4. When you pause it, with your headphones, the notification, the app or any
    other control, the same Live is back with its unmute sound and listens. A Live
    you muted comes back muted, and one you ended stays ended. The media stays
@@ -330,9 +333,10 @@ brings it back too.
 | --- | --- | --- |
 | You, with any control | nothing below fits, for 0.8 s | Live is back |
 | Buffering, a seek, the next track | the session says so, or it plays again at once; 3 s after the last move of the seek bar | nothing |
-| A call comes in or is made | the call state, within 2 s | waited for; when the app goes on by itself, it is still the assistant's |
-| Another app's sound for a moment | the audio focus is lent (`dumpsys audio`, through Prism's shell) | the same |
-| Another app plays | the audio focus is gone; without the shell, another app plays | Live stays paused |
+| The assistant, asked to in a background turn or another chat | `media_control` paused or stopped it within 10 s (`MediaPlaybacks.stopping`); your tap on its card is yours | Live stays paused |
+| A call comes in or is made | the call state, within 2 s | waited for, and 20 s longer; when the app goes on by itself, it is still the assistant's; else Live stays paused |
+| Another app's sound for a moment | the audio focus is lent, or was within 2 s (`dumpsys audio`, through Prism's shell) | the same |
+| Another app plays | the audio focus is gone, or was taken within 2 s; without the shell, another app plays | Live stays paused |
 | Headphones off or disconnected | Android's "becoming noisy", or the device is gone, within 2 s | Live stays paused |
 | The phone is locked, and the app pauses with it | the screen went off, within 2 s | Live stays paused |
 | The track or film ends | within 1.5 s of its end, or stopped there | the next one that starts within 20 s is still the assistant's; else Live stays paused |
@@ -349,8 +353,8 @@ the background with the screen on.
 **On another device** (`elsewhere`): asked to play on a TV, say, Live goes on, and
 the entry point returns as soon as the app has answered. If the app then has a
 media session on this phone that shows it playing, within 10 s, Live makes way,
-and your pause brings it back as above. Without one Live couldn't hear of a
-pause, so it stays.
+and your pause brings it back as above. Music that Live had paused on the phone
+stays paused. Without a session Live couldn't hear of a pause, so it stays.
 
 **Playing by name** (`MediaSearch.kt`): `media_control`'s play takes a `query`
 ("jazz", "Yesterday by The Beatles") and hands it to the app the way Android
@@ -376,8 +380,9 @@ Prism holds audio focus as Gemini does: transient and exclusive, for
 go. Prism never sends a play key to bring it back. Focus is released, with
 the same request object, when the turn ends, when listening ends with
 nothing to send or is cancelled, and when the overlay closes, stops or is
-destroyed. After two minutes it is released regardless. Typed turns take
-no focus. When another app takes focus (a call coming in), listening stops.
+destroyed. A Live that runs keeps its own; one that makes way for media holds
+none, so the overlay lets go of what it took then too. After two minutes it is
+released regardless. Typed turns take no focus. When another app takes focus (a call coming in), listening stops.
 Playback the model asks for (play, next, previous, toggle) waits until Prism
 has let go, so the player's own focus request doesn't cut the turn short.
 

@@ -377,11 +377,11 @@ class AssistActivity : ComponentActivity() {
         if (!awaitingResult && !Browser.shown && !isChangingConfigurations && interactive) close()
         // Out of sight, Prism neither listens nor keeps the owner's music
         // paused; Live, running on as a call, keeps its focus.
-        if (LiveCall.current == null) AssistFocus.release()
+        if (!LiveCall.keepsFocus) AssistFocus.release()
     }
 
     override fun onDestroy() {
-        if (LiveCall.current == null) AssistFocus.release()
+        if (!LiveCall.keepsFocus) AssistFocus.release()
         session?.detach(this)
         super.onDestroy()
     }
@@ -570,9 +570,9 @@ private fun Assist(
     // the overlay goes (unless Live, which holds its own, runs on).
     var voiceTurn by remember { mutableStateOf(false) }
     LaunchedEffect(voice) {
-        snapshotFlow { voice.active || voiceTurn || LiveCall.current != null }.collect { if (!it) AssistFocus.release() }
+        snapshotFlow { voice.active || voiceTurn || LiveCall.keepsFocus }.collect { if (!it) AssistFocus.release() }
     }
-    DisposableEffect(voice) { onDispose { if (LiveCall.current == null) AssistFocus.release() } }
+    DisposableEffect(voice) { onDispose { if (!LiveCall.keepsFocus) AssistFocus.release() } }
     var session by remember {
         // While Live runs (as a call, the overlay closed), the overlay opens on its conversation.
         val inCall = LiveCall.conversationId?.let { AssistantSession.live(it) }?.also { it.attach(context, capture) }

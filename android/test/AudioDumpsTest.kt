@@ -5,6 +5,7 @@ import at.quickme.prism.assistant.core.CallDump
 import at.quickme.prism.assistant.core.CallTalk
 import at.quickme.prism.assistant.core.FocusDump
 import at.quickme.prism.assistant.core.FocusFate
+import java.time.LocalDateTime
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -57,6 +58,24 @@ class AudioDumpsTest {
         val dump = dump(log = log)
         assertEquals("12-24 00:18:14:751", dump.lastAsked(music))
         assertNull(dump.lastAsked("com.example.maps"))
+    }
+
+    @Test
+    fun focus_another_app_took_and_gave_up_again_is_still_in_the_log() {
+        fun asked(time: String, pkg: String, gain: Int) = "  $time requestAudioFocus() from uid/pid 10123/4567 AA=USAGE_MEDIA/CONTENT_TYPE_MUSIC " +
+            "clientId=android.media.AudioManager@5d6e7f8 callingPack=$pkg req=$gain flags=0x1 sdk=37"
+        val video = asked("12-31 23:59:58:500", "com.example.video", 1)
+        // The player's own, Prism's and a chime's requests take the focus from no player.
+        val since = listOf(asked("12-31 23:59:59:000", music, 1), asked("12-31 23:59:59:100", own, 4), asked("12-31 23:59:59:200", "com.example.maps", 3))
+        val dump = dump(log = listOf(video) + since)
+        assertEquals(FocusFate.Kept, dump.fate(music, own), "the stack shows nothing of it")
+        val taken = assertNotNull(dump.lastTaken(music, own))
+        assertEquals("com.example.video" to true, taken.pkg to taken.forGood)
+        // Android's log has no year.
+        assertEquals(2_500, taken.agoMs(LocalDateTime.of(2027, 1, 1, 0, 0, 1)))
+        assertEquals(1_500, taken.agoMs(LocalDateTime.of(2027, 1, 1, 0, 0)))
+        assertNull(dump(log = since).lastTaken(music, own))
+        assertEquals(false, dump(log = listOf(asked("12-24 00:00:00:000", "com.example.recorder", 2))).lastTaken(music, own)?.forGood)
     }
 
     @Test

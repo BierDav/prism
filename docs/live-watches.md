@@ -185,13 +185,16 @@ microphone. So Prism plays it only when all of these hold (`UpdateTone.callBlock
 - You hear it at your ear: the earpiece, wired or USB headphones, a hearing aid, or
   a Bluetooth device whose class says headset or headphones. No tone on the
   speaker, in a car, on a watch, or on a device that doesn't say what it is.
+  (A USB speakerphone may pass for a headset: docs/assistant-audio.md, "Media from Live".)
 - Android would play the tone there too. It starts with 0.2 s of silence, in which
   Prism checks where it really goes, and stops it if that is anywhere else.
 
 Otherwise the update waits. Prism tries again every few seconds, so you get
 the tone once you take the phone from the speaker to your ear. It is so in a call that Live made
 way for, in one that came in and ended Live, and in one without Live
-(`CallUpdates`, while Prism's push stream runs).
+(`CallUpdates`, while Prism's push stream runs). In the last two, only updates
+that come once the call rings or dials get a tone, or once Prism runs, should it
+restart during the call.
 
 Turn Focus on and off by voice ("focus mode" and "normal mode" call
 `set_attention`); Live's call notification shows it while it is on. Focus is
