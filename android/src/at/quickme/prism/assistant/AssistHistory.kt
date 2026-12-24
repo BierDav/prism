@@ -134,6 +134,7 @@ import at.quickme.prism.ui.PageTitle
 import at.quickme.prism.ui.PrismIcons
 import at.quickme.prism.ui.PrismTheme
 import at.quickme.prism.ui.SectionHeader
+import at.quickme.prism.ui.cutoutSides
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -791,7 +792,9 @@ internal fun HistoryChat(
                 // How far its bottom is above the screen's (going into the card).
                 val screen = it.findRootCoordinates().size.height
                 aboveBottom = (screen - it.boundsInRoot().bottom).roundToInt().coerceAtLeast(0)
-            },
+            }
+                // The chat's background goes on under the camera's hole.
+                .windowInsetsPadding(WindowInsets.cutoutSides),
         ) {
             // What is on the chat fades in and out with the transition
             // ([contentModifier]); the field below is not under it, as its
