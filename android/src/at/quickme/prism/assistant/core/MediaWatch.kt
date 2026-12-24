@@ -166,6 +166,8 @@ class MediaWatch(private val before: MediaNow, private val askedAt: Long = Long.
 
     private var playing = before
     private var playingAt = 0L
+    /** What played as it was asked has stopped or changed since. */
+    private var gaveWay = false
     /** What was seen since it stopped, and since when it says so. */
     private var stopped: MediaNow? = null
     private var stoppedAt = 0L
@@ -178,12 +180,14 @@ class MediaWatch(private val before: MediaNow, private val askedAt: Long = Long.
     private var interrupted = Around()
     private var freeFrom: Long? = null
 
-    /** It played when it was last looked at. */
-    val played: Boolean get() = stopped == null
-
-    /** Whether it began, with [now] seen at [at]; [done]: the app has answered the asking (what played before may be about to change). */
-    fun began(now: MediaNow, at: Long, done: Boolean): Boolean {
-        if (now.state != MediaState.Playing || before.on && !done) return false
+    /**
+     * Whether it began, with [now] seen at [at]; [done]: the app has answered the asking. What played before may
+     * go on after that, and stop only once the app has found what to play instead: until then it isn't what was
+     * asked for, unless nothing else came in time ([waited]).
+     */
+    fun began(now: MediaNow, at: Long, done: Boolean, waited: Boolean = true): Boolean {
+        if (!now.on || now.item != before.item) gaveWay = true
+        if (now.state != MediaState.Playing || before.on && !(done && (gaveWay || waited))) return false
         playing = now
         playingAt = at
         return true
@@ -191,6 +195,8 @@ class MediaWatch(private val before: MediaNow, private val askedAt: Long = Long.
 
     /** Where it stands, with [now] seen at [at]. */
     fun at(now: MediaNow, at: Long): Step {
+        // Not judged since (what plays is only looked at while something else is asked for): it no longer counts.
+        again = false
         if (now.on) return goesOn(now, at)
         val was = stopped
         if (was == null) {

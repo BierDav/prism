@@ -125,7 +125,8 @@ if the session takes it up, `live_mode` tells it that Live is on already.
 
 Live runs as a call (`assistant/LiveCall.kt`). Closing the overlay keeps it
 listening behind a call-style notification with a timer, its state, Hang up
-and Mute. On Android 16 and later it is a Live Update: a status bar chip shows
+and Mute; while media pauses it, it is no call, and has an ordinary one with
+Hang up and Resume. On Android 16 and later it is a Live Update: a status bar chip shows
 how long Live has run. Tapping the notification opens Live's chat full screen;
 opening the assistant again returns to its chat. It ends with the
 field's ×, Hang up, your word, or a call that comes in; a call you ask Prism for only
@@ -406,7 +407,10 @@ waits until the app plays.
 2. The app is asked, once what it played before Live is quiet again (Android lets
    that fade out for 2 s). It has a minute to answer, then 12 s to play (30 s while it
    says that it loads). If it doesn't play, or refuses, Live is back at once and
-   the assistant says so. A Live that already stayed paused stays so.
+   the assistant says so. A Live that already stayed paused stays so. Asked for
+   something else while it plays, the app may play on while it searches and be
+   silent as it loads: it counts as playing only once the old item has stopped
+   or changed, or after those 12 s.
 3. While it plays, Live is "Paused while Spotify plays". A watched thread's
    update gives a short tone and nothing else (docs/live-watches.md, "The tone").
    In a phone call the tone plays only at your ear. Wired and USB headsets count as

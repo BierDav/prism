@@ -89,6 +89,7 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -102,6 +103,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import at.quickme.prism.assistant.core.SentFile
 import at.quickme.prism.ui.GeminiIcons
+import at.quickme.prism.ui.cutoutSides
 import java.io.File
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -360,7 +362,12 @@ private fun PeekOverlay(state: PeekState, peek: Peek, onOpen: ((android.content.
         val p = progress.value
         val screenW = constraints.maxWidth.toFloat()
         val screenH = constraints.maxHeight.toFloat()
-        val widthPx = with(density) { minOf(screenW - 32.dp.toPx(), 640.dp.toPx()) }
+        // Clear of the camera's hole, on a phone on its side.
+        val hole = WindowInsets.cutoutSides
+        val direction = LocalLayoutDirection.current
+        val safeL = hole.getLeft(density, direction) + with(density) { 16.dp.toPx() }
+        val safeR = screenW - hole.getRight(density, direction) - with(density) { 16.dp.toPx() }
+        val widthPx = minOf(safeR - safeL, with(density) { 640.dp.toPx() })
         val body by produceState<Body>(Body.Loading, item.key) { value = read(context, item, widthPx.roundToInt()) }
         val top = WindowInsets.statusBars.getTop(density) + with(density) { 24.dp.toPx() }
         val bottom = WindowInsets.navigationBars.getBottom(density) + with(density) { 96.dp.toPx() }
@@ -379,10 +386,12 @@ private fun PeekOverlay(state: PeekState, peek: Peek, onOpen: ((android.content.
             body is Body.Other -> widthPx to with(density) { 220.dp.toPx() }
             else -> widthPx to minOf(maxH, with(density) { 560.dp.toPx() })
         }
+        // In the middle of the screen, unless the hole is in the way there.
+        val x = ((screenW - w) / 2f).coerceIn(safeL, maxOf(safeL, safeR - w))
         val to = Rect(
-            (screenW - w) / 2f,
+            x,
             top + (maxH - h) / 2f + dragged.coerceAtLeast(0f),
-            (screenW + w) / 2f,
+            x + w,
             top + (maxH - h) / 2f + h + dragged.coerceAtLeast(0f),
         )
         // Back to where the chip is now (the list may have scrolled).
