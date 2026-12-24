@@ -8,7 +8,8 @@ is never interrupted by unrelated work, and that reports never fill the
 model's context unless the owner asks for them.
 
 Code: `rocky-prism/src/live.rs` (the store), `worker/src/live_watch.rs`
-(routes, dispatch, the milestone consumer, sweeps), `worker/src/mcp.rs`
+(routes, dispatch, the milestone consumer, sweeps),
+`worker/src/thread_reach.rs` (finding and reaching threads), `worker/src/mcp.rs`
 (`report`), `rocky-prism-ffi/src/api.rs` (the phone's replica routes), and on
 Android `ThreadTools.kt`, `LiveInbox.kt`, `LiveAttention.kt` and
 `LiveConversation.kt`.
@@ -37,6 +38,20 @@ work. The chat stays the assistant's when they start a thread
 ([ADR 0007](decisions/0007-chat-stays-the-assistants.md)): the thread gets a
 card in it, and `show_thread_status` attaches or detaches any thread's live
 status, a page each in the chat's status pager.
+
+## Finding and reading threads
+
+`list_threads` asks Prism to search every machine's T3
+(`GET /v1/threads/search`), because a thread is rarely named after its topic:
+"Balcony box by the door" may be the one about watering plants. T3 matches
+words, not meaning, so the tool tells the model to try the words the thread
+itself would use, in English. The answer adds the
+status the phone's replica knows, names the machines that weren't searched,
+and falls back to the titles in the replica when the search fails.
+
+`read_thread` needs only the thread's ID. The worker finds its machine from
+what the scans saw, or else asks every T3 (`worker/src/thread_reach.rs`), so
+neither an old thread nor a busy replica hides it.
 
 ## Flow
 
@@ -212,6 +227,7 @@ remembered on the phone.
 | `DELETE /v1/live/watches/{id}` | device, replica | Cancel. |
 | `GET /v1/live/inbox?cursor=&limit=` | device, replica | Unread rows, oldest first: `{items, nextCursor, unread}`. |
 | `POST /v1/live/inbox/ack` `{acks: [{key, version}]}` | device, replica | Mark rows read. |
+| `GET /v1/threads/search?q=&limit=` | device | Threads on every machine by title, branch, project or message (docs/prism-api.md, "Threads"). |
 | `GET /v1/threads/{id}/read?view=messages\|changes&before=&limit=` | device | One page of a thread, newest first, with `earlierPosition` to read older items. `changes` shows file changes, diffs and commands. |
 | `POST /v1/threads/{id}/conversation` `{text, requestId, mode?}` | device | Send the owner's message. `mode` is `queue`, `steer`, `restart`, or `auto` (the default for older apps). The answer includes T3's `delivery`. |
 | `POST /v1/threads/{id}/retry` `{requestId}` | device | Have T3 prepare the thread's workspace again after that failed or was stopped, as Retry in T3 does ([prism-api.md](prism-api.md), "Threads"). |

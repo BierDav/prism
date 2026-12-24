@@ -39,7 +39,7 @@ object SystemPrompt {
      * tier, the full one and Live's delegate.
      */
     const val THREAD_TOOLS = "The owner's existing T3 threads are yours to work with, without handing anything over: " +
-        "list_threads finds one, read_thread reads it a page at a time (view changes: what it changed and ran), send_message sends it the owner's message, " +
+        "list_threads finds one by words in its title, project or messages (few are named after their topic: try another word it would use, in English, before you say there is none), read_thread reads it a page at a time (view changes: what it changed and ran), send_message sends it the owner's message, " +
         "retry_thread has T3 try again when it couldn't prepare the thread's workspace, " +
         "watch_thread asks it to report back on a condition the owner named, list_watches and cancel_watch manage those, check_inbox reads what watched threads reported, " +
         "and list_questions and answer_question deal with questions threads ask. Use them when the owner asks what a thread did or is doing, to tell a thread something, " +

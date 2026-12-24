@@ -422,11 +422,28 @@ observed finish outside its agent list over the last seven days. It uses
 the same response shape, with `updatedAt` set to the last finish time and
 project fields omitted.
 
+`GET /v1/threads/search?q=&limit=` on the worker searches every machine's T3
+with T3's own search: titles, branches, pull requests, projects and messages,
+without archived and subagent threads. It answers `{threads, unanswered}`.
+Each thread has `id`, `environmentId`, `host`, `title`, `source` (`title`,
+`user` or `assistant`: where it matched), and for a message `snippet` and
+`at`. A query of several words also finds threads with only some of them,
+after those with all; their `words` name them, rarer words first in rank.
+`unanswered` names the machines that weren't searched. It needs a configured
+device's token and logs neither the query nor what it found.
+
 For a thread started directly in T3, Prism Live uses
 `GET /v1/threads/{id}/conversation` on the worker to read its title, current
-status and up to eight recent user or assistant messages. The worker resolves
-the route from the running-thread or thread-finish records. Send a follow-up
-with `POST /v1/threads/{id}/conversation` and a JSON body containing `text`
+status and up to eight recent user or assistant messages. The worker calls
+the T3 that the running-thread or thread-finish records name. When they name
+none, name a machine it has no session with, or can't be read because the
+replica is busy, and when that T3 doesn't answer a read, it asks every T3 it
+reaches: this host's own, the paired ones, and those they link
+(`worker/src/thread_reach.rs`). So a thread opens by its ID however old it is,
+and a busy replica doesn't make reads fail. `404` means every T3 answered and
+none has the thread; `502` names the machines that didn't answer.
+
+Send a follow-up with `POST /v1/threads/{id}/conversation` and a JSON body containing `text`
 and `requestId`, and optionally `mode`: `queue` (a new turn after the running
 one), `steer` (into the running turn), `restart` (interrupts it) or `auto`
 (T3 decides; the default, for older apps). Live sends `queue` unless the owner
@@ -452,8 +469,8 @@ the push of its failure carries the time in its key, and how the retried run
 ends is pushed too.
 
 `GET /v1/threads/{id}/read?view=messages|changes&before=&limit=` reads one
-bounded page of such a thread, newest first, with `earlierPosition` to read
-on; `changes` keeps its file changes, diffs and commands. Live's watches,
+bounded page of a thread, found the same way, newest first, with
+`earlierPosition` to read on; `changes` keeps its file changes, diffs and commands. Live's watches,
 reports and inbox (`/v1/live/*`, `POST /v1/threads/{id}/reports`) are in
 [live-watches.md](live-watches.md).
 

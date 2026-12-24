@@ -6,6 +6,7 @@ import at.quickme.prism.Settings
 import at.quickme.prism.assistant.LiveConversationProtocol.string
 import at.quickme.prism.assistant.core.Args
 import at.quickme.prism.assistant.core.SystemPrompt
+import at.quickme.prism.assistant.core.ThreadList
 import at.quickme.prism.shared.LiveInboxItem
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
@@ -57,7 +58,8 @@ internal class ThreadTools(private val context: Context) {
     }
 
     private val specs = listOf(
-        schema("list_threads", "Find T3 threads by title or project.", f("query", "Title or project, or empty to list recent threads")),
+        schema("list_threads", "Find the owner's T3 threads on every machine by words in their title, branch, project or messages. Threads are mostly written in English and rarely named after their topic: search one or two words the thread itself would use, in English, and try other words before saying there is none.",
+            f("query", "One or two words, or empty to list recent threads")),
         schema("read_thread", "Read a page of a T3 thread, newest first: its messages, or its file changes and commands (view `changes`) for a code walk. Pass `before` from the last page's earlierPosition for older items.",
             f("id", "Thread ID from list_threads"),
             opt("view", "messages (default) or changes", values = listOf("messages", "changes")),
@@ -236,16 +238,26 @@ internal class ThreadTools(private val context: Context) {
     }
 
     private suspend fun listThreads(query: String): String {
-        val entries = PrismApi.call(context) {
-            val running = threads()
-            val recent = agents("recent")
-            val finished = recentThreads()
-            (running.map { Triple(it.id, it.label, "${it.project} ${it.status}") } +
-                recent.map { Triple(it.id, it.displayTitle, it.status) } +
-                finished.map { Triple(it.id, it.label, it.status) }).distinctBy { it.first }
+        val known = try {
+            PrismApi.call(context) {
+                val running = threads().map { ThreadList.Known(it.id, it.label, it.project, it.host, it.status, it.updatedAt, active = true) }
+                val recent = agents("recent").map { ThreadList.Known(it.id, it.displayTitle, status = it.status, updatedAt = it.lastChange, active = it.active) }
+                val finished = recentThreads().map { ThreadList.Known(it.id, it.label, it.project, it.host, it.status, it.updatedAt) }
+                (running + recent + finished).distinctBy { it.id }
+            }
+        } catch (e: PrismError) {
+            // Without the phone's own list, Prism's search still finds threads.
+            if (query.length < MIN_QUERY) throw e
+            emptyList()
         }
-        val matches = entries.filter { (id, title, detail) -> "$id $title $detail".contains(query, ignoreCase = true) }.take(20)
-        return matches.joinToString("\n") { (id, title, detail) -> "$id | $title | $detail" }.ifBlank { "No matching T3 threads." }
+        val search = if (query.length < MIN_QUERY) ThreadList.Search.None else try {
+            ThreadList.Search.Answer(direct("GET", "/v1/threads/search?limit=20&q=${T3Links.encode(query.take(MAX_QUERY))}"))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            ThreadList.Search.Failed
+        }
+        return ThreadList.describe(query, known, search)
     }
 
     private suspend fun readThread(id: String, view: String, before: Long?): String {
@@ -254,9 +266,13 @@ internal class ThreadTools(private val context: Context) {
         val page = try {
             direct("GET", "/v1/threads/${T3Links.encode(id)}/read?view=$view&limit=8" + (before?.let { "&before=$it" } ?: ""))
         } catch (e: PrismError) {
-            if (e.status != 404 || view != "messages") throw e
-            // A Prism agent Prism launched but the scans haven't listed yet.
-            val result = PrismApi.call(context) { agentActivity(id) }
+            if ((e.status != 404 && e.status < 500) || view != "messages") throw e
+            // A Prism agent its T3 doesn't list yet, or whose T3 the workers don't reach.
+            val result = try {
+                PrismApi.call(context) { agentActivity(id) }
+            } catch (other: PrismError) {
+                throw if (other.status == 404) e else other
+            }
             val messages = result.items.filter { it.type == "assistant_message" || it.type == "user_message" }.takeLast(6)
             return buildString {
                 appendLine("${result.agent.displayTitle} | ${result.status.ifBlank { result.agent.status }}")
@@ -399,7 +415,8 @@ internal class ThreadTools(private val context: Context) {
             if (answer?.get("watch") is JsonObject) return e.status to answer
             if (e.status == 404) throw PrismError(404, "not_found", "Not found.")
             val message = answer?.string("error").orEmpty()
-            if (e.status in 400..499 && message.isNotBlank()) throw PrismError(e.status, answer?.string("code").orEmpty(), message)
+            // A send whose outcome is unknown (5xx) stays an HttpException: its callers try again.
+            if ((e.status in 400..499 || method == "GET") && message.isNotBlank()) throw PrismError(e.status, answer?.string("code").orEmpty(), message)
             throw e
         }
         return 200 to (parse(response) ?: throw PrismError(502, "invalid_response", "Prism returned an invalid response."))
@@ -440,6 +457,10 @@ internal class ThreadTools(private val context: Context) {
             return "The thread inbox's data source is unavailable" + (status?.let { " (HTTP $it)" } ?: "") +
                 ". Report the failure without retrying."
         }
+
+        /** The bounds of Prism's search, in characters. */
+        private const val MIN_QUERY = 2
+        private const val MAX_QUERY = 200
 
         private val SEND_MODES = setOf("queue", "steer", "restart")
 
