@@ -27,12 +27,12 @@ class MapPartsTest {
         return PrismCatalog.validate(Json.decodeFromJsonElement(Surface.serializer(), Json.parseToJsonElement(raw) as JsonObject))
     }
 
-    private val lentos = """{"latitude":48.3085,"longitude":14.2888,"label":"Lentos","detail":"10–18","badge":"🖼️","color":"purple"}"""
+    private val lentos = """{"latitude":48.3085,"longitude":14.2888,"label":"Lentos","detail":"10–18","icon":"museum"}"""
 
     @Test
     fun takesMarkersLinesAndCirclesOrBindings() {
         assertEquals(emptyList(), errors(""""markers":[$lentos,{"latitude":48.3,"longitude":14.3,"label":"Hotel"}],
-            "lines":[{"points":[{"latitude":48.3,"longitude":14.3},{"latitude":48.31,"longitude":14.28}],"color":"blue","dashed":true}],
+            "lines":[{"points":[{"latitude":48.3,"longitude":14.3},{"latitude":48.31,"longitude":14.28}],"route":"walk"}],
             "circles":[{"latitude":48.3,"longitude":14.3,"radius":500}]"""))
         assertEquals(emptyList(), errors(""""markers":{"@path":"/places"}"""))
     }
@@ -46,9 +46,10 @@ class MapPartsTest {
             """"markers":[{"latitude":98.3,"longitude":14.3,"label":"x"}]""" to "latitude 98.3 must be from -90 to 90",
             """"markers":[{"latitude":"48.3","longitude":14.3,"label":"x"}]""" to "markers[0].latitude must be a number",
             """"markers":[{"lat":48.3,"longitude":14.3,"label":"x"}]""" to "has no \"lat\"; it takes latitude, longitude, label",
-            """"markers":[{"latitude":48.3,"longitude":14.3,"label":"x","color":"pink"}]""" to "red, orange, yellow, green, blue, purple",
+            """"markers":[$lentos],"lines":[{"points":[{"latitude":1,"longitude":1},{"latitude":2,"longitude":1}],"route":"fly"}]""" to "walk, drive",
             """"markers":"Linz"""" to "a list of {latitude",
             """"markers":[$lentos],"lines":[{"points":[{"latitude":1,"longitude":1}]}]""" to "at least two points",
+            """"markers":[$lentos],"lines":[{"route":"walk","points":[${List(13) { """{"latitude":1,"longitude":$it}""" }.joinToString(",")}]}]""" to "a route takes at most 12 points",
             """"markers":[$lentos],"circles":[{"latitude":1,"longitude":1,"radius":0}]""" to "radius must be above 0",
         )) assertTrue(errors(properties).any { want in it }, "$want: ${errors(properties)}")
     }
@@ -69,19 +70,19 @@ class MapPartsTest {
 
     @Test
     fun theModelIsToldWhatAMarkerTakes() =
-        assertTrue("Map(markers*: [{latitude*, longitude*, label*, detail, badge, color: red|orange" in PrismCatalog.describe(), PrismCatalog.describe())
+        assertTrue("Map(markers*: [{latitude*, longitude*, label*, detail, badge, icon}], lines: [{points*: [{latitude*, longitude*}], route: walk|drive}]" in PrismCatalog.describe(), PrismCatalog.describe())
 
     private fun at(latitude: Any?, longitude: Any?, vararg more: Pair<String, Any?>) = mapOf("latitude" to latitude, "longitude" to longitude, *more)
 
     @Test
     fun boundValuesWithoutAPlaceAreLeftOut() {
         val c = MapParts.read(
-            listOf(at(48.3, 14.3, "label" to "A", "badge" to 1.0), at(null, 14.3, "label" to "B"), at(100, 0, "label" to "C"), at(1, 2, "badge" to "long", "color" to "pink"), "D"),
+            listOf(at(48.3, 14.3, "label" to "A", "badge" to 1.0), at(null, 14.3, "label" to "B"), at(100, 0, "label" to "C"), at(1, 2, "badge" to "long", "icon" to "museum"), "D"),
             listOf(mapOf("points" to listOf(at(1, 1), at(200, 1)))), listOf(at(1, 1, "radius" to -5)),
         )
         assertEquals(listOf(Point(48.3, 14.3), Point(1.0, 2.0)), c.markers.map { it.at })
         assertEquals(listOf("1", ""), c.markers.map { it.badge }, "a number is a badge, a word isn't")
-        assertEquals("red", c.markers[1].color)
+        assertEquals(listOf("", "museum"), c.markers.map { it.icon })
         assertTrue(c.lines.isEmpty() && c.circles.isEmpty())
         assertTrue(MapParts.read(null, null, null).isEmpty)
     }
@@ -98,6 +99,20 @@ class MapPartsTest {
         assertEquals(14.1, b.southWest.longitude)
         assertEquals(60.01, b.northEast.latitude, 1e-6)
         assertEquals(14.32, b.northEast.longitude, 1e-4, "at 60° north a degree of longitude is half as long")
+    }
+
+    @Test
+    fun aRouteFollowsTheStreetsOnceItsWayIsKnown() {
+        val args = Json.parseToJsonElement("""{"lines":[{"points":[{"latitude":38.5,"longitude":-120.2},{"latitude":43.252,"longitude":-126.453}],"route":"walk"},{"points":[{"latitude":1,"longitude":1},{"latitude":2,"longitude":2}]}]}""") as JsonObject
+        val c = MapParts.read(null, args["lines"], null)
+        assertEquals(listOf("walk", null), c.lines.map { it.route }, "read from JSON as from what the renderer resolves")
+        // The example of Google's description of the format.
+        val route = MapParts.route("""{"distance_meters":3291,"duration_seconds":2721,"travel":"walk","url":"https://maps.google.com/dir","polyline":"_p~iF~ps|U_ulLnnqC_mqNvxq`@"}""")
+        assertEquals(listOf(Point(38.5, -120.2), Point(40.7, -120.95), Point(43.252, -126.453)), route.path)
+        assertEquals("3.3 km, 45 min on foot, without live traffic ([Google Maps](https://maps.google.com/dir))", route.summary)
+        val drawn = MapParts.Content(emptyList(), listOf(c.lines[0].copy(path = route.path)), emptyList())
+        assertEquals(Point(38.5, -126.453), MapParts.bounds(drawn)!!.southWest)
+        assertFailsWith<IllegalArgumentException>("a route without a line isn't drawn") { MapParts.route("""{"distance_meters":1,"duration_seconds":1}""") }
     }
 
     @Test

@@ -271,7 +271,10 @@ a surface the model composed is only ever the next turn, and `show_ui` can't
 change a tool's card. The surfaces are what a conversation stores (old typed cards
 open as surfaces).
 `show_map` puts places on a map in the chat, with pins, lines and circles
-(`assistant/a2ui/MapUi.kt`, Google's Maps SDK for Android, which is free).
+(`assistant/a2ui/MapUi.kt`, Google's Maps SDK for Android, which is free),
+drawn in one ink on a quiet map (`assistant/a2ui/MapInk.kt`). A line can be a
+route along the streets, on foot or by car, which the phone gets from the
+gateway's `maps__compute_route` (`assistant/MapRoutes.kt`).
 Its key comes from the `PRISM_MAPS_API_KEY` secret of the APK build; a build
 without it lists the places instead. The places themselves come from the
 gateway's `maps__search_places`.

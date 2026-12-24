@@ -9,6 +9,7 @@
 
 package at.quickme.prism.assistant
 
+import android.content.Context
 import ai.koog.agents.core.tools.ToolParameterDescriptor
 import ai.koog.agents.core.tools.ToolParameterType
 import at.quickme.prism.assistant.core.Args
@@ -19,6 +20,7 @@ import at.quickme.prism.assistant.core.Surface
 import at.quickme.prism.assistant.core.ToolArgumentException
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.UiError
+import kotlinx.coroutines.CancellationException
 
 /**
  * show_ui; [shown] is the model's own surface with that surfaceId, if any,
@@ -63,14 +65,15 @@ private fun objects(name: String, description: String) =
  * marker takes is in the description: prism_run's catalog shows the model
  * only that and the parameters' names.
  */
-internal fun mapTool(): AssistantTool = object : AssistantTool(
+internal fun mapTool(app: Context): AssistantTool = object : AssistantTool(
     Tools.SHOW_MAP,
     "Show a map in the chat with places marked on it: a trip, several places to choose from, what is near what. " +
         "It opens no app and starts no navigation. Take coordinates from a tool's result, never from memory. " +
-        "markers: [{latitude, longitude, label, detail?, badge? (in the pin: a number, a letter or an emoji, at most ${MapParts.MAX_BADGE} characters), color?}]; " +
-        "number them when the order matters, else mark kinds with emoji and groups with colors. " +
-        "lines (through points in order, no routes): [{points: [{latitude, longitude}], color?, dashed? (true or false)}]. " +
-        "circles (areas): [{latitude, longitude, radius (metres), color?}]. Colors: ${MapParts.COLORS.joinToString(", ")}.",
+        "markers: [{latitude, longitude, label, detail?, icon? (in the pin: a Material Symbols name for what the place is, such as museum, restaurant, church, park, hotel or train), " +
+        "badge? (instead of the icon: a number or a letter, at most ${MapParts.MAX_BADGE} characters)}]; give each an icon, or number them when the order matters. " +
+        "lines: [{points: [{latitude, longitude}], route? (${MapParts.TRAVEL.joinToString(" or ")})}]: with route the line follows the streets through its points in order " +
+        "(2 to ${MapParts.MAX_STOPS}), and the result says how far it is and how long it takes; without, it joins them straight, dotted. For a walk or a drive use route. " +
+        "circles (areas): [{latitude, longitude, radius (metres)}].",
     required = listOf(objects("markers", "The places")),
     optional = listOf(objects("lines", "Lines between places"), objects("circles", "Areas")),
 ) {
@@ -80,6 +83,18 @@ internal fun mapTool(): AssistantTool = object : AssistantTool(
         } catch (e: UiError) {
             throw ToolArgumentException(e.message ?: "The map wasn't shown.")
         }
-        return ToolOutput("The map is in the chat (surface \"${change.created?.surfaceId}\").", ui = change)
+        val content = MapParts.read(args.json["markers"], args.json["lines"], args.json["circles"])
+        val unknown = content.markers.map { it.icon }.filter { it.isNotEmpty() } - ChatLabeler.iconNames(app).toSet()
+        if (unknown.isNotEmpty()) throw ToolArgumentException("There is no Material Symbols icon called ${unknown.joinToString(", ")}: use another name, or a badge.")
+        val routes = content.lines.filter { it.route != null }.map { line ->
+            try {
+                "Route: ${MapRoutes.of(app, line).summary}."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                "A route wasn't found (${e.message}): its points are joined by a dotted straight line instead. Tell the owner."
+            }
+        }
+        return ToolOutput((listOf("The map is in the chat (surface \"${change.created?.surfaceId}\").") + routes).joinToString("\n"), ui = change)
     }
 }

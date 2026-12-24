@@ -5,24 +5,37 @@
 
 package at.quickme.prism.assistant.core
 
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonObject
+import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.roundToInt
 
 object MapParts {
-    /** What a marker, line or circle may be coloured. */
-    val COLORS = listOf("red", "orange", "yellow", "green", "blue", "purple")
+    /** How a route follows the streets. */
+    val TRAVEL = listOf("walk", "drive")
+
+    /** The most points a route takes; the gateway's compute_route takes no more. */
+    const val MAX_STOPS = 12
 
     data class Point(val latitude: Double, val longitude: Double)
 
-    /** A pin: its [label] and [detail], and what stands in it ([badge]: a number, letter or emoji). */
-    data class Marker(val at: Point, val label: String, val detail: String, val badge: String, val color: String)
+    /** A pin: its [label] and [detail], and what stands in it: [badge] (a number or a letter), else [icon] (a Material Symbols name). */
+    data class Marker(val at: Point, val label: String, val detail: String, val badge: String, val icon: String)
 
-    data class Line(val points: List<Point>, val color: String, val dashed: Boolean)
+    /** Joins [points] straight, or by [route] (one of [TRAVEL]) along [path], once that is known (assistant/MapRoutes.kt). */
+    data class Line(val points: List<Point>, val route: String?, val path: List<Point>? = null)
+
+    /** A route as the gateway's compute_route tells it; [summary] is for the model, with the link Google wants shown. */
+    data class Route(val path: List<Point>, val summary: String)
 
     /** A circle around [center], [radius] metres wide on each side. */
-    data class Circle(val center: Point, val radius: Double, val color: String)
+    data class Circle(val center: Point, val radius: Double)
 
     data class Bounds(val southWest: Point, val northEast: Point)
 
@@ -47,24 +60,24 @@ object MapParts {
         return UiChange(created = surface)
     }
 
-    /** The map's raw properties (as written or bound); what has no place on a map is left out. */
+    /** The map's raw properties (as written, bound or in JSON); what has no place on a map is left out. */
     fun read(markers: Any?, lines: Any?, circles: Any?): Content = Content(
         items(markers).mapNotNull { o ->
-            Marker(point(o) ?: return@mapNotNull null, text(o["label"]), text(o["detail"]), badge(text(o["badge"])), color(o["color"]))
+            Marker(point(o) ?: return@mapNotNull null, text(o["label"]), text(o["detail"]), badge(text(o["badge"])), text(o["icon"]))
         },
         items(lines).mapNotNull { o ->
             val points = items(o["points"]).mapNotNull(::point)
-            if (points.size < 2) null else Line(points, color(o["color"], "blue"), o["dashed"] == true)
+            if (points.size < 2) null else Line(points, text(o["route"]).takeIf { it in TRAVEL })
         },
         items(circles).mapNotNull { o ->
             val radius = number(o["radius"])?.takeIf { it > 0 } ?: return@mapNotNull null
-            Circle(point(o) ?: return@mapNotNull null, radius, color(o["color"], "blue"))
+            Circle(point(o) ?: return@mapNotNull null, radius)
         },
     )
 
     /** The smallest box around all of [content]; null when it is empty. */
     fun bounds(content: Content): Bounds? {
-        val points = content.markers.map { it.at } + content.lines.flatMap { it.points } + content.circles.flatMap { c ->
+        val points = content.markers.map { it.at } + content.lines.flatMap { it.path ?: it.points } + content.circles.flatMap { c ->
             val north = c.radius / METERS_PER_DEGREE
             // A degree of longitude is shorter away from the equator.
             val east = north / cos(c.center.latitude * PI / 180).coerceAtLeast(0.01)
@@ -84,6 +97,40 @@ object MapParts {
     fun summary(content: Content): String = content.markers.filter { it.label.isNotEmpty() }
         .joinToString("; ") { m -> listOf(m.badge, m.label, m.detail).filter { it.isNotEmpty() }.joinToString(" ") }
 
+    /** compute_route's answer with its shape, as JSON; throws when there is none in it. */
+    fun route(answer: String): Route {
+        val o = Json.parseToJsonElement(answer).jsonObject
+        val by = if (text(o["travel"]) == "walk") "on foot" else "by car"
+        val km = String.format(Locale.ROOT, "%.1f km", number(o["distance_meters"])!! / 1000)
+        val path = decode(text(o["polyline"]))
+        require(path.size > 1) { "The route has no shape." }
+        return Route(path, "$km, ${(number(o["duration_seconds"])!! / 60).roundToInt()} min $by, without live traffic ([Google Maps](${text(o["url"])}))")
+    }
+
+    /** Google's encoded polyline: each point's latitude and longitude as steps from the one before, in 1e-5 degrees. */
+    private fun decode(s: String): List<Point> {
+        var i = 0
+        fun step(): Int {
+            var value = 0
+            var shift = 0
+            do {
+                val bits = s[i++].code - 63
+                value = value or ((bits and 0x1f) shl shift)
+                shift += 5
+            } while (bits >= 0x20)
+            return if (value and 1 != 0) (value shr 1).inv() else value shr 1
+        }
+        var latitude = 0
+        var longitude = 0
+        return buildList {
+            while (i < s.length) {
+                latitude += step()
+                longitude += step()
+                add(Point(latitude / 1e5, longitude / 1e5))
+            }
+        }
+    }
+
     private const val METERS_PER_DEGREE = 111_320.0
 
     private fun items(raw: Any?): List<Map<*, *>> = (raw as? List<*>).orEmpty().mapNotNull { it as? Map<*, *> }
@@ -94,12 +141,15 @@ object MapParts {
         return Point(latitude, longitude)
     }
 
-    private fun number(v: Any?): Double? = (v as? Number)?.toDouble()?.takeIf { it.isFinite() }
-
-    private fun color(v: Any?, otherwise: String = "red"): String = (v as? String)?.takeIf { it in COLORS } ?: otherwise
+    private fun number(v: Any?): Double? = when (v) {
+        is Number -> v.toDouble()
+        is JsonPrimitive -> if (v.isString) null else v.doubleOrNull
+        else -> null
+    }?.takeIf { it.isFinite() }
 
     private fun text(v: Any?): String = when (v) {
         is String -> v.trim()
+        is JsonPrimitive -> v.contentOrNull.orEmpty().trim()
         is Number -> StatusParts.figure(v)
         else -> ""
     }
