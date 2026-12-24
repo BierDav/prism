@@ -2705,12 +2705,13 @@ pub async fn main() -> Result<(), Failure> {
         crate::health::PROBE_EVERY,
         probe_stop,
     ));
+    let mut background = tokio::task::JoinSet::new();
     if let Some(every) = crate::rocky_status::interval(
         std::env::var(crate::rocky_status::EVERY_ENV)
             .ok()
             .as_deref(),
     ) {
-        tokio::spawn(crate::rocky_status::watch(
+        background.spawn(crate::rocky_status::watch(
             Arc::clone(&client),
             settings.data_dir.clone().into(),
             every,
@@ -2744,9 +2745,8 @@ pub async fn main() -> Result<(), Failure> {
     if let Some(leader) = leader {
         leader.shutdown().await;
     }
-    if let Ok(client) = Arc::try_unwrap(client) {
-        let _ = client.close().await;
-    }
+    background.shutdown().await;
+    crate::provision::close(&client).await;
     attachment.close().await;
     stopped
 }
