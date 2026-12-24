@@ -341,7 +341,7 @@ primitives:
     docs:
       - docs/android-enrollment.md
     adrs:
-      - docs/decisions/0010-the-phone-does-the-watchs-costly-work.md
+      - docs/decisions/0011-the-phone-does-the-watchs-costly-work.md
 
   - id: rocky-prism-ffi
     group: sync

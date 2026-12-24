@@ -1,4 +1,4 @@
-# ADR 0010: The phone does the watch's costly work
+# ADR 0011: The phone does the watch's costly work
 
 - **Status:** accepted
 - **Date:** 2026-12-24
