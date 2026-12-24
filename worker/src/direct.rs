@@ -77,6 +77,7 @@ pub fn device_config(cfg: &Config) -> String {
     c.telemetry_url.clear();
     c.metrics_url.clear();
     c.metrics_user.clear();
+    c.health_data = Default::default();
     c.text_generation = Default::default();
     c.android_publishers.clear();
     c.host_scans_by.clear();

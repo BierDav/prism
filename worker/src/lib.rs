@@ -18,6 +18,7 @@ mod credential_proxy;
 pub mod direct;
 mod fork_kit;
 pub mod health;
+mod health_data;
 pub mod host;
 pub mod host_api;
 pub mod host_load;

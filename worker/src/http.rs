@@ -361,6 +361,12 @@ pub fn api_routes(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(crate::assistant_routes::MAX_BODY)),
         )
         .route(
+            "/v1/health-data/records",
+            Permission::HealthWrite,
+            post(crate::health_data::post_records)
+                .layer(DefaultBodyLimit::max(crate::health_data::MAX_BODY)),
+        )
+        .route(
             "/v1/machines/metrics",
             Permission::None,
             get(get_machine_metrics),

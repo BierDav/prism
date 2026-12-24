@@ -30,6 +30,45 @@ pub struct TextGenerationConfig {
     pub(crate) requires_key: bool,
 }
 
+/// The owner's health data (`health_data.rs`, docs/health-data.md). Off until
+/// it has a `clickhouse_url`, a named device or caller, and the passwords.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct HealthDataConfig {
+    /// ClickHouse's HTTP (SQL) interface.
+    pub clickhouse_url: String,
+    /// May only insert into `health.records` (PRISM_HEALTH_WRITE_PASSWORD).
+    pub write_user: String,
+    /// May only read the aggregate views (PRISM_HEALTH_READ_PASSWORD).
+    pub read_user: String,
+    /// The devices (of `devices`) whose exports are taken.
+    pub export_devices: Vec<String>,
+    /// The devices whose assistant gets the health tools.
+    pub query_devices: Vec<String>,
+    /// The dev hosts whose agents get them: every agent on such a host, and
+    /// what they read ends up in their transcripts.
+    pub query_hosts: Vec<String>,
+}
+
+impl Default for HealthDataConfig {
+    fn default() -> Self {
+        Self {
+            clickhouse_url: String::new(),
+            write_user: "health_writer".into(),
+            read_user: "health_reader".into(),
+            export_devices: Vec::new(),
+            query_devices: Vec::new(),
+            query_hosts: Vec::new(),
+        }
+    }
+}
+
+impl HealthDataConfig {
+    pub(crate) fn on(&self) -> bool {
+        !self.clickhouse_url.trim().is_empty()
+    }
+}
+
 /// The retired `publish` block (`prism publish`, removed): only its
 /// `machines` are read, as [`Config::dev_hosts`] for configs that predate
 /// that field; every other key in it is ignored. The config the leader
@@ -173,6 +212,8 @@ pub struct Config {
     pub run_records_url: String,
     #[serde(default)]
     pub text_generation: TextGenerationConfig,
+    #[serde(default)]
+    pub health_data: HealthDataConfig,
     #[serde(default)]
     pub android_publishers: Vec<String>,
     #[serde(default)]
