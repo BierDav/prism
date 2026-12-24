@@ -348,15 +348,15 @@ async fn the_week_is_previewed_and_nothing_is_done() {
         lines,
         [
             // The latest bus that is there ten minutes early, the first one home.
-            "bus:2027-01-11:out:07:04 | 2027-01-11 07:04: Bus 311 to School stop | asks",
-            "alarm:2027-01-11 | Get up: Bus 311 at 07:04 | asks",
-            "bus:2027-01-11:back:12:18 | 2027-01-11 12:18: Bus 311 to Home stop | asks",
-            "bus:2027-01-12:out:08:34 | 2027-01-12 08:34: Bus 311 to School stop | asks",
-            "alarm:2027-01-12 | Get up: Bus 311 at 08:34 | asks",
-            "bus:2027-01-12:back:12:48 | 2027-01-12 12:48: Bus 311 to Home stop | asks",
-            // Wednesday is online, Thursday a ride with Alex (Tuesday's was cancelled).
-            "bus:2027-01-15:out:12:04 | 2027-01-15 12:04: Bus 311 to School stop | asks",
-            "alarm:2027-01-15 | Get up: Bus 311 at 12:04 | asks",
+            "bus:2027-01-11:out:07:04 | 2027-01-11 07:04: Bus 12 to School stop | asks",
+            "alarm:2027-01-11 | Get up: Bus 12 at 07:04 | asks",
+            "bus:2027-01-11:back:12:18 | 2027-01-11 12:18: Bus 12 to Home stop | asks",
+            "bus:2027-01-12:out:08:34 | 2027-01-12 08:34: Bus 12 to School stop | asks",
+            "alarm:2027-01-12 | Get up: Bus 12 at 08:34 | asks",
+            "bus:2027-01-12:back:12:48 | 2027-01-12 12:48: Bus 12 to Home stop | asks",
+            // Wednesday is online, Thursday a ride with Sam (Tuesday's was cancelled).
+            "bus:2027-01-15:out:12:04 | 2027-01-15 12:04: Bus 12 to School stop | asks",
+            "alarm:2027-01-15 | Get up: Bus 12 at 12:04 | asks",
             // IoT is Tuesday's only class on site. Monday has another, and
             // that IoT is on two days of the week doesn't matter.
             "online:2027-01-12 | Ask whether IoT on 2027-01-12 can be online | asks",
@@ -562,7 +562,7 @@ async fn approved_entries_and_alarms_are_applied_once_and_nothing_else() {
     r.apply().await;
     r.at(alarm + 1);
     r.apply().await;
-    assert_eq!(r.pushed()[2..], ["ring Get up: Bus 311 at 07:04"]);
+    assert_eq!(r.pushed()[2..], ["ring Get up: Bus 12 at 07:04"]);
 }
 
 #[tokio::test]

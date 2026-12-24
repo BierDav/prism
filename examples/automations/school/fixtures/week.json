@@ -92,7 +92,7 @@
     ],
     "google__get_events": [
       {
-        "result": "Successfully retrieved 3 events from calendar 'primary' for me@example.com:\n- \"Ride with Alex\" (Starts: 2027-01-14T07:15:00+01:00 [Europe/Vienna; weekday: Thursday; ISO weekday: 4], Ends: 2027-01-14T08:00:00+01:00 [Europe/Vienna; weekday: Thursday; ISO weekday: 4]) ID: e1 | Link: https://calendar.example/e1\n- \"Ride with Alex\" (Starts: 2027-01-12T07:15:00+01:00 [Europe/Vienna; weekday: Tuesday; ISO weekday: 2], Ends: 2027-01-12T08:00:00+01:00 [Europe/Vienna; weekday: Tuesday; ISO weekday: 2]) Status: cancelled ID: e2 | Link: No Link\n- \"Lunch with Alex\" (Starts: 2027-01-11 [weekday: Monday; ISO weekday: 1], Ends: 2027-01-12 [weekday: Tuesday; ISO weekday: 2; exclusive all-day end]) ID: e3 | Link: https://calendar.example/e3"
+        "result": "Successfully retrieved 3 events from calendar 'primary' for me@example.com:\n- \"Ride with Sam\" (Starts: 2027-01-14T07:15:00+01:00 [Europe/Vienna; weekday: Thursday; ISO weekday: 4], Ends: 2027-01-14T08:00:00+01:00 [Europe/Vienna; weekday: Thursday; ISO weekday: 4]) ID: e1 | Link: https://calendar.example/e1\n- \"Ride with Sam\" (Starts: 2027-01-12T07:15:00+01:00 [Europe/Vienna; weekday: Tuesday; ISO weekday: 2], Ends: 2027-01-12T08:00:00+01:00 [Europe/Vienna; weekday: Tuesday; ISO weekday: 2]) Status: cancelled ID: e2 | Link: No Link\n- \"Lunch with Sam\" (Starts: 2027-01-11 [weekday: Monday; ISO weekday: 1], Ends: 2027-01-12 [weekday: Tuesday; ISO weekday: 2; exclusive all-day end]) ID: e3 | Link: https://calendar.example/e3"
       }
     ],
     "oebb__search_connections": [
@@ -117,7 +117,7 @@
               "legs": [
                 {
                   "mode": "bus",
-                  "line": "Bus 311",
+                  "line": "Bus 12",
                   "direction": "School stop",
                   "cancelled": false,
                   "from": {
@@ -149,7 +149,7 @@
               "legs": [
                 {
                   "mode": "bus",
-                  "line": "Bus 311",
+                  "line": "Bus 12",
                   "direction": "School stop",
                   "cancelled": false,
                   "from": {
@@ -181,7 +181,7 @@
               "legs": [
                 {
                   "mode": "bus",
-                  "line": "Bus 311",
+                  "line": "Bus 12",
                   "direction": "School stop",
                   "cancelled": false,
                   "from": {
@@ -213,7 +213,7 @@
               "legs": [
                 {
                   "mode": "bus",
-                  "line": "Bus 312",
+                  "line": "Bus 13",
                   "direction": "School stop",
                   "cancelled": true,
                   "from": {
@@ -257,7 +257,7 @@
               "legs": [
                 {
                   "mode": "bus",
-                  "line": "Bus 311",
+                  "line": "Bus 12",
                   "direction": "Home stop",
                   "cancelled": false,
                   "from": {
@@ -289,7 +289,7 @@
               "legs": [
                 {
                   "mode": "bus",
-                  "line": "Bus 311",
+                  "line": "Bus 12",
                   "direction": "Home stop",
                   "cancelled": false,
                   "from": {
@@ -321,7 +321,7 @@
               "legs": [
                 {
                   "mode": "bus",
-                  "line": "Bus 311",
+                  "line": "Bus 12",
                   "direction": "Home stop",
                   "cancelled": false,
                   "from": {
@@ -365,7 +365,7 @@
               "legs": [
                 {
                   "mode": "bus",
-                  "line": "Bus 311",
+                  "line": "Bus 12",
                   "direction": "School stop",
                   "cancelled": false,
                   "from": {
@@ -409,7 +409,7 @@
               "legs": [
                 {
                   "mode": "bus",
-                  "line": "Bus 311",
+                  "line": "Bus 12",
                   "direction": "Home stop",
                   "cancelled": false,
                   "from": {
@@ -453,7 +453,7 @@
               "legs": [
                 {
                   "mode": "bus",
-                  "line": "Bus 311",
+                  "line": "Bus 12",
                   "direction": "School stop",
                   "cancelled": false,
                   "from": {
@@ -485,7 +485,7 @@
               "legs": [
                 {
                   "mode": "bus",
-                  "line": "Bus 311",
+                  "line": "Bus 12",
                   "direction": "School stop",
                   "cancelled": false,
                   "from": {
@@ -529,7 +529,7 @@
               "legs": [
                 {
                   "mode": "bus",
-                  "line": "Bus 311",
+                  "line": "Bus 12",
                   "direction": "Home stop",
                   "cancelled": false,
                   "from": {
@@ -573,7 +573,7 @@
               "legs": [
                 {
                   "mode": "bus",
-                  "line": "Bus 311",
+                  "line": "Bus 12",
                   "direction": "School stop",
                   "cancelled": false,
                   "from": {
@@ -617,7 +617,7 @@
               "legs": [
                 {
                   "mode": "bus",
-                  "line": "Bus 311",
+                  "line": "Bus 12",
                   "direction": "Home stop",
                   "cancelled": false,
                   "from": {

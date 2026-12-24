@@ -8,7 +8,7 @@ JSON files with their own settings outside this repository.
 - **`week.js`** reads a timetable and proposes, through the end of next week:
   - the bus there and back around each day's in-person classes, as calendar
     entries, and an alarm before the first one. Days that are all online get
-    none, and neither do days with a calendar event such as "Ride with Alex";
+    none, and neither do days with a calendar event such as "Ride with Sam";
   - a message to a friend, the evening before, asking for a lift when the bus
     is there long before the class. After a clear yes there is no bus, and an
     alarm for the car; the bus's alarm stays until that one is approved;

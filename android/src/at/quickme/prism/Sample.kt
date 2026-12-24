@@ -535,16 +535,16 @@ for (const day of plan.days) propose({ key: "alarm:" + day.date, title: "Get up"
     private fun actionsNow(): List<SubscriptionAction> = actions ?: run {
         val now = now()
         listOf(
-            SubscriptionAction("act-1", "sub-week", "bus:out", "tool", "Tomorrow 07:04: Bus 311 to school", "Arrives 07:46.", "google__manage_event",
+            SubscriptionAction("act-1", "sub-week", "bus:out", "tool", "Tomorrow 07:04: Bus 12 to school", "Arrives 07:46.", "google__manage_event",
                 buildJsonObject {
                     put("action", "create")
                     put("calendar_id", "primary")
-                    put("summary", "Bus 311: Home → School")
+                    put("summary", "Bus 12: Home → School")
                     put("start_time", "2027-01-11T07:04:00+01:00")
                 }, revision = "r1", state = "pending"),
-            SubscriptionAction("act-2", "sub-week", "alarm", "ring", "Get up: Bus 311 at 07:04", "Mathematics starts at 08:00.",
+            SubscriptionAction("act-2", "sub-week", "alarm", "ring", "Get up: Bus 12 at 07:04", "Mathematics starts at 08:00.",
                 at = now + 13 * 3600, revision = "r1", state = "pending"),
-            SubscriptionAction("act-3", "sub-week", "alarm:2", "ring", "Get up: Bus 311 at 08:34", "IoT starts at 09:50.",
+            SubscriptionAction("act-3", "sub-week", "alarm:2", "ring", "Get up: Bus 12 at 08:34", "IoT starts at 09:50.",
                 at = now + 38 * 3600, revision = "r1", state = "approved", approvedBy = "david-pixel"),
             SubscriptionAction("act-4", "sub-week", "todo", "tool", "To-do: study for Networks", "The exam is on 22 January.", "tasks__create_task",
                 buildJsonObject {

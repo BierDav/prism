@@ -10,7 +10,7 @@
       "tool": "oebb__search_connections", "home": "1001", "school": "1002",
       "marginMinutes": 10, "getReadyMinutes": 60
     },
-    "rides": { "query": "Alex", "title": "\\b(ride|drive|driving) with alex\\b" },
+    "rides": { "query": "Sam", "title": "\\b(ride|drive|driving) with sam\\b" },
     "askOnline": {
       "subject": "^IoT\\b", "sendAt": "09:00", "withinHours": 8,
       "tool": "matrix__send_text_message", "arguments": { "room_id": "!iot-teacher:school.example" }, "textArgument": "body",
