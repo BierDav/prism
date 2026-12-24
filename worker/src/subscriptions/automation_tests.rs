@@ -360,6 +360,79 @@ async fn the_week_is_previewed_and_nothing_is_done() {
     );
 }
 
+/// The school's export in a calendar, and no buses: what else the week needs
+/// still works.
+#[tokio::test]
+async fn the_timetable_can_come_from_a_calendar() {
+    let mut config = example_json("week.json")["config"].clone();
+    config.as_object_mut().unwrap().remove("transit");
+    config["timetable"] = json!({
+        "calendar": "timetable@calendar.example", "days": 60, "maxAgeHours": 48, "updated": "Stand:",
+        "ignore": "^Termintyp: (Vortrag|Besprechung)", "online": "^Raum: Online", "exam": "klausur|prüfung",
+    });
+    config["askOnline"]["subject"] = json!("^Internet of Things$");
+    config["askOnline"]["tool"] = json!("matrix__send_text_message");
+    config["askOnline"]["arguments"] = json!({"room_id": "!teacher:example.org"});
+    config["askOnline"]["textArgument"] = json!("body");
+    config["askOnline"]["text"] = json!("{subject} am {day}.{month}.{year} um {time} {unknown}");
+    let run = |change: fn(String) -> String| {
+        let mut f = fixtures("calendar");
+        let answer = &mut f.tools.get_mut("google__get_events").unwrap()[0].result;
+        *answer = json!(change(answer.as_str().unwrap().to_string()));
+        let input = RunInput {
+            script: example("week.js"),
+            now: SUNDAY,
+            config: config.clone(),
+            timezone: "Europe/Vienna".into(),
+            ..Default::default()
+        };
+        run_script(input, Arc::new(f))
+    };
+
+    let out = run(|text| text).await;
+    assert!(out.ok, "{}", out.error);
+    let shown = preview(&out, &BTreeMap::new(), &[], SUNDAY);
+    let actions = shown["actions"].as_array().unwrap();
+    let keys: Vec<&str> = actions.iter().map(|a| a["key"].as_str().unwrap()).collect();
+    // Tuesday's other class is online and the talk is optional. Monday has
+    // two on site, and Wednesday's is cancelled.
+    assert_eq!(keys, ["online:2027-01-12", "study:Electronics 2027-01-20"]);
+    assert_eq!(actions[0]["tool"], "matrix__send_text_message");
+    assert_eq!(
+        actions[0]["arguments"],
+        json!({
+            "room_id": "!teacher:example.org",
+            "body": "Internet of Things am 12.01.2027 um 09:50 {unknown}",
+        })
+    );
+    assert_eq!(actions[0]["at"], json!(MONDAY_9));
+
+    // An export that stopped, one that doesn't say when it was made, an
+    // answer cut short and one with another page.
+    for (change, why) in [
+        (
+            (|t| t.replace("Stand: 10.", "Stand: 07.")) as fn(String) -> String,
+            "The timetable is stale",
+        ),
+        (
+            |t| t.replace("Stand:", "Version:"),
+            "The timetable doesn't say how old it is",
+        ),
+        (
+            |t| t.replace("retrieved 7", "retrieved 8"),
+            "The calendar's answer wasn't readable",
+        ),
+        (
+            |t| t + "\n\nNext page token: abc",
+            "more matching events than fit",
+        ),
+    ] {
+        let out = run(change).await;
+        assert!(!out.ok && out.error.contains(why), "{why}: {}", out.error);
+        assert!(out.actions.is_empty());
+    }
+}
+
 #[tokio::test]
 async fn approved_entries_and_alarms_are_applied_once_and_nothing_else() {
     let mut r = Rig::new("week", SUNDAY).await;

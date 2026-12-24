@@ -3,11 +3,62 @@
 // and study to-dos before exams. It says everything that should be so as of
 // now; Prism asks the owner once per key and withdraws what no longer fits.
 
-const plan = tools.read(config.timetable.tool, config.timetable.arguments);
-fresh(plan.generatedAt, { hours: config.timetable.maxAgeHours }, "The timetable");
-
 const HOUR = 3600;
 const today = time.local(now);
+
+/** The events in google__get_events' text, without the cancelled ones: [{title, start, end, description}]. */
+function events(text) {
+  const count = typeof text === "string" && text.match(/^(?:Successfully retrieved (\d+) events|(No events found))/);
+  if (!count) throw new Error("The calendar's answer wasn't readable.");
+  if (/^Next page token:/m.test(text)) throw new Error("The calendar has more matching events than fit.");
+  const all = text.split(/^(?=- ".*" \(Starts: \d)/m).slice(1).map((block) => {
+    const [, title, start, end] = block.match(/^- "(.*)" \(Starts: ([^,\s]+).*?, Ends: ([^,\s)]+)/) || [];
+    return {
+      title, start, end,
+      description: block.match(/^  Description: ([\s\S]*?)\n  Location: /m)?.[1] || "",
+      cancelled: /^  Status: cancelled$|\) Status: cancelled\b/m.test(block),
+    };
+  });
+  if (all.length !== Number(count[1] || 0) || all.some((e) => !e.end)) throw new Error("The calendar's answer wasn't readable.");
+  return all.filter((e) => !e.cancelled);
+}
+
+/**
+ * The timetable from a calendar the school's export is in. `ignore`, `online`
+ * and `exam` are patterns for a line of the title or description; what none
+ * of them matches is a class in person. An export has the whole term, so a
+ * week without events is a free one. `updated` stands before the time of the
+ * export (day.month.year hour:minute).
+ */
+function fromCalendar({ calendar, days, updated, ignore, online, exam }) {
+  const until = time.after(today.date, { days });
+  const found = events(tools.read(config.calendar.readTool, {
+    calendar_id: calendar, detailed: true, max_results: 250,
+    time_min: time.local(today.date).iso, time_max: time.local(until).iso,
+  }));
+  const stamp = new RegExp(`${updated}\\s*(\\d\\d)\\.(\\d\\d)\\.(\\d{4}) (\\d\\d:\\d\\d)`);
+  const ages = [];
+  const lessons = [];
+  for (const e of found) {
+    const at = e.description.match(stamp);
+    if (at) ages.push(time.at(`${at[3]}-${at[2]}-${at[1]}T${at[4]}`));
+    const says = (pattern) => !!pattern && new RegExp(pattern, "im").test(`${e.title}\n${e.description}`);
+    // A whole day isn't a class.
+    if (!e.start.includes("T") || says(ignore)) continue;
+    // The description starts with the title again, then the course's name.
+    const [first, name] = e.description.split("\n").map((l) => l.trim());
+    const subject = (first === e.title.trim() && name) || e.title;
+    lessons.push({
+      id: `${subject} ${time.local(e.start).date}`, subject, start: e.start, end: e.end,
+      mode: says(online) ? "online" : "in_person", exam: says(exam),
+    });
+  }
+  return { generatedAt: ages.length ? Math.max(...ages) : null, coversUntil: until, lessons };
+}
+
+const plan = config.timetable.calendar ? fromCalendar(config.timetable) : tools.read(config.timetable.tool, config.timetable.arguments);
+fresh(plan.generatedAt, { hours: config.timetable.maxAgeHours }, "The timetable");
+
 // Through the end of next week: this week's approved alarms stay proposed.
 const end = time.after(today.date, { days: 15 - today.weekday });
 if (!plan.coversUntil || time.at(plan.coversUntil) < end) {
@@ -31,31 +82,20 @@ for (const l of lessons) {
 
 // --- Days somebody else drives ----------------------------------------------
 
-/** The events in google__get_events' text: [{title, date}]. */
-function events(text) {
-  if (typeof text !== "string" || !/^(Successfully retrieved|No events found)/.test(text)) {
-    throw new Error("The calendar's answer wasn't readable.");
-  }
-  if (text.includes("\nNext page token:")) throw new Error("The calendar has more matching events than fit.");
-  return [...text.matchAll(/^- "(.*)" \(Starts: ([^,\s]+).*$/gm)]
-    .filter((m) => !m[0].includes(") Status: cancelled"))
-    .map((m) => ({ title: m[1], date: time.local(m[2]).date }));
-}
-
 const rides = new Set();
-if (config.rides) {
+if (config.transit && config.rides) {
   const found = events(tools.read(config.calendar.readTool, {
     calendar_id: config.calendar.id, query: config.rides.query, max_results: 100,
     time_min: time.local(today.date).iso, time_max: time.local(end).iso,
   }));
   const match = new RegExp(config.rides.title, "i");
-  for (const e of found) if (match.test(e.title)) rides.add(e.date);
+  for (const e of found) if (match.test(e.title)) rides.add(time.local(e.start).date);
 }
 
 // --- Buses, calendar entries and alarms -------------------------------------
 
 const clock = (t) => time.local(t).time;
-const margin = config.transit.marginMinutes * 60;
+const margin = config.transit ? config.transit.marginMinutes * 60 : 0;
 
 function journeys(from, to, when) {
   const r = tools.read(config.transit.tool, { from, to, ...when });
@@ -85,7 +125,7 @@ function entry(date, leg, bus, from, to) {
   state.entries[key] = date;
 }
 
-for (const [date, classes] of Object.entries(days)) {
+for (const [date, classes] of config.transit ? Object.entries(days) : []) {
   if (rides.has(date)) {
     log(date, "no bus: riding along");
     continue;
@@ -139,7 +179,9 @@ if (config.askOnline) {
     // Only when it is all that day has in person; other days don't matter.
     if (!classes.every((l) => match.test(l.subject)) || classes[0].start <= now) continue;
     const at = time.before(`${date}T${ask.sendAt}`, { days: 1 });
-    const text = ask.text.replaceAll("{subject}", classes[0].subject).replaceAll("{date}", date).replaceAll("{time}", clock(classes[0].start));
+    const [year, month, day] = date.split("-");
+    const says = { subject: classes[0].subject, date, year, month, day, time: clock(classes[0].start) };
+    const text = ask.text.replace(/\{(\w+)\}/g, (all, name) => says[name] ?? all);
     propose({
       key: `online:${date}`, title: `Ask whether ${classes[0].subject} on ${date} can be online`, detail: text,
       tool: ask.tool, arguments: { ...ask.arguments, [ask.textArgument]: text },
@@ -152,7 +194,9 @@ if (config.askOnline) {
 
 if (config.study) {
   const { study } = config;
-  const exams = lessons.filter((l) => l.exam && l.start > now && now >= time.before(l.start, { days: study.daysBefore }));
+  const exams = lessons
+    .filter((l) => l.exam && l.start > now && now >= time.before(l.start, { days: study.daysBefore }))
+    .filter((l, i, all) => all.findIndex((o) => o.id === l.id) === i);
   const tasks = exams.length ? tools.read(study.listTool, { list: study.list }).tasks : [];
   for (const l of exams) {
     const link = `exam ${l.id}`;
