@@ -69,6 +69,43 @@ impl HealthDataConfig {
     }
 }
 
+/// The owner's MCP tool gateway (ADR 0004), for subscriptions
+/// (docs/automations.md).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolGatewayConfig {
+    /// Its MCP endpoint, e.g. `https://gateway.example/mcp`. Empty: none.
+    #[serde(default)]
+    pub url: String,
+    /// The secret (NAME or NAME_FILE) holding the key it takes.
+    #[serde(default)]
+    pub secret: String,
+    /// The tools that only read: the only ones `tools.read` calls, and only
+    /// for a subscription whose owner allowed it. Exact names.
+    #[serde(default)]
+    pub read_tools: Vec<String>,
+}
+
+impl ToolGatewayConfig {
+    pub fn on(&self) -> bool {
+        !self.url.is_empty()
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if !self.on() {
+            return Ok(());
+        }
+        let url = url::Url::parse(&self.url).map_err(|e| format!("tool_gateway.url: {e}"))?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            return Err("tool_gateway.url must be an http(s) URL".into());
+        }
+        if self.secret.is_empty() {
+            return Err("tool_gateway.secret must name the gateway's key".into());
+        }
+        Ok(())
+    }
+}
+
 /// The retired `publish` block (`prism publish`, removed): only its
 /// `machines` are read, as [`Config::dev_hosts`] for configs that predate
 /// that field; every other key in it is ignored. The config the leader
@@ -215,6 +252,8 @@ pub struct Config {
     #[serde(default)]
     pub health_data: HealthDataConfig,
     #[serde(default)]
+    pub tool_gateway: ToolGatewayConfig,
+    #[serde(default)]
     pub android_publishers: Vec<String>,
     #[serde(default)]
     pub devices: BTreeMap<String, DeviceConfig>,
@@ -313,6 +352,7 @@ impl Config {
 
     fn validate(&self) -> Result<(), String> {
         crate::credential_proxy::validate_integrations(&self.proxy_integrations)?;
+        self.tool_gateway.validate()?;
         let mut names: BTreeMap<&str, &str> = BTreeMap::from([(CLUSTER_TARGET, CLUSTER_TARGET)]);
         for (name, m) in &self.machines {
             if !m.via.is_empty() && (!is_valid_machine_name(&m.via) || &m.via == name) {

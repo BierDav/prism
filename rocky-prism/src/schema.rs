@@ -24,8 +24,11 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// opening with them publishes as a `continue` seal and every other replica
 /// follows (docs/worker.md, "Schema changes"). Version 15 adds Live's watch
 /// tables, `live_watches`, `live_inbox` and `live_inbox_acks`
-/// (rocky-prism/src/live.rs, docs/live-watches.md).
-pub const SCHEMA_VERSION: u32 = 15;
+/// (rocky-prism/src/live.rs, docs/live-watches.md). Version 16 adds
+/// `subscription_options` and `subscription_actions`: what a subscription is
+/// configured with, may do without asking, and proposes
+/// (rocky-prism/src/subscription_actions.rs, docs/automations.md).
+pub const SCHEMA_VERSION: u32 = 16;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
@@ -816,6 +819,95 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                         .default(""),
                 )
                 .column(Column::new("error", Affinity::Text).required().default("")),
+        )
+        .table(
+            // What the owner sets for a subscription, apart from its script:
+            // its config, the access its author asks for and which of it
+            // they allowed (`allowed_for`: a digest of script, config and
+            // access). One row per subscription, written by devices and the
+            // MCP server; only a device allows.
+            Table::replayed("subscription_options")
+                .column(Column::new("subscription_id", Affinity::Text).required())
+                .column(
+                    Column::new("config_json", Affinity::Text)
+                        .required()
+                        .default("{}"),
+                )
+                .column(
+                    Column::new("access_json", Affinity::Text)
+                        .required()
+                        .default("[]"),
+                )
+                .column(
+                    Column::new("allowed_json", Affinity::Text)
+                        .required()
+                        .default("[]"),
+                )
+                .column(
+                    Column::new("allowed_for", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("updated_at", Affinity::Integer).required()),
+        )
+        .table(
+            // The actions subscriptions propose and what became of them, one
+            // row per subscription and key (`action_id` hashes both). A run
+            // writes them, a device approves or dismisses, the leader
+            // applies; each by an update guarded on the state it leaves.
+            // Kept 60 days after the last run that proposed them.
+            Table::replayed("subscription_actions")
+                .column(Column::new("action_id", Affinity::Text).required())
+                .column(Column::new("subscription_id", Affinity::Text).required())
+                .column(Column::new("action_key", Affinity::Text).required())
+                .column(Column::new("kind", Affinity::Text).required())
+                .column(Column::new("title", Affinity::Text).required().default(""))
+                .column(Column::new("detail", Affinity::Text).required().default(""))
+                .column(Column::new("tool", Affinity::Text).required().default(""))
+                .column(
+                    Column::new("arguments_json", Affinity::Text)
+                        .required()
+                        .default("{}"),
+                )
+                .column(
+                    Column::new("run_at", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(
+                    Column::new("expires_at", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(
+                    Column::new("revision", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("state", Affinity::Text).required())
+                .column(
+                    Column::new("approved_by", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("claimed_by", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("result_json", Affinity::Text)
+                        .required()
+                        .default("null"),
+                )
+                .column(Column::new("error", Affinity::Text).required().default(""))
+                .column(Column::new("created_at", Affinity::Integer).required())
+                .column(Column::new("updated_at", Affinity::Integer).required())
+                .column(
+                    Column::new("seen_at", Affinity::Integer)
+                        .required()
+                        .default(0),
+                ),
         )
         .table(
             // The owner's memory that every agent shares

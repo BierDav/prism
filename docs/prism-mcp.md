@@ -52,14 +52,17 @@ Scheduled QuickJS watchers run on the leading worker (`worker/src/subscriptions/
 Scripts are synchronous ES2023 JavaScript (no `await`, promises, timers, or
 modules) with globals `state` (persistent JSON object ≤ 64 KiB, starts `{}`),
 `fetch(url, {method, headers, body})` (public http/https only, max 20/run),
-`notify({title, body, url, urgency})` (max 5/run), `log(...)`/`console.log(...)`,
-`now` (unix seconds), and `first` (`true` on first run).
+`notify({title, body, url, urgency, key})` (max 5/run), `log(...)`/`console.log(...)`,
+`now` (unix seconds), and `first` (`true` on first run). For automations they
+also have `config`, `tools.read`, `propose`, `action`, `time` and `fresh`
+([automations.md](automations.md)). No tool approves what a script proposes or
+allows its access: only the owner does, on their phone.
 
 | Tool | Scope | Purpose |
 | --- | --- | --- |
-| `subscriptions_list` | DevHost, Device | List all active subscriptions with status, schedule, last log/error, and recent notifications. |
-| `subscriptions_test` | DevHost, Device | Dry-run a QuickJS watcher script in the sandbox (`{script, state?}`) without saving or sending real notifications. Returns `{ok, notifications, state, logs, error, durationMs}`. |
-| `subscriptions_save` | DevHost, Device | Create or update (when `id` is provided) a subscription (`title`, `description?`, `script`, `schedule` 5-field cron, `timezone?` default `Europe/Vienna`, `urgency?`, `enabled?`). |
+| `subscriptions_list` | DevHost, Device | List all active subscriptions with status, schedule, last log/error, config and access, and the actions they proposed. |
+| `subscriptions_test` | DevHost, Device | Dry-run a script in the sandbox (`{script, state?, config?, timezone?, now?, fixtures?}`), or a saved subscription (`{id}`), without saving, sending or doing anything. Returns `{ok, notifications, actions, withdrawn, state, logs, error, durationMs}`. |
+| `subscriptions_save` | DevHost, Device | Create or update (when `id` is provided) a subscription (`title`, `description?`, `script`, `schedule` 5-field cron, `timezone?` default `Europe/Vienna`, `urgency?`, `enabled?`, `config?`, `access?`: what it asks to do without the owner's tap, never what is allowed). |
 | `subscriptions_delete` | DevHost, Device | Delete a subscription by `id`. |
 
 ### Notifications

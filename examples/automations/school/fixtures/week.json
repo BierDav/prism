@@ -1,0 +1,258 @@
+{
+ "tools": {
+  "timetable__lessons": [
+   {
+    "result": {
+     "generatedAt": "2027-01-10T14:00:00+01:00",
+     "coversUntil": "2027-01-31",
+     "lessons": [
+      {
+       "id": "mo1",
+       "subject": "Mathematics",
+       "start": "2027-01-11T08:00",
+       "end": "2027-01-11T09:40",
+       "mode": "in_person"
+      },
+      {
+       "id": "mo2",
+       "subject": "IoT",
+       "start": "2027-01-11T10:00",
+       "end": "2027-01-11T11:40",
+       "mode": "in_person"
+      },
+      {
+       "id": "tu1",
+       "subject": "IoT",
+       "start": "2027-01-12T09:50",
+       "end": "2027-01-12T11:30",
+       "mode": "in_person"
+      },
+      {
+       "id": "tu2",
+       "subject": "IoT",
+       "start": "2027-01-12T11:40",
+       "end": "2027-01-12T12:30",
+       "mode": "in_person"
+      },
+      {
+       "id": "we1",
+       "subject": "Databases",
+       "start": "2027-01-13T08:00",
+       "end": "2027-01-13T09:40",
+       "mode": "online"
+      },
+      {
+       "id": "we2",
+       "subject": "English",
+       "start": "2027-01-13T10:00",
+       "end": "2027-01-13T11:40",
+       "mode": "online"
+      },
+      {
+       "id": "th1",
+       "subject": "Physics",
+       "start": "2027-01-14T08:00",
+       "end": "2027-01-14T11:40",
+       "mode": "in_person"
+      },
+      {
+       "id": "fr1",
+       "subject": "Databases",
+       "start": "2027-01-15T08:00",
+       "end": "2027-01-15T09:40",
+       "mode": "in_person",
+       "cancelled": true
+      },
+      {
+       "id": "fr2",
+       "subject": "Networks",
+       "start": "2027-01-15T13:00",
+       "end": "2027-01-15T15:30",
+       "mode": "in_person"
+      },
+      {
+       "id": "ex1",
+       "subject": "Networks",
+       "start": "2027-01-22T08:00",
+       "end": "2027-01-22T09:40",
+       "mode": "in_person",
+       "exam": true
+      },
+      {
+       "id": "ex2",
+       "subject": "Physics",
+       "start": "2027-01-27T08:00",
+       "end": "2027-01-27T09:40",
+       "mode": "in_person",
+       "exam": true
+      }
+     ]
+    }
+   }
+  ],
+  "google__get_events": [
+   {
+    "result": "Successfully retrieved 3 events from calendar 'primary' for me@example.com:\n- \"Ride with Alex\" (Starts: 2027-01-14T07:15:00+01:00 [Europe/Vienna; weekday: Thursday; ISO weekday: 4], Ends: 2027-01-14T08:00:00+01:00 [Europe/Vienna; weekday: Thursday; ISO weekday: 4]) ID: e1 | Link: https://calendar.example/e1\n- \"Ride with Alex\" (Starts: 2027-01-12T07:15:00+01:00 [Europe/Vienna; weekday: Tuesday; ISO weekday: 2], Ends: 2027-01-12T08:00:00+01:00 [Europe/Vienna; weekday: Tuesday; ISO weekday: 2]) Status: cancelled ID: e2 | Link: No Link\n- \"Lunch with Alex\" (Starts: 2027-01-11 [weekday: Monday; ISO weekday: 1], Ends: 2027-01-12 [weekday: Tuesday; ISO weekday: 2; exclusive all-day end]) ID: e3 | Link: https://calendar.example/e3"
+   }
+  ],
+  "transit__journeys": [
+   {
+    "arguments": {
+     "from": "Home stop",
+     "to": "School stop",
+     "arriveBy": "2027-01-11T07:50:00+01:00"
+    },
+    "result": {
+     "journeys": [
+      {
+       "line": "Bus 311",
+       "departure": "2027-01-11T06:34:00+01:00",
+       "arrival": "2027-01-11T07:16:00+01:00"
+      },
+      {
+       "line": "Bus 311",
+       "departure": "2027-01-11T07:04:00+01:00",
+       "arrival": "2027-01-11T07:46:00+01:00"
+      },
+      {
+       "line": "Bus 311",
+       "departure": "2027-01-11T07:19:00+01:00",
+       "arrival": "2027-01-11T08:01:00+01:00"
+      }
+     ]
+    }
+   },
+   {
+    "arguments": {
+     "from": "School stop",
+     "to": "Home stop",
+     "departAfter": "2027-01-11T11:50:00+01:00"
+    },
+    "result": {
+     "journeys": [
+      {
+       "line": "Bus 311",
+       "departure": "2027-01-11T11:48:00+01:00",
+       "arrival": "2027-01-11T12:30:00+01:00"
+      },
+      {
+       "line": "Bus 311",
+       "departure": "2027-01-11T12:18:00+01:00",
+       "arrival": "2027-01-11T13:00:00+01:00"
+      },
+      {
+       "line": "Bus 311",
+       "departure": "2027-01-11T12:48:00+01:00",
+       "arrival": "2027-01-11T13:30:00+01:00"
+      }
+     ]
+    }
+   },
+   {
+    "arguments": {
+     "from": "Home stop",
+     "to": "School stop",
+     "arriveBy": "2027-01-12T09:40:00+01:00"
+    },
+    "result": {
+     "journeys": [
+      {
+       "line": "Bus 311",
+       "departure": "2027-01-12T08:34:00+01:00",
+       "arrival": "2027-01-12T09:16:00+01:00"
+      }
+     ]
+    }
+   },
+   {
+    "arguments": {
+     "from": "School stop",
+     "to": "Home stop",
+     "departAfter": "2027-01-12T12:40:00+01:00"
+    },
+    "result": {
+     "journeys": [
+      {
+       "line": "Bus 311",
+       "departure": "2027-01-12T12:48:00+01:00",
+       "arrival": "2027-01-12T13:30:00+01:00"
+      }
+     ]
+    }
+   },
+   {
+    "arguments": {
+     "from": "Home stop",
+     "to": "School stop",
+     "arriveBy": "2027-01-15T12:50:00+01:00"
+    },
+    "result": {
+     "journeys": [
+      {
+       "line": "Bus 311",
+       "departure": "2027-01-15T11:34:00+01:00",
+       "arrival": "2027-01-15T12:16:00+01:00"
+      },
+      {
+       "line": "Bus 311",
+       "departure": "2027-01-15T12:04:00+01:00",
+       "arrival": "2027-01-15T12:46:00+01:00"
+      }
+     ]
+    }
+   },
+   {
+    "arguments": {
+     "from": "School stop",
+     "to": "Home stop",
+     "departAfter": "2027-01-15T15:40:00+01:00"
+    },
+    "result": {
+     "journeys": []
+    }
+   },
+   {
+    "arguments": {
+     "from": "Home stop",
+     "to": "School stop",
+     "arriveBy": "2027-01-22T07:50:00+01:00"
+    },
+    "result": {
+     "journeys": [
+      {
+       "line": "Bus 311",
+       "departure": "2027-01-22T07:04:00+01:00",
+       "arrival": "2027-01-22T07:46:00+01:00"
+      }
+     ]
+    }
+   },
+   {
+    "arguments": {
+     "from": "School stop",
+     "to": "Home stop",
+     "departAfter": "2027-01-22T09:50:00+01:00"
+    },
+    "result": {
+     "journeys": [
+      {
+       "line": "Bus 311",
+       "departure": "2027-01-22T10:18:00+01:00",
+       "arrival": "2027-01-22T11:00:00+01:00"
+      }
+     ]
+    }
+   }
+  ],
+  "tasks__list_tasks": [
+   {
+    "arguments": {
+     "list": "School"
+    },
+    "result": {
+     "tasks": []
+    }
+   }
+  ]
+ }
+}

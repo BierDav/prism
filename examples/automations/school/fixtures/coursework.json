@@ -1,0 +1,107 @@
+{
+ "tools": {
+  "hub__moodle_assignments": [
+   {
+    "result": {
+     "assignments": [
+      {
+       "course_id": 7,
+       "course_name": "IoT",
+       "assignment_id": 1,
+       "cmid": 1001,
+       "name": "Sensor report",
+       "due_at": "2027-01-12T22:59:00Z",
+       "url": "https://moodle.example/mod/assign/view.php?id=1001",
+       "submission": {
+        "status": "new",
+        "graded": false
+       }
+      },
+      {
+       "course_id": 7,
+       "course_name": "IoT",
+       "assignment_id": 2,
+       "cmid": 1002,
+       "name": "Broker setup",
+       "due_at": "2027-01-13T22:59:00Z",
+       "url": "https://moodle.example/mod/assign/view.php?id=1002",
+       "submission": {
+        "status": "new",
+        "graded": false
+       }
+      },
+      {
+       "course_id": 7,
+       "course_name": "IoT",
+       "assignment_id": 3,
+       "cmid": 1003,
+       "name": "Protocol quiz notes",
+       "due_at": "2027-01-12T11:00:00Z",
+       "url": "https://moodle.example/mod/assign/view.php?id=1003",
+       "submission": {
+        "status": "submitted",
+        "graded": false
+       }
+      },
+      {
+       "course_id": 7,
+       "course_name": "IoT",
+       "assignment_id": 4,
+       "cmid": 1004,
+       "name": "Reading log",
+       "due_at": "2027-01-12T22:59:00Z",
+       "url": "https://moodle.example/mod/assign/view.php?id=1004",
+       "submission": {
+        "status": "draft",
+        "graded": false
+       }
+      },
+      {
+       "course_id": 7,
+       "course_name": "IoT",
+       "assignment_id": 5,
+       "cmid": 1005,
+       "name": "Lab safety form",
+       "due_at": "2027-01-12T22:59:00Z",
+       "url": "https://moodle.example/mod/assign/view.php?id=1005",
+       "submission": {
+        "status": "none",
+        "graded": false
+       }
+      },
+      {
+       "course_id": 7,
+       "course_name": "IoT",
+       "assignment_id": 6,
+       "cmid": 1006,
+       "name": "Optional bonus",
+       "due_at": "2027-01-12T22:59:00Z",
+       "url": "https://moodle.example/mod/assign/view.php?id=1006",
+       "submission": {
+        "status": "new",
+        "graded": false
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "tasks__list_tasks": [
+   {
+    "arguments": {
+     "list": "School"
+    },
+    "result": {
+     "tasks": [
+      {
+       "id": "t-log",
+       "title": "IoT reading log",
+       "notes": "",
+       "completed": false
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

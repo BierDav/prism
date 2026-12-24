@@ -1,24 +1,35 @@
 //! The leader runs the owner's subscriptions (docs/prism-api.md,
 //! "Subscriptions"): each enabled one when its cron schedule comes round (or
 //! a device asked for a run), in QuickJS (`runtime`), with `fetch` to the
-//! public internet (`net`). What `notify()`
+//! public internet (`net`) and `tools.read` to the owner's tool gateway
+//! (`gateway`). What `notify()`
 //! sent becomes `subscription_events` rows and `subscription.fired` pushes;
-//! the state, the outcome and the next run go to `subscription_state`. It
+//! the state, the outcome and the next run go to `subscription_state`. What
+//! it proposed (`propose()`) becomes `subscription_actions`, which the leader
+//! applies once they are approved (`actions`, docs/automations.md). It
 //! also runs the dry runs devices ask for (`subscription_tests`).
 //!
 //! A run the leader missed (no leader for a while) runs once when it is
 //! back. Three failures in a row open a `SubscriptionFailing` warning alert,
 //! which the next successful run ends (or pausing or deleting it).
 
+pub mod actions;
+#[cfg(test)]
+mod automation_tests;
+pub mod gateway;
 pub mod net;
 pub mod runtime;
 
+use crate::config::Config;
 use crate::leader::LeaderWork;
+use crate::t3::Secrets;
 use futures_util::StreamExt;
 use rocky_prism::{
-    Notification, SubscriptionEventRow, SubscriptionRow, SubscriptionStateRow, next_run,
+    ACCESS_READ, Access, Notification, SubscriptionEventRow, SubscriptionRow, SubscriptionStateRow,
+    next_run, notify_once, plan_actions,
 };
 use runtime::{FetchRequest, FetchResponse, Host, RunInput, RunOutput};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,46 +50,80 @@ const PRUNE_EVERY: Duration = Duration::from_secs(60 * 60);
 const MAX_LOG_CHARS: usize = 4_000;
 const MAX_ERROR_CHARS: usize = 2_000;
 
-/// What the scripts reach: the public internet.
-struct WorkerHost {
+/// What the scripts reach: the public internet, and with the tools the
+/// owner allowed the subscription to read with, their tool gateway.
+pub(crate) struct WorkerHost {
     runtime: tokio::runtime::Handle,
+    cfg: Arc<Config>,
+    secrets: Secrets,
+    reads: BTreeSet<String>,
+}
+
+impl WorkerHost {
+    pub(crate) fn new(cfg: Arc<Config>, secrets: Secrets, allowed: &[Access]) -> Self {
+        Self {
+            runtime: tokio::runtime::Handle::current(),
+            cfg,
+            secrets,
+            reads: allowed
+                .iter()
+                .filter(|a| a.kind == ACCESS_READ)
+                .map(|a| a.tool.clone())
+                .collect(),
+        }
+    }
 }
 
 impl Host for WorkerHost {
     fn fetch(&self, request: FetchRequest, deadline: Instant) -> Result<FetchResponse, String> {
         self.runtime.block_on(net::fetch(request, deadline))
     }
+
+    fn read_tool(
+        &self,
+        tool: &str,
+        arguments: serde_json::Value,
+        deadline: Instant,
+    ) -> Result<serde_json::Value, String> {
+        if !self.reads.contains(tool) {
+            return Err(
+                "the owner hasn't allowed this subscription to read with it (Prism, the subscription's access)"
+                    .into(),
+            );
+        }
+        let gateway = &self.cfg.tool_gateway;
+        if gateway.on() && !gateway.read_tools.iter().any(|t| t == tool) {
+            return Err("tool_gateway.read_tools doesn't list it as a tool that only reads".into());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        self.runtime
+            .block_on(gateway::call(
+                gateway,
+                &self.secrets,
+                tool,
+                &arguments,
+                Some(left),
+            ))
+            .map_err(|e| e.message().to_string())
+    }
 }
 
-/// Runs `script` from `state_json` on a blocking thread.
-pub(crate) async fn run_script(script: &str, state_json: &str, first: bool, now: i64) -> RunOutput {
-    let host = Arc::new(WorkerHost {
-        runtime: tokio::runtime::Handle::current(),
-    });
-    let (script, state) = (script.to_string(), state_json.to_string());
-    let run = tokio::task::spawn_blocking(move || {
-        runtime::run(
-            &RunInput {
-                script: &script,
-                state_json: &state,
-                first,
-                now,
-            },
-            host,
-        )
-    });
+/// Runs a script on a blocking thread.
+pub(crate) async fn run_script(input: RunInput, host: Arc<dyn Host>) -> RunOutput {
+    let state_json = input.state_json.clone();
+    let run = tokio::task::spawn_blocking(move || runtime::run(&input, host));
     // The interrupt handler stops the script and the host calls give up
     // by the deadline; this is only in case something doesn't.
     match tokio::time::timeout(runtime::RUN_TIMEOUT + Duration::from_secs(15), run).await {
         Ok(Ok(out)) => out,
         Ok(Err(err)) => RunOutput {
             error: format!("The script engine failed: {err}"),
-            state_json: state_json.to_string(),
+            state_json,
             ..Default::default()
         },
         Err(_) => RunOutput {
             error: "The script did not stop in time.".into(),
-            state_json: state_json.to_string(),
+            state_json,
             ..Default::default()
         },
     }
@@ -100,11 +145,19 @@ async fn lead_schedules(work: &LeaderWork) {
         }
         if last_prune.is_none_or(|t| t.elapsed() >= PRUNE_EVERY) {
             last_prune = Some(Instant::now());
-            if let Err(err) = work.client.prune_subscriptions((work.now)()).await {
+            if let Err(err) = prune(work).await {
                 eprintln!("prism-worker: pruning subscriptions failed; retrying: {err}");
             }
         }
     }
+}
+
+async fn prune(work: &LeaderWork) -> Result<(), rocky_prism::PrismError> {
+    let now = (work.now)();
+    // Actions first: they go with their subscription's tombstone.
+    let subs = work.client.list_subscriptions(true).await?;
+    work.client.prune_subscription_actions(&subs, now).await?;
+    work.client.prune_subscriptions(now).await
 }
 
 async fn lead_fast(work: &LeaderWork) {
@@ -131,7 +184,18 @@ async fn lead_fast(work: &LeaderWork) {
             }
         }
     };
-    tokio::join!(post, test);
+    // On its own, too: a tool that takes a minute holds back no ring.
+    let apply = async {
+        let mut ticker = tokio::time::interval(FAST_TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Err(err) = actions::apply(work).await {
+                eprintln!("prism-worker: subscription actions failed; retrying: {err}");
+            }
+        }
+    };
+    tokio::join!(post, test, apply);
 }
 
 /// Runs the dry runs devices asked for.
@@ -167,10 +231,17 @@ pub async fn run_tests(work: &LeaderWork) -> Result<(), String> {
             }
             // From no state it runs as a first run would; from a state, as a later one.
             let state = t.state_json.trim();
-            let first = state.is_empty() || state == "{}";
-            let state = if state.is_empty() { "{}" } else { state };
-            let out = run_script(&t.script, state, first, now).await;
-            let result = out.test_json().to_string();
+            let input = RunInput {
+                script: t.script.clone(),
+                first: state.is_empty() || state == "{}",
+                state_json: if state.is_empty() { "{}" } else { state }.to_string(),
+                now,
+                timezone: crate::mcp::DEFAULT_TIMEZONE.into(),
+                ..Default::default()
+            };
+            let host = WorkerHost::new(Arc::clone(&work.cfg), Arc::clone(&work.secrets), &[]);
+            let out = run_script(input, Arc::new(host)).await;
+            let result = actions::preview(&out, &Default::default(), &[], now).to_string();
             if let Err(err) = work
                 .client
                 .finish_subscription_test(
@@ -328,7 +399,33 @@ async fn run_one(
     } else {
         s.state_json.clone()
     };
-    let out = run_script(&sub.script, &input_state, first, now).await;
+    let text = |e: rocky_prism::PrismError| e.to_string();
+    let options = work
+        .client
+        .subscription_options()
+        .await
+        .map_err(text)?
+        .remove(&sub.id)
+        .unwrap_or_default();
+    let allowed = options.allowed_access(&sub.script);
+    let existing = work
+        .client
+        .actions_of_subscription(&sub.id)
+        .await
+        .map_err(text)?;
+    let input = RunInput {
+        script: sub.script.clone(),
+        state_json: input_state,
+        first,
+        now,
+        config: options.config.clone(),
+        timezone: sub.timezone.clone(),
+        actions: actions::known(&existing),
+        notified: actions::notified(&existing),
+    };
+    let host = WorkerHost::new(Arc::clone(&work.cfg), Arc::clone(&work.secrets), &allowed);
+    let out = run_script(input, Arc::new(host)).await;
+    let mut writes = Vec::new();
     s.runs += 1;
     s.last_run_at = now;
     s.handled_run_request = s.handled_run_request.max(sub.run_requested_at);
@@ -342,7 +439,18 @@ async fn run_one(
         s.last_status = "ok".into();
         s.last_error.clear();
         s.failures = 0;
+        let mut keys = BTreeSet::new();
         for (i, n) in out.notifications.iter().enumerate() {
+            if !n.key.is_empty() {
+                if !keys.insert(n.key.as_str()) {
+                    continue;
+                }
+                let (send, write) = notify_once(&sub.id, &existing, &n.key, &n.title, now);
+                writes.extend(write);
+                if !send {
+                    continue;
+                }
+            }
             let urgency = if n.urgency.is_empty() {
                 sub.urgency.clone()
             } else {
@@ -366,6 +474,14 @@ async fn run_one(
                 at: now,
             });
         }
+        writes.extend(plan_actions(
+            &sub.id,
+            &existing,
+            &out.actions,
+            &allowed,
+            now,
+        ));
+        events.extend(actions::asks_event(sub, &writes, s.runs, now));
         s.fired += events.len() as i64;
     } else {
         s.last_status = "error".into();
@@ -374,9 +490,9 @@ async fn run_one(
     }
     s.updated_at = (work.now)();
     work.client
-        .record_subscription_run(&s, &events)
+        .record_subscription_outcome(&s, &events, &writes)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(text)?;
     // A script that keeps failing is a warning alert (the alerts' own push
     // and Fix), updated by every further failure and ended by a success.
     let failure = (s.failures >= FAILURE_ALERT_AFTER).then(|| {

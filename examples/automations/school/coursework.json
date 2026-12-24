@@ -1,0 +1,20 @@
+{
+  "title": "Coursework",
+  "description": "To-dos for assignments, and a ring when one is still missing hours before its deadline",
+  "schedule": "*/10 * * * *",
+  "timezone": "Europe/Vienna",
+  "config": {
+    "assignments": { "tool": "hub__moodle_assignments", "arguments": { "past_days": 7 }, "optional": ["\\boptional\\b", "\\bfreiwillig\\b"] },
+    "todo": {
+      "daysBefore": 3, "list": "School",
+      "listTool": "tasks__list_tasks", "createTool": "tasks__create_task", "completeTool": "tasks__complete_task"
+    },
+    "ring": { "hoursBefore": 4 }
+  },
+  "access": [
+    { "kind": "read", "tool": "hub__moodle_assignments" },
+    { "kind": "read", "tool": "tasks__list_tasks" },
+    { "kind": "apply", "tool": "tasks__create_task", "arguments": { "list": "School" } },
+    { "kind": "apply", "tool": "tasks__complete_task", "arguments": { "list": "School" } }
+  ]
+}
