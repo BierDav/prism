@@ -601,7 +601,7 @@ class AssistantSession(
         conversationId,
         this,
         LIVE_SESSIONS,
-        isIdle = { s -> s.attached == 0 && s.turns.idle },
+        isIdle = { s -> s.idle },
         onRegistered = { liveChanged.intValue++ },
     )
 
@@ -1347,9 +1347,12 @@ class AssistantSession(
         hold(old)
     }
 
+    /** The registry may drop it for another: no screen shows it, nothing runs in it, and no Live, a paused one neither, is its. */
+    private val idle: Boolean get() = attached == 0 && turns.idle && LiveCall.conversationId != conversationId
+
     /** Takes [conversationId] in the registry, leaving [old]. */
     private fun hold(old: String?) {
-        live.register(conversationId, this, old, LIVE_SESSIONS) { s -> s.attached == 0 && s.turns.idle }
+        live.register(conversationId, this, old, LIVE_SESSIONS) { s -> s.idle }
         liveChanged.intValue++
     }
 

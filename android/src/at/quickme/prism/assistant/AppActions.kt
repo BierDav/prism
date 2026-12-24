@@ -90,7 +90,7 @@ internal object AppActions {
     fun allowed(c: Context): Int = consent(c).allowed.size
 
     /** Whether Prism has a way to them: without one the model gets no tools for them. */
-    fun offered(c: Context): Boolean = throughShell(c) || last?.route?.let { it !is ShellRoute } == true
+    fun offered(c: Context): Boolean = throughShell(c) || !refused && last?.route?.let { it !is ShellRoute } == true
 
     /** Reads them ahead, so a turn has the allowed apps' tools at once. Off the main thread. */
     suspend fun warm(c: Context) {
@@ -104,7 +104,7 @@ internal object AppActions {
     private suspend fun read(c: Context, maxAgeMs: Long): Read = reading.withLock {
         val throughShell = throughShell(c)
         // Never by the other way, also when the switch changed during a read.
-        last?.takeIf { !stale && SystemClock.elapsedRealtime() - it.at < maxAgeMs && (it.route is ShellRoute) == throughShell }?.let { return@withLock it }
+        last?.takeIf { !stale && SystemClock.elapsedRealtime() - it.at < maxAgeMs && (it.route is ShellRoute) == throughShell && (throughShell || !refused) }?.let { return@withLock it }
         val route: AppActionRoute
         val functions: List<AppFunction>
         if (throughShell) {
@@ -179,6 +179,7 @@ internal object AppActions {
 
             override suspend fun run(f: AppFunction, args: JsonObject, screen: AppScreen?, mayPause: Boolean): AppActionResults.Printed {
                 val route = read(c, FRESH_MS).route
+                check((route is ShellRoute) == throughShell(c)) { "Not run: the owner has just changed how Prism reaches other apps' actions." }
                 // As it is now: making way for a playback and reading the apps take time, and the owner may have switched it off.
                 check(consent(c).allows(f.pkg, certificate(c, f.pkg))) { "Not run: the owner no longer lets Prism use ${label(c, f.pkg)}." }
                 return running.async {

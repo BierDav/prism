@@ -194,8 +194,8 @@ enum class PlaysOn(val word: String) {
 
         private val LOOKS_UP = setOf("get", "list", "search", "find", "query", "read", "fetch", "count", "is", "has")
 
-        /** Whether [f] may pause what its app plays: all but what only looks something up, by its name's verb. */
-        fun mayPause(f: AppFunction): Boolean = words(f).firstOrNull() !in LOOKS_UP
+        /** Whether [f] may pause what its app plays: all but what only looks something up, by its name ("searchAndPlay" does more). */
+        fun mayPause(f: AppFunction): Boolean = words(f).let { it.firstOrNull() !in LOOKS_UP || "and" in it }
 
         private fun words(f: AppFunction): List<String> =
             f.name.replace(Regex("([a-z0-9])([A-Z])"), "$1 $2").split(Regex("[^A-Za-z0-9]+")).map { it.lowercase() }.filter { it.isNotEmpty() }

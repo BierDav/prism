@@ -426,6 +426,7 @@ class AppActionsTest {
         run.with("""{"action":"$LANTERN/pausePlayback"}""")
         run.with("""{"action":"$LANTERN/searchFilms","arguments":{"query":"snow"}}""")
         assertEquals(listOf("pausePlayback"), host.mayPause, "looking something up pauses nothing")
+        assertTrue(PlaysOn.mayPause(AppFunction(LANTERN, "S#searchAndPlay")))
         run.with("""{"action":"$LANTERN/play","arguments":{"id":"f1"}}""")
         assertEquals(1, host.mayPause.size, "a playback here pauses nothing of its own")
         run.with("""{"action":"$LANTERN/play","arguments":{"id":"f1","device":"TV"},"playback":"other_device"}""")
