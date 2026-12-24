@@ -477,7 +477,7 @@ object Shell {
         val context = app ?: return null
         val ourApk = context.applicationInfo?.sourceDir ?: return null
         if (ourApk != extras.getString(Protocol.EXTRA_APK)) {
-            // A server from an older APK: let it go; the cluster starts a new one.
+            // A server from an older APK that didn't notice (Server.deliver looks before it calls us): the cluster starts a new one.
             Log.i(TAG, "the shell server runs from " + extras.getString(Protocol.EXTRA_APK) + ", not " + ourApk + "; stopping it")
             try {
                 transact(binder, Protocol.DESCRIPTOR, Protocol.EXIT, {}) {}

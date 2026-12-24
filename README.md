@@ -324,7 +324,7 @@ the assistant.
   phone, which pushes them (`instance="david-watch"`).
 - **adb:** the cluster reaches the watch through the phone: the phone's
   NetBird ports 5557-5558 go over a Data Layer channel to the watch's
-  loopback (`AdbBridge.kt`): to adbd while wireless debugging is on, else to the
+  loopback (`AdbBridge.kt`): to adbd while it listens (wireless debugging, on Wi-Fi), else to the
   shell server's own adb endpoint. So the watch needs no NetBird, and Wi-Fi only
   until the shell server runs (after a reboot). Nothing
   runs while nothing is connected.

@@ -275,7 +275,7 @@ Prism forwards each connection to the watch over a Data Layer channel
 
 | The phone's port | On the watch |
 |---|---|
-| 5557 | its wireless-debugging port while that is on, else the shell server's adb endpoint (127.0.0.1:15555) |
+| 5557 | its wireless-debugging port while adbd listens there, else the shell server's adb endpoint (127.0.0.1:15555) |
 | 5558 | its pairing port, while the owner pairs |
 
 The phone listens on these ports on its NetBird address only (never on

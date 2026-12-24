@@ -1,5 +1,5 @@
 // How a shell server starts after an update of Prism (core/ShellStart.kt), run
-// by a real `sh` with stand-ins for Android's `pm`, `unzip`, `pidof` and `log`.
+// by a real `sh` with stand-ins for Android's `pm`, `unzip`, `pidof`, `stat` and `log`.
 //
 //   ./kotlin test -m android (AppTest.kt)
 
@@ -24,6 +24,7 @@ private class FakeDevice : AutoCloseable {
         tool("unzip", "echo \"unzip \$3 \$4\" >> $out; echo '#!/bin/sh'; echo 'echo \"starter, old: \$(cat $dir/old)\" >> $out; echo \"info: prism_shell pid is 4711\"'")
         server(false)
         tool("log", "shift 2; echo \"log \$*\" >> $out")
+        locked(0)
         File(dir, "old").writeText("gone")
     }
 
@@ -33,6 +34,9 @@ private class FakeDevice : AutoCloseable {
     }
 
     fun installed(yes: Boolean) = tool("pm", if (yes) "echo package:/data/app/~~x==/$PRISM-y==/base.apk; echo package:/data/app/~~x==/$PRISM-y==/split_a.apk" else "exit 1")
+
+    /** The lock was taken [seconds] ago, as `stat -c %Y` tells it (a Mac's has no -c). */
+    fun locked(seconds: Long) = tool("stat", "echo ${System.currentTimeMillis() / 1000 - seconds}")
 
     fun server(runs: Boolean) = tool("pidof", if (runs) "echo 4711" else "exit 1")
 
@@ -91,7 +95,7 @@ internal fun shellStartChecks() {
         server(false)
         lock.mkdir()
         check(output(ShellStart.command(PRISM, "arm64-v8a", dir.path)) == "busy" && lock.exists()) { "another start is under way" }
-        lock.setLastModified(System.currentTimeMillis() - 130_000)
+        locked(130)
         check(output(ShellStart.command(PRISM, "arm64-v8a", dir.path)) == "info: prism_shell pid is 4711" && !lock.exists()) { "a stale lock" }
     } }
     println("all shell start checks passed")
