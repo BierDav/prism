@@ -164,6 +164,45 @@ pub async fn launch_again_from(
         .await
 }
 
+/// Gives the request of `first` (planned, not sent) to the host it is planned
+/// for. The record goes first, as an attempt that was never sent: that host
+/// sends its next one, with these arguments on this route, and so does
+/// whoever finds the request before the claim moved.
+pub async fn hand_over(
+    client: &PrismClient,
+    first: LaunchRecord,
+    holder: &str,
+    now: i64,
+) -> Result<(), String> {
+    let table = if first.table == "alert_actions" {
+        RequestTable::AlertActions
+    } else {
+        RequestTable::AgentRequests
+    };
+    let planned = LaunchRecord {
+        state: LaunchState::Unsent,
+        attempt: 0,
+        runner: rocky_prism::host_claim(&first.host),
+        ..first
+    };
+    // Lost: another runner planned it, and its record says where it goes.
+    let recorded = client
+        .advance_launch(None, &planned, now)
+        .await
+        .map_err(|e| e.to_string())?;
+    if matches!(recorded, Advance::Lost(_)) {
+        return Ok(());
+    }
+    eprintln!(
+        "prism-worker: {} {} goes to {}, where T3's Auto starts it",
+        planned.table, planned.request_id, planned.host
+    );
+    client
+        .hand_over(table, &planned.request_id, holder, &planned.host)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// The device whose older app held a request (`device:<name>`), when
 /// `claimed_by` is such a claim. This version's apps never launch; older
 /// ones launched without the marker a launch is looked for by

@@ -4572,6 +4572,298 @@ mod tests {
         close_arc(client).await;
     }
 
+    /// david-tp and david-mb, each a host with a T3 of its own that has the
+    /// project; david-mb's T3 says Auto starts a thread on david-tp.
+    async fn auto_rig(
+        dir: &Path,
+        now: i64,
+    ) -> (
+        Arc<PrismClient>,
+        [HostWork; 2],
+        [crate::testutil::FakeT3; 2],
+    ) {
+        use crate::testutil::{FakeT3, serve};
+        let client = replica_with_host(dir, "", now).await;
+        let mb = HostEntry {
+            machine: "david-mb".into(),
+            contact: "rocky://peer/test".into(),
+            runs_requests: true,
+            registered_at: now,
+            ..HostEntry::default()
+        };
+        client
+            .set_setting(
+                &format!("{}david-mb", rocky_prism::HOST_SETTING_PREFIX),
+                &serde_json::to_string(&mb).expect("json"),
+                now,
+            )
+            .await
+            .expect("register");
+        let cfg = Config::parse(
+            &serde_json::json!({
+                "cluster_machine": "david-server",
+                "t3_workspace": "/srv/selfhosted-platform",
+                "machines": {
+                    "david-server": {},
+                    "david-mb": {"workspace": "/Users/d/selfhosted-platform"},
+                    "david-tp": {"workspace": "/home/d/selfhosted-platform"},
+                }
+            })
+            .to_string(),
+        )
+        .expect("config");
+        client
+            .set_setting(
+                crate::direct::CONFIG_SETTING,
+                &crate::direct::device_config(&cfg),
+                now,
+            )
+            .await
+            .expect("config");
+        let t3s = [FakeT3::default(), FakeT3::default()];
+        *t3s[0].place.lock().expect("place") = Some(serde_json::json!({
+            "environmentId": "env-tp", "label": "david-tp",
+            "projectId": "project-platform", "autoPlaced": true,
+        }));
+        let mut works = Vec::new();
+        for (machine, t3) in ["david-mb", "david-tp"].into_iter().zip(&t3s) {
+            client
+                .replace_machine_projects(
+                    machine,
+                    &[rocky_prism::ProjectRow {
+                        project_id: format!("host:{machine}/project-platform"),
+                        name: "selfhosted-platform".into(),
+                        icon_json: String::new(),
+                        machines_json: "[]".into(),
+                        repository: false,
+                        updated_at: now,
+                    }],
+                )
+                .await
+                .expect("projects");
+            let work = HostWork::new(
+                Arc::clone(&client),
+                machine,
+                HostT3 {
+                    origin: serve(t3.router()).await,
+                    mcp_token: Some("t3-token".into()),
+                    ..HostT3::default()
+                },
+            );
+            let mut scans = HealthAnswer::new(machine, &work.t3).capabilities();
+            scans.extend(all_capabilities());
+            client.note_host_probe(machine, true, now);
+            client.note_host_scans(machine, &scans);
+            works.push(work);
+        }
+        let works = works.try_into().ok().expect("two hosts");
+        (client, works, t3s)
+    }
+
+    /// An `auto` agent starts on the machine T3's Auto picks, by that
+    /// machine's own host, marked so that Auto may move it on. Once T3 moved
+    /// it, whoever knows it by its first thread reaches it where it is, and
+    /// no push says it ended.
+    #[tokio::test]
+    async fn an_auto_agent_starts_and_goes_on_where_t3s_auto_puts_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = chrono::Utc::now().timestamp();
+        let (client, [mut mb, tp], [mb_t3, tp_t3]) = auto_rig(dir.path(), now).await;
+        client
+            .request_agent(
+                "r1",
+                "do",
+                "auto",
+                "Fix the build",
+                r#"{"instanceId":"placement","model":"coding"}"#,
+                "host:david-mb/project-platform",
+                "david-pixel",
+                now,
+            )
+            .await
+            .expect("request");
+        mb.run_held().await.expect("ask");
+        assert_eq!(mb_t3.launch_calls(), 0);
+        assert_eq!(
+            mb_t3.places.lock().expect("places")[..],
+            [serde_json::json!({
+                "message": "Fix the build", "projectId": "project-platform",
+                "placementProfile": "coding",
+            })]
+        );
+        tp.run_held().await.expect("launch");
+        let sent = tp_t3.launches.lock().expect("launches").clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["projectId"], "project-platform");
+        assert_eq!(sent[0]["placementProfile"], "coding");
+        assert_eq!(sent[0]["autoPlaced"], true);
+        let done = client
+            .request_outcome(RequestTable::AgentRequests, "r1")
+            .await
+            .expect("read")
+            .expect("request");
+        assert_eq!((done.error.as_str(), done.done_at.is_some()), ("", true));
+        let first = done.thread_id;
+        let agent = client.get_agent(&first).await.expect("read").expect("row");
+        assert_eq!(agent.host, "david-tp");
+
+        // T3 stops its turn to move it: nothing ended.
+        publish_host_scans(&client).await;
+        let reads = |thread: serde_json::Value| {
+            tp_t3
+                .reads
+                .lock()
+                .expect("reads")
+                .insert(first.clone(), serde_json::json!({"thread": thread}));
+        };
+        reads(serde_json::json!({
+            "status": "interrupted", "latestRunId": "run-1", "moving": true,
+        }));
+        tp.scan().await;
+        let agent = client.get_agent(&first).await.expect("read").expect("row");
+        assert_eq!(agent.state, "active");
+
+        // A follow-up written before anyone saw where it went.
+        reads(serde_json::json!({
+            "status": "interrupted", "latestRunId": "run-1",
+            "movedTo": {"environmentId": "env-mb", "label": "david-mb", "threadId": "moved-1"},
+        }));
+        client
+            .request_agent_message("m1", &first, "Also the docs", "david-pixel", now)
+            .await
+            .expect("message");
+        tp.run_held().await.expect("follow");
+        assert!(tp_t3.sends.lock().expect("sends").is_empty());
+        mb.run_held().await.expect("send");
+        let sends = mb_t3.sends.lock().expect("sends").clone();
+        assert_eq!(sends.len(), 1, "{sends:?}");
+        assert_eq!(sends[0].1["threadId"], "moved-1");
+
+        let agent = client.get_agent(&first).await.expect("read").expect("row");
+        assert_eq!(
+            (agent.thread_id.as_str(), agent.host.as_str()),
+            ("moved-1", "david-mb")
+        );
+        assert_eq!(agent.request_text, "Fix the build");
+        let listed = client.list_agents().await.expect("agents");
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        tp.scan().await;
+        let finished = || async {
+            let mut pushes = client.pending_pushes().await.expect("pending");
+            pushes.retain(|p| p.kind == "agent.finished" || p.kind == "thread.finished");
+            pushes
+        };
+        assert!(finished().await.is_empty());
+
+        // Its next turn ends by itself while T3 waits to move it again: told
+        // once, by the agent, also where a scan saw the thread before its row.
+        client
+            .save_thread_finish(&rocky_prism::ThreadFinishRow {
+                thread_id: "moved-1".into(),
+                host: "david-mb".into(),
+                client: "david-mb".into(),
+                run_id: "run-2".into(),
+                state: rocky_prism::THREAD_ACTIVE.into(),
+                updated_at: now,
+                ..rocky_prism::ThreadFinishRow::default()
+            })
+            .await
+            .expect("finish");
+        mb_t3.reads.lock().expect("reads").insert(
+            "moved-1".into(),
+            serde_json::json!({
+                "thread": {
+                    "status": "completed", "latestRunId": "run-2",
+                    "movedTo": {"environmentId": "env-tp", "label": "david-tp", "threadId": "moved-2"},
+                },
+                "items": [{
+                    "itemId": "i1", "position": 1, "runId": "run-2",
+                    "type": "assistant_message", "text": "Fixed.",
+                }],
+            }),
+        );
+        // The rows so far have the real time, which goes on during the test.
+        let now = chrono::Utc::now().timestamp();
+        for later in [0, 20, 400] {
+            mb.now = Arc::new(move || now + later);
+            mb.scan().await;
+        }
+        let pushes = finished().await;
+        assert_eq!(pushes.len(), 1, "{pushes:?}");
+        assert_eq!(pushes[0].body, "Fixed.");
+        let agent = client.get_agent(&first).await.expect("read").expect("row");
+        assert_eq!(agent.thread_id, "moved-2");
+        drop((mb, tp));
+        close_arc(client).await;
+    }
+
+    /// The writer gives a fix to a live host; that host's T3 says which of
+    /// the machines that can take it starts it.
+    #[tokio::test]
+    async fn a_fix_starts_where_t3s_auto_puts_it() {
+        use rocky_prism::{ACTION_FIX, AlertActionRequest};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = chrono::Utc::now().timestamp();
+        let (client, works, t3s) = auto_rig(dir.path(), now).await;
+        let at = chrono::DateTime::from_timestamp(now, 0)
+            .expect("time")
+            .to_rfc3339();
+        client
+            .record_alert_webhook(
+                serde_json::json!({"status": "firing", "alerts": [
+                    {"labels": {"alertname": "NodeNotReady"}, "startsAt": at},
+                ]})
+                .to_string()
+                .as_bytes(),
+                now,
+            )
+            .await
+            .expect("alert");
+        let alert = client.alert_rows().await.expect("rows").remove(0);
+        let written = client
+            .request_alert_action(
+                AlertActionRequest {
+                    request_id: "f1".into(),
+                    alert: alert.key.clone(),
+                    kind: ACTION_FIX.into(),
+                    requested_by: "david-pixel".into(),
+                    instruction: String::new(),
+                },
+                now,
+            )
+            .await
+            .expect("fix");
+        let first = usize::from(written.claimed_by.as_deref() == Some("host:david-tp"));
+        let other = ["david-tp", "david-mb"][first];
+        *t3s[first].place.lock().expect("place") = Some(serde_json::json!({
+            "environmentId": "env", "label": other,
+            "projectId": "project-platform", "autoPlaced": true,
+            "placementProfile": "default",
+        }));
+        works[first].run_held().await.expect("ask");
+        assert_eq!(t3s[first].launch_calls(), 0);
+        works[1 - first].run_held().await.expect("launch");
+        let sent = t3s[1 - first].launches.lock().expect("launches").clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["autoPlaced"], true);
+        assert_eq!(sent[0]["placementProfile"], "default");
+        let message = sent[0]["message"].as_str().expect("message");
+        assert!(
+            message.contains(&format!("You run on {other}, not on david-server")),
+            "{message}"
+        );
+        let done = client.alert_action("f1").await.expect("read").expect("fix");
+        assert_eq!((done.error.as_str(), done.done_at.is_some()), ("", true));
+        let agent = client
+            .get_agent(&done.thread_id)
+            .await
+            .expect("read")
+            .expect("agent");
+        assert_eq!(agent.host, other);
+        drop(works);
+        close_arc(client).await;
+    }
+
     /// Review of PR #72, item 6: a host makes its credential's expiry
     /// reminder on every scan while the leader is away. The pending push is
     /// written once, with its first time; the scans after it write nothing.

@@ -23,7 +23,7 @@ import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.t3ProfileModel
 import at.quickme.prism.shared.PrismClient
 
-/** Prism picks the machine (and, for "auto", the project) from the request. */
+/** T3 picks the machine; for the project, Prism picks it from the request. */
 internal const val AUTO = "auto"
 
 /**
@@ -49,12 +49,13 @@ internal fun t3Tools(c: Context, launchFiles: LaunchFiles = { _, start -> start(
     },
     object : AssistantTool(
         Tools.START_T3,
-        "Hand a request that needs a computer (coding, repositories, servers, the cluster, long research, anything beyond your tools) to a new T3 Code agent. The machine is chosen automatically. The chat shows its card (Open in T3), and its live status when you set status.",
+        "Hand a request that needs a computer (coding, repositories, servers, the cluster, long research, anything beyond your tools) to a new T3 Code agent. T3 picks the machine. The chat shows its card (Open in T3), and its live status when you set status.",
         required = listOf(
             stringParam("request", "The task for the agent, in English and standing alone: what to do and every detail it needs"),
             stringParam("project", "A project ID from list_t3_projects, \"\" for no project (scratch folder), or \"auto\" to let Prism choose"),
         ),
         optional = listOf(
+            stringParam("machine", "Only when the owner names the machine it must run on: its name, as list_t3_projects shows it (then pick the project's entry on that machine); left out, T3 picks a machine with room"),
             stringParam("profile", "Only when the owner names one: the T3 placement profile's ID or name, as they said it; left out, T3's default"),
             boolParam("status", SystemPrompt.STATUS_PARAM),
         ),
@@ -62,6 +63,7 @@ internal fun t3Tools(c: Context, launchFiles: LaunchFiles = { _, start -> start(
         override suspend fun run(args: Args): ToolOutput {
             val request = args.string("request")
             val project = args.optString("project")?.trim() ?: AUTO
+            val machine = args.optString("machine")?.trim().orEmpty()
             val profile = args.optString("profile")?.trim()?.takeIf { it.isNotEmpty() }
             val attach = args.optBoolean("status") == true
             val requestId = PrismClient.requestId()
@@ -71,13 +73,13 @@ internal fun t3Tools(c: Context, launchFiles: LaunchFiles = { _, start -> start(
                 // The handoff card follows this request ID to the actual outcome.
                 // Keep the assistant's turn moving once the request is queued.
                 val agent = PrismApi.call(c, waitSeconds = AssistantLevelCoordinator.LAUNCH_WAIT_SECONDS) {
-                    startAgent("do", AUTO, request, requestId, t3ProfileModel(profile), project)
+                    startAgent("do", machine.ifEmpty { AUTO }, request, requestId, t3ProfileModel(profile), project)
                 }
                 val status = if (agent.id.isEmpty()) "queued" else "started"
                 Log.i(AssistantSession.LATENCY, "T3 handoff $status in ${SystemClock.elapsedRealtime() - start}ms (request $requestId)")
                 PrismPush.changed()
                 val card = HandoffCard(
-                    request, requestId, agent.id, project, agent.title, profile = profile.orEmpty(),
+                    request, requestId, agent.id, project, agent.title, machine = machine, profile = profile.orEmpty(),
                     pendingPictures = pictures, status = attach, queued = agent.id.isEmpty(),
                 )
                 val shown = if (attach) " Its live status is attached to the chat." else ""

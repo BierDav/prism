@@ -5,7 +5,7 @@
 
 use crate::config::{CLUSTER_TARGET, Config};
 use crate::launches::{Prior, Ran, Retries, retry_key};
-use crate::magic::{AUTO_CHOICE, host_project, pick_machine, pick_project};
+use crate::magic::{AUTO_CHOICE, Placed, pick_machine, pick_project, project_machine};
 use crate::push::Pusher;
 use crate::t3::{Launch, LaunchError, Secrets, T3Hub};
 use rocky_prism::{
@@ -118,6 +118,19 @@ struct ThreadMeta {
     status: String,
     #[serde(default, deserialize_with = "null_default")]
     latest_run_id: String,
+    /// Where the thread goes on, on the copy a move to another machine left.
+    moved_to: Option<MovedTo>,
+    /// T3 is moving it: its turn stops here and goes on there.
+    #[serde(default, deserialize_with = "null_default")]
+    moving: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MovedTo {
+    environment_id: String,
+    label: String,
+    thread_id: String,
 }
 
 const MAX_REQUEST_CHARS: usize = 10_000;
@@ -400,15 +413,19 @@ pub async fn process_agent_request(
         // One recorded for an older app's claim names no route either
         // ([`crate::launches::hold_for_owner`]): the request picks it now.
         Prior::Again(record) if record.args.is_null() => {
-            let (machine, project_id) = if record.machine.is_empty() {
-                match select_target(client, cfg, secrets, worker, now, req).await? {
-                    Some(picked) => picked,
+            let placed = if record.machine.is_empty() {
+                match select_target(client, cfg, t3, secrets, worker, now, req).await? {
+                    Some((picked, _)) => picked,
                     None => return Ok(Ran::Done),
                 }
             } else {
-                (record.machine.clone(), record.project_id.clone())
+                Placed {
+                    machine: record.machine.clone(),
+                    project_id: record.project_id.clone(),
+                    ..Placed::default()
+                }
             };
-            match plan_first(t3, client, worker, now, req, &machine, &project_id).await {
+            match plan_first(t3, client, worker, now, req, &placed).await {
                 Ok(planned) => {
                     let from = crate::launches::again_with(&record, planned);
                     crate::launches::launch_again_from(client, t3, &record, &from, worker, now)
@@ -417,20 +434,52 @@ pub async fn process_agent_request(
                 Err(err) => Err(err),
             }
         }
+        // Its hand-over didn't get through ([`crate::launches::hand_over`]).
+        Prior::Again(record) if record.client == record.host && !t3.reaches(&record.client) => {
+            client
+                .hand_over(
+                    RequestTable::AgentRequests,
+                    &req.request_id,
+                    worker,
+                    &record.host,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(Ran::Done);
+        }
         Prior::Again(record) => {
             crate::launches::launch_again(client, t3, &record, worker, now).await
         }
         Prior::Fresh => {
-            let Some((target_name, project_id)) =
-                select_target(client, cfg, secrets, worker, now, req).await?
+            let Some((mut placed, project_id)) =
+                select_target(client, cfg, t3, secrets, worker, now, req).await?
             else {
                 return Ok(Ran::Done);
             };
-            if req.claimed_by.is_none() && !rocky_prism::held_elsewhere(worker) {
-                let machine = if target_name == CLUSTER_TARGET {
+            if placed.auto && worker != rocky_prism::host_claim(&placed.machine) {
+                let host = client
+                    .host_for_target(&placed.machine)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .filter(|host| client.host_runs_launches(host, now));
+                if host.is_some() {
+                    return match plan_first(t3, client, worker, now, req, &placed).await {
+                        Ok(first) => crate::launches::hand_over(client, first, worker, now)
+                            .await
+                            .map(|()| Ran::Done),
+                        Err(err) => Ok(Ran::Waiting(err.to_string())),
+                    };
+                }
+                if !t3.reaches(&placed.machine) {
+                    // Its host can't take it now, so it starts where its project is.
+                    placed = project_machine(&project_id);
+                }
+            }
+            if !placed.auto && req.claimed_by.is_none() && !rocky_prism::held_elsewhere(worker) {
+                let machine = if placed.machine == CLUSTER_TARGET {
                     &cfg.cluster_machine
                 } else {
-                    &target_name
+                    &placed.machine
                 };
                 if let Some(host) = client
                     .host_for_target(machine)
@@ -443,15 +492,15 @@ pub async fn process_agent_request(
                             &req.request_id,
                             worker,
                             &host.machine,
-                            &target_name,
-                            &project_id,
+                            &placed.machine,
+                            &placed.project_id,
                         )
                         .await
                         .map_err(|e| e.to_string())?;
                     return Ok(Ran::Done);
                 }
             }
-            launch_first(client, t3, worker, now, req, &target_name, &project_id).await
+            launch_first(client, t3, worker, now, req, &placed).await
         }
     };
     match outcome {
@@ -485,10 +534,9 @@ async fn launch_first(
     worker: &str,
     now: i64,
     req: &rocky_prism::AgentRequestRow,
-    target_name: &str,
-    project_id: &str,
+    placed: &Placed,
 ) -> Result<(Launch, LaunchRecord), LaunchError> {
-    let first = plan_first(t3, client, worker, now, req, target_name, project_id).await?;
+    let first = plan_first(t3, client, worker, now, req, placed).await?;
     if let Some(since) = crate::t3::retry_since(
         req.requested_at,
         req.claimed_by.as_deref(),
@@ -512,11 +560,10 @@ async fn plan_first(
     worker: &str,
     now: i64,
     req: &rocky_prism::AgentRequestRow,
-    target_name: &str,
-    project_id: &str,
+    placed: &Placed,
 ) -> Result<LaunchRecord, LaunchError> {
-    let title = agent_title(req.request_text.trim(), target_name);
-    let prompt = if t3.target_is_dev_host(target_name) {
+    let title = agent_title(req.request_text.trim(), &placed.machine);
+    let prompt = if t3.target_is_dev_host(&placed.machine) {
         format!(
             "{LAUNCH_PROMPT_PREFIX}\n{}\n\n{}",
             crate::agent_status::MCP_PROMPT_NOTE,
@@ -525,8 +572,22 @@ async fn plan_first(
     } else {
         format!("{LAUNCH_PROMPT_PREFIX}\n\n{}", req.request_text)
     };
-    // A launch that names no model starts with the one the owner picked
-    // in the apps (`PUT /v1/settings/model`, the `model` setting).
+    let model = request_model(client, req).await;
+    let key = crate::t3::agent_request_key(&req.requested_by, &req.request_id);
+    let mut first = t3
+        .plan_agent(placed, &title, &prompt, &key, model.as_ref())
+        .await?;
+    first.table = "agent_requests".into();
+    first.request_id = req.request_id.clone();
+    first.runner = worker.to_string();
+    first.started_at = now;
+    Ok(first)
+}
+
+/// The model a request starts with. One that names none starts with the one
+/// the owner picked in the apps (`PUT /v1/settings/model`, the `model`
+/// setting).
+async fn request_model(client: &PrismClient, req: &rocky_prism::AgentRequestRow) -> Option<Value> {
     let model_json = if req.model_json.is_empty() {
         client
             .get_setting(MODEL_SETTING)
@@ -537,7 +598,7 @@ async fn plan_first(
     } else {
         req.model_json.clone()
     };
-    let model: Option<Value> = serde_json::from_str::<Value>(&model_json)
+    serde_json::from_str::<Value>(&model_json)
         .ok()
         .filter(|m| {
             m.get("model")
@@ -550,28 +611,22 @@ async fn plan_first(
                 o.retain(|k, _| k == "instanceId" || k == "model");
             }
             m
-        });
-    let key = crate::t3::agent_request_key(&req.requested_by, &req.request_id);
-    let mut first = t3
-        .plan_agent(target_name, &title, &prompt, &key, model, project_id)
-        .await?;
-    first.table = "agent_requests".into();
-    first.request_id = req.request_id.clone();
-    first.runner = worker.to_string();
-    first.started_at = now;
-    Ok(first)
+        })
 }
 
-/// A new request's machine and project: checked, with `auto` picked (the
-/// workers' text generation). None when it ended with an error.
+/// A new request's machine and project, and the project it was asked for:
+/// checked, with an `auto` project picked by the workers' text generation and
+/// an `auto` machine by T3's Auto ([`pick_machine`]). None when it ended with
+/// an error.
 async fn select_target(
     client: &PrismClient,
     cfg: &Config,
+    t3: &T3Hub,
     secrets: &Secrets,
     worker: &str,
     now: i64,
     req: &rocky_prism::AgentRequestRow,
-) -> Result<Option<(String, String)>, String> {
+) -> Result<Option<(Placed, String)>, String> {
     let fail = |err: String| async move {
         client
             .finish_agent_request(&req.request_id, worker, now, "", "", &err)
@@ -588,24 +643,109 @@ async fn select_target(
     }
     let mut project_id = req.project_id.clone();
     if project_id == AUTO_CHOICE {
-        let catalog = client.list_projects().await.map_err(|e| e.to_string())?;
+        let mut catalog = client.list_projects().await.map_err(|e| e.to_string())?;
+        if target_name != AUTO_CHOICE {
+            let machine = match target_name.as_str() {
+                CLUSTER_TARGET => cfg.cluster_machine.clone(),
+                name => cfg
+                    .machine_by_name(name)
+                    .map_or_else(|| name.to_string(), |(machine, _)| machine),
+            };
+            catalog.retain(|p| {
+                rocky_prism::host_project(&p.project_id).is_none_or(|(host, _)| host == machine)
+            });
+        }
         match pick_project(cfg, secrets, &catalog, &req.request_text).await {
             Ok(picked) => project_id = picked,
             Err(err) => return fail(err).await,
         }
     }
-    if target_name == AUTO_CHOICE {
-        target_name = if let Some((host, _)) = host_project(&project_id) {
-            if host.is_empty() {
-                CLUSTER_TARGET.into()
-            } else {
-                host.into()
-            }
-        } else {
-            pick_machine(client, cfg, secrets, now).await
-        };
+    let placed = if target_name == AUTO_CHOICE {
+        let model = request_model(client, req).await;
+        let (request, model) = (req.request_text.trim(), model.as_ref());
+        pick_machine(client, cfg, t3, &project_id, request, model, now).await
+    } else {
+        Placed {
+            machine: target_name,
+            project_id: project_id.clone(),
+            ..Placed::default()
+        }
+    };
+    Ok(Some((placed, project_id)))
+}
+
+/// The agent a request names, on the machine its thread is on now (T3 may
+/// have moved the thread since the last scan saw it), and whether T3 is
+/// moving it right now.
+async fn current_agent(
+    client: &PrismClient,
+    t3: &T3Hub,
+    id: &str,
+    now: i64,
+) -> Result<(Option<AgentRow>, bool), String> {
+    let find = || async { client.get_agent(id).await.map_err(|e| e.to_string()) };
+    let Some(agent) = find().await? else {
+        return Ok((None, false));
+    };
+    let (source, via) = t3.thread_route(&agent.host, &agent.client, &agent.environment_id);
+    let args = json!({"threadId": agent.thread_id, "limit": 1});
+    // A T3 that doesn't answer fails the request itself next.
+    let Ok(raw) = t3.call(source, via, "t3_thread_read", args).await else {
+        return Ok((Some(agent), false));
+    };
+    let Ok(ThreadRead { thread, .. }) = serde_json::from_value(raw) else {
+        return Ok((Some(agent), false));
+    };
+    if let Some(moved) = thread.moved_to {
+        follow(client, t3, &agent, &moved, now).await?;
+        return Ok((find().await?, false));
     }
-    Ok(Some((target_name, project_id)))
+    Ok((Some(agent), thread.moving))
+}
+
+/// T3 moved `agent`'s thread to another machine: the agent goes on as the
+/// thread there, watched by that machine's host.
+async fn follow(
+    client: &PrismClient,
+    t3: &T3Hub,
+    agent: &AgentRow,
+    moved: &MovedTo,
+    now: i64,
+) -> Result<(), String> {
+    let host = t3.link_host(&moved.label);
+    let encode =
+        |id: &str| -> String { url::form_urlencoded::byte_serialize(id.as_bytes()).collect() };
+    let base = agent.link.split_once("/threads/").map(|(base, _)| base);
+    let link = format!(
+        "{}{}/{}",
+        base.map_or_else(
+            || "t3-thread://v2/".into(),
+            |base| format!("{base}/threads/")
+        ),
+        encode(&moved.environment_id),
+        encode(&moved.thread_id),
+    );
+    eprintln!(
+        "prism-worker: agent {} moved to {host} as {}",
+        agent.thread_id, moved.thread_id
+    );
+    let there = AgentRow {
+        thread_id: moved.thread_id.clone(),
+        client: host.clone(),
+        environment_id: String::new(),
+        host,
+        link,
+        state: "active".into(),
+        updated_at: now,
+        next_check: now,
+        terminal_run: String::new(),
+        terminal_seen: 0,
+        ..agent.clone()
+    };
+    client
+        .move_agent(agent, &there)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Claims and sends pending `agent_messages` follow-ups.
@@ -643,8 +783,26 @@ pub async fn process_agent_message(
     req: &rocky_prism::AgentMessageRow,
     event_key: Option<&[u8]>,
 ) -> Result<(), String> {
-    let err_msg = match send_one_message(client, t3, req, now, event_key).await {
+    let (agent, moving) = current_agent(client, t3, &req.agent_id, now).await?;
+    // Only the host of the machine its thread moved to reaches it there.
+    if let Some(agent) = &agent
+        && rocky_prism::held_elsewhere(worker)
+        && !t3.reaches(agent_host(agent))
+    {
+        return client
+            .hand_over(
+                RequestTable::AgentMessages,
+                &req.request_id,
+                worker,
+                agent_host(agent),
+            )
+            .await
+            .map_err(|e| e.to_string());
+    }
+    let err_msg = match send_one_message(client, t3, req, agent, now, event_key).await {
         Ok(()) => String::new(),
+        // T3 takes nothing while it moves the thread: sent again, over there.
+        Err(e) if moving => return Err(e),
         Err(e) => e,
     };
     client
@@ -668,21 +826,18 @@ async fn send_one_message(
     client: &PrismClient,
     t3: &T3Hub,
     req: &rocky_prism::AgentMessageRow,
+    agent: Option<AgentRow>,
     now: i64,
     event_key: Option<&[u8]>,
 ) -> Result<(), String> {
     if req.kind == AGENT_STOP {
-        return stop_agent(client, t3, req).await;
+        return stop_agent(t3, req, agent).await;
     }
     let text = req.text.trim();
     if text.is_empty() {
         return Err("Say what the agent should do.".into());
     }
-    let Some(agent) = client
-        .get_agent(&req.agent_id)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
+    let Some(agent) = agent else {
         return Err("Agent not found.".into());
     };
     let client_req_id = format!(
@@ -811,15 +966,11 @@ pub(crate) async fn finish_retry(
 /// An agent that is not running is left alone; the watcher records the
 /// outcome when T3 reports it.
 async fn stop_agent(
-    client: &PrismClient,
     t3: &T3Hub,
     req: &rocky_prism::AgentMessageRow,
+    agent: Option<AgentRow>,
 ) -> Result<(), String> {
-    let Some(agent) = client
-        .get_agent(&req.agent_id)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
+    let Some(agent) = agent else {
         return Err("Agent not found.".into());
     };
     if agent.state != "active" {
@@ -1021,6 +1172,18 @@ async fn check_agent(
         .await
         .map_err(|e| e.to_string())?;
     let mut read: ThreadRead = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+    let status = read.thread.status.as_str();
+    let stopped = matches!(status, "interrupted" | "cancelled");
+    // A turn that ended by itself before the move is reported first.
+    if let Some(moved) = &read.thread.moved_to
+        && (stopped
+            || !is_terminal_status(status)
+            || [agent.reported_run.as_str(), ""].contains(&read.thread.latest_run_id.as_str()))
+    {
+        follow(client, t3, agent, moved, now).await?;
+        agent.state = "done".into();
+        return Ok(());
+    }
     read.items.sort_by_key(|i| i.position);
 
     // Update replicated agent_activity table.
@@ -1123,19 +1286,18 @@ async fn check_agent(
         })
         .await;
 
-    let status = read.thread.status.as_str();
     let latest = read.thread.latest_run_id.as_str();
     if !status.is_empty() && status != agent.run_status {
         agent.run_status = status.to_string();
         agent.updated_at = now;
     }
-    if !is_terminal_status(status) {
+    if !is_terminal_status(status) || (read.thread.moving && stopped) {
         if agent.state != "active" {
             agent.state = "active".into();
             agent.updated_at = now;
         }
         // T3's Retry runs a reported run again: how it ends now is news.
-        if latest == agent.reported_run {
+        if latest == agent.reported_run && !stopped {
             agent.reported_run.clear();
         }
         entry.terminal_run.clear();
@@ -2002,7 +2164,7 @@ mod tests {
         assert_eq!(t3.launch_calls(), 1);
         // The record is there now: a runner that read none loses.
         let mut stale = hub2
-            .plan_agent(CLUSTER_TARGET, "Do: Clean up", "x", "k", None, "")
+            .plan_agent(&Placed::default(), "Do: Clean up", "x", "k", None)
             .await
             .unwrap();
         stale.table = "agent_requests".into();
@@ -2227,6 +2389,17 @@ mod tests {
             .unwrap();
         let agent = client.get_agent(&named.thread_id).await.unwrap().unwrap();
         assert_eq!(agent.host, "david-mb");
+        // T3 picks the Mac for a repository's agent, which keeps its worktree.
+        *cluster.place.lock().unwrap() = Some(json!({
+            "environmentId": "env-mb", "label": "david-mb",
+            "projectId": "project-on-mac", "autoPlaced": true,
+        }));
+        request(
+            "auto-repo",
+            AUTO_CHOICE,
+            "repo:gitea.quickme.at/x/selfhosted-platform",
+        )
+        .await;
         for (id, target, project) in [
             ("scratch", CLUSTER_TARGET, ""),
             ("configured", CLUSTER_TARGET, DEFAULT_PROJECT),
@@ -2254,7 +2427,9 @@ mod tests {
         .unwrap();
         {
             let mac_calls = mac.launches.lock().unwrap();
-            assert_eq!(mac_calls.len(), 1);
+            assert_eq!(mac_calls.len(), 2);
+            assert_eq!(mac_calls[1]["projectId"], "project-on-mac");
+            assert_eq!(mac_calls[1]["workspaceStrategy"]["type"], "worktree");
             assert_eq!(mac_calls[0]["projectId"], "project-on-mac");
             assert_eq!(mac_calls[0]["placementProfile"], "coding");
             let cluster_calls = cluster.launches.lock().unwrap();
@@ -2284,6 +2459,36 @@ mod tests {
             "{}",
             refused.error
         );
+
+        // With Auto off in T3 it stays on the cluster's machine, as isolated.
+        *cluster.place.lock().unwrap() = Some(json!({
+            "environmentId": "env", "label": "david-server",
+            "projectId": "project-platform", "autoPlaced": false,
+        }));
+        request(
+            "auto-off",
+            AUTO_CHOICE,
+            "repo:gitea.quickme.at/x/selfhosted-platform",
+        )
+        .await;
+        run_agent_requests(
+            &client,
+            &cfg,
+            &hub,
+            &pusher,
+            &secrets,
+            "w0",
+            now,
+            300,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let cluster_calls = cluster.launches.lock().unwrap();
+        let last = cluster_calls.last().unwrap();
+        assert_eq!(cluster_calls.len(), 4);
+        assert_eq!(last["workspaceStrategy"]["type"], "worktree", "{last}");
+        assert!(last.get("autoPlaced").is_none(), "{last}");
     }
 
     #[tokio::test]
@@ -2350,12 +2555,11 @@ mod tests {
         // A placement profile picked as the model launches in that profile.
         let planned = hub
             .plan_agent(
-                CLUSTER_TARGET,
+                &Placed::default(),
                 "x",
                 "x",
                 "k1",
-                Some(json!({"instanceId": "placement", "model": "coding"})),
-                "",
+                Some(&json!({"instanceId": "placement", "model": "coding"})),
             )
             .await
             .unwrap();

@@ -154,6 +154,44 @@ pub struct AgentRow {
     pub terminal_seen: i64,
 }
 
+impl AgentRow {
+    /// The thread this one goes on as, once T3 moved it to another machine
+    /// ([`PrismClient::move_agent`]): its link then names that thread.
+    pub fn moved_to(&self) -> Option<String> {
+        if self.state != "done" {
+            return None;
+        }
+        thread_of_link(&self.link).filter(|thread| *thread != self.thread_id)
+    }
+}
+
+/// The thread a T3 link names: `…/threads/<env>/<thread>` or
+/// `t3-thread://v2/<env>/<thread>`.
+fn thread_of_link(link: &str) -> Option<String> {
+    ["/threads/", "t3-thread://v2/"].iter().find_map(|marker| {
+        let (_, rest) = link.split_once(marker)?;
+        let (_, thread) = rest.split_once('/')?;
+        let thread = thread.split(['/', '?', '#', ')']).next()?;
+        (!thread.is_empty()).then(|| percent_decode(thread))
+    })
+}
+
+/// `s` with its `%XX` escapes decoded.
+pub fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = (bytes[i] == b'%')
+            .then(|| s.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        out.push(escaped.unwrap_or(bytes[i]));
+        i += if escaped.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentRequestRow {
     pub request_id: String,
@@ -1331,7 +1369,49 @@ impl PrismClient {
         }
     }
 
+    /// The agent whose thread is `thread_id`, or was before T3 moved it.
     pub async fn get_agent(&self, thread_id: &str) -> Result<Option<AgentRow>, PrismError> {
+        let mut agent = self.agent_row(thread_id).await?;
+        // Bounded: rows merged from two replicas could name each other.
+        for _ in 0..16 {
+            let Some(next) = agent.as_ref().and_then(AgentRow::moved_to) else {
+                break;
+            };
+            match self.agent_row(&next).await? {
+                Some(moved) => agent = Some(moved),
+                None => break,
+            }
+        }
+        Ok(agent)
+    }
+
+    /// T3 moved `from`'s thread: it goes on as `to`, and `from`'s row stays
+    /// to lead whoever knows the old thread there. In one write.
+    pub async fn move_agent(&self, from: &AgentRow, to: &AgentRow) -> Result<(), PrismError> {
+        let left = AgentRow {
+            state: "done".into(),
+            link: to.link.clone(),
+            updated_at: to.updated_at,
+            ..from.clone()
+        };
+        let known = self.agent_row(&to.thread_id).await?;
+        let _guard = self.alerts_lock.lock().await;
+        // A thread that came back finds the row it left behind.
+        let arrives = known.is_none_or(|row| row.moved_to().is_some());
+        let to = to.clone();
+        self.db
+            .write(async move |tx| {
+                if arrives {
+                    save_agent_tx(tx, &to).await?;
+                }
+                save_agent_tx(tx, &left).await
+            })
+            .await
+            .map_err(storage_err)
+            .map(drop)
+    }
+
+    async fn agent_row(&self, thread_id: &str) -> Result<Option<AgentRow>, PrismError> {
         let mut rows = self
             .db
             .query(
@@ -1366,6 +1446,7 @@ impl PrismClient {
         while let Some(r) = rows.next().await.map_err(storage_err)? {
             out.push(Self::row_to_agent(&r));
         }
+        out.retain(|agent| agent.moved_to().is_none());
         Ok(out)
     }
 
@@ -1409,7 +1490,8 @@ impl PrismClient {
         let claim = if project_id == crate::hosts::AUTO_PROJECT {
             None
         } else {
-            self.claim_for_target(target, now).await?
+            self.claim_for_target(crate::hosts::first_machine(target, project_id), now)
+                .await?
         };
         let _guard = self.alerts_lock.lock().await;
         // The same request ID (a device retrying) is written once.

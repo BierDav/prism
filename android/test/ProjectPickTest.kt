@@ -30,6 +30,7 @@ class ProjectPickTest {
             ProjectPick.prompt(catalog, "fix the like button"),
         )
         assertNull(ProjectPick.prompt(listOf(CatalogProject("", "Scratch")), "x"), "nothing to pick")
+        assertEquals(catalog.take(2), ProjectPick.on("david-tp", catalog), "another machine's folder isn't on it")
         assertTrue(ProjectPick.SYSTEM.startsWith("You route a task to the software project it is about."))
     }
 

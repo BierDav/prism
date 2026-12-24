@@ -112,6 +112,8 @@ object Waiter {
         val ids = setOf(m.agentId, m.threadId) - ""
         val met = all(c).filter { it.kind == Wait.T3 && it.agentId in ids && Waits.agentMet(it, status) }
         for (w in met) start(c, w) { agentEvent(c, w, m.title, m.body) }
+        // T3 may have moved the thread: the push then names it by its new ID.
+        if (met.isEmpty()) onAgents(c)
     }
 
     /** The replica's agents changed (it is open and synced): the waits on them are checked against it. */
@@ -125,7 +127,8 @@ object Waiter {
         if (waits.isEmpty() || !PrismApi.enrolled(c)) return emptyList()
         val agents = PrismApi.call(c) { agents("all") }.associateBy { it.id }
         return waits.mapNotNull { w ->
-            val a = agents[w.agentId] ?: return@mapNotNull null
+            // Not listed under the ID it started with once T3 moved it; its activity still is.
+            val a = agents[w.agentId] ?: runCatching { PrismApi.call(c) { agentActivity(w.agentId) }.agent }.getOrNull() ?: return@mapNotNull null
             if (!Waits.agentMet(w, a.status)) return@mapNotNull null
             start(c, w) { "T3 agent \"${a.displayTitle}\" is ${a.status}. Its last message:\n${a.lastMessage}" }
         }

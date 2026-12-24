@@ -334,6 +334,14 @@ fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_string()
 }
 
+/// The ID a thread has now: T3 may have moved one of Prism's agents since.
+pub(crate) async fn current_id(state: &AppState, id: String) -> String {
+    match timeout(STORAGE_WAIT, state.client.get_agent(&id)).await {
+        Ok(Ok(Some(agent))) => agent.thread_id,
+        _ => id,
+    }
+}
+
 /// Where the thread runs from what Prism's scans saw; None when they didn't,
 /// or when the replica can't say right now.
 async fn recorded(state: &AppState, id: &str) -> Result<Option<ThreadRoute>, Unreached> {
