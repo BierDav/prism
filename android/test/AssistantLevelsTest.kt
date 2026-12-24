@@ -844,7 +844,7 @@ class AssistantLevelsTest {
         withHarness(level1 = { _, _ -> LocalRouteResult.Fallback("no_match") }, kept = keptBy(photo)) { h ->
             h.onMain { h.transcript = earlierTurnWith(photo) }
             // Live's start_t3_agent (prism_run's t3.start), outside any turn: its files frozen as it runs, its card then shown.
-            val files = h.coordinator.liveFiles(camera = null)
+            val files = h.coordinator.liveFiles(files = emptyList())
             h.onMain {
                 val pictures = h.coordinator.rememberLaunchFiles("c1", "s1", files)
                 h.transcript = h.transcript.after(Event.ToolStarted("c1", Tools.PRISM_RUN, "T3"))

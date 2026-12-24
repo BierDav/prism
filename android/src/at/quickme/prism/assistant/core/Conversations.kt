@@ -35,9 +35,14 @@ object Conversations {
     fun newId(now: Long = System.currentTimeMillis(), random: kotlin.random.Random = kotlin.random.Random.Default): String =
         "c-$now-" + (1..8).map { "0123456789abcdefghijklmnopqrstuvwxyz"[random.nextInt(36)] }.joinToString("")
 
-    /** The transcript's rows: each entry's ID and JSON, in order (a large surface in several). */
+    /**
+     * The transcript's rows: each entry's ID and JSON, in order (a large
+     * surface in several). Not an answer of Live's that is still coming: only
+     * its first words are here, and a Live whose process ends would take it
+     * for the whole answer (LiveCall.resume).
+     */
     fun entryRows(t: Transcript): List<Pair<String, String>> =
-        t.entries.flatMap { e -> if (e is Entry.Ui) uiRows(e) else listOf(e.id to fit(json.encodeToJsonElement(Entry.serializer(), e))) }
+        t.entries.filterNot { it is Entry.Answer && it.coming && it.key.startsWith(Entry.LIVE) }.flatMap { e -> if (e is Entry.Ui) uiRows(e) else listOf(e.id to fit(json.encodeToJsonElement(Entry.serializer(), e))) }
 
     /** What a row continuing a surface says it is (`"type"`); [PART_SEPARATOR] joins its entry's ID and its number. */
     const val PART = "ui-part"
