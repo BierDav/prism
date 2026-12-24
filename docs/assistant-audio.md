@@ -437,7 +437,7 @@ never says that it plays, so Live doesn't notice, and goes on.
 
 | What says that it plays | How Prism tells | Then |
 | --- | --- | --- |
-| Something you pressed play on | its app has asked for the audio focus for good since Live took it (`dumpsys audio`, through Prism's shell; read 0.2, 1 and 3 s after it began) | Live makes way and stays paused |
+| Something you pressed play on | its app has asked for the audio focus for good since Live took it (`dumpsys audio`, through Prism's shell; read 0.2, 1 and 3 s after it began, and again once it has loaded) | Live makes way and stays paused |
 | What the assistant started | asked for through `MediaPlaybacks.play` | as above: your pause brings Live back |
 | What Live paused as it began or came back, while it fades out | no new request | Live goes on |
 | A muted clip, a short sound, a voice message | no request, or one for a moment | Live goes on |

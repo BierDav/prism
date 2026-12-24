@@ -299,8 +299,9 @@ internal object LiveCall {
      * stays paused.
      */
     private fun heedOwner(app: Context, conversation: LiveConversation) {
+        if (current !== conversation) return
         heeding?.cancel()
-        if (current !== conversation || conversation.away != null || !MediaSessions.readable(app)) return
+        if (conversation.away != null || !MediaSessions.readable(app)) return
         heeding = scope.launch {
             val others = AppMedia(app, null, sessionsOnly = true)
             try {
