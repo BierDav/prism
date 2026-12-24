@@ -110,6 +110,8 @@ dependencies:
   - $libs.wear.compose.foundation
   - $libs.wear.input
   - $libs.sentry.android
+  # The health data the owner shares (src/at/quickme/prism/healthdata).
+  - $libs.health.connect
   # The wake word (src/at/quickme/prism/wake/WakeModel.kt): LiteRT runs
   # openWakeWord's two shared models (assets/wake/). Only the phone's APK
   # keeps its libraries (variants.py).

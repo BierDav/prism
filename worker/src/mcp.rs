@@ -10,6 +10,8 @@
 //!   `status_clear` (dev hosts only)
 //! - **Live reports:** `report` (dev hosts only): a watched thread's typed
 //!   report on a Live watch (`crate::live_watch`)
+//! - **Health data:** `health_overview`, `health_query`, only for the callers
+//!   `health_data` names (`crate::health_data`)
 //! - **Shared memory:** `memory_search`, `memory_get`, `memory_save`,
 //!   `memory_delete`
 //!
@@ -81,6 +83,10 @@ impl Caller {
         match self {
             Caller::DevHost(m) | Caller::Device(m) => m,
         }
+    }
+
+    fn may_query_health(&self, state: &AppState) -> bool {
+        crate::health_data::may_query(state, self.dev_host().is_some(), self.source_name())
     }
 
     fn dev_host(&self) -> Option<&str> {
@@ -241,7 +247,13 @@ pub(crate) async fn handle_post(
             )
         }
         "ping" => jsonrpc_result(id, json!({})),
-        "tools/list" => jsonrpc_result(id, json!({ "tools": tool_definitions(&caller) })),
+        "tools/list" => {
+            let mut tools = tool_definitions(&caller);
+            if caller.may_query_health(&state) {
+                tools.extend(crate::health_data::tool_definitions());
+            }
+            jsonrpc_result(id, json!({ "tools": tools }))
+        }
         "tools/call" => handle_tool_call(&state, &caller, id, &params).await,
         other if other.starts_with("notifications/") => {
             return (
@@ -388,6 +400,9 @@ async fn handle_tool_call(state: &AppState, caller: &Caller, id: Value, params: 
         "memory_get" => tool_memory_get(state, &args).await,
         "memory_save" => tool_memory_save(state, caller, &args).await,
         "memory_delete" => tool_memory_delete(state, caller, &args).await,
+        "health_overview" | "health_query" if caller.may_query_health(state) => {
+            tool_health(state, name, &args).await
+        }
         other => ToolResult::err(format!("Unknown tool: {other}")),
     };
 
@@ -398,6 +413,23 @@ async fn handle_tool_call(state: &AppState, caller: &Caller, id: Value, params: 
             "isError": outcome.is_error,
         }),
     )
+}
+
+async fn tool_health(state: &AppState, name: &str, args: &Map<String, Value>) -> ToolResult {
+    let answer = if name == "health_overview" {
+        crate::health_data::overview(state).await
+    } else {
+        let sql = args.get("sql").and_then(Value::as_str).unwrap_or_default();
+        crate::health_data::query(state, sql).await
+    };
+    match answer {
+        // Compact: a year of days is a lot of rows for a model to read.
+        Ok(value) => ToolResult {
+            text: value.to_string(),
+            is_error: false,
+        },
+        Err(message) => ToolResult::err(message),
+    }
 }
 
 fn tool_definitions(caller: &Caller) -> Vec<Value> {

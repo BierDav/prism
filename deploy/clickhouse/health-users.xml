@@ -1,0 +1,27 @@
+<!-- The health database's users (docs/health-data.md), for users.xml. Both
+     passwords are new ones of their own: only the Prism workers hold them. -->
+<clickhouse>
+  <profiles>
+    <!-- Not async: the phone moves on only once its records are stored. -->
+    <health_writer><max_memory_usage>268435456</max_memory_usage><max_threads>1</max_threads><max_execution_time>30</max_execution_time>
+      <async_insert>0</async_insert><log_queries>0</log_queries></health_writer>
+    <health_reader><readonly>1</readonly><max_memory_usage>1073741824</max_memory_usage><max_threads>2</max_threads><max_execution_time>30</max_execution_time>
+      <max_result_rows>10000</max_result_rows><result_overflow_mode>throw</result_overflow_mode><log_queries>0</log_queries></health_reader>
+  </profiles>
+  <users>
+    <health_writer><password_sha256_hex>HEALTH_WRITER_SHA256</password_sha256_hex><networks><ip>::/0</ip></networks><profile>health_writer</profile><quota>default</quota><grants>
+      <query>GRANT INSERT ON health.records</query>
+    </grants></health_writer>
+    <!-- The aggregate views only: no single record, sample or record ID. -->
+    <health_reader><password_sha256_hex>HEALTH_READER_SHA256</password_sha256_hex><networks><ip>::/0</ip></networks><profile>health_reader</profile><quota>default</quota><grants>
+      <query>GRANT SELECT ON health.daily</query><query>GRANT SELECT ON health.trends</query>
+      <query>GRANT SELECT ON health.sleep</query><query>GRANT SELECT ON health.workouts</query>
+      <query>GRANT SELECT ON health.heart_rate_hourly</query><query>GRANT SELECT ON health.heart_rate_distribution</query>
+      <query>GRANT SELECT ON health.coverage</query><query>GRANT SELECT ON health.sources</query>
+    </grants></health_reader>
+    <!-- The views' definer. No host may sign in as it. -->
+    <health_views><no_password/><networks><host>health-views.invalid</host></networks><profile>health_reader</profile><quota>default</quota><grants>
+      <query>GRANT SELECT ON health.*</query>
+    </grants></health_views>
+  </users>
+</clickhouse>

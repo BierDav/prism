@@ -18,9 +18,14 @@ import at.quickme.prism.NetbirdContent
 import at.quickme.prism.Sample
 import at.quickme.prism.assistant.core.ActionApp
 import at.quickme.prism.assistant.core.AppFunction
+import at.quickme.prism.healthdata.HealthDataContent
+import at.quickme.prism.healthdata.HealthDataState
+import at.quickme.prism.healthdata.HealthKind
+import at.quickme.prism.healthdata.HealthProgress
 import at.quickme.prism.shell.Pairing
 import at.quickme.prism.shell.PermissionContent
 import at.quickme.prism.shell.ShellContent
+import at.quickme.prism.ui.Health
 
 @Composable
 internal fun SampleAlert(id: Long, busy: String? = null, error: String? = null) {
@@ -126,6 +131,21 @@ private fun AppActionsOffPreview() = Themed {
         null,
         problem = "Android lets only the assistants on its own list use other apps' actions, and Prism isn't on it.",
         throughShell = false, onThroughShell = {}, onAllow = { _, _ -> }, onBack = {},
+    )
+}
+
+/** Health data: four kinds shared, the history still being read. */
+@ScreenPreviews
+@Composable
+private fun HealthDataPreview() = Themed {
+    val kinds = setOf(HealthKind.STEPS, HealthKind.HEART_RATE, HealthKind.RESTING_HEART_RATE, HealthKind.SLEEP)
+    HealthDataContent(
+        HealthDataState(
+            available = true, enabled = true, destination = "prism.example", kinds = kinds, history = true, missing = 1,
+            status = Health.Busy to "Reading the history",
+            progress = remember { kinds.associateWith { HealthProgress(sent = 1240, syncedAt = System.currentTimeMillis() - 600_000) } },
+        ),
+        onEnabled = {}, onKinds = {}, onHistory = {}, onAllow = {}, onSync = {}, onForget = {}, onBack = {},
     )
 }
 

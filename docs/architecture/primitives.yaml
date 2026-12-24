@@ -246,6 +246,21 @@ primitives:
       - docs/worker.md
     adrs: []
 
+  - id: health-data
+    group: runtime
+    name: Health data
+    summary: The owner's opt-in export of smartwatch health data from Health Connect on the phone into ClickHouse's health database, and read-only MCP tools over its aggregate views for the callers it names.
+    code:
+      - android/src/at/quickme/prism/healthdata/
+      - worker/src/health_data.rs
+      - deploy/clickhouse/
+      - scripts/health_clickhouse.py
+    docs:
+      - docs/health-data.md
+      - docs/prism-mcp.md
+    adrs:
+      - docs/decisions/0009-health-data-through-health-connect.md
+
   - id: surface-authorization
     group: runtime
     name: Surface authorization
