@@ -88,6 +88,9 @@
           pname = "prism-worker";
           version = self.shortRev or self.dirtyShortRev or "dev";
           src = workspaceSrc;
+          # Every host compiles this package in its deploy, where the tests
+          # took hours of all its cores. CI runs them, and `checks` below.
+          doCheck = false;
           # The workspace also holds the CLI and the apps' bindings
           # (rocky-prism-ffi, uniffi-bindgen); the worker needs none of them.
           cargoBuildFlags = [
@@ -190,7 +193,9 @@
 
       checks = forAllSystems (pkgs: {
         prism = self.packages.${pkgs.stdenv.hostPlatform.system}.prism;
-        prism-worker = self.packages.${pkgs.stdenv.hostPlatform.system}.prism-worker;
+        prism-worker = self.packages.${pkgs.stdenv.hostPlatform.system}.prism-worker.overrideAttrs {
+          doCheck = true;
+        };
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
