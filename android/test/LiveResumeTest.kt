@@ -86,13 +86,26 @@ class LiveResumeTest {
     fun what_is_kept_reads_back_the_same_mute_included() {
         val report = LiveInboxItem(key = "a", watchId = "w", threadId = "t", kind = "done")
         for (muted in listOf(true, false)) {
-            val live = saved.copy(muted = muted, blank = !muted, resumedAt = 5, tasks = listOf(
+            val live = saved.copy(muted = muted, blank = !muted, resumedAt = 5, open = muted, tasks = listOf(
                 LiveSaved.Task("Book dinner"),
                 LiveSaved.Task("Any news?", "The build is green.", next = 1, begun = true, read = listOf(report)),
                 LiveSaved.Task("Call Anna", "It is over.", silent = true),
             ))
             assertEquals(live, Json.decodeFromString(LiveSaved.serializer(), Json.encodeToString(LiveSaved.serializer(), live)))
         }
+    }
+
+    @Test
+    fun a_question_is_answered_after_the_restart_unless_a_task_was_at_it() {
+        val asked = "user" to "Is it raining?"
+        val task = listOf(LiveSaved.Task("Book dinner"))
+        assertEquals("Is it raining?", LiveResume.unanswered(saved, asked))
+        assertNull(LiveResume.unanswered(saved, "assistant" to "It is."), "answered")
+        assertNull(LiveResume.unanswered(saved, null))
+        // The chat ends with the task's own request, which mustn't run twice.
+        assertNull(LiveResume.unanswered(saved.copy(tasks = task), "user" to "Book dinner"))
+        // Asked while the task ran.
+        assertEquals("Is it raining?", LiveResume.unanswered(saved.copy(tasks = task, open = true), asked))
     }
 
     @Test

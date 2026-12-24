@@ -41,6 +41,8 @@ internal data class LiveSaved(
     /** When it last came back (wall clock, ms), 0 if it never had to. */
     val resumedAt: Long = 0,
     val tasks: List<Task> = emptyList(),
+    /** What the owner said last came after [tasks], and nothing has answered it. */
+    val open: Boolean = false,
 ) {
     /** A task that hasn't told the owner what it came to. */
     @Serializable
@@ -80,6 +82,13 @@ internal object LiveResume {
         now - death.at > LATE_MS -> "late"
         else -> null
     }
+
+    /**
+     * What the owner asked for that nothing has answered, if they asked it
+     * [last] in the chat (role and text). Not what a task was doing: that isn't done again.
+     */
+    fun unanswered(saved: LiveSaved, last: Pair<String, String>?): String? =
+        last?.takeIf { it.first == "user" && (saved.open || saved.tasks.isEmpty()) }?.second
 
     /** What Android's exit record says. Before Android 14 an update shows as a stop, with the installer in its [description]. */
     fun end(reason: Int, description: String?): End = when (reason) {
