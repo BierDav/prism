@@ -1,7 +1,8 @@
 // What the assistant may do while the owner is on a call (or one rings, or
 // the call is on the Mac). Placing another call would put the owner's call on
-// hold, and starting playback would sound into it, so call_phone and
-// media_control's play, next and previous need the owner's confirmation then:
+// hold, and starting playback would sound into it, so call_phone,
+// media_control's play, next and previous, and an app's action that starts
+// playback (AppActionTools.kt) need the owner's confirmation then:
 // a tap on a show_ui surface whose button sends the event [CallGuard.CONFIRM]
 // for that very action. The tap is the one the session recorded when the
 // owner touched the surface (AssistantSession's turn after UiActions.Turn),
@@ -44,6 +45,9 @@ object CallGuard {
     /** media_control's actions that start sound (a toggle may: it plays what is paused). */
     val MEDIA_STARTS = setOf("play", "next", "previous", "toggle")
 
+    /** What names one run of an app's action, with its arguments (AppActionArgs.mark): what a tap confirms. */
+    const val REQUEST = "request"
+
     sealed interface Verdict {
         /** Nothing to confirm: go ahead. */
         data object Free : Verdict
@@ -63,6 +67,7 @@ object CallGuard {
         if (!state.busy) return Verdict.Free
         val key = when (tool) {
             Tools.CALL -> "to"
+            Tools.APP_ACTION_RUN -> REQUEST
             Tools.MEDIA -> "action".takeIf { args["action"]?.trim()?.lowercase() in MEDIA_STARTS } ?: return Verdict.Free
             else -> return Verdict.Free
         }
@@ -98,8 +103,9 @@ object CallGuard {
         }
         return "$call. $what, so it needs the owner's tap first; asking in text doesn't count. Show a confirmation with show_ui " +
             "whose button's action is {\"event\": {\"name\": \"$CONFIRM\", \"context\": $context, \"userMessage\": \"…\"}}, " +
-            "saying plainly what will happen. When the owner taps it, call $tool again with the same $key" +
-            (if (!app.isNullOrBlank()) " and app" else "") + "."
+            "saying plainly what will happen. When the owner taps it, " +
+            (if (key == REQUEST) "run the same action again with the same arguments."
+            else "call $tool again with the same $key" + (if (!app.isNullOrBlank()) " and app" else "") + ".")
     }
 
     /** Which volume set_volume changes when no stream is named: the call's during a call, the ring's while ringing, else media's. */

@@ -63,6 +63,7 @@ import at.quickme.prism.assistant.ScreenPrivacy
 import at.quickme.prism.assistant.core.ScreenExclusions
 import at.quickme.prism.netbird.Netbird
 import at.quickme.prism.shell.Shell
+import at.quickme.prism.assistant.AppActions
 import at.quickme.prism.ui.CodeStyle
 import at.quickme.prism.ui.Health
 import at.quickme.prism.ui.listPadding
@@ -170,6 +171,7 @@ fun PhoneTab(padding: PaddingValues) {
     val wakeYielding by WakeWord.yielding.collectAsStateWithLifecycle()
     val wakeProblem by WakeWord.problem.collectAsStateWithLifecycle()
     val wake = remember { WakeWord.init(context); WakeWord.supported(context) }
+    val appActionsChanged by AppActions.changes.collectAsStateWithLifecycle()
     var excludedApps by remember { mutableStateOf(ScreenPrivacy.excludedPackages(context)) }
     var editingExcludedApps by remember { mutableStateOf(false) }
     PhoneContent(
@@ -185,6 +187,8 @@ fun PhoneTab(padding: PaddingValues) {
         models = { ModelsSection() },
         wakeWord = if (wake) wakeWordStatus(wakeOn, wakeListening, wakeSilenced, wakeYielding, wakeProblem) else null,
         onWakeWord = { context.startActivity(WakeWordActivity.intent(context)) },
+        appActions = if (AppActions.supported) appActionsStatus(context, appActionsChanged) else null,
+        onAppActions = { context.startActivity(AppActionsActivity.intent(context)) },
         onRelease = {
             if (!Sample.on(context)) Dpc.release(context)
             released++
@@ -206,6 +210,17 @@ fun PhoneTab(padding: PaddingValues) {
     }
 }
 
+/** How many apps the assistant may use; [changes] counts the changes to that. */
+@Composable
+private fun appActionsStatus(c: Context, changes: Int): Pair<Health, String> = remember(changes) {
+    val n = AppActions.allowed(c)
+    when {
+        !AppActions.offered(c) -> Health.Off to "Off: Android doesn't let Prism use other apps' actions"
+        n == 0 -> Health.Off to "No app allowed yet"
+        else -> Health.Good to "The assistant may use " + if (n == 1) "1 app" else "$n apps"
+    }
+}
+
 /** The Phone tab as it shows [s]; the live tab (PhoneTab) and the previews pass it in. */
 @Composable
 internal fun PhoneContent(
@@ -220,6 +235,9 @@ internal fun PhoneContent(
     /** The wake word's line (wake/), null where it doesn't run (a TV, the watch). */
     wakeWord: Pair<Health, String>? = null,
     onWakeWord: () -> Unit = {},
+    /** What the assistant may do in other apps (AppActionsActivity), null where Android has no app actions. */
+    appActions: Pair<Health, String>? = null,
+    onAppActions: () -> Unit = {},
     onShell: () -> Unit = {},
     onHotspot: () -> Unit = {},
     excludedAppsCount: Int = ScreenExclusions.DEFAULT_PACKAGES.size,
@@ -272,6 +290,17 @@ internal fun PhoneContent(
                     StatusRow(PrismIcons.Mic, "Wake word", wakeWord.second, wakeWord.first) {
                         FilledTonalIconButton(onClick = onWakeWord) {
                             Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Wake word settings")
+                        }
+                    }
+                }
+            }
+        }
+        if (appActions != null) {
+            item {
+                Panel {
+                    StatusRow(PrismIcons.OpenInNew, "App actions", appActions.second, appActions.first) {
+                        FilledTonalIconButton(onClick = onAppActions) {
+                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "App actions settings")
                         }
                     }
                 }

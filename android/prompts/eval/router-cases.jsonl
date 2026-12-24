@@ -142,3 +142,12 @@
 {"text": "Mach das Schlafzimmerlicht aus", "want": ["smarthome"]}
 {"text": "Ruf Oma an", "want": ["call"]}
 {"text": "Brauche ich morgen einen Regenschirm?", "want": ["weather"]}
+{"text": "Play The Snowman on the Apple TV", "want": ["other"]}
+{"text": "Spiel Der kleine Lord auf dem Apple TV", "want": ["other"]}
+{"text": "Continue on the television", "want": ["other"]}
+{"text": "Schau am Fernseher weiter", "want": ["other"]}
+{"text": "Play the Christmas film where a boy is left home alone and fights off two burglars", "want": ["other"]}
+{"text": "Wie heißt der Film, wo ein Bub zu Weihnachten allein daheim ist? Spiel ihn ab", "want": ["other"]}
+{"text": "Continue watching", "want": ["other"]}
+{"text": "Play the next episode on the TV in the living room", "want": ["other"]}
+{"text": "Find me a film about a lighthouse keeper in Lantern and play it", "want": ["other"]}

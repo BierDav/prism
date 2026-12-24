@@ -121,9 +121,10 @@ object JevProtocol {
     private val CAPABILITY_OPTIONS: Map<LocalCapability, String> = linkedMapOf(
         LocalCapability.CALL to "Place a phone call to someone",
         LocalCapability.MESSAGE to "Send a text, SMS, WhatsApp or chat message to someone",
-        LocalCapability.SMARTHOME to "Switch, dim or brighten smart home devices in the house: lights, lamps, LEDs, plugs (not the phone's own flashlight or volume)",
+        LocalCapability.SMARTHOME to "Switch, dim or brighten smart home devices in the house: lights, lamps, LEDs, plugs (not the phone's own flashlight or volume, not what a TV plays)",
         LocalCapability.WEATHER to "Ask about the weather, temperature, rain, snow or the forecast",
-        LocalCapability.OPEN_APP to "Open or launch an app on the phone",
+        // Not for what an app should do: "Play … on the TV" opened the app and played nothing.
+        LocalCapability.OPEN_APP to "Open or launch an app on the phone, with nothing to do in it (not playing, finding or continuing something)",
         // Narrow on purpose: "ditch this permanent notification" was read as a setting (0.81) and switched DND.
         LocalCapability.DEVICE_SETTING to "Switch the phone's flashlight or Do Not Disturb, make it louder or quieter, mute or unmute it (\"Lauter\", \"Ton wieder an\"); nothing else (not notifications, Bluetooth, Wi-Fi, the screen, or how Prism behaves)",
         LocalCapability.TIMER to "Start a timer that runs for a length of time",
@@ -134,7 +135,7 @@ object JevProtocol {
      * each other in one pass. `agent` is a T3 thread at once, `other` the
      * quick assistant (Koog): general knowledge, cooking, lookups and
      * the phone's own management stay on the phone. On the owner's labelled
-     * utterances (android/prompts/eval) this routes 144/144; the options
+     * utterances (android/prompts/eval) this routes 153/153; the options
      * before it routed 82%, sending "T3 thread" and "Change the wake word in
      * Prism" to Koog and every timer to `other`.
      */
@@ -150,7 +151,8 @@ object JevProtocol {
                     "solving an exam or homework",
                 ROUTE_OTHER to "Prism's quick phone assistant answers it: a question from general knowledge (facts, numbers, prices, wages, incomes, " +
                     "definitions, translations, health, maths, time, cooking and recipes), a quick lookup (web, mail, calendar, contacts, chats, " +
-                    "call history), a reminder or calendar entry, chit-chat, a test, a fragment, or nothing to do",
+                    "call history), a reminder or calendar entry, " +
+                    "playing, finding or continuing a film, series, music or podcast (on a TV too), chit-chat, a test, a fragment, or nothing to do",
             ),
         ),
     )

@@ -71,6 +71,10 @@
          docs/pixel-buds.md): their assistant channels over RFCOMM. Granted by
          Prism itself as the Device Owner. -->
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- What other apps offer through AppFunctions (assistant/AppActionRoutes.kt).
+         A normal permission: Android gives it, and checks its own list of
+         agents, which Prism isn't on, at every call. -->
+    <uses-permission android:name="android.permission.EXECUTE_APP_FUNCTIONS" />
 
     <!-- Also on Android TV, which has neither a touchscreen nor
          a phone's hardware; the TV opens Prism from its home screen
@@ -109,6 +113,10 @@
         <intent>
             <action android:name="android.intent.action.SET_TIMER" />
         </intent>
+        <!-- The apps that offer actions (assistant/AppActions.kt): their names and signatures. -->
+        <intent>
+            <action android:name="android.app.appfunctions.AppFunctionService" />
+        </intent>
     </queries>
 
     <application
@@ -133,6 +141,11 @@
         <meta-data android:name="com.google.android.geo.API_KEY" android:value="@string/maps_api_key" />
         <!-- Managed configuration, if an MDM sets it (Settings.kt). -->
         <meta-data android:name="android.content.APP_RESTRICTIONS" android:resource="@xml/app_restrictions" />
+        <!-- Android asks the owner before Prism uses an app's actions, instead of
+             allowing every app from the start (assistant/AppActionRoutes.kt). -->
+        <property
+            android:name="android.app.appfunctions.PROPERTY_SUPPORTS_APP_FUNCTION_USER_CONTROL"
+            android:value="true" />
         <!-- Sentry is initialized programmatically in PrismApplication.kt. -->
         <meta-data android:name="io.sentry.auto-init" android:value="false" />
 
@@ -344,6 +357,10 @@
             <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="true" />
         </service>
         <receiver android:name=".Hotspot$ScanReceiver" android:exported="false" />
+        <!-- Which apps the assistant may use, and how it reaches them (from the Phone tab). -->
+        <activity android:name=".AppActionsActivity" android:exported="false" android:label="App actions"
+            android:launchMode="singleTop" />
+
         <!-- The hotspot page (HotspotActivity): from the Phone tab, and the
              tile's long press (QS_TILE_PREFERENCES, which System UI starts). -->
         <activity

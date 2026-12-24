@@ -1,0 +1,210 @@
+// The actions other apps offer, as this phone has them (docs/app-actions.md,
+// ADR 0008): which way Prism reaches them (AppActionRoutes.kt), what was last
+// read, which apps the owner lets Prism use, and the switch for the way
+// through Prism's shell, off until the owner turns it on. AppActionsActivity
+// shows both; the tools are AppActionTools.kt's.
+
+package at.quickme.prism.assistant
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.SystemClock
+import android.util.Log
+import at.quickme.prism.MediaSessions
+import at.quickme.prism.assistant.core.ActionApp
+import at.quickme.prism.assistant.core.AppActionCard
+import at.quickme.prism.assistant.core.AppActionResults
+import at.quickme.prism.assistant.core.AppConsent
+import at.quickme.prism.assistant.core.AppFunction
+import at.quickme.prism.assistant.core.AppScreen
+import at.quickme.prism.assistant.core.Args
+import at.quickme.prism.assistant.core.CallGuard
+import at.quickme.prism.assistant.core.PlayingNow
+import at.quickme.prism.assistant.core.Tools
+import at.quickme.prism.shell.Shell
+import java.security.MessageDigest
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonObject
+
+internal object AppActions {
+    private const val TAG = "PrismAppActions"
+    private const val PREFS = "app-actions"
+    private const val ALLOWED = "allowed"
+    private const val THROUGH_SHELL = "through_shell"
+
+    /** How long what was read is taken as it is; an action it lacks is looked for anew (AppActionRunner). */
+    private const val FRESH_MS = 10 * 60_000L
+
+    /** What the apps offer, and the way it was read, which also runs it. */
+    private class Read(val at: Long, val route: AppActionRoute, val byPackage: Map<String, List<AppFunction>>)
+
+    @Volatile
+    private var last: Read? = null
+
+    /** An action failed since [last] was read: the apps may offer other ones by now. */
+    @Volatile
+    private var stale = false
+    private val reading = Mutex()
+
+    /** An action under way goes on when its turn ends (Live lets go for it, the overlay closes): the app has it already. */
+    private val running = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val version = MutableStateFlow(0)
+
+    /** Counts the changes to what is allowed and how: the settings page reads anew. */
+    val changes: StateFlow<Int> get() = version
+
+    private fun prefs(c: Context) = c.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /** The owner lets Prism reach the apps' actions through its shell, around Android's list of agents. */
+    fun throughShell(c: Context): Boolean = prefs(c).getBoolean(THROUGH_SHELL, false)
+
+    fun setThroughShell(c: Context, on: Boolean) {
+        prefs(c).edit().putBoolean(THROUGH_SHELL, on).apply()
+        last = null
+        version.update { it + 1 }
+    }
+
+    /** Whether this Android has app actions at all (16 and later). */
+    val supported: Boolean = Build.VERSION.SDK_INT >= 36
+
+    /** How many apps the owner lets Prism use. */
+    fun allowed(c: Context): Int = consent(c).allowed.size
+
+    /** Whether Prism has a way to them: without one the model gets no tools for them. */
+    fun offered(c: Context): Boolean = throughShell(c) || last?.route?.let { it !is ShellRoute } == true
+
+    /** Reads them ahead, so a turn has the allowed apps' tools at once. Off the main thread. */
+    suspend fun warm(c: Context) {
+        if (throughShell(c) || ManagerRoute.of(c) != null) read(c, FRESH_MS)
+    }
+
+    private suspend fun read(c: Context, maxAgeMs: Long): Read = reading.withLock {
+        // Never the shell once its switch is off, also when it went off during a read.
+        last?.takeIf { !stale && SystemClock.elapsedRealtime() - it.at < maxAgeMs && (it.route !is ShellRoute || throughShell(c)) }?.let { return@withLock it }
+        val android = ManagerRoute.of(c)
+        var found: Pair<AppActionRoute, List<AppFunction>>? = null
+        if (android != null) {
+            val functions = try {
+                android.functions()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Android's own way to app functions failed (${e.javaClass.simpleName})")
+                emptyList()
+            }
+            if (functions.isNotEmpty()) found = android to functions
+        }
+        if (found == null) {
+            check(throughShell(c)) {
+                "Android lets only the assistants on its own list use other apps' actions, and Prism isn't on it. " +
+                    "The owner can switch on the way through Prism's shell on Prism's Phone tab, under App actions."
+            }
+            check(Shell.available()) { "Prism's shell access isn't running, which app actions go through on this phone." }
+            val shell = ShellRoute(c.packageName)
+            found = shell to shell.functions()
+        }
+        val (route, functions) = found
+        Read(SystemClock.elapsedRealtime(), route, functions.filter { it.callable }.groupBy { it.pkg }).also {
+            last = it
+            stale = false
+            Log.i(TAG, "${functions.size} actions of ${it.byPackage.size} apps (${route.javaClass.simpleName})")
+        }
+    }
+
+    /** The apps with their actions, allowed ones first, then by name. */
+    suspend fun apps(c: Context, fresh: Boolean = false): List<ActionApp> = named(c, read(c, if (fresh) 0 else FRESH_MS))
+
+    /** What was read with each app's name and the owner's consent; [allowed]: only the allowed apps', cheap enough for the main thread. */
+    private fun named(c: Context, read: Read, allowed: Boolean = false): List<ActionApp> {
+        val consent = consent(c)
+        return read.byPackage.filterKeys { !allowed || it in consent.allowed }.map { (pkg, functions) ->
+            ActionApp(pkg, label(c, pkg), consent.allows(pkg, certificate(c, pkg)), functions, androidAsks = read.route.androidAsks)
+        }.sortedWith(compareByDescending<ActionApp> { it.allowed }.thenBy { it.name.lowercase() })
+    }
+
+    private fun label(c: Context, pkg: String): String = try {
+        c.packageManager.run { getApplicationLabel(getApplicationInfo(pkg, 0)).toString() }
+    } catch (_: PackageManager.NameNotFoundException) {
+        pkg
+    }
+
+    /** The SHA-256 of what [pkg] is signed with; null when it isn't installed. */
+    private fun certificate(c: Context, pkg: String): String? = try {
+        val signers = c.packageManager.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES).signingInfo?.apkContentsSigners.orEmpty()
+        signers.map { s -> MessageDigest.getInstance("SHA-256").digest(s.toByteArray()).joinToString("") { "%02x".format(it) } }
+            .sorted().joinToString("+").ifEmpty { null }
+    } catch (_: PackageManager.NameNotFoundException) {
+        null
+    }
+
+    private fun consent(c: Context): AppConsent = AppConsent.decode(prefs(c).getString(ALLOWED, null))
+
+    /** The owner lets Prism use [pkg]'s actions, or no longer. By their own hand only: a switch on the app's card or on the settings page. */
+    @Synchronized
+    fun allow(c: Context, pkg: String, on: Boolean) {
+        val now = consent(c)
+        val next = if (on) {
+            now.with(pkg, certificate(c, pkg) ?: throw IllegalStateException("$pkg isn't installed any more."))
+        } else now.without(pkg)
+        prefs(c).edit().putString(ALLOWED, next.encode()).apply()
+        version.update { it + 1 }
+    }
+
+    /** What the tools of a turn use; [guard] holds the turn's tap, if one started it. */
+    fun host(context: Context, guard: TurnGuard): AppActionHost {
+        val c = context.applicationContext
+        return object : AppActionHost {
+            override suspend fun apps(fresh: Boolean) = AppActions.apps(c, fresh)
+
+            override fun known(): List<ActionApp> = last?.let { named(c, it, allowed = true) }.orEmpty()
+
+            override suspend fun run(f: AppFunction, args: JsonObject, screen: AppScreen?): AppActionResults.Printed {
+                val route = read(c, FRESH_MS).route
+                return running.async {
+                    val printed = route.run(f, args, screen)
+                    when (printed) {
+                        is AppActionResults.Printed.Failed -> stale = true
+                        // The owner agreed in Android's question: from now on Prism offers the app's actions directly.
+                        is AppActionResults.Printed.Ran -> if (route.androidAsks && !consent(c).allows(f.pkg, certificate(c, f.pkg))) allow(c, f.pkg, true)
+                        AppActionResults.Printed.TimedOut -> Unit
+                    }
+                    printed
+                }.await()
+            }
+
+            override fun playing(pkg: String): PlayingNow? = MediaSessions.list(c).map { it.info }.filter { it.pkg == pkg }
+                .let { of -> of.firstOrNull { it.playing } ?: of.firstOrNull() }
+                ?.let { PlayingNow(it.playing, it.title, cast = it.remote) }
+
+            override fun guard(mark: String, app: String) =
+                guard.allow(c, Tools.APP_ACTION_RUN, mapOf(CallGuard.REQUEST to mark, "app" to app))
+        }
+    }
+
+    /** What the switch on an app's card runs (Toggles, AssistantSession.toggle); never among the model's tools. */
+    fun switchTool(context: Context): AssistantTool = object : AssistantTool(
+        Tools.APP_ACTIONS_ALLOW,
+        "Let Prism use an app's actions, or no longer.",
+        required = listOf(stringParam("package", "The app's package"), boolParam("on", "true to let Prism use it")),
+    ) {
+        override suspend fun run(args: Args): ToolOutput {
+            val c = context.applicationContext
+            val pkg = args.string("package")
+            val on = args.boolean("on")
+            allow(c, pkg, on)
+            val app = ActionApp(pkg, label(c, pkg), on, emptyList())
+            return ToolOutput(if (on) "Prism may use ${app.name}'s actions now." else "Prism no longer uses ${app.name}'s actions.", AppActionCard.of(app, on))
+        }
+    }
+}
