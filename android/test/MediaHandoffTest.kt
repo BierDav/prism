@@ -526,6 +526,47 @@ class MediaHandoffTest {
     }
 
     @Test
+    fun played_on_a_moment_after_their_pause_it_is_the_owners_too() {
+        val phone = Phone()
+        val film = phone.App()
+        phone.at(60_000) { film.set(MediaState.Paused) }
+        phone.at(60_540) { film.set(MediaState.Playing) }
+        phone.at(65_000) { film.set(MediaState.Paused) }
+        phone.start(film)
+        assertEquals("stays paused: played by the owner", phone.log.last())
+        while (phone.clock < 600_000) phone.pass(10_000)
+        assertFalse("resume" in phone.log)
+    }
+
+    @Test
+    fun after_an_update_what_the_owner_plays_is_still_theirs() {
+        // Started by hand while Live listened, or played on by hand while Live waited for their pause.
+        val started: (Phone, Phone.App) -> Unit = { phone, film ->
+            phone.queued(film)
+            runBlocking { phone.handoff.makeWayForOwner() }
+        }
+        val playedOn: (Phone, Phone.App) -> Unit = { phone, film ->
+            phone.at(60_000) { film.set(MediaState.Paused) }
+            phone.at(60_540) { film.set(MediaState.Playing) }
+            phone.start(film)
+        }
+        for (theirs in listOf(started, playedOn)) {
+            val before = Phone()
+            theirs(before, before.App())
+            // What LiveCall keeps of it, for the next process to follow.
+            assertNull(before.handoff.line)
+            val phone = Phone().apply { listening = false; paused = true }
+            val film = phone.App().apply { set(MediaState.Playing) }
+            phone.at(60_000) { film.set(MediaState.Paused) }
+            runBlocking { phone.handoff.goOn(before.handoff.line) }
+            while (phone.clock < 600_000) phone.pass(10_000)
+            assertEquals(listOf("stays paused: it was before Prism's process ended"), phone.log)
+            assertTrue(runBlocking { phone.handoff.reopen() })
+            assertTrue(phone.listening)
+        }
+    }
+
+    @Test
     fun media_asked_for_while_the_owners_plays_brings_live_back_only_if_it_plays() {
         val phone = Phone()
         val (own, music) = phone.App("own") to phone.App("music")

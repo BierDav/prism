@@ -108,13 +108,15 @@ class MediaHandoff(private val live: LiveSide, private val waitsFor: (app: Strin
 
     /**
      * Live is paused as Prism's process, which followed [line], ended and began
-     * again: the owner's pause brings it back as before. No longer playing, or
-     * null, it leaves Live paused: nobody saw what stopped it.
+     * again: the owner's pause brings it back as before. No longer playing, it
+     * leaves Live paused: nobody saw what stopped it. Null: Live stayed paused
+     * already, for what plays is the owner's, say.
      */
     suspend fun goOn(line: MediaLine?) {
-        val watch = line?.let { MediaWatch(MediaNow(MediaState.Gone), askedAt = it.now()) }
-        if (line == null || watch == null || !watch.began(line.read(), line.now(), done = true)) {
-            line?.close()
+        if (line == null) return giveUp("it was before Prism's process ended")
+        val watch = MediaWatch(MediaNow(MediaState.Gone), askedAt = line.now())
+        if (!watch.began(line.read(), line.now(), done = true)) {
+            line.close()
             return giveUp("stopped while Prism was gone")
         }
         follows(line, watch)

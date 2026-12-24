@@ -260,7 +260,8 @@ never kept, so a sentence you were in the middle of is lost.
   middle from that piece on.
 - **Paused for media, it comes back paused,** without a sound, and still waits for
   you to pause that app. If the media stopped while Prism was gone, Live stays
-  paused until you tap Resume: nobody saw what stopped it.
+  paused until you tap Resume: nobody saw what stopped it. Paused for something
+  you started yourself, it waits for no pause then either.
 - **A question Live was still answering is answered again.** Muted, that waits
   for the unmute.
 
