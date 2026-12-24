@@ -1563,7 +1563,7 @@ private fun Assist(
             onExpand = expand,
             expanded = full,
             cardModifier = cardModifier,
-            cardInset = if (flat) 0.dp else cardInset,
+            cardInset = if (flat && box == null) 0.dp else cardInset,
             focusOnStart = focusCard && !ghost && live == null,
             // Back from the full screen, the card is there already: no entrance.
             settled = flat || returned,
@@ -1874,9 +1874,13 @@ private fun Assist(
                         pullDown = live?.videoOn != true,
                         statuses = statuses,
                         composer = {
-                            InputCard(Modifier, null, {}, Modifier.atMargin(FullFieldMargin - margin).fillMaxWidth().widthIn(max = 696.dp),
+                            // In a wide window it stays where the card was, in its box.
+                            InputCard(Modifier, null, {},
+                                Modifier.widthIn(max = if (box != null) box - FullFieldMargin * 2 else androidx.compose.ui.unit.Dp.Unspecified)
+                                    .atMargin(FullFieldMargin - margin).fillMaxWidth().widthIn(max = 696.dp),
                                 flat = true, showError = true, plateModifier = fieldPlate, parts = parts)
                         },
+                        composerAtEnd = box != null,
                         modifier = container,
                         backgroundModifier = background.then(cameraFade),
                         contentModifier = content.then(cameraFade),
