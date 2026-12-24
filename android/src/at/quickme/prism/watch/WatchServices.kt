@@ -1,7 +1,7 @@
 // The watch's services: Play services' callbacks (HubService, on the phone
 // too), the foreground service that keeps an adb connection alive
-// (WatchAdbService), and Wi-Fi for wireless debugging after a reboot
-// (WatchWifi).
+// (WatchAdbService), and Wi-Fi for wireless debugging after a reboot or an
+// update of Prism (WatchWifi).
 
 package at.quickme.prism.watch
 
@@ -16,6 +16,7 @@ import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -131,19 +132,20 @@ class WatchAdbService : Service() {
 }
 
 /**
- * Wi-Fi for wireless debugging, only while the cluster has no way in: after
- * a reboot adbd doesn't listen for wireless debugging (which needs Wi-Fi,
- * and Signal turns on once there is Wi-Fi), and the watch keeps Wi-Fi off
- * while the phone is near. So Prism asks for Wi-Fi then, for at most
- * [HOLD_MS], until the cluster started the shell server: at the process's
- * start in the first [AFTER_BOOT_MS] after a boot, and while the watch charges
- * (WatchWifiJob, every few hours). Without a known network nothing happens.
+ * Wi-Fi for wireless debugging, only while the cluster has no way in: a
+ * reboot or an update of Prism ends the shell server and its adb endpoint,
+ * adbd doesn't listen for wireless debugging without Wi-Fi (Signal turns it
+ * on once there is Wi-Fi), and the watch keeps Wi-Fi off while the phone is
+ * near. So Prism asks for Wi-Fi then, for at most [HOLD_MS], until the cluster
+ * started the shell server: at the process's start in the first [FRESH_MS]
+ * after a boot or an update, and while the watch charges (WatchWifiJob, every
+ * few hours). Without a known network nothing happens.
  */
 object WatchWifi {
     private const val TAG = "PrismWatchWifi"
     private const val HOLD_MS = 10 * 60_000L
-    /** How long after a boot a process start still asks for Wi-Fi. */
-    private const val AFTER_BOOT_MS = 15 * 60_000L
+    /** How long after a boot or an update a process start still asks for Wi-Fi. */
+    private const val FRESH_MS = 15 * 60_000L
     private const val JOB = 4311
 
     private val main = Handler(Looper.getMainLooper())
@@ -165,13 +167,22 @@ object WatchWifi {
                 )
             }
         }
-        // Only just after a reboot (no wireless debugging since): a process
-        // that Play services woke later finds the shell server's state as it
-        // was, and the charging job covers the rest. A server that is coming
-        // up gets its moment first.
-        if (SystemClock.elapsedRealtime() < AFTER_BOOT_MS) {
-            main.postDelayed({ Thread { requestIfNeeded("boot") }.start() }, 30_000)
+        // Only just after a reboot (no wireless debugging since) or an update
+        // (which ended the server): a process that Play services woke later
+        // finds the shell server's state as it was, and the charging job
+        // covers the rest. A server that is coming up gets its moment first.
+        val why = when {
+            SystemClock.elapsedRealtime() < FRESH_MS -> "boot"
+            justUpdated() -> "updated"
+            else -> return
         }
+        main.postDelayed({ Thread { requestIfNeeded(why) }.start() }, 30_000)
+    }
+
+    private fun justUpdated(): Boolean = try {
+        System.currentTimeMillis() - app.packageManager.getPackageInfo(app.packageName, 0).lastUpdateTime in 0 until FRESH_MS
+    } catch (e: PackageManager.NameNotFoundException) {
+        false // We are installed.
     }
 
     /** Off the main thread: asks for Wi-Fi if the cluster can't reach adbd. */

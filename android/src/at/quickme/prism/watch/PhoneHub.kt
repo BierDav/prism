@@ -212,6 +212,7 @@ object PhoneHub {
             relayToken = Settings.relayToken(app),
             prismUrl = Settings.prismUrl(app),
             deviceName = Settings.watchName(app),
+            adbKeys = Settings.value(app, "adb_keys"),
         )
         put(app, Watch.SETTINGS, WireJson.encodeToString(WatchSettings.serializer(), settings).toByteArray())
     }
