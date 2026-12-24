@@ -127,7 +127,13 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   subscription_id, title, body, url, urgency, at)`: the notifications they
   sent (a week). `subscription_tests(request_id, script, state_json, …,
   result_json, error)`: dry runs devices ask for (a day). See
-  "Subscriptions".
+  "Subscriptions". `subscription_options(subscription_id, config_json,
+  access_json, allowed_json, allowed_for, updated_at)`: a script's config, the
+  access it asks for and what of it the owner allowed.
+  `subscription_actions(action_id, subscription_id, action_key, kind, title,
+  detail, tool, arguments_json, run_at, expires_at, revision, state,
+  approved_by, claimed_by, result_json, error, created_at, updated_at,
+  seen_at)`: what they propose to do and what became of it (docs/automations.md).
 - `agent_activity(agent_id, state, steps_json, updated_at)`: latest steps and
   run state of each agent, refreshed by the leader's agent watcher (which also
   posts `agent.finished` when an agent completes). A step that showed a page
@@ -2163,7 +2169,7 @@ over requests.
 | --- | --- |
 | `alertmanager_url` | Worker's internal Alertmanager URL (alerts move to the cluster alerts API in a follow-up). |
 | `push.url`, `push.topic` | `https://ntfy.quickme.at` and `prism-events` (defaults). |
-| `text_generation.url`, `text_generation.model` | `https://ai.quickme.at/v1` and the model for project selection. |
+| `text_generation.url`, `text_generation.model` | `https://ai.quickme.at/v1` and the model for project selection and for the texts of subscriptions (`write`, [automations.md](automations.md)). |
 | `metrics_url`, `metrics_user` | The host-reachable ClickHouse HTTP endpoints and `telemetry_reader`. |
 | `fork_kit_forks`, `ci_watch` | Arrays of `owner/repo` and `owner/repo/workflow.yaml` entries. Workers still accept `PRISM_FORK_KIT_FORKS` and `PRISM_CI_WATCH`. |
 | `secret_files` | Maps credential names to sops file paths. Supply `PRISM_PUSH_TOKEN`, `PRISM_TEXT_GENERATION_KEY`, `PRISM_METRICS_PASSWORD` and `PRISM_FORK_KIT_TOKEN`. |
@@ -2238,7 +2244,7 @@ Beyond the network settings above:
 
 | Variable | Use |
 | --- | --- |
-| `PRISM_CONFIG` | The config file (default `/config/config.json`; without it and without the file, defaults). The worker reads `push`, `cluster_machine`, `machines`, `ssh_runners`, `ssh_user`, `t3_url`, `t3_workspace`, `machine_instructions`, `alertmanager_url`, `reconcile_grace_seconds`, `reconcile_uptime_seconds`, `netbird_domain`, `t3_web_port`, `metrics_url`, `metrics_user`, `telemetry_url`, `telemetry_user`, `placement_log_url`, `run_records_url`, `text_generation`, `android_publishers`, `devices`, `publish`, `proxy_integrations`, and `health_data` ([health-data.md](health-data.md)). |
+| `PRISM_CONFIG` | The config file (default `/config/config.json`; without it and without the file, defaults). The worker reads `push`, `cluster_machine`, `machines`, `ssh_runners`, `ssh_user`, `t3_url`, `t3_workspace`, `machine_instructions`, `alertmanager_url`, `reconcile_grace_seconds`, `reconcile_uptime_seconds`, `netbird_domain`, `t3_web_port`, `metrics_url`, `metrics_user`, `telemetry_url`, `telemetry_user`, `placement_log_url`, `run_records_url`, `text_generation`, `android_publishers`, `devices`, `publish`, `proxy_integrations`, `tool_gateway` ([automations.md](automations.md)), and `health_data` ([health-data.md](health-data.md)). |
 | `PRISM_EVENT_KEY(_FILE)` | The key machine tokens and the admin token derive from. `prism` in the pod reads it too. |
 | `T3_ACCESS_TOKEN(_FILE)` | Prism's session with the cluster machine's T3 (or the secret its `t3_token` names). |
 | `PRISM_PUSH_TOKEN(_FILE)` | ntfy's publish token. |

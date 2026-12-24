@@ -141,6 +141,18 @@ private fun SubscriptionDetailPreview() = Part {
     at.quickme.prism.SubscriptionDetail(s, busy = false, onEnabled = {}, onRun = {}, onDelete = {}, onUrgency = {})
 }
 
+/** One that proposes actions opened: to approve, coming up, one nobody knows about, and its switches. */
+@PartPreviews
+@Preview(name = "whole", widthDp = 412, heightDp = 2600)
+@Composable
+private fun SubscriptionActionsPreview() = Part {
+    val list = remember { Sample.subscriptionList() }
+    val s = list.subscriptions.first { it.access.isNotEmpty() }
+    at.quickme.prism.SubscriptionDetail(
+        s, busy = false, onEnabled = {}, onRun = {}, onDelete = {}, onUrgency = {}, actions = list.actionsOf(s.id),
+    )
+}
+
 /** A ringing subscription opened. */
 @PartPreviews
 @Composable

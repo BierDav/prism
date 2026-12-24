@@ -15,6 +15,7 @@ on:
       - Cargo.lock
       - cli/**
       - ereader/**
+      - examples/**
       - rocky-prism/**
       - rocky-prism-ffi/**
       - uniffi-bindgen/**

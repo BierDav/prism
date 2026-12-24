@@ -556,6 +556,12 @@ impl Api {
                 let dismissed = retrying(|| c.dismiss_subscription_events(&ids)).await?;
                 ok(json!({"dismissed": dismissed}))
             }
+            // Only a device decides (docs/automations.md): Prism's MCP server
+            // has no tool for either.
+            ("POST", ["v1", "subscriptions", "actions", "decide"]) => {
+                self.decide_actions(&body).await
+            }
+            ("PUT", ["v1", "subscriptions", id, "access"]) => self.allow_access(id, &body).await,
             ("PUT", ["v1", "subscriptions", id, "enabled"]) => {
                 let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
                     return Err(ApiError::invalid(
@@ -1805,18 +1811,29 @@ impl Api {
     async fn subscriptions(&self) -> Result<Reply, ApiError> {
         let now = now_unix();
         let states = self.client.subscription_states().await?;
+        let options = self.client.subscription_options().await?;
         let subscriptions: Vec<_> = self
             .client
             .list_subscriptions(false)
             .await?
             .iter()
-            .map(|s| SubscriptionView::new(s, states.get(&s.id), now))
+            .map(|s| {
+                SubscriptionView::new(s, states.get(&s.id), now).with_options(s, options.get(&s.id))
+            })
+            .collect();
+        let actions: Vec<Value> = self
+            .client
+            .list_subscription_actions(now - rocky_prism::EVENT_KEEP_SECS)
+            .await?
+            .iter()
+            .filter(|a| subscriptions.iter().any(|s| s.id == a.subscription_id))
+            .map(rocky_prism::SubscriptionActionRow::json)
             .collect();
         let events = self
             .client
             .subscription_events(now - rocky_prism::EVENT_KEEP_SECS, SUBSCRIPTION_EVENT_LIMIT)
             .await?;
-        ok(json!({"subscriptions": subscriptions, "events": events}))
+        ok(json!({"subscriptions": subscriptions, "events": events, "actions": actions}))
     }
 
     async fn subscription_view(&self, id: &str) -> Result<Reply, ApiError> {
@@ -1827,7 +1844,51 @@ impl Api {
             .filter(|s| !s.deleted)
             .ok_or_else(ApiError::not_found)?;
         let states = self.client.subscription_states().await?;
-        ok(json!({"subscription": SubscriptionView::new(&sub, states.get(id), now_unix())}))
+        let options = self.client.subscription_options().await?;
+        let view = SubscriptionView::new(&sub, states.get(id), now_unix());
+        ok(json!({"subscription": view.with_options(&sub, options.get(id))}))
+    }
+
+    /// The owner approves (each as the `revision` they saw) and dismisses
+    /// what subscriptions proposed.
+    async fn decide_actions(&self, body: &Value) -> Result<Reply, ApiError> {
+        self.need_device()?;
+        let list = |name: &str| {
+            body.get(name)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        };
+        let approve: Vec<(String, String)> = list("approve")
+            .map(|a| (str_field(a, "id"), str_field(a, "revision")))
+            .collect();
+        let dismiss: Vec<String> = list("dismiss")
+            .filter_map(|id| id.as_str().map(str::to_owned))
+            .collect();
+        if approve.is_empty() && dismiss.is_empty() {
+            return Err(ApiError::invalid("Name the actions to approve or dismiss."));
+        }
+        let (c, now) = (&self.client, now_unix());
+        let decision =
+            retrying(|| c.decide_subscription_actions(&approve, &dismiss, &self.device, now))
+                .await?;
+        ok(json!({"decision": decision}))
+    }
+
+    /// The owner's opt-in: what this subscription may do without asking.
+    async fn allow_access(&self, id: &str, body: &Value) -> Result<Reply, ApiError> {
+        self.need_device()?;
+        let Some(allowed) = body.get("allowed").and_then(Value::as_array) else {
+            return Err(ApiError::invalid("Name the access to allow (allowed)."));
+        };
+        let allowed: Vec<String> = allowed
+            .iter()
+            .filter_map(|a| a.as_str().map(str::to_owned))
+            .collect();
+        let digest = str_field(body, "accessDigest");
+        let (c, now) = (&self.client, now_unix());
+        retrying(|| c.allow_subscription_access(id, &allowed, &digest, now)).await?;
+        self.subscription_view(id).await
     }
 
     async fn save_subscription(&self, body: &Value) -> Result<Reply, ApiError> {
@@ -1882,7 +1943,15 @@ impl Api {
             deleted: false,
         };
         check_subscription(&mut row)?;
+        let config = body.get("config").filter(|v| !v.is_null()).cloned();
+        let access = body
+            .get("access")
+            .filter(|v| !v.is_null())
+            .map(|v| serde_json::from_value::<Vec<rocky_prism::Access>>(v.clone()))
+            .transpose()
+            .map_err(|e| ApiError::invalid(&format!("access: {e}")))?;
         let c = &self.client;
+        retrying(|| c.put_subscription_options(&id, config.clone(), access.clone(), now)).await?;
         retrying(|| c.put_subscription(&row)).await?;
         self.subscription_view(&id).await
     }

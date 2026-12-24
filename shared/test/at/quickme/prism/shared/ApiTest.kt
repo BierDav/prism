@@ -48,6 +48,25 @@ private fun objectTests() {
     val agent = alert.agents.single()
     check(agent.status == "waiting" && agent.active && agent.displayTitle == "Agent") { "agent: $agent" }
     check(agent.link == "t3code://threads/65bb/mcp%3Alaunch%3A9e47") { "link: ${agent.link}" }
+    // GET /v1/subscriptions with what they propose (docs/automations.md); an older server sends neither actions nor access.
+    val subs = json.decodeFromString(
+        SubscriptionList.serializer(),
+        """{"subscriptions":[{"id":"s1","title":"Week","config":{"list":"home"},"accessDigest":"d1","access":[
+             {"id":"a1","kind":"apply","tool":"list__add","arguments":{"list":"home","n":1},"allowed":true},
+             {"id":"a2","kind":"ring","tool":"","arguments":{},"allowed":false}]},{"id":"s2"}],
+           "events":[],"actions":[
+             {"id":"x1","subscriptionId":"s1","key":"k","kind":"tool","title":"Add it","tool":"list__add","arguments":{"n":1},
+              "at":0,"expiresAt":0,"revision":"r1","state":"pending","result":null,"future":1},
+             {"id":"x2","subscriptionId":"s1","kind":"ring","at":500,"state":"unknown","error":"?"}]}""",
+    )
+    check(subs.subscriptions[0].access.map { it.scope }[0] == "Only with list: home, n: 1") { "access: ${subs.subscriptions[0].access}" }
+    check(subs.subscriptions[1].access.isEmpty() && subs.subscriptions[1].config.isEmpty()) { "an older server's subscription" }
+    check(subs.asks.map { it.id } == listOf("x1") && subs.actionsOf("s1").size == 2 && subs.actionsOf("s2").isEmpty()) { "actions: ${subs.actions}" }
+    check(subs.actions[1].rings && subs.actions[1].troubled && !subs.actions[1].coming) { "a ring nobody knows about: ${subs.actions[1]}" }
+    val failed = SubscriptionAction("x", state = "failed", expiresAt = 100)
+    check(failed.again(99) && !failed.again(100) && failed.copy(expiresAt = 0).again(100)) { "too late to do it again" }
+    val expired = failed.copy(state = "expired")
+    check(!expired.troubled && expired.copy(error = "Too late.").troubled && !expired.again(99)) { "only an approved one is missed" }
     // GET /v1/threads (rocky-prism-ffi's api.rs).
     val threads = json.decodeFromString(
         RunningThreadList.serializer(),
@@ -197,6 +216,15 @@ private suspend fun clientTests() {
     check(sent.last().path == "/v1/projects/repo%3Ax%2Fprism/favicon") { "favicon: ${sent.last()}" }
     answer = PrismResponse(404, """{"error":"Not found.","code":"not_found"}""")
     check(client.projectFavicon("repo:x/none") == null)
+
+    // An approval names what the owner saw.
+    answer = PrismResponse(200, """{"decision":{"approved":["x1"],"dismissed":[],"changed":["x2"]}}""")
+    val decision = client.decideActions(listOf(SubscriptionAction("x1", revision = "r1")), listOf(SubscriptionAction("x2", revision = "r2")))
+    check(decision.approved == listOf("x1") && decision.changed == listOf("x2")) { "decision: $decision" }
+    check(sent.last().let { it.path == "/v1/subscriptions/actions/decide" && it.body == """{"approve":[{"id":"x1","revision":"r1"}],"dismiss":["x2"]}""" }) { "decide: ${sent.last()}" }
+    answer = PrismResponse(200, """{"subscription":{"id":"s/1"}}""")
+    client.allowAccess(Subscription("s/1", accessDigest = "d1"), listOf("a1"))
+    check(sent.last().let { it.method == "PUT" && it.path == "/v1/subscriptions/s%2F1/access" && it.body == """{"accessDigest":"d1","allowed":["a1"]}""" }) { "allow: ${sent.last()}" }
 
     answer = PrismResponse(409, """{"error":"#7 is no longer open. Give an instruction to work on it anyway.","code":"conflict"}""")
     val conflict = runCatching { client.fix(7, null, "r3") }.exceptionOrNull()

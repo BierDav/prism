@@ -1,6 +1,6 @@
-// The Inbox (ADR 0002): Prism's open alerts and machine events, grouped by
-// category, then the notifications automations sent (subscriptions' and
-// machines'). Tapping an alert opens it (AlertScreen): beside the list where
+// The Inbox (ADR 0002): what automations ask to do (ActionsSection.kt),
+// Prism's open alerts and machine events, grouped by category, then the
+// notifications automations sent (subscriptions' and machines'). Tapping an alert opens it (AlertScreen): beside the list where
 // there is room; tapping a notification opens its link. A notification is
 // dismissed by a swipe (or all at once, Clear); an alert only ends by itself.
 
@@ -117,6 +117,8 @@ fun AlertsTab(
     notifications: SubscriptionList? = null,
     /** Dismisses the notifications these ids name; null when they can't be. */
     onDismiss: ((List<String>) -> Unit)? = null,
+    /** Approves and dismisses what subscriptions propose. */
+    onDecide: Decide = { _, _ -> },
 ) {
     val context = LocalContext.current
     // No pull to refresh: Home reloads on resume, on every push and every 30 s.
@@ -133,13 +135,16 @@ fun AlertsTab(
             state.error?.let { err -> item { ErrorCard(err) } }
             val alerts = state.alerts
             val events = notifications?.events.orEmpty().take(50)
+            val asks = notifications?.asks.orEmpty()
+            val names = notifications?.subscriptions.orEmpty().associate { it.id to it.displayTitle }
+            asksItems(asks, names, System.currentTimeMillis() / 1000, onDecide)
             when {
                 alerts == null && state.loading && events.isEmpty() -> item {
                     Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) {
                         ContainedLoadingIndicator(Modifier.size(72.dp))
                     }
                 }
-                alerts != null && alerts.isEmpty() && events.isEmpty() -> item {
+                alerts != null && alerts.isEmpty() && events.isEmpty() && asks.isEmpty() -> item {
                     EmptyState(PrismIcons.Shield, "All quiet", "No open alerts on the cluster or the machines, and nothing from your automations.")
                 }
                 alerts != null -> {
@@ -162,7 +167,6 @@ fun AlertsTab(
             }
             if (events.isNotEmpty()) {
                 val now = System.currentTimeMillis() / 1000
-                val names = notifications?.subscriptions.orEmpty().associate { it.id to it.displayTitle }
                 item(key = "h-events") {
                     SectionHeader("Notifications", Modifier.padding(start = 4.dp, top = 16.dp)) {
                         Text("${events.size}", style = MaterialTheme.typography.labelLarge,

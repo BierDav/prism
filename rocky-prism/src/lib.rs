@@ -16,6 +16,7 @@ pub mod running_threads;
 pub mod schema;
 pub mod space_threads;
 pub mod spaces;
+pub mod subscription_actions;
 pub mod subscriptions;
 pub mod types;
 
@@ -41,5 +42,6 @@ pub use running_threads::*;
 pub use schema::{SCHEMA_VERSION, prism_schema};
 pub use space_threads::*;
 pub use spaces::*;
+pub use subscription_actions::*;
 pub use subscriptions::*;
 pub use types::*;
