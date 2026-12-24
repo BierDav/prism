@@ -158,6 +158,19 @@ pub struct HostT3 {
     pub client_expires_at: Option<i64>,
 }
 
+impl HostT3 {
+    /// `machine`'s own T3 as a client API session, when it has one.
+    pub(crate) fn client_session(&self, machine: &str) -> Option<T3ClientSessionRow> {
+        self.client_token.as_ref().map(|token| T3ClientSessionRow {
+            machine: machine.to_string(),
+            origin: self.origin.clone(),
+            token: token.clone(),
+            environment_id: self.environment_id.clone(),
+            expires_at: self.client_expires_at.unwrap_or(i64::MAX),
+        })
+    }
+}
+
 /// When the host's replica counts as under retention pressure: its files
 /// reach `percent` of `bytes`. Rocky beta.16 offers no production call to
 /// compact or to read its retention limits, so the host only watches and
@@ -1430,16 +1443,7 @@ impl HostWork {
     }
 
     fn client_session(&self) -> Option<T3ClientSessionRow> {
-        self.t3
-            .client_token
-            .as_ref()
-            .map(|token| T3ClientSessionRow {
-                machine: self.machine.clone(),
-                origin: self.t3.origin.clone(),
-                token: token.clone(),
-                environment_id: self.t3.environment_id.clone(),
-                expires_at: self.t3.client_expires_at.unwrap_or(i64::MAX),
-            })
+        self.t3.client_session(&self.machine)
     }
 
     /// Applies the approval answers assigned to this host.

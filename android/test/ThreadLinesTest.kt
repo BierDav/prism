@@ -47,6 +47,23 @@ class ThreadLinesTest {
         assertEquals(HtmlEmbed("T", 100, "too_large"), json.decodeFromString(HtmlEmbed.serializer(), """{"title":"T","height":100,"state":"too_large"}"""))
     }
 
+    /** Retry shows only for a thread whose workspace T3 couldn't prepare, and goes once T3 is at it again. */
+    @Test
+    fun onlyAFailedSetupCanBeRetried() {
+        val setup = item("1", "command_execution", "$ Preparing workspace", "failed", "Workspace preparation failed")
+        val why = item("2", "error", "Git command timed out.", "failed", "Workspace preparation failed")
+        val waiting = item("3", "user_message", "go on")
+        fun activity(state: String, vararg items: ActivityItem) = AgentActivity(Agent("a", state = state), items = items.toList())
+        assertEquals(why, activity("failed", setup, why, waiting).failedSetup)
+        val stopped = item("1", "command_execution", "$ Preparing workspace", "interrupted", "Workspace preparation interrupted")
+        assertEquals(stopped, activity("failed", stopped).failedSetup)
+        // Retried: T3 renames the step and cancels the error.
+        val again = item("1", "command_execution", "$ Preparing workspace", "running", "Preparing workspace")
+        assertNull(activity("failed", again, item("2", "error", "Git command timed out.", "cancelled", "Workspace preparation failed")).failedSetup)
+        assertNull(activity("running", setup, why).failedSetup, "the agent works again, its steps lag")
+        assertNull(activity("failed", item("1", "command_execution", "$ restic check", "failed", "restic check")).failedSetup)
+    }
+
     @Test
     fun statusFallbackSaysStateTitleAndLatestLine() {
         assertEquals(ThreadStatus.Fallback(ThreadStatus.State.WORKING, "Fix the backup", "Starting…"), ThreadStatus.fallback(null, "Fix the backup"))

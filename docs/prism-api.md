@@ -436,6 +436,20 @@ message. A successful response means T3 accepted the message, and its
 endpoints require a configured device's bearer token. Use the agent endpoints
 above for threads Prism launched.
 
+`POST /v1/threads/{id}/retry` (`{"requestId"}`, a device's token) has T3
+prepare the thread's workspace again after that failed ("Workspace
+preparation failed") or was stopped, so its task never started: the Retry
+button on the thread's status page in a chat, and the assistant's and Live's
+`retry_thread`. It works for the agents Prism launched and for any thread the
+scans know. The worker sends T3 the command T3's own Retry sends
+(`prepared-run.retry`, through the client API session of the thread's
+machine), for the newest run that failed before it started. `200`: T3 is at
+it, in the same thread and run. `409`: T3 has nothing to prepare again there.
+`502`: T3 didn't confirm, so look at the thread first. `503`: Prism has no
+client session for that machine now. T3 keeps the run's ID, so the push for a
+run that never started carries the time it failed in its key, and how the
+retried run ends is pushed too.
+
 `GET /v1/threads/{id}/read?view=messages|changes&before=&limit=` reads one
 bounded page of such a thread, newest first, with `earlierPosition` to read
 on; `changes` keeps its file changes, diffs and commands. Live's watches,
