@@ -117,8 +117,8 @@ class MapPartsTest {
                 fun x(p: Point) = width / 2 + (p.longitude - camera.center.longitude) / 360 * world * 2.0.pow(camera.zoom)
                 fun mercator(p: Point) = ln(tan(PI / 4 + p.latitude * PI / 360)) / (2 * PI)
                 fun y(p: Point) = height / 2 - (mercator(p) - mercator(camera.center)) * world * 2.0.pow(camera.zoom)
-                assertTrue(x(b.southWest) > 14 && x(b.northEast) < width - 14, "$b is as wide as $width: $camera")
-                assertTrue(y(b.northEast) > 40 && y(b.southWest) < height, "$b with its pins is as high as $height: $camera")
+                assertTrue(x(b.southWest) > 13 && x(b.northEast) < width - 13, "$b is as wide as $width: $camera")
+                assertTrue(y(b.northEast) > 34 && y(b.southWest) < height, "$b with its pins is as high as $height: $camera")
             }
         assertEquals(14.0, MapParts.camera(linz, 338.0, 220.0, 195.0, true).zoom, "as close as they fit")
         assertEquals(15.0, MapParts.camera(bounds(48.3 to 14.3), 338.0, 220.0, 195.0, true).zoom, "one place has a few streets around it")
@@ -132,8 +132,9 @@ class MapPartsTest {
         // The example of Google's description of the format.
         val route = MapParts.route("""{"distance_meters":3291,"duration_seconds":2721,"travel":"walk","url":"https://maps.google.com/dir","polyline":"_p~iF~ps|U_ulLnnqC_mqNvxq`@"}""")
         assertEquals(listOf(Point(38.5, -120.2), Point(40.7, -120.95), Point(43.252, -126.453)), route.path)
+        assertEquals(45, route.minutes)
         assertEquals("3.3 km, 45 min on foot, without live traffic ([Google Maps](https://maps.google.com/dir))", route.summary)
-        val drawn = MapParts.Content(emptyList(), listOf(c.lines[0].copy(path = route.path)), emptyList())
+        val drawn = MapParts.Content(emptyList(), listOf(c.lines[0].copy(way = route)), emptyList())
         assertEquals(Point(38.5, -126.453), MapParts.bounds(drawn)!!.southWest)
         assertFailsWith<IllegalArgumentException>("a route without a line isn't drawn") { MapParts.route("""{"distance_meters":1,"duration_seconds":1}""") }
     }

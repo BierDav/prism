@@ -227,7 +227,7 @@ class PrismScriptToolTest {
         fun map(icon: String) = """"markers":[{"latitude":48.3,"longitude":14.3,"label":"Linz","icon":"$icon"}],
             "lines":[{"points":[{"latitude":48.3,"longitude":14.3},{"latitude":48.31,"longitude":14.29}],"route":"walk"}]"""
         fun args(json: String) = Args(kotlinx.serialization.json.Json.parseToJsonElement(json) as JsonObject)
-        val found = maps { MapParts.Route(it.points, "2 km, 25 min on foot") }
+        val found = maps { MapParts.Route(it.points, 25, "2 km, 25 min on foot") }
         val missing = maps { error("the daily limit is used up") }
 
         assertTrue("2 km, 25 min on foot" in at.quickme.prism.assistant.mapTool(found).run(args("{${map("train")}}")).text)
