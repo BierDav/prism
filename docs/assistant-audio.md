@@ -125,7 +125,8 @@ if the session takes it up, `live_mode` tells it that Live is on already.
 
 Live runs as a call (`assistant/LiveCall.kt`). Closing the overlay keeps it
 listening behind a call-style notification with a timer, its state, Hang up
-and Mute. On Android 16 and later it is a Live Update: a status bar chip shows
+and Mute; while media pauses it, it is no call, and has an ordinary one with
+Hang up and Resume. On Android 16 and later it is a Live Update: a status bar chip shows
 how long Live has run. Tapping the notification opens Live's chat full screen;
 opening the assistant again returns to its chat. It ends with the
 field's ×, Hang up, your word, or a call that comes in; a call you ask Prism for only

@@ -3,7 +3,8 @@
 // Mute) until it is hung up, ended in the field, or the phone needs the
 // microphone for a call. A call the owner asks Prism for only pauses it
 // (handOver), and so does media that the assistant (makeWay) or the owner
-// (heedOwner) starts. On Android 16 the notification is a Live Update (promoted
+// (heedOwner) starts, with an ordinary notification then: it is no call
+// meanwhile. On Android 16 the notification is a Live Update (promoted
 // ongoing): a chip in the status bar with Live's time so far. Tapped, it opens
 // the overlay on Live's chat, full screen.
 
@@ -544,6 +545,8 @@ class LiveCallService : Service() {
     }
     /** The conversation this service is for: ending, it ends only that one (a new Live may have begun). */
     private var served: LiveConversation? = null
+    /** Whether a paused Live's notification had its big text layout last ([pausedLook]). */
+    private var bigText = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -558,6 +561,7 @@ class LiveCallService : Service() {
             MUTE -> conversation?.mute(true) ?: LiveCall.muteResuming(this, true)
             UNMUTE -> conversation?.mute(false) ?: LiveCall.muteResuming(this, false)
             RESUME -> LiveCall.reopen()
+            SWIPED -> if (shown && conversation != null) getSystemService(NotificationManager::class.java).notify(ID, build(conversation))
         }
         if (!shown) {
             shown = true
@@ -597,6 +601,8 @@ class LiveCallService : Service() {
                         // In a phone call and over media too: Live comes back after it, with the screen off as well.
                         keepCpuAwake(now.phase != LiveConversation.Phase.OnHold || now.onPhoneCall || LiveCall.media != null)
                         getSystemService(NotificationManager::class.java).notify(ID, build(now))
+                        // One at a time: SystemUI may skip the first of two at once, and with it the other layout.
+                        if (now.away == Away.Media) delay(SHOWN_MS)
                     }
                 }
             }
@@ -649,14 +655,18 @@ class LiveCallService : Service() {
             if (unread > 0) "$unread update${if (unread == 1) "" else "s"}" else null,
             if (focus) "Focus" else null,
         ).joinToString(" · ")
+        val text = if (extra.isEmpty()) state else "$state · $extra"
+        val button = Notification.Action.Builder(Icon.createWithResource(this, icon), label, action(act))
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_prism)
             .setContentTitle("Live with Prism")
-            .setContentText(if (extra.isEmpty()) state else "$state · $extra")
+            .setContentText(text)
             .setContentIntent(open)
-            .setStyle(Notification.CallStyle.forOngoingCall(person, action(HANG_UP)))
-            .addAction(Notification.Action.Builder(Icon.createWithResource(this, icon), label, action(act)).build())
-            // No third button: Android gives each the same width, and "Hang up" no longer fits its own.
+            .apply {
+                if (conversation?.away == Away.Media) pausedLook(text, button)
+                // No third button: Android gives each the same width, and "Hang up" no longer fits its own.
+                else setStyle(Notification.CallStyle.forOngoingCall(person, action(HANG_UP))).addAction(button.build())
+            }
             .setCategory(Notification.CATEGORY_CALL)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -668,6 +678,30 @@ class LiveCallService : Service() {
             // the chronometer, Live's time so far.
             .apply { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) setRequestPromotedOngoing(true) }
             .build()
+    }
+
+    /**
+     * Paused for media, Live is no call in Telecom, which wants a CallStyle
+     * for each. An ordinary notification keeps the room between its buttons:
+     * Android 17's SystemUI draws a Live Update's (and a call's) without it,
+     * and taller, once it is posted again while it shows. It fills the views it
+     * has, may lay the new buttons out before it wraps their background for its
+     * focus ring (NotificationTemplateViewWrapper), and that then forgets its
+     * insets (DrawableWrapper.setDrawable). A view of another layout it makes
+     * anew, and shows only finished: so each one here has the other of two
+     * layouts that look the same. A CallStyle has just one.
+     */
+    private fun Notification.Builder.pausedLook(text: String, resume: Notification.Action.Builder) {
+        val hangUp = Notification.Action.Builder(Icon.createWithResource(this@LiveCallService, R.drawable.ic_call_end), "Hang up", action(HANG_UP))
+        if (Build.VERSION.SDK_INT >= 37) {
+            hangUp.setStyleHint(Notification.Action.STYLE_ICON_AND_TEXT).setEmphasisHint(Notification.Action.EMPHASIS_SECONDARY)
+            resume.setStyleHint(Notification.Action.STYLE_ICON_AND_TEXT).setEmphasisHint(Notification.Action.EMPHASIS_PRIMARY)
+        }
+        addAction(hangUp.build()).addAction(resume.build())
+        bigText = !bigText
+        if (bigText) setStyle(Notification.BigTextStyle().bigText(text))
+        // Unlike a call's it can be swiped away, and Live's chip with it: it comes back while Live is there.
+        setDeleteIntent(action(SWIPED))
     }
 
     private fun action(name: String) = PendingIntent.getService(this, name.hashCode(),
@@ -682,6 +716,9 @@ class LiveCallService : Service() {
         private const val MUTE = "at.quickme.prism.live.MUTE"
         private const val UNMUTE = "at.quickme.prism.live.UNMUTE"
         private const val RESUME = "at.quickme.prism.live.RESUME"
+        private const val SWIPED = "at.quickme.prism.live.SWIPED"
+        /** Longer than SystemUI takes to show a notification. */
+        private const val SHOWN_MS = 300L
 
         private fun createChannel(c: Context) = c.getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "Live with Prism", NotificationManager.IMPORTANCE_DEFAULT).apply {
