@@ -41,7 +41,7 @@ internal object Protocol {
     const val RESULT_TOKEN = "token"
     const val RESULT_ALLOWED = "allowed"
     const val RESULT_DENIED = "denied"
-    /** The NetBird adb endpoint's configuration (shell/adb/AdbEndpoint.kt): the setting adb_keys, the NetBird address or "". */
+    /** The NetBird adb endpoint's configuration (shell/adb/AdbEndpoint.kt): the setting adb_keys, the NetBird address or "" (the watch: its loopback). */
     const val RESULT_ADB_KEYS = "adb_keys"
     const val RESULT_ADB_ADDRESS = "adb_address"
 
@@ -103,7 +103,7 @@ internal object Protocol {
     /** in: String excludeClass (activity class to skip, e.g. AssistActivity), String[] excludePackages (denylist). out: int present (0/1), Bitmap (if 1). */
     const val PRISM_CAPTURE_TASK = 20003
 
-    /** oneway; in: String adbKeys (the setting adb_keys), String address (the NetBird address, "" while it is down). */
+    /** oneway; in: String adbKeys (the setting adb_keys), String address (the NetBird address, "" while it is down; the watch: its loopback). */
     const val PRISM_SET_ADB = 20004
 
     const val DECISION_NONE = 0
