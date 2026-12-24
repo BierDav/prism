@@ -192,9 +192,17 @@ enum class PlaysOn(val word: String) {
          */
         fun hint(f: AppFunction): Boolean = inName(f) ?: MEDIA.containsMatchIn(f.description.take(AppActionText.SHORT))
 
+        private val LOOKS_UP = setOf("get", "list", "search", "find", "query", "read", "fetch", "count", "is", "has")
+
+        /** Whether [f] may pause what its app plays: all but what only looks something up, by its name's verb. */
+        fun mayPause(f: AppFunction): Boolean = words(f).firstOrNull() !in LOOKS_UP
+
+        private fun words(f: AppFunction): List<String> =
+            f.name.replace(Regex("([a-z0-9])([A-Z])"), "$1 $2").split(Regex("[^A-Za-z0-9]+")).map { it.lowercase() }.filter { it.isNotEmpty() }
+
         /** Whether [f]'s name says that it starts playback; null when it could. */
         private fun inName(f: AppFunction): Boolean? {
-            val words = f.name.replace(Regex("([a-z0-9])([A-Z])"), "$1 $2").split(Regex("[^A-Za-z0-9]+")).map { it.lowercase() }.filter { it.isNotEmpty() }
+            val words = words(f)
             val verb = words.firstOrNull() ?: return false
             val what = words.getOrNull(1)
             if (verb !in STARTS || what in NOT_PLAYING || what in GAMES && verb !in WATCHING || "call" in words && verb != "play") return false
@@ -304,7 +312,8 @@ object AppActionResults {
     sealed interface Printed {
         /** It ran: the result document, and whether the screen asked for was opened (null: none asked for). */
         data class Ran(val document: JsonObject, val opened: Boolean?) : Printed
-        data class Failed(val why: String) : Printed
+        /** [denied]: Android doesn't let Prism run it. */
+        data class Failed(val why: String, val denied: Boolean = false) : Printed
         data object TimedOut : Printed
     }
 

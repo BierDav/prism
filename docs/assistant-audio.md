@@ -334,7 +334,7 @@ brings it back too.
 | --- | --- | --- |
 | You, with any control | nothing below fits, for 0.8 s; for 2.5 s when anything chimed as it stopped, since podcasts pause for that and go on | Live is back |
 | Buffering, a seek, the next track | the session says so, or it plays again at once; 3 s after the last move of the seek bar | nothing |
-| The assistant, asked to in a background turn or another chat | `media_control` paused or stopped it within 10 s, or an app action runs in the app or did so within 10 s (`MediaPlaybacks.stopping`); your tap on its card is yours | Live stays paused |
+| The assistant, asked to in a background turn or another chat | `media_control` paused or stopped it within 10 s, or an app action that may pause runs in the app or did so within 10 s (`MediaPlaybacks.stopping`); your tap on its card is yours | Live stays paused |
 | A call comes in or is made | the call state, within 2 s | waited for, and 20 s longer; when the app goes on by itself, it is still the assistant's; else Live stays paused |
 | Another app's sound for a moment | the audio focus is lent, or was within 2 s (`dumpsys audio`, through Prism's shell) | the same |
 | Another app plays | the audio focus is gone, or was taken within 4 s (Android fades a player out for 2 s first); without the shell, another app plays | Live stays paused |

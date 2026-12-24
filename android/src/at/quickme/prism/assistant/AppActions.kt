@@ -46,6 +46,9 @@ internal object AppActions {
     /** How long what was read is taken as it is; an action it lacks is looked for anew (AppActionRunner). */
     private const val FRESH_MS = 10 * 60_000L
 
+    private const val NOT_LISTED = "Android lets only the assistants on its own list use other apps' actions, and Prism isn't on it. " +
+        "The owner can switch on the way through Prism's shell on Prism's Phone tab, under App actions."
+
     /** What the apps offer, and the way it was read, which also runs it. */
     private class Read(val at: Long, val route: AppActionRoute, val byPackage: Map<String, List<AppFunction>>)
 
@@ -56,6 +59,10 @@ internal object AppActions {
     @Volatile
     private var stale = false
     private val reading = Mutex()
+
+    /** Android showed Prism other apps' actions and then refused to run one: not on its list after all. */
+    @Volatile
+    private var refused = false
 
     /** An action under way goes on when its turn ends (Live lets go for it, the overlay closes): the app has it already. */
     private val running = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -87,35 +94,35 @@ internal object AppActions {
 
     /** Reads them ahead, so a turn has the allowed apps' tools at once. Off the main thread. */
     suspend fun warm(c: Context) {
-        if (throughShell(c) || ManagerRoute.of(c) != null) read(c, FRESH_MS)
+        if (throughShell(c) || !refused && ManagerRoute.of(c) != null) read(c, FRESH_MS)
     }
 
+    /**
+     * The owner's switch alone says which way: Android may show Prism what
+     * the apps offer and still refuse to run any of it (seen on Android 17).
+     */
     private suspend fun read(c: Context, maxAgeMs: Long): Read = reading.withLock {
-        // Never the shell once its switch is off, also when it went off during a read.
-        last?.takeIf { !stale && SystemClock.elapsedRealtime() - it.at < maxAgeMs && (it.route !is ShellRoute || throughShell(c)) }?.let { return@withLock it }
-        val android = ManagerRoute.of(c)
-        var found: Pair<AppActionRoute, List<AppFunction>>? = null
-        if (android != null) {
-            val functions = try {
-                android.functions()
+        val throughShell = throughShell(c)
+        // Never by the other way, also when the switch changed during a read.
+        last?.takeIf { !stale && SystemClock.elapsedRealtime() - it.at < maxAgeMs && (it.route is ShellRoute) == throughShell }?.let { return@withLock it }
+        val route: AppActionRoute
+        val functions: List<AppFunction>
+        if (throughShell) {
+            check(Shell.available()) { "Prism's shell access isn't running, which app actions go through on this phone." }
+            route = ShellRoute(c.packageName)
+            functions = route.functions()
+        } else {
+            route = checkNotNull(ManagerRoute.of(c).takeIf { !refused }) { NOT_LISTED }
+            functions = try {
+                route.functions()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Android's own way to app functions failed (${e.javaClass.simpleName})")
                 emptyList()
             }
-            if (functions.isNotEmpty()) found = android to functions
+            check(functions.isNotEmpty()) { NOT_LISTED }
         }
-        if (found == null) {
-            check(throughShell(c)) {
-                "Android lets only the assistants on its own list use other apps' actions, and Prism isn't on it. " +
-                    "The owner can switch on the way through Prism's shell on Prism's Phone tab, under App actions."
-            }
-            check(Shell.available()) { "Prism's shell access isn't running, which app actions go through on this phone." }
-            val shell = ShellRoute(c.packageName)
-            found = shell to shell.functions()
-        }
-        val (route, functions) = found
         Read(SystemClock.elapsedRealtime(), route, functions.filter { it.callable }.groupBy { it.pkg }).also {
             last = it
             stale = false
@@ -170,13 +177,19 @@ internal object AppActions {
 
             override fun known(): List<ActionApp> = last?.let { named(c, it, allowed = true) }.orEmpty()
 
-            override suspend fun run(f: AppFunction, args: JsonObject, screen: AppScreen?, playsHere: Boolean): AppActionResults.Printed {
+            override suspend fun run(f: AppFunction, args: JsonObject, screen: AppScreen?, mayPause: Boolean): AppActionResults.Printed {
                 val route = read(c, FRESH_MS).route
                 // As it is now: making way for a playback and reading the apps take time, and the owner may have switched it off.
                 check(consent(c).allows(f.pkg, certificate(c, f.pkg))) { "Not run: the owner no longer lets Prism use ${label(c, f.pkg)}." }
                 return running.async {
-                    val printed = if (playsHere) route.run(f, args, screen) else MediaPlaybacks.stopping(f.pkg) { route.run(f, args, screen) }
+                    val printed = if (mayPause) MediaPlaybacks.stopping(f.pkg) { route.run(f, args, screen) } else route.run(f, args, screen)
                     if (printed is AppActionResults.Printed.Failed) stale = true
+                    if (printed is AppActionResults.Printed.Failed && printed.denied) {
+                        refused = true
+                        last = null
+                        version.update { it + 1 }
+                        throw IllegalStateException(NOT_LISTED)
+                    }
                     printed
                 }.await()
             }

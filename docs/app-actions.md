@@ -14,7 +14,8 @@ On the **Phone** tab, **App actions** (Android 17 and later):
    assistants on its own list use other apps' actions, and Prism isn't on it.
    With this on, Prism uses them through its shell access, which Android
    doesn't check against that list. Prism's shell access must be running
-   (**Shell** on the same tab).
+   (**Shell** on the same tab). With it off, Prism asks Android itself, which
+   today shows it nothing, or refuses to run what it shows.
 2. **Apps**: every app that offers actions, with a switch each. Only the apps
    switched on are used. Switching one off takes effect at once.
 
@@ -82,9 +83,14 @@ comes back when the owner pauses, or when nothing plays in time
 device Live stays, unless the app shows that playback on this phone too.
 
 Any other action may pause what the app plays here (`pausePlayback`, a move to
-the TV). Prism can't tell from its name, so an app that pauses while one
-runs, or within 10 seconds after it, did it for the assistant: only the owner's own pause brings
-Live back (`MediaPlaybacks.stopping`).
+the TV), unless its name says that it only looks something up (`get…`, `list…`,
+`search…`). An app that pauses while one runs, or within 10 seconds after it,
+did it for the assistant: only the owner's own pause brings Live back
+(`MediaPlaybacks.stopping`).
+
+If the model leaves `playback` out, this phone is assumed. A film that goes to
+the TV then keeps Prism, and a Live, waiting for 12 seconds. So the parameter is
+required in the tool of an action that starts playback.
 
 "Known to have started" is said only when the app's media session on this phone
 plays something it didn't before (Prism's notification listener reads it). When

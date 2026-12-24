@@ -49,11 +49,10 @@ internal interface AppActionHost {
 
     /**
      * Runs [f] with [args] (checked), and opens the [screen] it returns, if
-     * one is named. Unless it [playsHere], it may pause what the app plays on
-     * this phone (a pause, a stop, a move to the TV; its name doesn't tell for
-     * sure): that is no pause of the owner's.
+     * one is named. [mayPause]: it may pause what the app plays on this phone
+     * (a pause, a stop, a move to the TV): that is no pause of the owner's.
      */
-    suspend fun run(f: AppFunction, args: JsonObject, screen: AppScreen?, playsHere: Boolean): AppActionResults.Printed
+    suspend fun run(f: AppFunction, args: JsonObject, screen: AppScreen?, mayPause: Boolean): AppActionResults.Printed
 
     /** What [pkg] plays on this phone now. */
     fun playing(pkg: String): PlayingNow?
@@ -94,13 +93,13 @@ internal class AppActionRunner(private val host: AppActionHost) {
         val args = AppActionArgs.check(f, given)
         val on = PlaysOn.of(f, said)
         val screen = AppScreens.toOpen(f, open, on.starts)
-        if (!on.starts) return ToolOutput(tell(app, f, host.run(f, args, screen, playsHere = false), screen, null))
+        if (!on.starts) return ToolOutput(tell(app, f, host.run(f, args, screen, mayPause = PlaysOn.mayPause(f)), screen, null))
 
         // During a phone call, wherever it plays: "on the TV" is only the model's word.
         host.guard(AppActionArgs.mark(f, args), app.name)
         val before = host.playing(app.pkg)
         val (printed, outcome) = host.play(app.pkg, elsewhere = on == PlaysOn.OTHER_DEVICE) {
-            host.run(f, args, screen, playsHere = on == PlaysOn.PHONE).also { if (it is AppActionResults.Printed.Failed) throw failure(app, f, it) }
+            host.run(f, args, screen, mayPause = on != PlaysOn.PHONE).also { if (it is AppActionResults.Printed.Failed) throw failure(app, f, it) }
         }
         val after = if (on == PlaysOn.PHONE) host.playing(app.pkg) else null
         // An app that played before counts as playing at once, whatever came of this: only another title says more.
@@ -194,12 +193,15 @@ internal fun directActionTools(host: AppActionHost): List<AssistantTool> = Direc
 private fun directTool(host: AppActionHost, d: DirectAction): AssistantTool {
     val f = d.function
     val usable = f.usable(f.parameters)
+    val playback = choiceParam(DirectActions.PLAYBACK, PLAYBACK_CHOICE, *PlaysOn.WORDS.toTypedArray())
+    // Taken for this phone when the model doesn't say, a playback on the TV is waited for here in vain.
+    val plays = PlaysOn.hint(f)
     return object : AssistantTool(
         d.tool,
         DirectActions.description(d),
-        required = usable.filter { it.required }.map { param(f, it) },
+        required = usable.filter { it.required }.map { param(f, it) } + listOfNotNull(playback.takeIf { plays }),
         optional = usable.filterNot { it.required }.map { param(f, it) } + listOfNotNull(
-            choiceParam(DirectActions.PLAYBACK, PLAYBACK_CHOICE, *PlaysOn.WORDS.toTypedArray()),
+            playback.takeIf { !plays },
             boolParam(DirectActions.OPEN_SCREEN, OPEN_SCREEN).takeIf { AppScreens.of(f).isNotEmpty() },
         ),
     ) {

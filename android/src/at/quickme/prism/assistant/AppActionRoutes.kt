@@ -3,14 +3,15 @@
 //
 // - [ManagerRoute], Android's own (AppFunctionManager, Android 17): only for
 //   agents on Android's allowlist, by package and signing certificate. Prism
-//   isn't on it, so today Android shows it no other app's functions; should
-//   that change, this route is taken by itself. The owner allows each app in
-//   Prism on both.
+//   isn't on it, so today Android shows it no other app's functions, or
+//   shows them and runs none. Taken while the switch for the other is off.
 // - [ShellRoute], `cmd app_function` as the adb shell user, whom Android
 //   doesn't hold to that list. It goes around a check Android made on
 //   purpose, so it is off until the owner switches it on (AppActions.kt,
 //   AppActionsActivity.kt), and it keeps to the functions an agent on the
 //   list could call (AppFunctions.parse).
+//
+// The owner allows each app in Prism on both.
 //
 // Neither changes anything of Android's: no allowlist, no caller override,
 // no device or secure setting.
@@ -112,9 +113,9 @@ internal class ManagerRoute(context: Context) : AppActionRoute {
             }
             Printed.Ran(AppDocuments.json(response.resultDocument), screen?.let { open(response.extras, it) })
         } catch (e: AppFunctionException) {
-            Printed.Failed(e.errorMessage ?: "error ${e.errorCode}")
+            Printed.Failed(e.errorMessage ?: "error ${e.errorCode}", denied = e.errorCode == AppFunctionException.ERROR_DENIED)
         } catch (e: SecurityException) {
-            Printed.Failed(e.message.orEmpty())
+            Printed.Failed(e.message.orEmpty(), denied = true)
         }
     }
 
