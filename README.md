@@ -732,8 +732,9 @@ Every five minutes, the `fleet-prism` CronJob in selfhosted-platform
 (`manifests/bots/fleet-bump.yaml`) checks `main` for changes to what fleet
 builds (the CLI, the apps, `shared/`, the cargo workspace, `flake.*`;
 skipping `deploy/`-only image-pin commits), waits until CI has published the
-hosts' programs of that commit (`lib.hostProgramsReady`), runs `fleet`'s Nix checks and
-host evaluations, and pushes the updated `prism` input to `fleet`'s `main`.
+hosts' programs of that commit (`lib.hostProgramsReady`), which it does once the
+arm64 and x64 tests pass, runs `fleet`'s Nix checks and host evaluations, and
+pushes the updated `prism` input to `fleet`'s `main`.
 Every managed host then pulls and deploys `fleet` on its own schedule
 (`nixos-cluster-deploy` on NixOS, `fleet-deploy` on Macs).
 
