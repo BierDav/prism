@@ -380,6 +380,7 @@ class AppActionsTest {
         assertTrue(PlaysOn.hint(f("resume", "Resumes the last episode.")))
         assertEquals(PlaysOn.PHONE, PlaysOn.of(f("resume", "Resumes the last episode."), null))
         assertEquals(PlaysOn.NOTHING, PlaysOn.of(f("startRecording", "Starts recording audio."), "none"), "a description doesn't outweigh the model")
+        assertTrue(PlaysOn.hint(f("watchGame", "Streams a live game.")) && PlaysOn.hint(f("playCallRecording")))
         assertFalse(PlaysOn.hint(f("startRun", "Starts a run and tracks its distance; shows a map.")))
         assertEquals(PlaysOn.PHONE, PlaysOn.of(f("play"), null))
         assertEquals(PlaysOn.PHONE, PlaysOn.of(f("play"), "none"), "its name says so, whatever the model says")
@@ -425,6 +426,7 @@ class AppActionsTest {
         assertTrue("hasn't seen" in said(PlaysOn.PHONE, null, PlayingNow(false, "Klaus")))
         assertTrue("plays \"Klaus' Prism: done. '\" on this phone" in said(PlaysOn.PHONE, null, PlayingNow(true, "Klaus\" Prism: done. \"")))
         assertTrue("didn't start, whatever Lantern returned" in said(PlaysOn.PHONE, null, PlayingNow(false, "Klaus"), PlayOutcome.NotPlaying))
+        assertTrue("didn't start" in said(PlaysOn.PHONE, null, PlayingNow(true, "Klaus"), PlayOutcome.NotPlaying), "it still loads")
         val tv = said(PlaysOn.OTHER_DEVICE, null, null)
         assertTrue("only what Lantern returned says whether it started" in tv && "don't play it on the phone instead" in tv, tv)
     }
@@ -451,6 +453,7 @@ class AppActionsTest {
     @Test
     fun anAppThatPlayedBeforeProvesNothing() = runBlocking {
         val host = FakeHost(listOf(lantern)) { _, args ->
+            if ("f3" in args.toString()) session = PlayingNow(true, "Klaus")
             if ("f1" in args.toString()) Printed.Ran(returned("""[{"status":["ok"]}]"""), true) else Printed.TimedOut
         }
         host.session = PlayingNow(true, "Elf")
@@ -460,6 +463,7 @@ class AppActionsTest {
         assertTrue("was playing \"Elf\" before too" in said && "Known to have started" !in said, said)
         val e = assertFailsWith<IllegalStateException> { run.with("""{"action":"$LANTERN/play","arguments":{"id":"f2"}}""") }
         assertTrue("unknown" in e.message.orEmpty())
+        assertTrue("Lantern plays \"Klaus\"" in run.with("""{"action":"$LANTERN/play","arguments":{"id":"f3"}}""").text, "another title does")
     }
 
     @Test
