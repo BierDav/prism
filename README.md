@@ -326,7 +326,7 @@ the assistant.
   NetBird ports 5557-5558 go over a Data Layer channel to the watch's
   loopback (`AdbBridge.kt`): to adbd while wireless debugging is on, else to the
   shell server's own adb endpoint. So the watch needs no NetBird, and Wi-Fi only
-  until the shell server runs (after a reboot or an update of Prism). Nothing
+  until the shell server runs (after a reboot). Nothing
   runs while nothing is connected.
 
 Enrolling it: `docs/android-enrollment.md`, "Enrolling the watch".

@@ -4,18 +4,22 @@
 // seconds kept the watch scanning for days and took most of its battery. So
 // who asks, and how often, must not matter:
 //
-//  - Off means no port: nothing is tried at all.
+//  - Off, or no Wi-Fi, means no port: nothing is tried at all.
 //  - A port that was found is only checked again (one connection).
 //  - A scan runs alone; whoever asks meanwhile waits for it and gets its answer.
 //  - After a scan the next one waits a minute, and twice as long after each
 //    that found nothing, up to [MAX_WAIT_MS]. Turning the service on starts
-//    over ([changed]), once it had time to start listening.
+//    over ([changed]), once it had time to start listening, and so does another
+//    Wi-Fi connection: the service gets a new port with each, and one that
+//    stayed on without Wi-Fi may have earned hours of waiting.
 
 package at.quickme.prism.core
 
 class PortSearch(
     /** Whether the service is on; false: it has no port. Null: can't tell. */
     private val on: () -> Boolean?,
+    /** The Wi-Fi connection the service listens for, another number for each; null without one: it has no port. */
+    private val link: () -> Long?,
     /** The port, where something else knows it. */
     private val told: () -> Int?,
     /** Whether the service answers on this port. */
@@ -32,8 +36,8 @@ class PortSearch(
         fun save(state: State)
     }
 
-    /** The port last found; from when on ([clock]) the next scan may run, and how many in a row found nothing. */
-    data class State(val port: Int? = null, val scanFrom: Long = 0, val misses: Int = 0)
+    /** The port last found; from when on ([clock]) the next scan may run, and how many in a row found nothing; all on [link]. */
+    data class State(val port: Int? = null, val scanFrom: Long = 0, val misses: Int = 0, val link: Long = 0)
 
     /** How often it scanned since the process started (the metrics). */
     @Volatile
@@ -44,33 +48,40 @@ class PortSearch(
     @Synchronized
     fun find(skip: Int? = null): Int? {
         known(skip)?.let { return it }
-        val state = store.load()
-        if (on() == false || clock() < state.scanFrom) return null
+        val state = current() ?: return null
+        if (clock() < state.scanFrom) return null
         scans++
         val port = scan(skip)
         val misses = if (port == null) state.misses + 1 else 0
-        store.save(State(port, clock() + wait(misses), misses))
+        store.save(State(port, clock() + wait(misses), misses, state.link))
         return port
     }
 
     /** The service's port, if it is on and answers where it was last found or is [told] to be: no scan. Blocks. */
     @Synchronized
     fun known(skip: Int? = null): Int? {
-        val state = store.load()
-        if (on() == false) {
-            if (state != State()) store.save(State())
-            return null
-        }
+        val state = current() ?: return null
         fun ok(port: Int?) = port != null && port != skip && answers(port)
         if (ok(state.port)) return state.port
         val port = told().takeIf { it != state.port && ok(it) } ?: return null
-        store.save(State(port, clock() + wait(0)))
+        store.save(State(port, clock() + wait(0), link = state.link))
         return port
+    }
+
+    /** What is known about the service on this Wi-Fi connection; null (and all is forgotten) while it can't have a port. */
+    private fun current(): State? {
+        val state = store.load()
+        val link = if (on() == false) null else link()
+        if (link == null) {
+            if (state != State()) store.save(State())
+            return null
+        }
+        return if (state.link == link) state else State(link = link)
     }
 
     /** The service was turned on or off: what was known is void, and a scan may run once it had [STARTS_MS] to listen. */
     @Synchronized
-    fun changed() = store.save(State(scanFrom = clock() + STARTS_MS))
+    fun changed() = store.save(State(scanFrom = clock() + STARTS_MS, link = link() ?: 0))
 
     companion object {
         /** From the service going on until it listens: a scan before would miss it and use up the next minutes. */
