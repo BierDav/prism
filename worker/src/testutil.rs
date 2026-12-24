@@ -320,9 +320,8 @@ pub struct FakeT3 {
     pub prepared: Arc<Mutex<Vec<Value>>>,
     /// Uploads answer this HTTP status (0: 204, as T3 answers).
     pub upload_status: Arc<std::sync::atomic::AtomicU16>,
-    /// The T3s this one links, by environment ID: the link's label and
-    /// status, and the T3 that answers calls with that `environmentId`.
-    pub links: Arc<Mutex<BTreeMap<String, (String, String, FakeT3)>>>,
+    /// The T3s this one links, by environment ID.
+    pub links: Arc<Mutex<BTreeMap<String, FakeLink>>>,
     /// What `t3_thread_search` answers per query (none: no matches).
     pub searches: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
     /// SEP-3415 milestones (`events/poll`), as T3's hub keeps them.
@@ -330,6 +329,10 @@ pub struct FakeT3 {
     /// `events/poll` calls so far.
     pub polls: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// A link's label and status, and the T3 that answers calls with its
+/// `environmentId`.
+pub type FakeLink = (String, String, FakeT3);
 
 /// T3's in-memory milestone hub: a bounded buffer, cursors `<epoch>.<seq>`
 /// that a restart (a new epoch) invalidates.
@@ -499,13 +502,11 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
     }
     let args = &req["params"]["arguments"];
     let tool = req["params"]["name"].as_str().unwrap_or("");
-    let linked = match args["environmentId"].as_str() {
-        Some(env) => match f.links.lock().expect("links").get(env).cloned() {
-            Some((_, _, t3)) => Some(t3),
-            None => return tool_failure("environment_not_found", "No such environment."),
-        },
-        None => None,
-    };
+    // An environment no link names is answered here, as if it were linked.
+    let linked = args["environmentId"]
+        .as_str()
+        .and_then(|env| f.links.lock().expect("links").get(env).cloned())
+        .map(|(_, _, t3)| t3);
     let f = linked.unwrap_or(f);
     if f.stalled.load(std::sync::atomic::Ordering::SeqCst) {
         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
