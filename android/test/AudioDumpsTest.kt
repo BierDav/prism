@@ -75,6 +75,7 @@ class AudioDumpsTest {
         assertEquals(2_500, taken.agoMs(LocalDateTime.of(2027, 1, 1, 0, 0, 1)))
         assertEquals(1_500, taken.agoMs(LocalDateTime.of(2027, 1, 1, 0, 0)))
         assertNull(dump(log = since).lastTaken(music, own))
+        assertEquals("com.example.maps", dump.lastOther(music)?.pkg, "a chime, for what stops even for that")
         assertEquals(false, dump(log = listOf(asked("12-24 00:00:00:000", "com.example.recorder", 2))).lastTaken(music, own)?.forGood)
     }
 

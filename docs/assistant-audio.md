@@ -308,7 +308,8 @@ waits until the app plays.
 1. Live pauses as for a phone call, its call in Telecom ends, and Prism holds
    the audio focus until the app takes it, so nothing Live had paused plays
    meanwhile.
-2. The app is asked. It has a minute to answer, then 12 s to play (30 s while it
+2. The app is asked, once what it played before Live is quiet again (Android lets
+   that fade out for 2 s). It has a minute to answer, then 12 s to play (30 s while it
    says that it loads). If it doesn't play, or refuses, Live is back at once and
    the assistant says so. A Live that already stayed paused stays so.
 3. While it plays, Live is "Paused while Spotify plays". A watched thread's
@@ -331,7 +332,7 @@ brings it back too.
 
 | What stops it | How Prism tells | Then |
 | --- | --- | --- |
-| You, with any control | nothing below fits, for 0.8 s | Live is back |
+| You, with any control | nothing below fits, for 0.8 s; for 2.5 s when anything chimed as it stopped, since podcasts pause for that and go on | Live is back |
 | Buffering, a seek, the next track | the session says so, or it plays again at once; 3 s after the last move of the seek bar | nothing |
 | The assistant, asked to in a background turn or another chat | `media_control` paused or stopped it within 10 s (`MediaPlaybacks.stopping`); your tap on its card is yours | Live stays paused |
 | A call comes in or is made | the call state, within 2 s | waited for, and 20 s longer; when the app goes on by itself, it is still the assistant's; else Live stays paused |

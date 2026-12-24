@@ -72,6 +72,19 @@ class MediaWatchTest {
     }
 
     @Test
+    fun speech_that_stops_for_a_chime_and_goes_on_isnt_the_owners_pause() {
+        val chime = kept.copy(soundAt = PAUSE - 50)
+        val podcast = playing()
+        assertIs<Step.Settle>(podcast.settled(media(Paused, at = 90_000), chime))
+        assertEquals(Step.Follow, podcast.at(media(Playing, at = 90_000), PAUSE + 1_600))
+        // The owner's pause as something chimes only takes longer to tell.
+        val paused = playing()
+        assertIs<Step.Settle>(paused.settled(media(Paused, at = 90_000), chime))
+        assertEquals(Step.Judge, paused.at(media(Paused, at = 90_000), PAUSE + MediaWatch.CHIME_MS))
+        assertEquals(Step.PausedByOwner, paused.judge(media(Paused, at = 90_000), PAUSE + MediaWatch.CHIME_MS, chime))
+    }
+
+    @Test
     fun a_pause_the_assistant_itself_makes_is_not_the_owners() {
         assertEquals(Step.Over("Agent"), pausedWith(kept.copy(agentAt = PAUSE - 300)))
         // On a TV too, which takes longer to pause.
