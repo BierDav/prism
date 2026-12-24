@@ -323,10 +323,8 @@ internal class AppMedia(private val c: Context, private var pkg: String?, sessio
     }
 
     override fun callOff() {
-        val controller = followed[chosen]?.controller
-        // Paused already, it was stopped by something else.
-        if (controller?.playbackState?.state != PlaybackState.STATE_PAUSED) MediaPlaybacks.stopping(pkg)
-        controller?.transportControls?.pause()
+        // (No [MediaPlaybacks.stopping]: if the app played something else until now, Live is to be back.)
+        followed[chosen]?.controller?.transportControls?.pause()
     }
 
     private companion object {
