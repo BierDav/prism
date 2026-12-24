@@ -71,7 +71,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -88,6 +87,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -141,7 +141,6 @@ import at.quickme.prism.geminiPalette
 import at.quickme.prism.ui.PrismIcons
 import java.text.DateFormat
 import java.util.Date
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -187,6 +186,9 @@ fun AssistantTranscript(
     /** What the owner sent and [transcript] doesn't have yet, and whether a turn is at work (AssistantSession.waiting, busy). */
     waiting: List<Entry.User> = emptyList(),
     busy: Boolean = false,
+    /** What of the answers coming now shows (AssistantSession.reveals), and whether something is at work for the owner (a turn, or Live). */
+    reveals: AnswerReveals? = null,
+    working: Boolean = running,
 ) {
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < 0.5f
@@ -195,20 +197,11 @@ fun AssistantTranscript(
     // panel that appears at once shows no jump from its top): a list
     // scrolled past its end stops at it. An answer's Markdown renders off
     // the main thread (AssistantMarkdown.kt), so its full height can arrive
-    // a frame or more later.
+    // a frame or more later, and the panel grows to it.
     val list = rememberLazyListState(entries.size, 100_000)
     val surfaces = rememberSurfaceHost(entries, onAction, host)
-    val seen = rememberSeenRows(transcript, running, waiting, busy)
-    LaunchedEffect(entries.size, waiting.size, (entries.lastOrNull() as? Entry.Answer)?.text?.length, running, statuses.map { it.progress }) {
-        if (entries.isEmpty() && waiting.isEmpty()) return@LaunchedEffect
-        // To the end of the last item, also once the panel has grown to fit
-        // what was added (animateContentSize): a list scrolled past its end
-        // stops at it.
-        repeat(2) {
-            list.scrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0), 100_000)
-            delay(400)
-        }
-    }
+    val seen = rememberSeenRows(transcript, working, waiting, busy, reveals)
+    val follow = rememberTranscriptFollow(list, null, transcript, waiting, opening = OPENING_MS)
     Column(modifier) {
         if (controls != null) controls() else AssistControls(
             lastChat = lastChat, onLastChat = onLastChat, onNew = onNew, newEnabled = !running,
@@ -240,7 +233,7 @@ fun AssistantTranscript(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 userScrollEnabled = !fits,
                 overscrollEffect = overscroll,
-                modifier = Modifier.fillMaxWidth().then(panelMorph.content).fadingEdges(list, 48.dp).draggable(
+                modifier = Modifier.fillMaxWidth().then(panelMorph.content).nestedScroll(follow.scrolls).fadingEdges(list, 48.dp).draggable(
                     stretch, androidx.compose.foundation.gestures.Orientation.Vertical,
                     enabled = fits && overscroll != null,
                     onDragStopped = { velocity ->
@@ -248,11 +241,14 @@ fun AssistantTranscript(
                     },
                 ),
             ) {
-                transcriptItems(transcript, running, surfaces, statuses, now, seen, waiting, busy)
+                transcriptItems(transcript, working, surfaces, statuses, now, seen, waiting, busy, reveals, onward = working && !running)
             }
         }
     }
 }
+
+/** While the panel opens (ms), its list is at its end at once. */
+private const val OPENING_MS = 800L
 
 /** Between the controls' chips, and from them to what follows. */
 private val ChipGap = 8.dp
@@ -403,8 +399,14 @@ fun androidx.compose.foundation.lazy.LazyListScope.transcriptItems(
     /** What the owner sent and [transcript] doesn't have yet, and whether a turn is at work (AssistantSession.waiting, busy). */
     waiting: List<Entry.User> = emptyList(),
     busy: Boolean = false,
+    /** What of the answers coming now shows (AssistantSession.reveals); without it, all that came. */
+    reveals: AnswerReveals? = null,
+    /** What runs is Live's: it goes on past an answer ("Got it."), as a turn doesn't. */
+    onward: Boolean = false,
 ) {
-    val rows = TranscriptRows.of(transcript.entries, running, waiting, busy)
+    val entries = transcript.entries.begun(reveals)
+    val said = (entries.lastOrNull() as? Entry.Answer)?.let { reveals?.coming(it.key) } != true
+    val rows = TranscriptRows.of(entries, running, waiting, busy, onward && said)
     // The speaker under each turn's last answer, once the turn is done.
     val spoken = transcript.spokenAnswers(running)
     items(rows, key = { it.key }) { row ->
@@ -412,8 +414,9 @@ fun androidx.compose.foundation.lazy.LazyListScope.transcriptItems(
         val arrives = Modifier.animateItem().entrance(fresh, entranceOf(row))
         when (row) {
             is TranscriptRows.One -> Column(arrives) {
-                TranscriptEntry(row.entry, host, now)
-                spoken[row.entry.id]?.let { AnswerSpeaker(row.entry.id, it) }
+                val coming = (row.entry as? Entry.Answer)?.let { reveals?.shown(it.key) }
+                TranscriptEntry(row.entry, host, now, coming)
+                if (coming == null) spoken[row.entry.id]?.let { AnswerSpeaker(row.entry.id, it) }
             }
             is TranscriptRows.Waiting -> Column(arrives) { UserLine(row.entry, waiting = true) }
             is TranscriptRows.Work -> WorkRow(row, arrives)
@@ -427,8 +430,16 @@ fun androidx.compose.foundation.lazy.LazyListScope.transcriptItems(
 
 /** The rows [transcript] shows now, which are there at once; later ones arrive animated. */
 @Composable
-fun rememberSeenRows(transcript: Transcript, running: Boolean, waiting: List<Entry.User> = emptyList(), busy: Boolean = false): MutableSet<String> =
-    remember { TranscriptRows.of(transcript.entries, running, waiting, busy).map { it.key }.toHashSet() }
+fun rememberSeenRows(
+    transcript: Transcript, running: Boolean, waiting: List<Entry.User> = emptyList(), busy: Boolean = false, reveals: AnswerReveals? = null,
+): MutableSet<String> =
+    remember { TranscriptRows.of(transcript.entries.begun(reveals), running, waiting, busy).map { it.key }.toHashSet() }
+
+/** Without the answers none of whose words are out yet (Live has them before it says them). */
+private fun List<Entry>.begun(reveals: AnswerReveals?): List<Entry> {
+    val silent = reveals?.silent.orEmpty()
+    return if (silent.isEmpty()) this else filterNot { it is Entry.Answer && it.key in silent }
+}
 
 private fun entranceOf(row: TranscriptRows.Row): Entrance = when (row) {
     is TranscriptRows.Work -> Entrance.RISE
@@ -452,10 +463,12 @@ fun TranscriptEntry(
     e: Entry,
     host: SurfaceHost,
     now: (() -> Long)? = null,
+    /** What shows of an answer whose words are still coming out; null: all of it. */
+    coming: String? = null,
 ) {
     when (e) {
         is Entry.User -> UserLine(e)
-        is Entry.Answer -> MarkdownText(e.text)
+        is Entry.Answer -> MarkdownText(coming ?: e.text, streaming = coming != null)
         is Entry.Step -> StepLine(e)
         is Entry.Page -> PageCard(e)
         is Entry.Problem -> ProblemLine(e.text)
@@ -572,8 +585,7 @@ private fun ProblemLine(text: String) {
 /**
  * The assistant's Markdown, rendered by enriched-markdown, the engine T3's
  * app uses (AssistantMarkdown.kt); links name their site. [streaming] while
- * the text still arrives (its unfinished end repaired). The assistant's own
- * answers arrive whole (Transcript.after adds an Entry.Answer once).
+ * the text still arrives (its unfinished end repaired, new words fading in).
  */
 @Composable
 fun MarkdownText(text: String, modifier: Modifier = Modifier, streaming: Boolean = false) {

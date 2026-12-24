@@ -35,6 +35,31 @@ images, text files as their text), or mute the microphone, whose button
 stays where the mic was. Prism streams voice through the configured
 assistant gateway and saves the transcribed conversation in chat history.
 
+The chat shows a reply word by word as Live says it, the same in the overlay
+and full screen (`assistant/core/AnswerPace.kt`, `LiveLines.kt`,
+`AnswerReveals.kt`). How it knows where the voice is depends on the model:
+
+- **GPT-Live** sends its words one by one, a little before the voice says
+  them. The first word shows when the voice begins to sound, the others
+  0.65 s after they arrived (later when the voice began late, on a slow
+  network). They have times on the session's clock too, but the voice shifts
+  against those with every pause. While the voice is late or stops, the words
+  wait for it, at most 1.5 s.
+- **gpt-realtime** sends the text without times, seconds before the audio
+  that says it. The words go by how much of the reply's audio the speaker has
+  played, and punctuation counts for the pause it takes. If no audio comes
+  within 1.5 s, the text goes on without it.
+
+A reply you speak over ends in the chat at the last word you heard, and the
+model knows it that way too. A tool shows in the chat as soon as the model
+names it, in the same line that then says what it does and that it is done,
+and "Thinking…" shows while Live is at a task and no tool runs.
+gpt-realtime's tools still *run* only once what it said before them was
+heard. Typed chats show text and tools as the model writes them, without
+waiting for any voice. The list follows the end smoothly, unless you
+scrolled up: then it stays where you are until you scroll back down or send
+something. With Android's animations off, nothing fades or glides.
+
 While Live runs, the composer shows Gemini Live's "Borealis"
 (`assistant/LiveBorealis.kt`, from the Google app 17.84): the composer plate
 fills with a band of colour from the bottom whose top edge follows the audio

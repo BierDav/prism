@@ -72,8 +72,10 @@ import at.quickme.prism.assistant.core.T3AssistantPrompt
 import at.quickme.prism.assistant.core.ThreadEnglish
 import at.quickme.prism.assistant.core.ScreenContext
 import at.quickme.prism.assistant.core.Toggles
+import at.quickme.prism.assistant.core.AnswerPace
 import at.quickme.prism.assistant.core.Args
 import at.quickme.prism.assistant.core.Transcript
+import at.quickme.prism.assistant.core.TypedPace
 import ai.koog.prompt.message.Message
 import android.util.Log
 import java.io.ByteArrayOutputStream
@@ -165,29 +167,75 @@ class AssistantSession(
 
     internal fun liveHistory(): List<Pair<String, String>> = transcript.entries.takeLast(24).mapNotNull { entry ->
         when (entry) {
+            // Not said to its end: whoever goes on from here answers it.
+            is Entry.Answer if entry.coming -> null
             is Entry.User -> "user" to entry.text.take(2_000)
             is Entry.Answer -> "assistant" to entry.text.take(2_000)
             else -> null
         }?.takeIf { it.second.isNotBlank() }
     }
 
-    internal fun liveSaid(id: String, text: String) {
-        if (conversationId == id && text.isNotBlank()) apply(Event.Said(text))
+    /** Conversation [id] for Live to talk in; nothing once this session has moved on to another. */
+    internal fun liveChat(id: String): LiveChat = object : LiveChat {
+        private val here get() = conversationId == id
+
+        override fun said(text: String, before: String, typed: Boolean) {
+            if (here && text.isNotBlank()) apply(Event.Said(text, before = before, sentId = if (typed) "live-" + java.util.UUID.randomUUID() else ""))
+        }
+
+        override fun words(key: String, text: String, pace: AnswerPace) {
+            if (here) comes(key, text, pace)
+        }
+
+        override fun answered(key: String, text: String) {
+            if (!here) return
+            val whole = transcript.entries.firstOrNull { key.isNotEmpty() && it is Entry.Answer && it.key == key && !it.coming } as Entry.Answer?
+            val said = liveHistory().lastOrNull()?.takeIf { it.first == "user" }?.second
+            if (whole != null) history = Harness.withAnswerCut(history, whole.text, text)
+            else if (said != null && text.isNotBlank()) history = Harness.withLocalExchange(history, said, text)
+            apply(Event.Answer(text, key))
+        }
+
+        /** Which model Live runs on, say: a finished step in the chat. */
+        override fun noted(text: String) {
+            if (!here || text.isBlank()) return
+            val callId = "live-note-" + System.currentTimeMillis()
+            apply(Event.ToolStarted(callId, "live", text))
+            apply(Event.ToolFinished(callId, "live", ""))
+        }
+
+        override fun toolStarted(callId: String, tool: String, label: String) {
+            if (here) apply(Event.ToolStarted(callId, tool, label))
+        }
+
+        override fun toolFinished(callId: String, tool: String, result: String, stopped: Boolean) {
+            if (here) apply(Event.ToolFinished(callId, tool, result, failed = stopped))
+        }
+
+        override fun working(on: Boolean) {
+            if (here || !on) liveWorking = on
+        }
     }
 
-    /** A note about the call itself (which model Live runs on), as a finished step in the chat. */
-    internal fun liveNoted(id: String, text: String) {
-        if (conversationId != id || text.isBlank()) return
-        val callId = "live-note-" + System.currentTimeMillis()
-        apply(Event.ToolStarted(callId, "live", text))
-        apply(Event.ToolFinished(callId, "live", ""))
-    }
+    /** Live does something for the owner now (a task, a tool): the chat shows it at work, as in a turn. */
+    private var liveWorking by mutableStateOf(false)
 
-    internal fun liveAnswered(id: String, text: String) {
-        if (conversationId != id || text.isBlank()) return
-        val said = liveHistory().lastOrNull()?.takeIf { it.first == "user" }?.second
-        if (said != null) history = Harness.withLocalExchange(history, said, text)
-        apply(Event.Answer(text))
+    /** Something is at work for the owner: a turn, or what Live does. */
+    val working get() = running || liveWorking
+
+    /** The answers coming out now, word by word: what of them the chat shows. */
+    val reveals = AnswerReveals(turnScope) { key -> transcript.entries.lastOrNull { it is Entry.Answer && it.key == key } as Entry.Answer? }
+
+    /**
+     * Answer [key] is [text] so far. The transcript has it from its first
+     * words on, and changes again once it is whole; [reveals] has the words.
+     */
+    private fun comes(key: String, text: String, pace: AnswerPace) {
+        if (transcript.entries.none { it is Entry.Answer && it.key == key }) {
+            transcript = transcript.after(Event.AnswerPart(key, text))
+            activeAt = nowSeconds()
+        }
+        reveals.words(key, text, pace)
     }
 
     /** A task Live handed on, done: what Live says, and the delegate's memory for the call's next task. */
@@ -249,16 +297,21 @@ class AssistantSession(
         var kept = start
         // Whether the run kept any of the task in [kept] (Harness.run's saved).
         var saved = false
+        val calls = HashSet<String>()
+        val told = HashSet<String>()
         try {
             kept = harness.run(
                 start, task, listOfNotNull(camera),
                 emit = { e ->
                     when (e) {
                         // Live shows what the owner said and says the answer itself.
-                        is Event.Said, is Event.Failed -> Unit
+                        is Event.Said, is Event.Failed, is Event.AnswerPart -> Unit
                         is Event.Answer -> answer = e.text
                         else -> {
-                            if (e is Event.ToolStarted) progress(e.label)
+                            if (e is Event.ToolStarted) {
+                                calls += e.callId
+                                if (!e.early && told.add(e.callId)) progress(e.label)
+                            }
                             withContext(Dispatchers.Main) { if (conversationId == id) apply(e) }
                         }
                     }
@@ -278,10 +331,11 @@ class AssistantSession(
             )
         } finally {
             harness.close()
-            // A step cut off (the call ended) shows as ended, not running.
+            // A step cut off (the call ended) shows as ended, not running;
+            // Live's own reply goes on.
             withContext(NonCancellable) {
-                if (conversationId == id && !running) {
-                    transcript = transcript.settled()
+                if (conversationId == id) {
+                    transcript = transcript.stopped(calls)
                     save()
                 }
             }
@@ -303,6 +357,8 @@ class AssistantSession(
     private var history: List<Message> = if (resume) memory.history() else emptyList()
     /** What the owner did by hand on the cards since the last turn, for the next one. */
     private val notes = HandNotes()
+    /** How the typed chat's answer that is coming comes out, by its key. */
+    private val typing = HashMap<String, TypedPace>()
     private var storing: Job? = null
     /**
      * Route each message in order, against the conversation left by the
@@ -857,16 +913,17 @@ class AssistantSession(
         @Volatile private var firstTool = -1L
         @Volatile private var firstAnswer = -1L
         @Volatile private var tools = 0
+        private val seen = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
         private fun since() = android.os.SystemClock.elapsedRealtime() - start
 
         fun saw(e: Event) {
             when (e) {
                 is Event.ToolStarted -> {
-                    tools++
+                    if (seen.add(e.callId)) tools++
                     if (firstTool < 0) firstTool = since()
                 }
-                is Event.Answer -> if (firstAnswer < 0) firstAnswer = since()
+                is Event.AnswerPart, is Event.Answer -> if (firstAnswer < 0) firstAnswer = since()
                 else -> Unit
             }
         }
@@ -899,7 +956,12 @@ class AssistantSession(
     }
 
     private fun apply(e: Event) {
-        transcript = transcript.after(e)
+        if (e is Event.AnswerPart) return comes(e.key, e.text, typing.getOrPut(e.key) { TypedPace() })
+        if (e is Event.Answer) typing.remove(e.key)
+        val after = transcript.after(e)
+        // A call announced before, with nothing new to it.
+        if (e is Event.ToolStarted && after == transcript) return
+        transcript = after
         // In one step with the transcript: the bubble neither goes nor shows twice.
         if (e is Event.Said) {
             read(e.sentId)

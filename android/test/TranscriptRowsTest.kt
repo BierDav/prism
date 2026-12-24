@@ -24,6 +24,8 @@ private fun check(ok: Boolean, what: String) {
     if (!ok) failed++
 }
 
+private fun begunAnswer(text: String) = Transcript().after(Event.Said("the weather?")).after(Event.AnswerPart("k", text))
+
 fun transcriptRowsChecks() {
     failed = 0
 
@@ -61,6 +63,33 @@ fun transcriptRowsChecks() {
     val plain = Transcript().after(Event.Said("hi"))
     check((TranscriptRows.of(plain.entries, running = true).last() as? TranscriptRows.Work)?.lines?.isEmpty() == true, "a turn without tools thinks")
     check(TranscriptRows.of(plain.after(Event.Answer("Hi!")).entries, running = false).none { it is TranscriptRows.Work }, "and leaves no fold")
+
+    // An answer comes in parts into one row; a call shows as the model names it, and again once its arguments are there.
+    var coming = begunAnswer("It's")
+    val part = TranscriptRows.of(coming.entries, running = true)
+    check(part.map { it::class.simpleName } == listOf("One", "One"), "an answer that comes says enough: no \"Thinking…\" below it")
+    coming = coming.after(Event.AnswerPart("k", "It's sunny, and"))
+    check(TranscriptRows.of(coming.entries, running = true).map { it.key } == part.map { it.key }, "more words, the same rows")
+    check(coming.spokenAnswers(running = false).isEmpty(), "not read aloud before it is whole")
+    check(TranscriptRows.of(coming.entries, running = true, onward = true).none { it is TranscriptRows.Work }, "nor in Live, while it comes")
+    val gotIt = coming.after(Event.Answer("It's sunny, and warm.", "k"))
+    check(TranscriptRows.of(gotIt.entries, running = true).none { it is TranscriptRows.Work }, "a turn ends with its answer")
+    check(TranscriptRows.of(gotIt.entries, running = true, onward = true).last() is TranscriptRows.Work, "Live goes on after \"Got it.\", and shows it")
+    coming = coming.after(Event.ToolStarted("d", Tools.WEATHER, "Weather", early = true))
+    check((TranscriptRows.of(coming.entries, running = true).last() as? TranscriptRows.Work)?.now?.label == "Weather", "a call shows before its arguments are there")
+    coming = coming.after(Event.ToolStarted("d", Tools.WEATHER, "Checking the weather in Linz"))
+        .after(Event.ToolStarted("e", Tools.FLASHLIGHT, "Switching the flashlight"))
+    val two = TranscriptRows.of(coming.entries, running = true).last() as TranscriptRows.Work
+    check(two.lines.map { it.label } == listOf("Checking the weather in Linz", "Switching the flashlight"), "each call is one line")
+    check(two.now?.label == "Checking the weather in Linz", "of several, the one that runs first shows")
+    val finished = coming.after(Event.ToolFinished("d", Tools.WEATHER, "Sunny."))
+    check((TranscriptRows.of(finished.entries, running = true).last() as TranscriptRows.Work).now?.label == "Switching the flashlight", "then the next")
+    check(finished.after(Event.ToolStarted("d", Tools.WEATHER, "late")) == finished, "a call that ended doesn't begin again")
+    val whole = finished.after(Event.Answer("It's sunny, and the light is on.", "k"))
+    check((whole.entries[1] as Entry.Answer).let { it.text == "It's sunny, and the light is on." && !it.coming }, "whole, the answer stays where it began")
+    val kept = Json.decodeFromString<Transcript>(Json.encodeToString(Transcript.serializer(), coming)).settled()
+    check(kept.entries.none { it is Entry.Answer && it.coming } && (kept.entries[1] as Entry.Answer).text == "It's sunny, and", "the app killed meanwhile, what came of it stays")
+    check(begunAnswer("Hm").after(Event.Answer("", "k")).entries.size == 1, "an answer that came to nothing goes")
 
     // What the owner sends shows at once, before a turn has read it.
     fun sent(id: String, text: String) = Entry.User(id, text, sentId = id)

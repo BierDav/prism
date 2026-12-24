@@ -20,16 +20,24 @@ sealed interface Event {
      * The owner's request, with the names of what was attached (and, kept on
      * this phone, the files: their previews). [sentId]: the send it came from
      * (Steering.requestId), whose waiting bubble it takes the place of.
+     * [before]: the answer ([AnswerPart.key]) or tool call that came before
+     * these words were written down (Live's), and answers them.
      */
     data class Said(
         val text: String,
         val attachments: List<String> = emptyList(),
         val files: List<SentFile> = emptyList(),
         val sentId: String = "",
+        val before: String = "",
     ) : Event
 
-    /** A tool call began; [callId] pairs it with its [ToolFinished]. */
-    data class ToolStarted(val callId: String, val tool: String, val label: String) : Event
+    /**
+     * The model calls a tool; [callId] pairs it with its [ToolFinished]. It
+     * comes as soon as the model names the tool, and again (the same
+     * [callId]) with a better [label] once its arguments are there; [early]:
+     * they aren't yet.
+     */
+    data class ToolStarted(val callId: String, val tool: String, val label: String, val early: Boolean = false) : Event
 
     /** A tool call ended: what it told the model, its card or its surfaces (show_ui), whether it failed. */
     data class ToolFinished(
@@ -41,8 +49,11 @@ sealed interface Event {
         val ui: UiChange? = null,
     ) : Event
 
-    /** The assistant's words (Markdown). */
-    data class Answer(val text: String) : Event
+    /** The assistant's words (Markdown), whole; [key]: the answer whose [AnswerPart]s came before, which it ends. */
+    data class Answer(val text: String, val key: String = "") : Event
+
+    /** An answer that is still coming: [text] is all of it so far. [key] is its name until it is whole ([Answer]). */
+    data class AnswerPart(val key: String, val text: String) : Event
 
     /** The run failed (network, gateway, …): why. */
     data class Failed(val message: String) : Event
@@ -55,6 +66,11 @@ data class SentFile(val id: String, val name: String, val mimeType: String)
 @Serializable
 sealed interface Entry {
     val id: String
+
+    companion object {
+        /** How the [Answer.key] of what Live says starts. */
+        const val LIVE = "live-"
+    }
 
     @Serializable
     @SerialName("user")
@@ -72,7 +88,16 @@ sealed interface Entry {
 
     @Serializable
     @SerialName("answer")
-    data class Answer(override val id: String, val text: String, /** When it came, Unix ms (0 before it was kept). */ val at: Long = 0) : Entry
+    data class Answer(
+        override val id: String,
+        val text: String,
+        /** When it came (its first words), Unix ms (0 before it was kept). */
+        val at: Long = 0,
+        /** The answer it is while it comes (Event.AnswerPart), while this process has it: AnswerReveals knows by it how much of it shows. */
+        @Transient val key: String = "",
+        /** More of it still comes. */
+        @Transient val coming: Boolean = false,
+    ) : Entry
 
     /** A tool at work, or one that ended without a card. */
     @Serializable
@@ -133,10 +158,21 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
 
     /** The transcript with [event] in it. */
     fun after(event: Event): Transcript = when (event) {
-        is Event.Said -> add { Entry.User(it, event.text, event.attachments, System.currentTimeMillis(), event.files, event.sentId) }
-        is Event.Answer -> if (event.text.isBlank()) this else add { Entry.Answer(it, event.text.trim(), System.currentTimeMillis()) }
+        is Event.Said -> {
+            val said = add { Entry.User(it, event.text, event.attachments, System.currentTimeMillis(), event.files, event.sentId) }
+            val answer = if (event.before.isEmpty()) -1
+            else entries.indexOfFirst { it is Entry.Answer && it.key == event.before || it.id == stepId(event.before) }
+            if (answer < 0) said
+            else said.copy(entries = entries.take(answer) + said.entries.last() + entries.drop(answer))
+        }
+        is Event.AnswerPart -> answer(event.key, event.text, coming = true)
+        is Event.Answer -> answer(event.key, event.text, coming = false)
         is Event.Failed -> add { Entry.Problem(it, event.message) }
-        is Event.ToolStarted -> copy(entries = entries + Entry.Step(stepId(event.callId), event.tool, event.label))
+        is Event.ToolStarted -> {
+            val step = Entry.Step(stepId(event.callId), event.tool, event.label)
+            if (entries.none { it.id == step.id }) copy(entries = entries + step)
+            else copy(entries = entries.map { if (it.id == step.id && it is Entry.Step && it.running) step else it })
+        }
         is Event.ToolFinished -> {
             val id = stepId(event.callId)
             val ui = event.ui?.takeIf { !event.failed }
@@ -162,6 +198,17 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
         }
     }
 
+    /** [text] as the answer [key], where it began; a new one without a key, or when none of it came yet. */
+    private fun answer(key: String, text: String, coming: Boolean): Transcript {
+        val words = if (coming) text.trimStart() else text.trim()
+        val begun = if (key.isEmpty()) null else entries.firstOrNull { it is Entry.Answer && it.key == key } as Entry.Answer?
+        return when {
+            begun == null -> if (words.isEmpty()) this else add { Entry.Answer(it, words, System.currentTimeMillis(), key, coming) }
+            words.isEmpty() -> copy(entries = entries - begun)
+            else -> copy(entries = entries.map { if (it === begun) begun.copy(text = words, coming = coming) else it })
+        }
+    }
+
     /** show_ui's updates and deletions applied to the surfaces it made (never a tool's card). */
     private fun changed(c: UiChange): Transcript = copy(
         entries = entries.mapNotNull { e ->
@@ -176,13 +223,14 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
     /**
      * The turns' answers, for the speaker button: by the ID of each turn's
      * last answer (where the button goes), the turn's answers together, as
-     * they are read aloud. A turn still [running] has none yet.
+     * they are read aloud. A turn still [running], or whose answer is still
+     * coming (Live's), has none yet.
      */
     fun spokenAnswers(running: Boolean): Map<String, String> {
         val out = LinkedHashMap<String, String>()
         val turn = ArrayList<Entry.Answer>()
         fun end() {
-            if (turn.isNotEmpty()) out[turn.last().id] = turn.joinToString("\n\n") { it.text }
+            if (turn.isNotEmpty() && turn.none { it.coming }) out[turn.last().id] = turn.joinToString("\n\n") { it.text }
             turn.clear()
         }
         for (e in entries) {
@@ -258,9 +306,27 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
             }
         })
 
-    /** Tool lines still marked running (a run that was cancelled), now stopped. */
+    /** The calls [callIds], those of them still marked running, now stopped. */
+    fun stopped(callIds: Set<String>): Transcript {
+        val ids = callIds.mapTo(HashSet(), ::stepId)
+        return copy(entries = entries.map { if (it is Entry.Step && it.running && it.id in ids) it.stopped() else it })
+    }
+
+    private fun Entry.Step.stopped() = copy(running = false, failed = true, detail = "Stopped")
+
+    /**
+     * Tool lines still marked running and an answer still coming (a run that
+     * was cancelled), now stopped: what came of the answer stays. Live's
+     * answer goes on: Live ends it (LiveLines).
+     */
     fun settled(): Transcript =
-        copy(entries = entries.map { if (it is Entry.Step && it.running) it.copy(running = false, failed = true, detail = "Stopped") else it })
+        copy(entries = entries.map {
+            when {
+                it is Entry.Step && it.running -> it.stopped()
+                it is Entry.Answer && it.coming && !it.key.startsWith(Entry.LIVE) -> it.copy(text = it.text.trim(), coming = false)
+                else -> it
+            }
+        })
 
     private fun add(make: (String) -> Entry) = Transcript(entries + make("e$next"), next + 1)
 
