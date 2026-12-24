@@ -120,8 +120,8 @@ object MapLayout {
                 if (heads.any { it.shrunk(-6.0).has(spot.x, spot.y) }) emptyList()
                 else listOf(Side.RIGHT, Side.LEFT).map { Time(l, spot.place, it) to time(it, times(l)).at(spot.x, spot.y) }
             }
-            // Nearest to the middle; touching the way a little is no harm.
-            wanted.filter { (_, box) -> box.inside(map) && full.none(box::hits) }.minByOrNull { (_, box) -> covers(box) / 4 }?.let { full += it.second; it.first }
+            // Nearest to the middle, a little away from everything else; touching the way is no harm.
+            wanted.filter { (_, box) -> box.inside(map) && full.none { it.shrunk(-5.0).hits(box) } }.minByOrNull { (_, box) -> covers(box) / 4 }?.let { full += it.second; it.first }
         }
         val named = pins.map { pin ->
             if (pin.marker.label.isEmpty() || pin.look == Look.DOT) return@map pin
