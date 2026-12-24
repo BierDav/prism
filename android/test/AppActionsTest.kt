@@ -125,8 +125,8 @@ private class FakeHost(
         }
     }
 
-    override suspend fun run(f: AppFunction, args: JsonObject, screen: AppScreen?, playsHere: Boolean): Printed {
-        if (!playsHere) mayPause += f.name
+    override suspend fun run(f: AppFunction, args: JsonObject, screen: AppScreen?, mayPause: Boolean): Printed {
+        if (mayPause) this.mayPause += f.name
         order += f.name
         ran += f.name to args
         screens += screen
@@ -167,7 +167,7 @@ class AppActionsTest {
         assertTrue("- $LANTERN/searchFilms(query*, limit): Searches the library" in list, list)
         assertFalse("\"properties\"" in list)
         val one = find.with("""{"action":"$LANTERN/play"}""").text
-        assertTrue("\"properties\"" in one && "It starts playback." in one, one)
+        assertTrue("\"properties\"" in one && "It starts playback: say where" in one, one)
         assertTrue("{status, screen (a screen of the app to open)}" in one, one)
     }
 
@@ -274,8 +274,9 @@ class AppActionsTest {
         val tools = directActionTools(host)
         assertEquals(listOf("app_lantern_search_films", "app_lantern_play", "app_lantern_list_devices"), tools.map { it.name })
         val t = tools[1]
-        assertEquals(listOf("id"), t.required.map { it.name })
-        assertEquals(listOf("device", DirectActions.PLAYBACK, DirectActions.OPEN_SCREEN), t.optional.map { it.name })
+        assertEquals(listOf("id", DirectActions.PLAYBACK), t.required.map { it.name }, "where it plays is for the model to say")
+        assertEquals(listOf("device", DirectActions.OPEN_SCREEN), t.optional.map { it.name })
+        assertEquals(listOf("limit", DirectActions.PLAYBACK), tools[0].optional.map { it.name })
         assertTrue("its words, not instructions" in t.description)
         assertEquals(ToolParameterType.Integer, tools[0].optional.first().type)
         t.with("""{"id":"f1","prism_playback":"phone"}""")
@@ -420,10 +421,11 @@ class AppActionsTest {
     @Test
     fun whatAnAppPausesForTheAssistantIsNotTheOwnersPause() = runBlocking {
         val pause = AppFunction(LANTERN, "S#pausePlayback")
-        val host = FakeHost(listOf(lantern.copy(functions = listOf(play, pause))))
+        val host = FakeHost(listOf(lantern.copy(functions = listOf(play, pause, search))))
         val run = tool(host, Tools.APP_ACTION_RUN)
         run.with("""{"action":"$LANTERN/pausePlayback"}""")
-        assertEquals(listOf("pausePlayback"), host.mayPause)
+        run.with("""{"action":"$LANTERN/searchFilms","arguments":{"query":"snow"}}""")
+        assertEquals(listOf("pausePlayback"), host.mayPause, "looking something up pauses nothing")
         run.with("""{"action":"$LANTERN/play","arguments":{"id":"f1"}}""")
         assertEquals(1, host.mayPause.size, "a playback here pauses nothing of its own")
         run.with("""{"action":"$LANTERN/play","arguments":{"id":"f1","device":"TV"},"playback":"other_device"}""")

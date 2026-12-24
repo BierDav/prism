@@ -1149,7 +1149,12 @@ private fun Assist(
                     sendError = "Unlock the phone to go Live."
                     return@launch
                 }
-                if (session !== target || !target.canStartLive || sending || leaving || LiveCall.current != null) return@launch
+                if (session !== target || !target.canStartLive || sending || leaving) return@launch
+                if (LiveCall.current != null) {
+                    // Paused for media, it outlives a change of the chat.
+                    if (LiveCall.conversationId != target.conversationId) sendError = "Live is paused in another chat. Resume or end it from its notification."
+                    return@launch
+                }
                 setAttachMenuOpen(false)
                 keyboard?.hide()
                 voice.cancel()
