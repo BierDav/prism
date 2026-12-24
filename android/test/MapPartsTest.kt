@@ -14,6 +14,10 @@ import at.quickme.prism.assistant.core.ThreadStatus
 import at.quickme.prism.assistant.core.UiError
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlin.math.PI
+import kotlin.math.ln
+import kotlin.math.pow
+import kotlin.math.tan
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -99,6 +103,25 @@ class MapPartsTest {
         assertEquals(14.1, b.southWest.longitude)
         assertEquals(60.01, b.northEast.latitude, 1e-6)
         assertEquals(14.32, b.northEast.longitude, 1e-4, "at 60° north a degree of longitude is half as long")
+    }
+
+    @Test
+    fun everyPinIsWhollyOnTheMap() {
+        fun bounds(vararg places: Pair<Double, Double>) = MapParts.bounds(MapParts.read(places.map { at(it.first, it.second) }, null, null))!!
+        val linz = bounds(48.3053 to 14.2822, 48.3085 to 14.2888, 48.3004 to 14.2857, 48.3041 to 14.2869, 48.3131 to 14.2950)
+        for (b in listOf(linz, bounds(48.2905 to 14.2912, 48.3108 to 14.2891), bounds(47.07 to 15.44, 48.21 to 16.37), bounds(-33.87 to 151.2, 48.2 to 16.4)))
+            for ((width, height) in listOf(338.0 to 220.0, 411.0 to 850.0)) for ((world, whole) in listOf(195.0 to true, 256.0 to true, 256.0 to false)) {
+                val camera = MapParts.camera(b, width, height, world, whole)
+                if (whole) assertEquals(0.0, camera.zoom % 1, "lite mode rounds any other zoom")
+                // Google's projection, in dp from the map's top left corner.
+                fun x(p: Point) = width / 2 + (p.longitude - camera.center.longitude) / 360 * world * 2.0.pow(camera.zoom)
+                fun mercator(p: Point) = ln(tan(PI / 4 + p.latitude * PI / 360)) / (2 * PI)
+                fun y(p: Point) = height / 2 - (mercator(p) - mercator(camera.center)) * world * 2.0.pow(camera.zoom)
+                assertTrue(x(b.southWest) > 14 && x(b.northEast) < width - 14, "$b is as wide as $width: $camera")
+                assertTrue(y(b.northEast) > 40 && y(b.southWest) < height, "$b with its pins is as high as $height: $camera")
+            }
+        assertEquals(14.0, MapParts.camera(linz, 338.0, 220.0, 195.0, true).zoom, "as close as they fit")
+        assertEquals(15.0, MapParts.camera(bounds(48.3 to 14.3), 338.0, 220.0, 195.0, true).zoom, "one place has a few streets around it")
     }
 
     @Test

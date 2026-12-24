@@ -13,8 +13,15 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonObject
 import java.util.Locale
 import kotlin.math.PI
+import kotlin.math.atan
 import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.ln
+import kotlin.math.log2
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sinh
 
 object MapParts {
     /** How a route follows the streets. */
@@ -38,6 +45,9 @@ object MapParts {
     data class Circle(val center: Point, val radius: Double)
 
     data class Bounds(val southWest: Point, val northEast: Point)
+
+    /** Where a map looks: [center] in its middle, at Google's [zoom], each level twice as close as the one before. */
+    data class Camera(val center: Point, val zoom: Double)
 
     /** Everything on one map. */
     data class Content(val markers: List<Marker>, val lines: List<Line>, val circles: List<Circle>) {
@@ -93,6 +103,28 @@ object MapParts {
         )
     }
 
+    /**
+     * The closest look at all of [bounds] on a map of [width] by [height] dp, whose [world] is so many dp wide at
+     * zoom 0, with room for the pins, which stand above their places. A lite mode map has only [whole] zoom levels:
+     * it rounds others, also to a closer one, which cuts pins off.
+     */
+    fun camera(bounds: Bounds, width: Double, height: Double, world: Double, whole: Boolean): Camera {
+        // Google's map (Web Mercator) with the world one wide: 0 is its northern edge.
+        fun y(latitude: Double) = sin(latitude.coerceIn(-85.0, 85.0) * PI / 180).let { 0.5 - ln((1 + it) / (1 - it)) / (4 * PI) }
+        val (south, west) = bounds.southWest
+        val (north, east) = bounds.northEast
+        // Whole levels leave room by themselves, more often than not.
+        val room = if (whole) 4 else 16
+        val scale = minOf(
+            (width - PIN_WIDTH - 2 * room).coerceAtLeast(1.0) / ((east - west) / 360),
+            (height - PIN_HEIGHT - 2 * room).coerceAtLeast(1.0) / (y(south) - y(north)),
+        )
+        // One place has no extent: a few streets around it.
+        val zoom = log2(scale / world).coerceIn(0.0, if (bounds.southWest == bounds.northEast) 15.0 else 18.0).let { if (whole) floor(it) else it }
+        val middle = (y(south) + y(north)) / 2 - PIN_HEIGHT / 2 / (world * 2.0.pow(zoom))
+        return Camera(Point(atan(sinh(PI * (1 - 2 * middle))) * 180 / PI, (west + east) / 2), zoom)
+    }
+
     /** What the map shows in words, for a screen reader and where no map can be drawn. */
     fun summary(content: Content): String = content.markers.filter { it.label.isNotEmpty() }
         .joinToString("; ") { m -> listOf(m.badge, m.label, m.detail).filter { it.isNotEmpty() }.joinToString(" ") }
@@ -132,6 +164,10 @@ object MapParts {
     }
 
     private const val METERS_PER_DEGREE = 111_320.0
+
+    /** A pin's size in dp (a2ui/MapInk.kt); its tip is on its place. */
+    private const val PIN_WIDTH = 27.0
+    private const val PIN_HEIGHT = 40.0
 
     private fun items(raw: Any?): List<Map<*, *>> = (raw as? List<*>).orEmpty().mapNotNull { it as? Map<*, *> }
 

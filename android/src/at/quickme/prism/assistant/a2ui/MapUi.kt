@@ -72,7 +72,7 @@ import com.google.android.gms.maps.CameraUpdateFactory
 import com.google.android.gms.maps.GoogleMap
 import com.google.android.gms.maps.GoogleMapOptions
 import com.google.android.gms.maps.MapView
-import com.google.android.gms.maps.model.LatLngBounds
+import com.google.android.gms.maps.model.LatLng
 import com.google.android.gms.maps.model.MapColorScheme
 
 /** A map with places marked on it. */
@@ -186,7 +186,7 @@ private fun MapCanvas(content: MapParts.Content, interactive: Boolean, modifier:
             lifecycle.addObserver(observer)
             view.getMapAsync { map ->
                 ink.draw(map, content)
-                show(view, map, content)
+                show(view, map, content, lite = !interactive)
             }
             onDispose {
                 lifecycle.removeObserver(observer)
@@ -200,18 +200,18 @@ private fun MapCanvas(content: MapParts.Content, interactive: Boolean, modifier:
 }
 
 /** Puts all of [content] in view. */
-private fun show(view: MapView, map: GoogleMap, content: MapParts.Content) {
-    val density = view.resources.displayMetrics.density
-    val b = MapParts.bounds(content) ?: return
-    // Room for the pins, which stand above their places; a small map has less, as the SDK throws when nothing is left.
-    fun fit() = map.moveCamera(
-        // One place has no extent: a few streets around it.
-        if (b.southWest == b.northEast) CameraUpdateFactory.newLatLngZoom(latLng(b.southWest), 15f)
-        else CameraUpdateFactory.newLatLngBounds(
-            LatLngBounds(latLng(b.southWest), latLng(b.northEast)), minOf(56 * density, minOf(view.width, view.height) / 4f).toInt(),
-        ),
-    )
-    // The camera fits the bounds to the view's size.
+private fun show(view: MapView, map: GoogleMap, content: MapParts.Content, lite: Boolean) {
+    val density = view.resources.displayMetrics.density.toDouble()
+    val bounds = MapParts.bounds(content) ?: return
+    fun fit() {
+        // The world is 256 dp wide at zoom 0, but in lite mode less on most screens, so it is measured: a degree at zoom 10.
+        map.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(0.0, 0.0), 10f))
+        fun x(longitude: Double) = map.projection.toScreenLocation(LatLng(0.0, longitude)).x
+        val world = (x(1.0) - x(0.0)) * 360 / 1024 / density
+        val camera = MapParts.camera(bounds, view.width / density, view.height / density, world, whole = lite)
+        map.moveCamera(CameraUpdateFactory.newLatLngZoom(latLng(camera.center), camera.zoom.toFloat()))
+    }
+    // How close it can look depends on the view's size.
     if (view.width > 0 && view.height > 0) fit()
     else view.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
         override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, bottom: Int, ol: Int, ot: Int, or: Int, ob: Int) {
