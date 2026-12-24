@@ -72,7 +72,9 @@ thread Level 1 starts.
   Mindestlohn in Österreich?", "Ab wie viel Jahreseinkommen zählt man zu den
   top 1 % auf der Welt?"), cooking and recipes, translations, quick lookups
   (web, mail, calendar, contacts, chats, call history), reminders and
-  calendar entries, and phone settings Level 1 doesn't switch.
+  calendar entries, playing or finding something in a media app through the
+  actions it offers ([docs/app-actions.md](../../docs/app-actions.md)), and
+  phone settings Level 1 doesn't switch.
 - **Level 1 itself**: calls, messages, the smart home, weather, opening an
   app, flashlight, Do Not Disturb, volume, mute, timers.
 - **A T3 thread (`agent`)**: the owner asks for T3, a thread or a hand-off;
@@ -97,4 +99,7 @@ python3 android/prompts/eval/eval-router.py --misses
 On 2026-12-19 the router before this folder routed 118 of 144 cases as
 labelled (82 %): it sent "T3 thread", "T3", "Change the wake word in Prism"
 and "Analyse my phone's battery usage" to Koog, and every timer to `other`.
-The router here routes 144 of 144.
+On 2026-12-24 nine cases for playing something in an app joined them ("Play
+The Snowman on the Apple TV", "Continue watching"): the router until then
+sent six of the nine to `open_app` or `smarthome`. The router here routes 153
+of 153.

@@ -34,6 +34,8 @@ object Toggles {
             "volume" -> stream(card)?.let { Tools.VOLUME to args("stream" to JsonPrimitive(it), "change" to JsonPrimitive(if (on) "unmute" else "mute")) }
             // A Google Home device (HomeTools' home_control, the gateway's ghome_device_set), by its ID when the card has it.
             "home" -> Tools.HOME_CONTROL to args("target" to JsonPrimitive(card.ref.ifEmpty { card.title }), "on" to JsonPrimitive(on))
+            // An app the owner lets Prism use, or not (AppActionCard).
+            AppActionCard.KIND -> Tools.APP_ACTIONS_ALLOW to args("package" to JsonPrimitive(card.ref), "on" to JsonPrimitive(on))
             else -> null
         }
     }

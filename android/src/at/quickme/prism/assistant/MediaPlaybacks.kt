@@ -109,8 +109,23 @@ internal object MediaPlaybacks {
         stopped[app.orEmpty()] = SystemClock.elapsedRealtime()
     }
 
-    /** When the assistant last did so. */
-    fun stoppedAt(app: String?): Long? = listOfNotNull(stopped[""], stopped[app.orEmpty()]).maxOrNull()
+    /** The same for [ask], which may pause [app] any time until it is done: moving a film to a TV waits for the TV. */
+    suspend fun <T> stopping(app: String, ask: suspend () -> T): T {
+        underWay.merge(app, 1, Int::plus)
+        try {
+            return ask()
+        } finally {
+            stopping(app)
+            underWay.merge(app, -1, Int::plus)
+        }
+    }
+
+    /** How many [stopping] of each app are not done yet. */
+    private val underWay = ConcurrentHashMap<String, Int>()
+
+    /** When the assistant last did so; later than any time while it may still do so. */
+    fun stoppedAt(app: String?): Long? =
+        if ((underWay[app.orEmpty()] ?: 0) > 0) Long.MAX_VALUE else listOfNotNull(stopped[""], stopped[app.orEmpty()]).maxOrNull()
 
     private const val UNREADABLE = "Prism can't see what other apps play, so Live couldn't come back: its notification listener isn't allowed yet"
 }

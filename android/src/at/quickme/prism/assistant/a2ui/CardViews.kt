@@ -25,6 +25,7 @@ import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
+import at.quickme.prism.assistant.core.AppActionCard
 import at.quickme.prism.assistant.core.HomeSnapshot
 import android.util.Patterns
 import androidx.compose.foundation.Canvas
@@ -521,6 +522,7 @@ private fun SettingView(card: SettingCard, act: CardAct) {
     val header = when (card.kind) {
         "app", "link", "navigation" -> settingHeader(card.kind)
         "home" -> "Google Home"
+        AppActionCard.KIND -> "App actions"
         else -> "Settings • ${card.title}"
     }
     ActionCard(settingIcon(card.kind), header, null) {
@@ -911,7 +913,7 @@ private fun settingIcon(kind: String): ImageVector = when (kind) {
     "dnd" -> Icons.Rounded.Notifications
     "media" -> Icons.Rounded.PlayArrow
     "navigation" -> Icons.Rounded.LocationOn
-    "link", "app" -> PrismIcons.OpenInNew
+    "link", "app", AppActionCard.KIND -> PrismIcons.OpenInNew
     "home" -> Icons.Rounded.Home
     else -> Icons.Rounded.Settings
 }

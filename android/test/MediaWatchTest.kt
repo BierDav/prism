@@ -87,6 +87,7 @@ class MediaWatchTest {
     @Test
     fun a_pause_the_assistant_itself_makes_is_not_the_owners() {
         assertEquals(Step.Over("Agent"), pausedWith(kept.copy(agentAt = PAUSE - 300)))
+        assertEquals(Step.Over("Agent"), pausedWith(kept.copy(agentAt = Long.MAX_VALUE)), "what may pause it still runs")
         // On a TV too, which takes longer to pause.
         assertEquals(Step.Over("Agent"), playing(remote = true).settled(media(Paused, at = 90_000, remote = true), kept.copy(agentAt = PAUSE - 5_000)))
         assertEquals(Step.PausedByOwner, pausedWith(kept.copy(agentAt = PAUSE - 60_000)))

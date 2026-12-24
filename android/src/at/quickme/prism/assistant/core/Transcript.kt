@@ -350,7 +350,8 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
          * change's card (the owner always sees what changed, to adjust or undo it).
          */
         fun shownAlways(tool: String, card: Card?): Boolean =
-            tool == Tools.ESCALATE_T3 || (card is HandoffCard && !card.followUp) || card is HomeCard
+            tool == Tools.ESCALATE_T3 || (card is HandoffCard && !card.followUp) || card is HomeCard ||
+                (card is SettingCard && card.kind == AppActionCard.KIND)
 
         /** What the model is told about a tool's [card] (of entry [entryId]), after the tool's result. */
         fun cardNote(entryId: String, card: Card? = null): String =
@@ -359,6 +360,8 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
                     "Don't show it again; answer in a short sentence, and say which devices didn't change.]"
             } else if (card is HandoffCard && !card.followUp) {
                 "[The owner sees this thread's card in the chat, with Open in T3. Don't show it again; say in a sentence what you started.]"
+            } else if (card is SettingCard && card.kind == AppActionCard.KIND) {
+                "[The owner sees this app's card in the chat, with the switch that lets Prism use it. Don't show it again.]"
             } else {
                 "[Its card \"${cardRef(entryId)}\" is ready but not shown. To show it, put {\"id\": \"…\", \"component\": \"ToolResult\", " +
                     "\"call\": \"${cardRef(entryId)}\"} in a show_ui surface.]"

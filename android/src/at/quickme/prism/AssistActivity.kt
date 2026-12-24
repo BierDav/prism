@@ -60,6 +60,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import at.quickme.prism.assistant.Away
 import at.quickme.prism.assistant.LiveCall
 import at.quickme.prism.assistant.LiveConversation
 import at.quickme.prism.assistant.LiveBorealis
@@ -1149,7 +1150,15 @@ private fun Assist(
                     sendError = "Unlock the phone to go Live."
                     return@launch
                 }
-                if (session !== target || !target.canStartLive || sending || leaving || LiveCall.current != null) return@launch
+                if (session !== target || !target.canStartLive || sending || leaving) return@launch
+                LiveCall.current?.let { live ->
+                    // Its chat was deleted, say: else the overlay shows that one.
+                    if (LiveCall.conversationId != target.conversationId) {
+                        sendError = if (live.away == Away.Media) "Live is paused in another chat. Resume or end it from its notification."
+                        else "Live is on in another chat. End it from its notification."
+                    }
+                    return@launch
+                }
                 setAttachMenuOpen(false)
                 keyboard?.hide()
                 voice.cancel()
