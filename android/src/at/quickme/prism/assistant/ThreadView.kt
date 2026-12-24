@@ -4,7 +4,8 @@
 // the status surface the thread composes (ThreadStatus.surface, display-only,
 // drawn by a renderer of its own that acts on nothing) or else a line with
 // its state, title and latest step or answer. Tapped, a page opens the thread
-// in T3; its × takes it out of the chat. The chat shows no thread's history:
+// in T3; its × takes it out of the chat; Retry on one whose workspace T3
+// couldn't prepare has T3 try again, as T3's own does. The chat shows no thread's history:
 // each thread the chat started has its card (Open in T3) where it started.
 
 package at.quickme.prism.assistant
@@ -26,13 +27,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,7 +52,10 @@ import at.quickme.prism.assistant.a2ui.A2uiSurface
 import at.quickme.prism.assistant.a2ui.rememberSurfaceHost
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.ThreadStatus
+import at.quickme.prism.shared.PrismError
 import at.quickme.prism.ui.PrismIcons
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 /** The tool name of a thread's status surface's entry in its own renderer. */
 private const val STATUS_TOOL = "t3_status"
@@ -109,6 +119,7 @@ internal fun ThreadStatusView(page: ThreadPage, modifier: Modifier = Modifier) {
                 else ThreadStatus.fallback(page.activity, page.title)
                 ThreadFallback(f)
             }
+            page.onRetry?.let { RetryButton(page.id, it) }
             page.error?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 6.dp))
             }
@@ -116,6 +127,39 @@ internal fun ThreadStatusView(page: ThreadPage, modifier: Modifier = Modifier) {
         IconButton(onClick = page.onDismiss, modifier = Modifier.size(40.dp)) {
             Icon(Icons.Rounded.Close, "Stop showing this thread's status", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+    }
+}
+
+/** T3's Retry for thread [id], whose workspace T3 couldn't prepare; below it, why [retry] failed. */
+@Composable
+private fun RetryButton(id: String, retry: suspend () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var busy by remember(id) { mutableStateOf(false) }
+    var error by remember(id) { mutableStateOf<String?>(null) }
+    FilledTonalButton(
+        onClick = {
+            busy = true
+            error = null
+            scope.launch {
+                try {
+                    retry()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    error = (e as? PrismError)?.message ?: "Prism couldn't reach T3 to retry. Try again."
+                } finally {
+                    busy = false
+                }
+            }
+        },
+        enabled = !busy,
+        shapes = ButtonDefaults.shapes(),
+        modifier = Modifier.padding(start = 44.dp, top = 4.dp),
+    ) {
+        Text(if (busy) "Retrying…" else "Retry")
+    }
+    error?.let {
+        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(start = 44.dp, top = 6.dp))
     }
 }
 

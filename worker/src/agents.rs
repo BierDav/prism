@@ -94,8 +94,21 @@ struct ThreadRead {
     #[serde(default, deserialize_with = "null_default")]
     items: Vec<ThreadItem>,
     #[serde(default, deserialize_with = "null_default")]
+    recent_runs: Vec<ThreadRun>,
+    #[serde(default, deserialize_with = "null_default")]
     has_more: bool,
     earlier_position: Option<i64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadRun {
+    #[serde(default, deserialize_with = "null_default")]
+    run_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    started_at: String,
+    #[serde(default, deserialize_with = "null_default")]
+    completed_at: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -782,6 +795,18 @@ async fn finish_message(client: &PrismClient, mut agent: AgentRow, now: i64) -> 
     Ok(())
 }
 
+/// T3 prepares the workspace of an agent's run again
+/// ([`crate::threads::retry_preparation`]). It keeps the run and its ID, so
+/// the failure reported for it no longer stands for how it ends.
+pub(crate) async fn finish_retry(
+    client: &PrismClient,
+    mut agent: AgentRow,
+    now: i64,
+) -> Result<(), String> {
+    agent.reported_run.clear();
+    finish_message(client, agent, now).await
+}
+
 /// Stops an agent's run through the T3 that launched it (Go's `StopAgent`).
 /// An agent that is not running is left alone; the watcher records the
 /// outcome when T3 reports it.
@@ -989,6 +1014,8 @@ async fn check_agent(
                 "limit": 60,
                 "beforePosition": 1_i64 << 30,
                 "maxCharsPerItem": ACTIVITY_TEXT,
+                // The thread's latest run may have later ones queued behind it.
+                "runLimit": 50,
             }),
         )
         .await
@@ -1107,6 +1134,10 @@ async fn check_agent(
             agent.state = "active".into();
             agent.updated_at = now;
         }
+        // T3's Retry runs a reported run again: how it ends now is news.
+        if latest == agent.reported_run {
+            agent.reported_run.clear();
+        }
         entry.terminal_run.clear();
         entry.terminal_seen = 0;
         entry.next_check = now + ACTIVE_POLL_SECS;
@@ -1185,9 +1216,20 @@ async fn check_agent(
     } else {
         agent.last_message.clone()
     };
+    // A key is pushed once. A run that never started may be retried under the
+    // same ID, so each such failure gets a key of its own and leaves the
+    // run's for how it ends.
+    let mut key = format!("agent.finished:{}:{latest}", agent.thread_id);
+    if let Some(run) = read
+        .recent_runs
+        .iter()
+        .find(|r| r.run_id == latest && r.started_at.is_empty() && !r.completed_at.is_empty())
+    {
+        key = format!("{key}:{}", run.completed_at);
+    }
     let n = Notification {
         kind: "agent.finished".into(),
-        key: format!("agent.finished:{}:{latest}", agent.thread_id),
+        key,
         time: now,
         title,
         body,
@@ -2655,6 +2697,74 @@ mod tests {
         assert_eq!(
             paired,
             "Prism's T3 session with elsewhere expires on 2027-01-16. To renew it, create a fresh pairing link on elsewhere and run `prism pair elsewhere` in a prism-worker pod. Until then agents cannot start there."
+        );
+    }
+
+    /// T3's Retry runs a run whose workspace couldn't be prepared again under
+    /// its ID: each such failure is told, and so is how the run ends.
+    #[tokio::test]
+    async fn a_retried_run_is_reported_again_when_it_ends() {
+        use crate::testutil::{FakeT3, serve};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .unwrap();
+        let t3 = FakeT3::default();
+        let cfg = Arc::new(Config {
+            cluster_machine: "david-server".into(),
+            t3_url: format!("{}/mcp", serve(t3.router()).await),
+            ..Default::default()
+        });
+        let hub = T3Hub::new(cfg, Arc::new(|_| Some("t3-token".into())));
+        let mut now = 1_800_000_000_i64;
+        client
+            .save_agent(&AgentRow {
+                thread_id: "t1".into(),
+                title: "Automations".into(),
+                state: "active".into(),
+                updated_at: now,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let state = AgentWatchState::default();
+        let mut told = Vec::new();
+        for (status, started, completed) in [
+            ("failed", None, Some("T1")),
+            ("preparing", None, None),
+            ("failed", None, Some("T2")),
+            ("running", Some("T3"), None),
+            ("completed", Some("T3"), Some("T4")),
+        ] {
+            t3.reads.lock().unwrap().insert(
+                "t1".into(),
+                json!({
+                    "thread": {"status": status, "latestRunId": "run:1"},
+                    "recentRuns": [{"runId": "run:1", "startedAt": started, "completedAt": completed}],
+                    "items": [],
+                }),
+            );
+            // Seen, settled, reported; later than an idle agent's next check.
+            for _ in 0..3 {
+                now += IDLE_POLL_SECS;
+                state.scan(&client, &hub, &[], now, |_| true).await.unwrap();
+            }
+            // Posted: a key goes out once.
+            for n in client.pending_pushes().await.unwrap() {
+                told.push((n.key.clone(), n.state.clone()));
+                client.settle_push(&n.key, now).await.unwrap();
+            }
+        }
+        let told: Vec<_> = told.iter().map(|(k, s)| (k.as_str(), s.as_str())).collect();
+        assert_eq!(
+            told,
+            [
+                ("agent.finished:t1:run:1:T1", "failed"),
+                ("agent.finished:t1:run:1:T2", "failed"),
+                ("agent.finished:t1:run:1", "finished"),
+            ]
         );
     }
 

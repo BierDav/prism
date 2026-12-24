@@ -335,7 +335,7 @@ pub async fn still_current(
                     .list_thread_finishes(&[rocky_prism::THREAD_SENT])
                     .await?
                     .iter()
-                    .any(|r| n.key == format!("thread.finished:{}:{}", r.thread_id, r.run_id))
+                    .any(|r| id == crate::threads::turn(r))
         }
         _ => now - n.time <= PENDING_EVENT_MAX_AGE_SECS,
     })

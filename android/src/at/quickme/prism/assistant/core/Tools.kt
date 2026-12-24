@@ -162,6 +162,7 @@ object Tools {
         "list_threads" to "Looking at T3 threads",
         "read_thread" to "Reading the T3 thread",
         "send_message" to "Sending to the T3 thread",
+        "retry_thread" to "Retrying the T3 thread",
         "watch_thread" to "Watching the T3 thread",
         "list_watches" to "Looking at what is watched",
         "cancel_watch" to "Ending the watch",

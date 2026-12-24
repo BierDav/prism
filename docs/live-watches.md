@@ -214,6 +214,7 @@ remembered on the phone.
 | `POST /v1/live/inbox/ack` `{acks: [{key, version}]}` | device, replica | Mark rows read. |
 | `GET /v1/threads/{id}/read?view=messages\|changes&before=&limit=` | device | One page of a thread, newest first, with `earlierPosition` to read older items. `changes` shows file changes, diffs and commands. |
 | `POST /v1/threads/{id}/conversation` `{text, requestId, mode?}` | device | Send the owner's message. `mode` is `queue`, `steer`, `restart`, or `auto` (the default for older apps). The answer includes T3's `delivery`. |
+| `POST /v1/threads/{id}/retry` `{requestId}` | device | Have T3 prepare the thread's workspace again after that failed or was stopped, as Retry in T3 does ([prism-api.md](prism-api.md), "Threads"). |
 | `POST /v1/threads/{id}/reports` | dev host | The REST form of `report`. |
 
 Rows (`live_watches`, `live_inbox`, `live_inbox_acks`, schema 15) are kept
