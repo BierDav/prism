@@ -22,12 +22,14 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
@@ -67,6 +69,7 @@ import at.quickme.prism.assistant.core.MapLayout
 import at.quickme.prism.assistant.core.MapParts
 import at.quickme.prism.assistant.core.PrismCatalog
 import at.quickme.prism.ui.BrandFamily
+import at.quickme.prism.ui.cutoutSides
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.maps.CameraUpdateFactory
@@ -124,9 +127,10 @@ internal fun PlacesMap(content: MapParts.Content, modifier: Modifier = Modifier)
             Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
                 Column(Modifier.fillMaxSize()) {
                     MapCanvas(drawn, interactive = true, Modifier.weight(1f).fillMaxWidth())
-                    WalkWarning(drawn, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                    WalkWarning(drawn, Modifier.windowInsetsPadding(WindowInsets.cutoutSides).padding(horizontal = 16.dp, vertical = 8.dp))
                 }
-                FilledTonalIconButton(onClick = { full = false }, modifier = Modifier.align(Alignment.TopStart).padding(8.dp)) {
+                // The map itself goes on under the camera's hole.
+                FilledTonalIconButton(onClick = { full = false }, modifier = Modifier.align(Alignment.TopStart).windowInsetsPadding(WindowInsets.cutoutSides).padding(8.dp)) {
                     Icon(Icons.Rounded.Close, "Close")
                 }
             }
