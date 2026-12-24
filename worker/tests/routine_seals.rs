@@ -49,14 +49,13 @@ fn depth(replica: &Path) -> i64 {
     .expect("depth")
 }
 
-async fn write(client: &PrismClient, other: &PrismClient, round: &str) {
-    for i in 0..WRITES {
-        client
-            .set_setting(&format!("{round}.{i}"), "1", NOW)
-            .await
-            .expect("write");
+async fn write(client: &PrismClient, other: &PrismClient, round: &str, writes: usize) {
+    for i in 0..writes {
+        if let Err(err) = client.set_setting(&format!("{round}.{i}"), "1", NOW).await {
+            panic!("write {i} of {round}: {err}");
+        }
     }
-    let last = format!("{round}.{}", WRITES - 1);
+    let last = format!("{round}.{}", writes - 1);
     wait_until("the other admin has the writes", || async {
         matches!(other.get_setting(&last).await, Ok(Some(_)))
     })
@@ -66,7 +65,7 @@ async fn write(client: &PrismClient, other: &PrismClient, round: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn admins_seal_routinely_only_when_told_to() {
+async fn an_admin_leaves_routine_seals_to_the_other() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (one, two) = (dir.path().join("one"), dir.path().join("two"));
     let (a, b) = (loopback().await, loopback().await);
@@ -99,17 +98,23 @@ async fn admins_seal_routinely_only_when_told_to() {
     })
     .await;
     // The promotion itself is a member change, which Rocky may seal for.
-    write(&first, &second, "settle").await;
+    write(&first, &second, "settle", 5).await;
 
     let before = depth(&one);
-    write(&first, &second, "off").await;
+    write(&first, &second, "off", WRITES).await;
     assert_eq!(depth(&one), before, "neither admin seals routinely");
 
     first.close().await.expect("close");
     second.close().await.expect("close");
+    // One seals, the other follows it. Two that seal can lose to each other.
     seal_routinely(true);
     let first = open(&one, &a).await.expect("reopen");
+    seal_routinely(false);
     let second = open(&two, &b).await.expect("reopen");
-    write(&first, &second, "on").await;
-    wait_until("an admin seals", || async { depth(&one) > before }).await;
+    write(&first, &second, "on", WRITES).await;
+    wait_until("the one that seals did", || async { depth(&one) > before }).await;
+    wait_until("the other follows its seal", || async {
+        depth(&two) >= depth(&one)
+    })
+    .await;
 }
