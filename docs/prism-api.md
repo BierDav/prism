@@ -424,13 +424,25 @@ project fields omitted.
 
 `GET /v1/threads/search?q=&limit=` on the worker searches every machine's T3
 with T3's own search: titles, branches, pull requests, projects and messages,
-without archived and subagent threads. It answers `{threads, unanswered}`.
+without archived and subagent threads. It answers `{threads, more, unanswered}`.
 Each thread has `id`, `environmentId`, `host`, `title`, `source` (`title`,
 `user` or `assistant`: where it matched), and for a message `snippet` and
 `at`. A query of several words also finds threads with only some of them,
 after those with all; their `words` name them, rarer words first in rank.
-`unanswered` names the machines that weren't searched. It needs a configured
+`more` says that others match too. `unanswered` names the machines that
+weren't searched. It needs a configured
 device's token and logs neither the query nor what it found.
+
+Without `q` it lists every open thread on every machine, read from T3 now:
+those the owner has not settled, snoozed or archived, without subagents and
+the copies left behind when a thread moves. Each has `id`, `environmentId`,
+`host`, `title`, `status` (T3's), `updatedAt` and `state`: `asks` (a question
+or an approval), `ended` (its turn is over, so it waits for the owner) or
+`working` (a turn runs, or its own background work will start the next one).
+Those that wait for the owner come first, each group newest change first,
+with the start and end of what they last said (`starts`, `ends`; the first 40,
+and empty when T3 didn't answer in time). The list is never cut short;
+`unanswered` names the machines that are missing from it.
 
 For a thread started directly in T3, Prism Live uses
 `GET /v1/threads/{id}/conversation` on the worker to read its title, current
@@ -457,8 +469,8 @@ above for threads Prism launched.
 prepare the thread's workspace again after that failed ("Workspace
 preparation failed") or was stopped, so its task never started: the Retry
 button on the thread's status page in a chat, and the assistant's and Live's
-`retry_thread`. It works for the agents Prism launched and for any thread the
-scans know. The worker sends T3 the command T3's own Retry sends
+`retry_thread`. It works for the agents Prism launched and for any thread on
+a T3 Prism reaches. The worker sends T3 the command T3's own Retry sends
 (`prepared-run.retry`, through the client API session of the thread's
 machine), for the newest run that failed before it started. `200`: T3 is at
 it, in the same thread and run. `409`: T3 has nothing to prepare again there.

@@ -231,19 +231,6 @@ async fn a_thread_prism_never_saw_opens_and_one_nobody_has_is_not_found() {
     assert!(out["error"].as_str().unwrap().contains("david-mb"), "{out}");
 }
 
-#[tokio::test]
-async fn a_message_goes_to_no_copy_when_two_machines_have_the_thread() {
-    let r = rig().await;
-    holds(&r.own, "thread-moved", "the copy left behind");
-    holds(&r.mini, "thread-moved", "the thread");
-    let send = json!({"text": "go on", "requestId": "r1"});
-    let (status, _) = r
-        .call("POST", "/v1/threads/thread-moved/conversation", Some(send))
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert!(r.own.sends.lock().unwrap().is_empty() && r.mini.sends.lock().unwrap().is_empty());
-}
-
 /// Prism's list matched titles only: a thread named after what it was asked
 /// stayed hidden from a search for what it was about.
 #[tokio::test]
@@ -287,28 +274,174 @@ async fn a_search_covers_every_machine_and_the_words_of_a_longer_query() {
     assert_eq!(some["host"], "david-mm");
     assert_eq!(out["unanswered"], json!([]));
 
+    assert_eq!(out["more"], false);
+
+    // One machine's many matches don't push out the others'.
+    finds(
+        &r.own,
+        "soil",
+        &[("a-1", "user"), ("a-2", "user"), ("a-3", "title")],
+    );
+    finds(&r.mini, "soil", &[("b-1", "user"), ("b-2", "user")]);
+    let (_, out) = r.search("soil&limit=4").await;
+    assert_eq!(ids(&out), ["a-3", "a-1", "b-1", "a-2"], "{out}");
+    assert_eq!(out["more"], true);
+    // Nor when they only have one of the words.
+    let (_, out) = r.search("soil%20irrigation&limit=4").await;
+    assert_eq!(ids(&out), ["a-3", "a-1", "b-1", "a-2"], "{out}");
+
     let (status, out) = r.search("nothing").await;
     assert_eq!((status, ids(&out).len()), (StatusCode::OK, 0));
     let (status, _) = r.search("x").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+fn opens(t3: &FakeT3, id: &str, status: &str, updated: &str, more: Value) {
+    let mut row = json!({"threadId": id, "title": format!("Title {id}"), "status": status,
+        "waitingForInput": false, "updatedAt": format!("2027-01-15T{updated}:00.000Z"),
+        "link": format!("[t](t3-thread://v2/env-of-{id}/{id})")});
+    for (key, value) in more.as_object().unwrap() {
+        row[key] = value.clone();
+    }
+    t3.listed.lock().unwrap().push(row);
+}
+
+/// Asked what needed the owner, the assistant saw the running threads and
+/// some of Prism's own agents: the list ended there, and 13 of the 18
+/// threads that waited for the owner weren't on it (2026-12-24).
+#[tokio::test]
+async fn without_words_every_open_thread_is_listed_those_that_need_the_owner_first() {
+    let r = rig().await;
+    for n in 0..25 {
+        opens(&r.own, &format!("run-{n}"), "running", "09:00", json!({}));
+    }
+    opens(&r.own, "builds", "waiting", "09:30", json!({}));
+    opens(&r.own, "older", "completed", "07:00", json!({}));
+    opens(
+        &r.own,
+        "moved",
+        "interrupted",
+        "08:59",
+        json!({"movedTo": {"threadId": "x"}}),
+    );
+    opens(
+        &r.own,
+        "settled",
+        "completed",
+        "08:58",
+        json!({"settled": true}),
+    );
+    opens(
+        &r.own,
+        "later",
+        "completed",
+        "08:57",
+        json!({"snoozed": true}),
+    );
+    opens(&r.mini, "broke", "failed", "08:00", json!({}));
+    opens(
+        &r.mini,
+        "asks",
+        "running",
+        "06:00",
+        json!({"waitingForInput": true}),
+    );
+    let long = format!("It is done.{}Shall I merge it?", " And so on.".repeat(200));
+    holds(&r.own, "older", &long);
+    holds(&r.mini, "asks", "Which colour?");
+    r.client.refuse_storage().await.unwrap();
+
+    let (status, out) = r.search("").await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let listed = ids(&out);
+    assert_eq!(listed[..4], ["asks", "broke", "older", "builds"], "{out}");
+    assert_eq!(listed.len(), 29);
+    let thread = |at: usize| &out["threads"][at];
+    assert_eq!(
+        (
+            &thread(0)["state"],
+            &thread(0)["starts"],
+            &thread(0)["host"]
+        ),
+        (&json!("asks"), &json!("Which colour?"), &json!("david-mm"))
+    );
+    // Its message couldn't be read: listed all the same.
+    assert_eq!(
+        (
+            &thread(1)["state"],
+            &thread(1)["status"],
+            &thread(1)["ends"]
+        ),
+        (&json!("ended"), &json!("failed"), &json!(""))
+    );
+    let (starts, ends) = (&thread(2)["starts"], &thread(2)["ends"]);
+    assert!(
+        starts.as_str().unwrap().starts_with("It is done."),
+        "{starts}"
+    );
+    assert!(
+        ends.as_str().unwrap().ends_with("Shall I merge it?"),
+        "{ends}"
+    );
+    assert_eq!(thread(2)["environmentId"], "env-of-older");
+    assert_eq!(thread(3)["state"], "working");
+    assert_eq!(out["unanswered"], json!([]));
+
+    link(&r.own, "env-mac", "david-mb", "offline", &FakeT3::default());
+    let (_, out) = r.search("").await;
+    assert_eq!(
+        (ids(&out).len(), &out["unanswered"]),
+        (29, &json!(["david-mb"]))
+    );
+}
+
 /// One machine that hangs costs its own answer, not those of the machines
-/// linked by the same T3. Waits [`CALL_WAIT`] for real: with a paused clock
-/// the answers on the sockets would lose to the timeout.
+/// linked by the same T3, and one wait however many ways lead to it. Waits
+/// [`CALL_WAIT`] for real: with a paused clock the answers on the sockets
+/// would lose to the timeout.
 #[tokio::test]
 async fn a_search_names_the_machines_that_did_not_answer() {
     let r = rig().await;
     finds(&r.own, "garden", &[("thread-garden", "title")]);
+    opens(&r.own, "open", "completed", "09:00", json!({}));
     r.mini.stalled.store(true, Ordering::SeqCst);
+    link(&r.own, "env-mini-2", "david-mm", "reachable", &r.mini);
     link(&r.own, "env-mac", "david-mb", "offline", &FakeT3::default());
-    let (status, out) = r.search("garden").await;
+    let began = std::time::Instant::now();
+    let ((status, out), (_, open)) = tokio::join!(r.search("garden"), r.search(""));
+    assert!(began.elapsed() < CALL_WAIT * 3 / 2, "{:?}", began.elapsed());
+    assert_eq!(
+        (ids(&open), &open["unanswered"]),
+        (vec!["open"], &json!(["david-mb", "david-mm"])),
+        "{open}"
+    );
     assert_eq!(
         (status, ids(&out)),
         (StatusCode::OK, vec!["thread-garden"]),
         "{out}"
     );
     assert_eq!(out["unanswered"], json!(["david-mb", "david-mm"]));
+}
+
+/// The links say which machines there are. Without them a thread elsewhere is
+/// not "not found", and a list of the rest isn't all of them.
+#[tokio::test]
+async fn machines_nobody_could_name_are_missed_not_forgotten() {
+    let r = rig().await;
+    opens(&r.own, "open", "completed", "09:00", json!({}));
+    holds(&r.mini, "thread-mini", "from david-mm");
+    r.own.failing_tools.lock().unwrap().insert(
+        "t3_environment_links".into(),
+        ("orchestration_error".into(), "no".into()),
+    );
+    let (_, out) = r.search("").await;
+    assert_eq!(
+        (ids(&out), &out["unanswered"]),
+        (vec!["open"], &json!(["the linked machines"])),
+        "{out}"
+    );
+    let (status, out) = r.read("thread-mini").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{out}");
 }
 
 #[tokio::test]
@@ -334,7 +467,8 @@ async fn a_search_needs_a_configured_device() {
 ///   cargo test -p prism-worker --lib thread_reach::tests::real_t3 -- --ignored --nocapture
 /// ```
 ///
-/// Each query must find its thread and each thread must open. It prints IDs,
+/// Each query must find its thread, each thread must open, and the open
+/// threads must be listed. It prints IDs,
 /// machines, counts and times, never what a thread says.
 #[tokio::test]
 #[ignore = "needs a real T3"]
@@ -389,6 +523,29 @@ async fn real_t3_threads_are_found_and_opened_without_the_replica() {
         if at.is_none() {
             missed.push(find.to_string());
         }
+    }
+    let began = std::time::Instant::now();
+    let (status, out) = r.search("").await;
+    let count = |state: &str| {
+        let of = |t: &&Value| t["state"] == state;
+        out["threads"]
+            .as_array()
+            .map_or(0, |a| a.iter().filter(of).count())
+    };
+    eprintln!(
+        "open: {status} in {:?}, {} ask, {} ended, {} working, {} without words, unanswered {}",
+        began.elapsed(),
+        count("asks"),
+        count("ended"),
+        count("working"),
+        out["threads"].as_array().map_or(0, |a| a
+            .iter()
+            .filter(|t| t["state"] != "working" && t["starts"] == "")
+            .count()),
+        out["unanswered"]
+    );
+    if status != StatusCode::OK || ids(&out).is_empty() {
+        missed.push("the open threads".into());
     }
     for thread in env("LIVE_T3_READS").split(';') {
         let began = std::time::Instant::now();

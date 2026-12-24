@@ -1,6 +1,6 @@
 //! Reaching the owner's T3 threads on every machine: by ID ([`read`],
-//! [`route`]) and by what they say ([`search_threads`], `GET
-//! /v1/threads/search`).
+//! [`route`]), by what they say and by who has to act on them
+//! ([`search_threads`], `GET /v1/threads/search`).
 //!
 //! Prism's own rows (`running_threads`, `thread_finishes`) name the machine
 //! of a thread the scans saw lately, and that machine is asked first. They
@@ -39,9 +39,12 @@ use tokio::time::timeout;
 /// The phone gives a request 25 s. A busy replica, a machine that sleeps and
 /// the machines after it have to fit in it.
 const STORAGE_WAIT: Duration = Duration::from_secs(2);
-const LINKS_WAIT: Duration = Duration::from_secs(4);
+/// T3 tries each link for up to 3 s before it answers.
+const LINKS_WAIT: Duration = Duration::from_secs(5);
+/// For one machine, whatever ways lead to it.
 const CALL_WAIT: Duration = Duration::from_secs(6);
 const WORDS_WAIT: Duration = Duration::from_secs(6);
+const EXCERPTS_WAIT: Duration = Duration::from_secs(6);
 
 /// Threads one T3 lists per search, and what a search answers by default.
 const SEARCH_LIMIT: usize = 20;
@@ -49,6 +52,17 @@ const SEARCH_LIMIT: usize = 20;
 const SEARCH_WORDS: usize = 5;
 /// T3's own bounds for a query, in characters.
 const QUERY_CHARS: std::ops::RangeInclusive<usize> = 2..=200;
+
+/// T3 statuses of a thread that needs nobody now: a turn runs, or background
+/// work or a watched pull request it waits for will start the next one.
+const WORKING: [&str; 5] = ["preparing", "queued", "starting", "running", "waiting"];
+/// Threads whose last message an open listing quotes, and reads at a time.
+const EXCERPTS: usize = 40;
+const EXCERPT_READS: usize = 8;
+/// How much of that message: its start says what came of it, its end what
+/// the thread wants from the owner.
+const EXCERPT_START: usize = 200;
+const EXCERPT_END: usize = 450;
 
 /// The secret name this host's own T3 token goes by in [`Reach`]'s hubs.
 const LOCAL_SECRET: &str = "PRISM_HOST_T3_MCP";
@@ -197,8 +211,8 @@ impl Reach {
         direct.sort_by_key(|m| self.local.as_ref() != Some(m));
         let links = join_all(direct.iter().map(|m| async move {
             match timeout(LINKS_WAIT, self.hub().environment_links(m)).await {
-                Ok(Ok(links)) => links,
-                _ => Vec::new(),
+                Ok(Ok(links)) => Some(links),
+                _ => None,
             }
         }))
         .await;
@@ -209,8 +223,19 @@ impl Reach {
                 routes: vec![(m.clone(), String::new())],
             })
             .collect();
+        // Nobody could say which machines there are: they must not pass for asked.
+        if !direct.is_empty() && links.iter().all(Option::is_none) {
+            out.push(Machine {
+                host: "the linked machines".into(),
+                routes: Vec::new(),
+            });
+        }
         for (client, links) in direct.iter().zip(links) {
-            for link in links.into_iter().filter(|l| !l.environment_id.is_empty()) {
+            for link in links
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|l| !l.environment_id.is_empty())
+            {
                 let host = hub.link_host(&link.label);
                 let at = match out.iter().position(|m| m.host.eq_ignore_ascii_case(&host)) {
                     Some(at) => at,
@@ -230,30 +255,41 @@ impl Reach {
         out
     }
 
-    /// Asks one machine's T3, by its routes in turn until one answers.
+    /// Asks one machine's T3, by its routes in turn. They share one wait, as a
+    /// machine that hangs mostly does so on every route: only a route that
+    /// fails at once leaves time for the next.
     async fn ask(&self, machine: &Machine, tool: &str, args: &Value) -> Asked {
-        for (client, via) in &machine.routes {
-            let hub = self.hub();
-            let why = match timeout(CALL_WAIT, hub.call(client, via, tool, args.clone())).await {
-                Ok(Ok(value)) => {
-                    return Asked::Answer {
-                        client: client.clone(),
-                        via: via.clone(),
-                        value,
-                    };
-                }
-                Ok(Err(err)) if err.code() == THREAD_NOT_FOUND => return Asked::NoThread,
-                // A tool's message may quote what it was asked.
-                Ok(Err(T3Error::Tool { code, .. })) => format!("T3 refused it ({code})"),
-                Ok(Err(err)) => err.to_string(),
-                Err(_) => "no answer in time".into(),
-            };
+        let failed = |client: &str, why: &str| {
             eprintln!(
                 "prism-worker: {tool} on {} through {client} failed: {why}",
                 machine.host
             );
-        }
-        Asked::Silent
+        };
+        let tries = async {
+            for (client, via) in &machine.routes {
+                match self.hub().call(client, via, tool, args.clone()).await {
+                    Ok(value) => {
+                        return Asked::Answer {
+                            client: client.clone(),
+                            via: via.clone(),
+                            value,
+                        };
+                    }
+                    Err(err) if err.code() == THREAD_NOT_FOUND => return Asked::NoThread,
+                    // T3's messages may quote what it was asked.
+                    Err(T3Error::Tool { code, .. }) => {
+                        failed(client, &format!("T3 refused it ({code})"));
+                    }
+                    Err(T3Error::Other(_)) => failed(client, "no usable answer"),
+                    Err(err) => failed(client, &err.to_string()),
+                }
+            }
+            Asked::Silent
+        };
+        timeout(CALL_WAIT, tries).await.unwrap_or_else(|_| {
+            failed("its T3s", "no answer in time");
+            Asked::Silent
+        })
     }
 
     /// Reads the thread wherever it is: the first T3 that has it.
@@ -274,38 +310,6 @@ impl Reach {
             }
         }
         Err(nowhere(&machines, silent))
-    }
-
-    /// The one machine that has the thread, asking all of them: a message
-    /// must not go to a copy another machine left behind.
-    async fn find_only(&self, id: &str) -> Result<ThreadRoute, Unreached> {
-        let args = json!({"threadId": id, "view": "messages", "limit": 1, "maxCharsPerItem": 1});
-        let machines = self.machines().await;
-        let answers = join_all(
-            machines
-                .iter()
-                .map(|m| self.ask(m, "t3_thread_read", &args)),
-        )
-        .await;
-        let mut found = Vec::new();
-        let mut silent = Vec::new();
-        for (machine, answer) in machines.iter().zip(answers) {
-            match answer {
-                Asked::Answer { client, via, value } => {
-                    found.push(route_of(machine, client, via, &value));
-                }
-                Asked::NoThread => {}
-                Asked::Silent => silent.push(machine.host.clone()),
-            }
-        }
-        if found.len() > 1 {
-            let hosts: Vec<&str> = found.iter().map(|r| r.host.as_str()).collect();
-            return Err(Unreached::Conflict(format!(
-                "Multiple hosts have thread {id}: {}.",
-                hosts.join(", ")
-            )));
-        }
-        found.pop().ok_or_else(|| nowhere(&machines, silent))
     }
 }
 
@@ -419,7 +423,11 @@ pub(crate) async fn route(state: &AppState, id: &str) -> Result<(ThreadRoute, T3
     let reach = Reach::of(state).await;
     let route = match recorded_route(state, &reach, id).await? {
         Some(route) => route,
-        None => reach.find_only(id).await?,
+        None => {
+            let args =
+                json!({"threadId": id, "view": "messages", "limit": 1, "maxCharsPerItem": 1});
+            reach.find(&args).await?.0
+        }
     };
     Ok((route, reach.hub()))
 }
@@ -440,6 +448,8 @@ struct Hit {
     host: String,
     /// T3's match: `{threadId, title, link, source, snippet?, messageCreatedAt?}`.
     found: Value,
+    /// Its place in its machine's answer.
+    rank: usize,
     /// The whole query matched, not only some of its words.
     whole: bool,
     words: Vec<String>,
@@ -470,16 +480,18 @@ fn matches(value: &Value) -> impl Iterator<Item = &Value> {
         .filter(|m| m["threadId"].as_str().is_some_and(|id| !id.is_empty()))
 }
 
-/// The threads the whole query matched, in T3's order per machine (titles
-/// before messages), then those with only some of its words.
+/// The threads the whole query matched, then those with only some of its
+/// words, the rarer ones first. Among equals titles come before messages, and
+/// the machines take turns, each in its T3's order.
 fn rank(whole: Vec<(String, Value)>, by_word: Vec<(String, String, Value)>) -> Vec<Hit> {
     let mut hits: Vec<Hit> = Vec::new();
     let mut at: BTreeMap<String, usize> = BTreeMap::new();
-    let mut add = |host: &str, found: &Value| {
+    let mut add = |host: &str, rank: usize, found: &Value| {
         *at.entry(text(found, "threadId")).or_insert_with(|| {
             hits.push(Hit {
                 host: host.into(),
                 found: found.clone(),
+                rank,
                 ..Hit::default()
             });
             hits.len() - 1
@@ -487,13 +499,13 @@ fn rank(whole: Vec<(String, Value)>, by_word: Vec<(String, String, Value)>) -> V
     };
     let whole: Vec<usize> = whole
         .iter()
-        .flat_map(|(host, v)| matches(v).map(move |m| (host, m)))
-        .map(|(host, m)| add(host, m))
+        .flat_map(|(host, v)| matches(v).enumerate().map(move |(rank, m)| (host, rank, m)))
+        .map(|(host, rank, m)| add(host, rank, m))
         .collect();
     let mut threads_with: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (host, word, value) in &by_word {
-        for m in matches(value) {
-            let hit = add(host, m);
+        for (rank, m) in matches(value).enumerate() {
+            let hit = add(host, rank, m);
             threads_with.entry(word.clone()).or_default().push(hit);
         }
     }
@@ -519,6 +531,7 @@ fn rank(whole: Vec<(String, Value)>, by_word: Vec<(String, String, Value)>) -> V
                 }
             })
             .then_with(|| title(b).cmp(&title(a)))
+            .then_with(|| a.rank.cmp(&b.rank))
     });
     hits
 }
@@ -527,7 +540,9 @@ fn rank(whole: Vec<(String, Value)>, by_word: Vec<(String, String, Value)>) -> V
 /// that match by title, branch, pull request, project or message, archived
 /// and subagent threads left out. A query of several words also finds the
 /// threads with only some of them (`words` says which), after the full
-/// matches. `unanswered` names the machines that weren't searched.
+/// matches. `more` says that others match too, `unanswered` names the
+/// machines that weren't searched. Without a query, every open thread
+/// ([`open_threads`]).
 pub(crate) async fn search_threads(
     State(state): State<AppState>,
     device: Option<Extension<DeviceIdentity>>,
@@ -541,6 +556,9 @@ pub(crate) async fn search_threads(
         );
     }
     let query = q.q.trim();
+    if query.is_empty() {
+        return open_threads(&Reach::of(&state).await).await;
+    }
     if !QUERY_CHARS.contains(&query.chars().count()) {
         return error(
             StatusCode::BAD_REQUEST,
@@ -599,8 +617,15 @@ pub(crate) async fn search_threads(
     .await
     .into_iter()
     .flatten()
-    .collect();
-    let threads: Vec<Value> = rank(whole, by_word)
+    .collect::<Vec<_>>();
+    let cut = whole
+        .iter()
+        .map(|(_, v)| v)
+        .chain(by_word.iter().map(|(_, _, v)| v))
+        .any(|v| matches(v).count() >= SEARCH_LIMIT);
+    let hits = rank(whole, by_word);
+    let more = cut || hits.len() > limit;
+    let threads: Vec<Value> = hits
         .into_iter()
         .take(limit)
         .map(|h| {
@@ -613,6 +638,161 @@ pub(crate) async fn search_threads(
                 "snippet": h.found["snippet"],
                 "at": h.found["messageCreatedAt"],
                 "words": if h.whole { Value::Null } else { json!(h.words) },
+            })
+        })
+        .collect();
+    unanswered.sort();
+    Json(json!({"threads": threads, "more": more, "unanswered": unanswered})).into_response()
+}
+
+// --- Open threads ----------------------------------------------------------
+
+/// A thread the owner has neither settled, snoozed nor archived.
+struct Open {
+    host: String,
+    client: String,
+    via: String,
+    /// `asks` (a question or an approval), `ended` (its turn is over: the
+    /// owner's move) or `working`.
+    state: &'static str,
+    /// T3's row of it (`t3_thread_list`).
+    listed: Value,
+    /// Its last message's start and end.
+    said: Option<(String, String)>,
+}
+
+impl Reach {
+    /// The machine's open threads; None when its T3 didn't answer. A copy
+    /// left behind when a thread moved to another machine isn't one.
+    async fn open_on(&self, machine: &Machine) -> Option<Vec<Open>> {
+        let mut args = json!({"allProjects": true, "settled": false, "snoozed": false,
+                              "includeSubagents": false, "limit": 100});
+        let mut out = Vec::new();
+        // T3 cuts a page by size too.
+        loop {
+            let Asked::Answer { client, via, value } =
+                self.ask(machine, "t3_thread_list", &args).await
+            else {
+                return None;
+            };
+            for t in value["threads"].as_array().into_iter().flatten() {
+                if !t["movedTo"].is_null() {
+                    continue;
+                }
+                out.push(Open {
+                    host: machine.host.clone(),
+                    client: client.clone(),
+                    via: via.clone(),
+                    state: if t["waitingForInput"] == true {
+                        "asks"
+                    } else if WORKING.contains(&t["status"].as_str().unwrap_or_default()) {
+                        "working"
+                    } else {
+                        "ended"
+                    },
+                    listed: t.clone(),
+                    said: None,
+                });
+            }
+            match value["nextCursor"].as_i64() {
+                Some(next) if Some(next) > args["cursor"].as_i64() => args["cursor"] = json!(next),
+                _ => return Some(out),
+            }
+        }
+    }
+
+    /// The start and end of what the thread last said.
+    async fn last_said(&self, t: &Open) -> Option<(String, String)> {
+        let args = json!({"threadId": t.listed["threadId"], "view": "messages", "limit": 3,
+                          "maxCharsPerItem": 20_000});
+        let read = self
+            .hub()
+            .call(&t.client, &t.via, "t3_thread_read", args)
+            .await
+            .ok()?;
+        let last = read["items"]
+            .as_array()?
+            .iter()
+            .filter(|i| i["type"] == "assistant_message")
+            .max_by_key(|i| i["position"].as_i64())?;
+        Some(excerpt(last["text"].as_str()?))
+    }
+}
+
+/// `text`'s start, and its end when that leaves something out.
+fn excerpt(text: &str) -> (String, String) {
+    let text: Vec<char> = text.trim().chars().collect();
+    if text.len() <= EXCERPT_START + EXCERPT_END {
+        return (text.into_iter().collect(), String::new());
+    }
+    (
+        text[..EXCERPT_START].iter().collect(),
+        text[text.len() - EXCERPT_END..].iter().collect(),
+    )
+}
+
+/// Every open thread on every machine: those that need the owner first (they
+/// ask, or their turn ended) with what they last said, then those working,
+/// each newest change first.
+async fn open_threads(reach: &Reach) -> Response {
+    let machines = reach.machines().await;
+    let answers = join_all(
+        machines
+            .iter()
+            .map(|m| async move { timeout(CALL_WAIT, reach.open_on(m)).await.ok().flatten() }),
+    )
+    .await;
+    let mut threads = Vec::new();
+    let mut unanswered = Vec::new();
+    for (machine, answer) in machines.iter().zip(answers) {
+        match answer {
+            Some(open) => threads.extend(open),
+            None => unanswered.push(machine.host.clone()),
+        }
+    }
+    if unanswered.len() == machines.len() {
+        return Unreached::Silent(unanswered).into_response();
+    }
+    // The times are T3's, all in UTC and of one form.
+    threads.sort_by_key(|t| std::cmp::Reverse(text(&t.listed, "updatedAt")));
+    threads.sort_by_key(|t| {
+        ["asks", "ended", "working"]
+            .iter()
+            .position(|s| *s == t.state)
+    });
+    let reads: Vec<_> = threads
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.state != "working")
+        .take(EXCERPTS)
+        .map(|(at, t)| async move { (at, reach.last_said(t).await) })
+        .collect();
+    let mut reads = futures_util::stream::iter(reads).buffer_unordered(EXCERPT_READS);
+    let mut said = BTreeMap::new();
+    let _ = timeout(EXCERPTS_WAIT, async {
+        while let Some((at, words)) = reads.next().await {
+            said.insert(at, words);
+        }
+    })
+    .await;
+    drop(reads);
+    for (at, words) in said {
+        threads[at].said = words;
+    }
+    let threads: Vec<Value> = threads
+        .into_iter()
+        .map(|t| {
+            let (starts, ends) = t.said.unwrap_or_default();
+            json!({
+                "id": t.listed["threadId"],
+                "environmentId": crate::threads::environment_from_link(&text(&t.listed, "link")),
+                "host": t.host,
+                "title": t.listed["title"],
+                "state": t.state,
+                "status": t.listed["status"],
+                "updatedAt": t.listed["updatedAt"],
+                "starts": starts,
+                "ends": ends,
             })
         })
         .collect();

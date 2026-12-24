@@ -11,6 +11,7 @@ import at.quickme.prism.shared.LiveInboxItem
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
 import at.quickme.prism.shared.T3Links
+import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -58,8 +59,9 @@ internal class ThreadTools(private val context: Context) {
     }
 
     private val specs = listOf(
-        schema("list_threads", "Find the owner's T3 threads on every machine by words in their title, branch, project or messages. Threads are mostly written in English and rarely named after their topic: search one or two words the thread itself would use, in English, and try other words before saying there is none.",
-            f("query", "One or two words, or empty to list recent threads")),
+        schema("list_threads", "The owner's T3 threads on every machine. With an empty query: every open thread, first all that wait for the owner (they ask something, or their turn ended, with what they last said), then those still working. Use that whenever the owner asks what needs them, what is next, what finished or what is going on. " +
+            "With words: the threads that have them in their title, branch, project or messages. Threads are mostly written in English and rarely named after their topic: search one or two words the thread itself would use, in English, and try other words before saying there is none.",
+            f("query", "Empty for every open thread, or one or two words to find one")),
         schema("read_thread", "Read a page of a T3 thread, newest first: its messages, or its file changes and commands (view `changes`) for a code walk. Pass `before` from the last page's earlierPosition for older items.",
             f("id", "Thread ID from list_threads"),
             opt("view", "messages (default) or changes", values = listOf("messages", "changes")),
@@ -78,10 +80,10 @@ internal class ThreadTools(private val context: Context) {
             opt("minutes", "How long to watch (1 to 1440, default 120)", type = "integer")),
         schema("list_watches", "List the owner's open watches and what T3 did with each."),
         schema("cancel_watch", "Cancel a watch the owner no longer wants.", f("watch_id", "Watch ID from list_watches")),
-        schema("check_inbox", "Read unread updates from watched threads. Call it when the owner asks for updates; nothing arrives by itself."),
+        schema("check_inbox", "Read unread updates from watched threads. Call it when the owner asks for updates; nothing arrives by itself. Only threads with a watch report here: what needs the owner is in list_threads."),
         schema("set_attention", "Set how Live treats updates: `focus` never speaks about them (they wait silently), `normal` may announce watches the owner opted in to, briefly, when the conversation is quiet.",
             Field("mode", "focus or normal", values = listOf("focus", "normal"))),
-        schema("list_questions", "Find pending questions from T3 threads, and approvals waiting in the Prism app."),
+        schema("list_questions", "Find the questions T3 threads asked with their question tool, and approvals waiting in the Prism app. Most threads end their turn and ask in their last message instead: list_threads with an empty query has those too."),
         schema("answer_question", "Submit the owner's explicit answers to a pending question. Use exact option labels where applicable.",
             f("id", "Request ID from list_questions"),
             f("answers", "JSON object mapping each question item ID to an array of answers; your own words in English")),
@@ -238,6 +240,14 @@ internal class ThreadTools(private val context: Context) {
     }
 
     private suspend fun listThreads(query: String): String {
+        val search = if (query.length == 1) ThreadList.Search.None else try {
+            ThreadList.Search.Answer(direct("GET", "/v1/threads/search?limit=20&q=${T3Links.encode(query.take(MAX_QUERY))}"))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            ThreadList.Search.Failed
+        }
+        if (query.isEmpty() && search is ThreadList.Search.Answer) return ThreadList.open(search.body, Instant.now())
         val known = try {
             PrismApi.call(context) {
                 val running = threads().map { ThreadList.Known(it.id, it.label, it.project, it.host, it.status, it.updatedAt, active = true) }
@@ -247,15 +257,8 @@ internal class ThreadTools(private val context: Context) {
             }
         } catch (e: PrismError) {
             // Without the phone's own list, Prism's search still finds threads.
-            if (query.length < MIN_QUERY) throw e
+            if (search !is ThreadList.Search.Answer) throw e
             emptyList()
-        }
-        val search = if (query.length < MIN_QUERY) ThreadList.Search.None else try {
-            ThreadList.Search.Answer(direct("GET", "/v1/threads/search?limit=20&q=${T3Links.encode(query.take(MAX_QUERY))}"))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            ThreadList.Search.Failed
         }
         return ThreadList.describe(query, known, search)
     }
@@ -391,7 +394,8 @@ internal class ThreadTools(private val context: Context) {
         }
         val waiting = if (approvals.isEmpty()) "" else
             "\n\n${approvals.size} approval(s) wait in the Prism app; they need the owner's signature there, not here."
-        return (text + waiting).trim().ifBlank { "No pending T3 questions." }
+        return (text + waiting).trim().ifBlank { "No pending T3 questions." } +
+            "\n\nThreads whose turn ended can wait for the owner without a question here: list_threads with an empty query has them."
     }
 
     private suspend fun direct(method: String, path: String, body: JsonObject? = null, requestId: String? = null): JsonObject =
@@ -458,8 +462,7 @@ internal class ThreadTools(private val context: Context) {
                 ". Report the failure without retrying."
         }
 
-        /** The bounds of Prism's search, in characters. */
-        private const val MIN_QUERY = 2
+        /** The longest query Prism's search takes, in characters (one alone is too short for it). */
         private const val MAX_QUERY = 200
 
         private val SEND_MODES = setOf("queue", "steer", "restart")
@@ -474,6 +477,8 @@ internal class ThreadTools(private val context: Context) {
                 "After the tools return, tell the owner what you found, what was confirmed, or what failed. If the tool says its data source is unavailable, report the failure without repeating the call. " +
                 "When the owner asks about T3 work, find the relevant thread, read its progress a page at a time, and discuss it; " +
                 "read_thread with view changes shows what a thread changed. If the destination is ambiguous, ask. " +
+                "When the owner asks what needs them, what is next or what finished, call list_threads with an empty query, not only list_questions or check_inbox. " +
+                "Say how many threads wait for them, then go through all of them, the newest first, not only those this conversation is about. " +
                 "When the owner wants to hear back from a thread later, use watch_thread with their condition; set announce only if they asked to be told out loud. " +
                 "Updates from watched threads never interrupt you: call check_inbox when the owner asks for updates, and say what came. " +
                 "If the owner asks for quiet or focus, call set_attention with focus. " +
