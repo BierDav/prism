@@ -127,6 +127,7 @@ fn read_answer(status: u16, body: &str) -> Result<Value, CallError> {
         .filter(|e| !e.is_null());
     let said = rpc_error
         .and_then(|e| e["message"].as_str())
+        .map(|m| rocky_prism::truncate(m, 1_000))
         .unwrap_or_default();
     if status >= 300 {
         let message = if said.is_empty() {

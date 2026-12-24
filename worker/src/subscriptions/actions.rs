@@ -7,12 +7,11 @@ use super::gateway::{self, CallError};
 use super::runtime::{FetchRequest, FetchResponse, Host, RunOutput};
 use crate::leader::LeaderWork;
 use crate::run_records::{RunLog, RunTracker};
-use futures_util::StreamExt;
 use rocky_prism::{
     ACTION_APPLIED, ACTION_APPLYING, ACTION_APPROVED, ACTION_EXPIRED, ACTION_FAILED, ACTION_NOTIFY,
     ACTION_PENDING, ACTION_RING, ACTION_UNKNOWN, ACTION_WITHDRAWN, Access, ActionWrite,
     NOTIFY_KEY_PREFIX, SubscriptionActionRow, SubscriptionEventRow, SubscriptionRow,
-    URGENCY_NORMAL, URGENCY_RING, URGENCY_SILENT, plan_actions,
+    URGENCY_NORMAL, URGENCY_RING, URGENCY_SILENT, URGENCY_URGENT, plan_actions, retry_unavailable,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,95 +29,156 @@ const MAX_RESULT_BYTES: usize = 8 * 1024;
 /// The most titles the notification about new proposals names.
 const MAX_TITLES: usize = 6;
 
-/// One pass over the actions still open: ends those that are over, rings,
-/// and calls the tools of what is approved and due.
-pub async fn apply(work: &LeaderWork) -> Result<(), String> {
+/// What to do with an open action now.
+enum Next {
+    Ring,
+    Call,
+    /// The opt-in that approved it is gone: the owner decides.
+    Ask,
+    /// It is over: its state, and why when it was to be done and wasn't.
+    End(&'static str, String),
+}
+
+/// The open actions something is to be done with at `now`, each with its
+/// subscription.
+async fn due(
+    work: &LeaderWork,
+    now: i64,
+) -> Result<Vec<(SubscriptionRow, SubscriptionActionRow, Next)>, String> {
+    let text = |e: rocky_prism::PrismError| e.to_string();
     let open = work
         .client
         .open_subscription_actions()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(text)?;
     // Most seconds: only what waits for the owner, without an end.
-    let now = (work.now)();
     if !open
         .iter()
         .any(|a| a.state != ACTION_PENDING || a.expired(now))
     {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let subs = work
-        .client
-        .list_subscriptions(true)
-        .await
-        .map_err(|e| e.to_string())?;
-    let options = work
-        .client
-        .subscription_options()
-        .await
-        .map_err(|e| e.to_string())?;
-    let states = work
-        .client
-        .subscription_states()
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut calls = Vec::new();
+    let subs = work.client.list_subscriptions(true).await.map_err(text)?;
+    let options = work.client.subscription_options().await.map_err(text)?;
+    let states = work.client.subscription_states().await.map_err(text)?;
+    let mut out = Vec::new();
     for action in open {
         // One this replica doesn't know (yet) is left alone.
         let Some(sub) = subs.iter().find(|s| s.id == action.subscription_id) else {
             continue;
         };
-        let close = |to: &'static str, why: &'static str| {
-            work.client.close_subscription_action(&action, to, why, now)
-        };
-        let done = if action.state == ACTION_APPLYING {
+        let held = action.state != ACTION_APPROVED || !sub.enabled;
+        let next = if action.state == ACTION_APPLYING {
             if now - action.updated_at < APPLY_TIMEOUT_SECS {
                 continue;
             }
-            close(
-                ACTION_UNKNOWN,
-                "Prism stopped while it was doing this. Check whether it was done.",
-            )
-            .await
+            let why = "Prism stopped while it was doing this. Check whether it was done.";
+            Next::End(ACTION_UNKNOWN, why.into())
         } else if sub.deleted {
-            close(ACTION_WITHDRAWN, "").await
+            Next::End(ACTION_WITHDRAWN, String::new())
         } else if action.expired(now) {
-            close(ACTION_EXPIRED, "").await
-        } else if action.state != ACTION_APPROVED || !sub.enabled || action.action.at > now {
+            let why = match action.error.as_str() {
+                _ if held => "",
+                "" => "Prism couldn't do it in time.",
+                error => error,
+            };
+            Next::End(ACTION_EXPIRED, why.into())
+        } else if held {
             continue;
         } else if action.automatic() && !still_allowed(sub, options.get(&sub.id), &action) {
-            close(ACTION_PENDING, "").await
+            // At once, not when it is due: the owner needs the time.
+            Next::Ask
+        } else if action.action.at > now {
+            continue;
         } else if action.action.kind == ACTION_RING {
-            work.client
-                .ring_subscription_action(&action, &ring_event(sub, &action, now), now)
-                .await
+            Next::Ring
         } else {
             // What nobody looked at goes out only on data that is current:
             // not while the subscription fails. A ring still rings.
             let failing = states.get(&sub.id).is_some_and(|s| s.last_status != "ok");
             let waits = !action.error.is_empty() && now - action.updated_at < RETRY_SECS;
-            if !waits && !(action.automatic() && failing) {
-                calls.push(action);
+            if waits || (action.automatic() && failing) {
+                continue;
             }
-            continue;
+            Next::Call
         };
-        if let Err(err) = done {
+        out.push((sub.clone(), action, next));
+    }
+    Ok(out)
+}
+
+/// One pass over the actions still open: rings, ends those that are over and
+/// asks about those no longer allowed. It waits for no tool ([`call_due`]).
+pub async fn apply(work: &LeaderWork) -> Result<(), String> {
+    let now = (work.now)();
+    let mut ask: BTreeMap<String, (SubscriptionRow, Vec<SubscriptionActionRow>)> = BTreeMap::new();
+    for (sub, action, next) in due(work, now).await? {
+        let (to, why, event) = match next {
+            Next::Call => continue,
+            Next::Ask => {
+                let (_, actions) = ask.entry(sub.id.clone()).or_insert((sub, Vec::new()));
+                actions.push(action);
+                continue;
+            }
+            Next::Ring => (
+                ACTION_APPLIED,
+                String::new(),
+                Some(ring_event(&sub, &action, now)),
+            ),
+            Next::End(to, why) => {
+                let event = (!why.is_empty()).then(|| trouble_event(&sub, &action, to, &why, now));
+                (to, why, event)
+            }
+        };
+        move_actions(work, &[action], to, &why, &Value::Null, event, now).await;
+    }
+    for (sub, actions) in ask.into_values() {
+        let titles: Vec<&str> = actions.iter().map(|a| a.action.title.as_str()).collect();
+        let event = asks(&sub, &titles, format!("{}-{now}-asks-again", sub.id), now);
+        move_actions(work, &actions, ACTION_PENDING, "", &Value::Null, event, now).await;
+    }
+    Ok(())
+}
+
+/// Calls the tools of what is approved and due, a few at a time, and says how
+/// many: what is left is looked at again, so a pause or an end still counts.
+pub async fn call_due(work: &LeaderWork) -> Result<usize, String> {
+    let calls: Vec<_> = due(work, (work.now)())
+        .await?
+        .into_iter()
+        .filter(|(_, _, next)| matches!(next, Next::Call))
+        .take(PARALLEL)
+        .collect();
+    let calls = calls
+        .iter()
+        .map(|(sub, action, _)| call_tool(work, sub, action));
+    Ok(futures_util::future::join_all(calls).await.len())
+}
+
+/// Moves `actions` on, with the notification about it. A failure is logged:
+/// the next pass finds them as they were.
+async fn move_actions(
+    work: &LeaderWork,
+    actions: &[SubscriptionActionRow],
+    to: &str,
+    error: &str,
+    result: &Value,
+    event: Option<SubscriptionEventRow>,
+    now: i64,
+) {
+    let moved = retry_unavailable(|| {
+        work.client
+            .move_subscription_actions(actions, to, error, result, event.as_ref(), now)
+    })
+    .await;
+    if let Err(err) = moved {
+        for action in actions {
             eprintln!(
-                "prism-worker: subscription action {} failed; retrying: {err}",
+                "prism-worker: subscription action {} is not {to} yet: {err}",
                 action.id
             );
         }
     }
-    futures_util::stream::iter(calls)
-        .for_each_concurrent(PARALLEL, |action| async move {
-            if let Err(err) = call_tool(work, &action).await {
-                eprintln!(
-                    "prism-worker: subscription action {} failed to record: {err}",
-                    action.id
-                );
-            }
-        })
-        .await;
-    Ok(())
 }
 
 /// Whether the owner's opt-in still covers an action it approved.
@@ -149,18 +209,66 @@ fn ring_event(
     }
 }
 
+/// The notification that something approved wasn't done, or maybe wasn't.
+fn trouble_event(
+    sub: &SubscriptionRow,
+    action: &SubscriptionActionRow,
+    state: &str,
+    why: &str,
+    now: i64,
+) -> SubscriptionEventRow {
+    let missed_ring = action.action.kind == ACTION_RING;
+    let what = match state {
+        _ if missed_ring => "Didn't ring",
+        ACTION_EXPIRED => "Not done in time",
+        ACTION_UNKNOWN => "Maybe not done",
+        _ => "Didn't work",
+    };
+    SubscriptionEventRow {
+        id: format!("action-{}-{state}-{now}", action.id),
+        subscription_id: sub.id.clone(),
+        title: rocky_prism::truncate(&format!("{what}: {}", action.action.title), 200),
+        body: rocky_prism::truncate(why, 1_000),
+        urgency: if missed_ring {
+            URGENCY_URGENT
+        } else {
+            quiet(sub)
+        }
+        .into(),
+        at: now,
+        ..Default::default()
+    }
+}
+
+/// Never louder than a regular notification.
+fn quiet(sub: &SubscriptionRow) -> &'static str {
+    if sub.urgency == URGENCY_SILENT {
+        URGENCY_SILENT
+    } else {
+        URGENCY_NORMAL
+    }
+}
+
 /// Calls an approved action's tool, once: it is claimed first, and an
 /// outcome nobody knows is never tried again by itself.
-async fn call_tool(work: &LeaderWork, action: &SubscriptionActionRow) -> Result<(), String> {
-    let text = |e: rocky_prism::PrismError| e.to_string();
-    if !work
-        .client
-        .claim_subscription_action(action, &work.worker, (work.now)())
-        .await
-        .map_err(text)?
-    {
-        return Ok(());
-    }
+async fn call_tool(work: &LeaderWork, sub: &SubscriptionRow, action: &SubscriptionActionRow) {
+    let now = (work.now)();
+    let claimed = retry_unavailable(|| {
+        work.client
+            .claim_subscription_action(action, &work.worker, now)
+    })
+    .await;
+    let claimed = match claimed {
+        Ok(Some(claimed)) => claimed,
+        Ok(None) => return,
+        Err(err) => {
+            eprintln!(
+                "prism-worker: claiming subscription action {} failed: {err}",
+                action.id
+            );
+            return;
+        }
+    };
     let log = RunLog::from_config(&work.cfg, &work.secrets);
     let mut run = RunTracker::start("subscription_action", &action.subscription_id, &work.worker);
     if let Some(log) = &log {
@@ -195,17 +303,10 @@ async fn call_tool(work: &LeaderWork, action: &SubscriptionActionRow) -> Result<
             format!("{why} Check whether it was done."),
         ),
     };
-    work.client
-        .finish_subscription_action(
-            &action.id,
-            &work.worker,
-            state,
-            &result,
-            &error,
-            (work.now)(),
-        )
-        .await
-        .map_err(text)
+    let now = (work.now)();
+    let event = matches!(state, ACTION_FAILED | ACTION_UNKNOWN)
+        .then(|| trouble_event(sub, &claimed, state, &error, now));
+    move_actions(work, &[claimed], state, &error, &result, event, now).await;
 }
 
 /// `result` as it is kept: whole, or the start of its text.
@@ -247,6 +348,16 @@ pub(crate) fn asks_event(
         .filter(|w| w.asks())
         .map(|w| w.row().action.title.as_str())
         .collect();
+    asks(sub, &titles, format!("{}-{run}-asks", sub.id), now)
+}
+
+/// The notification that `titles` wait for the owner, if any do.
+fn asks(
+    sub: &SubscriptionRow,
+    titles: &[&str],
+    id: String,
+    now: i64,
+) -> Option<SubscriptionEventRow> {
     let n = titles.len();
     if n == 0 {
         return None;
@@ -265,18 +376,12 @@ pub(crate) fn asks_event(
         format!("{n} actions")
     };
     Some(SubscriptionEventRow {
-        id: format!("{}-{run}-asks", sub.id),
+        id,
         subscription_id: sub.id.clone(),
         title: rocky_prism::truncate(&format!("{}: {things} to approve", sub.title), 200),
         body: rocky_prism::truncate(&lines.join("\n"), 1_000),
-        // Never louder than a regular notification: nothing happens until
-        // the owner looks.
-        urgency: if sub.urgency == URGENCY_SILENT {
-            URGENCY_SILENT
-        } else {
-            URGENCY_NORMAL
-        }
-        .into(),
+        // Nothing happens until the owner looks.
+        urgency: quiet(sub).into(),
         at: now,
         ..Default::default()
     })

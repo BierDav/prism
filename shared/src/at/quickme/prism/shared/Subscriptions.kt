@@ -156,8 +156,11 @@ data class SubscriptionAction(
     /** Waits for the owner. */
     val asks: Boolean get() = state == "pending"
 
-    /** It went wrong, or nobody knows how it went: the owner may have it done again. */
-    val troubled: Boolean get() = state == "failed" || state == "unknown"
+    /** It went wrong, nobody knows how it went, or it was approved and not done in time ([error] says why). */
+    val troubled: Boolean get() = state == "failed" || state == "unknown" || (state == "expired" && error.isNotEmpty())
+
+    /** The owner may have it done again. */
+    fun again(now: Long): Boolean = (state == "failed" || state == "unknown") && (expiresAt == 0L || now < expiresAt)
 
     /** Approved, and not done yet. */
     val coming: Boolean get() = state == "approved" || state == "applying"

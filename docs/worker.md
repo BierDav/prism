@@ -127,7 +127,13 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   subscription_id, title, body, url, urgency, at)`: the notifications they
   sent (a week). `subscription_tests(request_id, script, state_json, …,
   result_json, error)`: dry runs devices ask for (a day). See
-  "Subscriptions".
+  "Subscriptions". `subscription_options(subscription_id, config_json,
+  access_json, allowed_json, allowed_for, updated_at)`: a script's config, the
+  access it asks for and what of it the owner allowed.
+  `subscription_actions(action_id, subscription_id, action_key, kind, title,
+  detail, tool, arguments_json, run_at, expires_at, revision, state,
+  approved_by, claimed_by, result_json, error, created_at, updated_at,
+  seen_at)`: what they propose to do and what became of it (docs/automations.md).
 - `agent_activity(agent_id, state, steps_json, updated_at)`: latest steps and
   run state of each agent, refreshed by the leader's agent watcher (which also
   posts `agent.finished` when an agent completes). A step that showed a page

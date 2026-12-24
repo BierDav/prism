@@ -258,6 +258,7 @@ impl Rig {
 
     async fn apply(&self) {
         actions::apply(&self.work).await.expect("apply");
+        while actions::call_due(&self.work).await.expect("call") > 0 {}
         deliver(&self.work, self.now()).await.expect("deliver");
     }
 
@@ -743,9 +744,17 @@ async fn an_opt_in_is_scoped_and_ends_with_a_change() {
         .put_subscription_options("week", Some(config), None, r.now())
         .await
         .unwrap();
+    // The owner hears of it at once, not when the alarm should have rung.
+    let before = r.pushed().len();
+    r.apply().await;
+    let all = r.actions().await;
+    assert_eq!(all["online:2027-01-12"].state, "pending");
+    assert_eq!(all["alarm:2027-01-11"].state, "pending");
+    let asked = r.pushed().split_off(before);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].ends_with("actions to approve"), "{asked:?}");
     r.at(MONDAY_9);
     r.apply().await;
-    assert_eq!(r.actions().await["online:2027-01-12"].state, "pending");
     assert!(
         !r.gateway
             .writes()
@@ -906,6 +915,12 @@ async fn an_outcome_nobody_knows_is_never_tried_again() {
         action.error
     );
     assert_eq!(r.gateway.writes().len(), 1);
+    let told = r.pushed();
+    let told: Vec<_> = told.iter().filter(|p| p.contains("Maybe not")).collect();
+    assert_eq!(
+        told,
+        [&format!("normal Maybe not done: {}", action.action.title)]
+    );
     // The owner looked, and has it sent again.
     r.approve(&[key]).await;
     r.apply().await;
@@ -956,14 +971,37 @@ async fn pausing_holds_and_time_ends_what_was_approved() {
     r.client.put_subscription(&r.sub).await.unwrap();
     r.at(alarm + 15 * 60);
     r.apply().await;
-    assert_eq!(r.actions().await["alarm:2027-01-11"].state, "expired");
-    assert!(!r.pushed().iter().any(|p| p.starts_with("ring")));
+    let missed = r.actions().await.remove("alarm:2027-01-11").unwrap();
+    assert_eq!(
+        (missed.state.as_str(), missed.error.as_str()),
+        ("expired", "Prism couldn't do it in time.")
+    );
+    let pushed = r.pushed();
+    assert!(!pushed.iter().any(|p| p.starts_with("ring")));
+    assert!(pushed.contains(&format!("urgent Didn't ring: {}", missed.action.title)));
 
     // Deleted: what waited goes with it.
     r.client.delete_subscription("week", r.now()).await.unwrap();
     super::prune(&r.work).await.unwrap();
     assert!(r.actions().await.is_empty());
     assert!(r.client.subscription_options().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn calls_not_made_yet_still_heed_a_pause() {
+    let mut r = Rig::new("coursework", TUESDAY_20 - 3600).await;
+    r.allow_reads().await;
+    r.run().await;
+    let keys = ["todo:1", "todo:2", "todo:5", "todo:6", "todo:7", "todo:8"];
+    r.approve(&keys).await;
+    // Rings and ends wait for no tool.
+    actions::apply(&r.work).await.unwrap();
+    assert!(r.gateway.writes().is_empty());
+    assert_eq!(actions::call_due(&r.work).await.unwrap(), 4);
+    r.sub.enabled = false;
+    r.client.put_subscription(&r.sub).await.unwrap();
+    assert_eq!(actions::call_due(&r.work).await.unwrap(), 0);
+    assert_eq!(r.gateway.writes().len(), 4);
 }
 
 const TEACHER: &str = "!iot-teacher:school.example";

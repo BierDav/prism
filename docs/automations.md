@@ -45,7 +45,8 @@ to do, and Prism compares:
 - A new key waits for the owner (`pending`), who gets one notification for
   all new ones of a run.
 - The same key again changes nothing. With other content it is asked again,
-  also when it was approved: an approval is for one exact call.
+  also when it was approved: an approval is for one exact call and its `at`.
+  Only `expires` may move, as long as the script proposes it.
 - A key that is over stays over: `applied`, `dismissed`, `failed`, `unknown`.
 - One that waits, or was approved and isn't done yet, is withdrawn when a
   successful run no longer proposes it. A cancelled class takes its alarm
@@ -74,11 +75,12 @@ holds everything back.
 | --- | --- | --- |
 | The tool answered | `applied` | The answer (up to 8 KB) is `action(key).result`. |
 | It never reached the gateway | stays `approved` | Tried again every minute. |
-| The gateway or the tool said no | `failed` | The owner may have it done again, or dismiss it. |
-| No usable answer, or the leader stopped meanwhile | `unknown` | It may have been done, so only the owner may have it done again. |
+| The gateway or the tool said no | `failed` | The owner is notified, and may have it done again or dismiss it. |
+| No usable answer, or the leader stopped meanwhile | `unknown` | The owner is notified. It may have been done, so only they may have it done again. |
+| Approved, and its time went by | `expired` | The owner is notified why; for a ring urgently. Not while the subscription is paused. |
 
 A ring is recorded with its action in one write and delivered as `notify` with
-urgency `ring` is. Tool calls are run records of kind `subscription_action`.
+urgency `ring` is. Tool calls go four at a time and hold back no ring. Tool calls are run records of kind `subscription_action`.
 
 ## Access
 
@@ -95,7 +97,7 @@ on their phone. Agents write scripts and ask for access through Prism's MCP
 server, which has no tool to approve or allow anything, and neither has the
 phone's assistant. An opt-in holds for one digest of script, config and
 access: when an agent changes any of them, everything is off again, and what
-the opt-in had approved waits for the owner.
+the opt-in had approved waits for the owner, who is notified at once.
 
 Reading needs the opt-in because a script can also `fetch` from the public
 internet. A tool must be listed in `read_tools` as well, so nobody can pass a
@@ -167,6 +169,10 @@ tests (`worker/src/subscriptions/automation_tests.rs`).
 - An alarm rings through Prism's push: the leader has to be up and the phone
   online at that moment. The clock app takes no date, only a time within the
   next day, so alarms for next week can't be handed to it ahead.
+- One call goes out once as long as there is one leader. A leader cut off from
+  the others, or one that dies before its claim reaches them, can call a tool
+  that the next leader then calls again (docs/worker.md says the same of
+  launches).
 - The Mac app shows the notification that something waits, but only the phone
   can approve.
 - The phone's own dry run (`POST /v1/subscriptions/test`) takes neither config
