@@ -2163,7 +2163,7 @@ over requests.
 | --- | --- |
 | `alertmanager_url` | Worker's internal Alertmanager URL (alerts move to the cluster alerts API in a follow-up). |
 | `push.url`, `push.topic` | `https://ntfy.quickme.at` and `prism-events` (defaults). |
-| `text_generation.url`, `text_generation.model` | `https://ai.quickme.at/v1` and the model for project selection. |
+| `text_generation.url`, `text_generation.model` | `https://ai.quickme.at/v1` and the model for project selection and for the texts of subscriptions (`write`, [automations.md](automations.md)). |
 | `metrics_url`, `metrics_user` | The host-reachable ClickHouse HTTP endpoints and `telemetry_reader`. |
 | `fork_kit_forks`, `ci_watch` | Arrays of `owner/repo` and `owner/repo/workflow.yaml` entries. Workers still accept `PRISM_FORK_KIT_FORKS` and `PRISM_CI_WATCH`. |
 | `secret_files` | Maps credential names to sops file paths. Supply `PRISM_PUSH_TOKEN`, `PRISM_TEXT_GENERATION_KEY`, `PRISM_METRICS_PASSWORD` and `PRISM_FORK_KIT_TOKEN`. |

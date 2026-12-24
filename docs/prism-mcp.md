@@ -54,7 +54,8 @@ modules) with globals `state` (persistent JSON object ≤ 64 KiB, starts `{}`),
 `fetch(url, {method, headers, body})` (public http/https only, max 20/run),
 `notify({title, body, url, urgency, key})` (max 5/run), `log(...)`/`console.log(...)`,
 `now` (unix seconds), and `first` (`true` on first run). For automations they
-also have `config`, `tools.read`, `propose`, `action`, `time` and `fresh`
+also have `config`, `tools.read`, `write`, `propose`, `action`, `time`
+and `fresh`
 ([automations.md](automations.md)). No tool approves what a script proposes or
 allows its access: only the owner does, on their phone.
 

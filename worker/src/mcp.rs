@@ -65,6 +65,7 @@ Globals: `state` (persistent JSON object <= 64 KiB, starts as `{}`), \
 `log(...)`/`console.log(...)`, `now` (unix seconds), `first` (true on first run). \
 For automations: `config` (the subscription's config object), \
 `tools.read(tool, args)` (a read-only tool of the owner's gateway the subscription has `read` access to), \
+`write({instructions, about})` -> text by Prism's text model (max 5/run; different each time, so keep it in `state`), \
 `propose({key, title, detail, tool, arguments, at, expires})` (a tool call for the owner to approve; the key names the thing to do, so propose \
 everything that should be done on every run: it is asked and done once, and withdrawn when a run no longer proposes it) or \
 `propose({key, title, detail, ring: true, at})` (rings the phone at `at`), \

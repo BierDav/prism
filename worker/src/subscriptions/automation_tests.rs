@@ -3,7 +3,7 @@
 //! fixtures and records every call. Nothing here reaches an account.
 
 use super::actions::{self, Fixtures, preview};
-use super::runtime::RunInput;
+use super::runtime::{Host, RunInput, RunOutput};
 use super::{deliver, run_script, tick};
 use crate::config::Config;
 use crate::leader::LeaderWork;
@@ -23,12 +23,13 @@ const MONDAY_9: i64 = 1_799_654_400;
 /// Tuesday 12 January 2027, 20:00 in Vienna: 3:59 h before 23:59.
 const TUESDAY_20: i64 = 1_799_780_400;
 /// The tools the gateway lists as read-only.
-const READS: [&str; 5] = [
+const READS: [&str; 6] = [
     "timetable__lessons",
     "google__get_events",
-    "transit__journeys",
-    "tasks__list_tasks",
+    "oebb__search_connections",
+    "google__list_tasks",
     "hub__moodle_assignments",
+    "matrix__read_recent_messages",
 ];
 
 fn example(name: &str) -> String {
@@ -53,14 +54,17 @@ struct Gateway {
     fixtures: Arc<Mutex<Fixtures>>,
     down: Arc<Mutex<Vec<String>>>,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
+    /// What the text model was given to go by.
+    texts: Arc<Mutex<Vec<String>>>,
 }
 
 impl Gateway {
     async fn start(&self) -> String {
         let app = Router::new()
             .route("/mcp", post(answer))
+            .route("/v1/chat/completions", post(write))
             .with_state(self.clone());
-        serve(app).await + "/mcp"
+        serve(app).await
     }
 
     fn answers(&self, tool: &str, result: Value) {
@@ -110,6 +114,18 @@ async fn answer(
     Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result})).into_response()
 }
 
+/// The text model: the fixtures' `write`.
+async fn write(State(g): State<Gateway>, Json(body): Json<Value>) -> axum::response::Response {
+    let said = |i: usize| body["messages"][i]["content"].as_str().unwrap().to_string();
+    g.texts.lock().unwrap().push(said(1));
+    let f = g.fixtures.lock().unwrap().clone();
+    match Host::write(&f, &said(0), &said(1), std::time::Instant::now()) {
+        Ok(text) => Json(json!({"choices": [{"message": {"role": "assistant", "content": text}}]}))
+            .into_response(),
+        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+    }
+}
+
 struct Rig {
     client: Arc<PrismClient>,
     gateway: Gateway,
@@ -135,15 +151,13 @@ impl Rig {
             ..Default::default()
         };
         gateway.answers("google__manage_event", json!("Successfully created event."));
-        gateway.answers("chat__send_message", json!({"id": "m1"}));
-        gateway.answers("tasks__create_task", json!({"id": "t-new"}));
-        gateway.answers(
-            "tasks__complete_task",
-            json!({"id": "t-new", "completed": true}),
-        );
+        gateway.answers("matrix__send_text_message", json!({"event_id": "$m1"}));
+        gateway.answers("google__manage_task", json!({"task": {"id": "t-new"}}));
+        let url = gateway.start().await;
         let cfg = json!({
+            "text_generation": {"url": format!("{url}/v1"), "model": "small"},
             "push": {"url": serve(ntfy.router()).await, "topic": "prism-test"},
-            "tool_gateway": {"url": gateway.start().await, "secret": "GATEWAY", "read_tools": READS},
+            "tool_gateway": {"url": format!("{url}/mcp"), "secret": "GATEWAY", "read_tools": READS},
         });
         let secrets: Secrets = Arc::new(|name: &str| match name {
             "PRISM_PUSH_TOKEN" => Some("push-token".into()),
@@ -433,6 +447,60 @@ async fn the_timetable_can_come_from_a_calendar() {
     }
 }
 
+/// Days far off are asked about again only after `refreshHours`, and a day
+/// the bus timetable doesn't cover isn't one without buses.
+#[tokio::test]
+async fn far_days_are_asked_about_less_often() {
+    let mut config = example_json("week.json")["config"].clone();
+    config["transit"]["refreshHours"] = json!(12);
+    let mut answers = fixtures("week");
+    let buses = answers.tools.get_mut("oebb__search_connections").unwrap();
+    let friday = buses
+        .iter_mut()
+        .find(|c| c.arguments.get("arrive_by") == Some(&json!("2027-01-15T12:50:00+01:00")))
+        .unwrap();
+    friday.result = json!({"status": "outside_timetable", "timetable": {"last_day": "2027-01-14"}});
+    let run = |now: i64, state_json: &str, answers: Fixtures| {
+        let input = RunInput {
+            script: example("week.js"),
+            now,
+            state_json: state_json.into(),
+            config: config.clone(),
+            timezone: "Europe/Vienna".into(),
+            ..Default::default()
+        };
+        run_script(input, Arc::new(answers))
+    };
+    let first = run(SUNDAY, "{}", answers.clone()).await;
+    assert!(first.ok, "{}", first.error);
+    let bodies: Vec<&str> = first
+        .notifications
+        .iter()
+        .map(|n| n.body.as_str())
+        .collect();
+    assert_eq!(
+        bodies,
+        [
+            "The bus timetable doesn't cover that day yet. Networks starts at 13:00.",
+            "Nothing suitable runs. Networks ends at 15:30.",
+        ]
+    );
+
+    // Only tomorrow's buses answer now: an hour later nothing else is asked.
+    let mut tomorrow = answers.clone();
+    tomorrow
+        .tools
+        .get_mut("oebb__search_connections")
+        .unwrap()
+        .truncate(2);
+    let second = run(SUNDAY + 3600, &first.state_json, tomorrow.clone()).await;
+    assert!(second.ok, "{}", second.error);
+    let keys = |o: &RunOutput| o.actions.iter().map(|a| a.key.clone()).collect::<Vec<_>>();
+    assert_eq!(keys(&second), keys(&first));
+    let later = run(SUNDAY + 12 * 3600, &second.state_json, tomorrow).await;
+    assert!(later.error.contains("no case for"), "{}", later.error);
+}
+
 #[tokio::test]
 async fn approved_entries_and_alarms_are_applied_once_and_nothing_else() {
     let mut r = Rig::new("week", SUNDAY).await;
@@ -520,8 +588,9 @@ async fn a_plan_that_changed_is_withdrawn_or_asked_again() {
     });
     {
         let mut f = r.gateway.fixtures.lock().unwrap();
-        let tuesday = &mut f.tools.get_mut("transit__journeys").unwrap()[2].result["journeys"][0];
-        tuesday["departure"] = json!("2027-01-12T08:14:00+01:00");
+        let tuesday =
+            &mut f.tools.get_mut("oebb__search_connections").unwrap()[2].result["connections"][0];
+        tuesday["departure"]["planned"] = json!("2027-01-12T08:14:00+01:00");
     }
     r.at(SUNDAY + 3600);
     assert_eq!(r.run().await, "");
@@ -558,7 +627,7 @@ async fn a_plan_that_changed_is_withdrawn_or_asked_again() {
         !r.gateway
             .writes()
             .iter()
-            .any(|(t, _)| t == "chat__send_message")
+            .any(|(t, _)| t == "matrix__send_text_message")
     );
 }
 
@@ -613,11 +682,11 @@ async fn stale_or_missing_data_changes_nothing() {
         .down
         .lock()
         .unwrap()
-        .push("transit__journeys".into());
+        .push("oebb__search_connections".into());
     assert!(
         r.run()
             .await
-            .contains("tools.read transit__journeys: The tool gateway answered HTTP 502")
+            .contains("tools.read oebb__search_connections: The tool gateway answered HTTP 502")
     );
     assert_eq!(r.states().await, before);
 
@@ -629,12 +698,12 @@ async fn stale_or_missing_data_changes_nothing() {
         .gateway
         .writes()
         .into_iter()
-        .filter(|(t, _)| t == "chat__send_message")
+        .filter(|(t, _)| t == "matrix__send_text_message")
         .collect();
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].1["to"], "iot-teacher@school.example");
+    assert_eq!(sent[0].1["room_id"], "!iot-teacher:school.example");
     assert!(
-        sent[0].1["text"]
+        sent[0].1["body"]
             .as_str()
             .unwrap()
             .contains("IoT on 2027-01-12 at 09:50 is my only class on site")
@@ -644,7 +713,7 @@ async fn stale_or_missing_data_changes_nothing() {
 #[tokio::test]
 async fn an_opt_in_is_scoped_and_ends_with_a_change() {
     let mut r = Rig::new("week", SUNDAY).await;
-    r.allow(|a| a.kind == "read" || a.tool == "tasks__create_task")
+    r.allow(|a| a.kind == "read" || a.tool == "google__manage_task")
         .await;
     r.run().await;
     // Only the to-do went ahead.
@@ -653,15 +722,15 @@ async fn an_opt_in_is_scoped_and_ends_with_a_change() {
     assert_eq!(
         writes[0],
         (
-            "tasks__create_task".into(),
+            "google__manage_task".into(),
             json!({
-                "list": "School", "title": "Study for Networks", "notes": "exam ex1", "due": "2027-01-22"
+                "action": "create", "task_list_id": "school-list", "title": "Study for Networks", "notes": "exam ex1", "due": "2027-01-22"
             })
         )
     );
     let all = r.actions().await;
     assert!(all["study:ex1"].automatic());
-    assert_eq!(all["study:ex1"].result, json!({"id": "t-new"}));
+    assert_eq!(all["study:ex1"].result, json!({"task": {"id": "t-new"}}));
     assert_eq!(all.values().filter(|a| a.state == "pending").count(), 9);
 
     // Someone changes whom the message goes to: every opt-in is gone, reading too.
@@ -669,7 +738,7 @@ async fn an_opt_in_is_scoped_and_ends_with_a_change() {
     r.run().await;
     assert_eq!(r.actions().await["online:2027-01-12"].state, "approved");
     let mut config = example_json("week.json")["config"].clone();
-    config["askOnline"]["arguments"]["to"] = json!("someone@else.example");
+    config["askOnline"]["arguments"]["room_id"] = json!("!someone:else.example");
     r.client
         .put_subscription_options("week", Some(config), None, r.now())
         .await
@@ -681,7 +750,7 @@ async fn an_opt_in_is_scoped_and_ends_with_a_change() {
         !r.gateway
             .writes()
             .iter()
-            .any(|(t, _)| t == "chat__send_message")
+            .any(|(t, _)| t == "matrix__send_text_message")
     );
     assert!(r.run().await.contains("hasn't allowed"));
 }
@@ -699,10 +768,12 @@ async fn the_phone_rings_only_for_what_is_surely_missing() {
             "todo:1 pending",
             "todo:2 pending",
             "todo:5 pending",
-            "todo:6 pending"
+            "todo:6 pending",
+            "todo:7 pending",
+            "todo:8 pending"
         ]
     );
-    assert_eq!(r.pushed(), ["normal Coursework: 4 actions to approve"]);
+    assert_eq!(r.pushed(), ["normal Coursework: 6 actions to approve"]);
 
     r.at(TUESDAY_20);
     assert_eq!(r.run().await, "");
@@ -713,8 +784,9 @@ async fn the_phone_rings_only_for_what_is_surely_missing() {
     assert_eq!(
         pushed,
         [
-            // Moodle's "none" may mean that it didn't tell.
-            "normal Is Lab safety form handed in?",
+            // Moodle doesn't say. The class demo isn't handed in there at all.
+            "normal Is Field notes handed in?",
+            "ring Not handed in: Lab safety form",
             "ring Not handed in: Reading log",
             "ring Not handed in: Sensor report",
         ]
@@ -742,9 +814,9 @@ async fn without_to_dos_the_ring_needs_only_moodle() {
         .down
         .lock()
         .unwrap()
-        .push("tasks__list_tasks".into());
+        .push("google__list_tasks".into());
     r.allow_reads().await;
-    assert!(r.run().await.contains("tools.read tasks__list_tasks"));
+    assert!(r.run().await.contains("tools.read google__list_tasks"));
     assert!(r.pushed().is_empty());
 
     let mut config = example_json("coursework.json")["config"].clone();
@@ -757,7 +829,7 @@ async fn without_to_dos_the_ring_needs_only_moodle() {
     assert_eq!(r.run().await, "");
     assert_eq!(
         r.pushed().iter().filter(|p| p.starts_with("ring ")).count(),
-        2
+        3
     );
     assert!(r.actions().await.is_empty());
 }
@@ -765,18 +837,18 @@ async fn without_to_dos_the_ring_needs_only_moodle() {
 #[tokio::test]
 async fn a_handed_in_assignment_ticks_off_its_to_do() {
     let mut r = Rig::new("coursework", TUESDAY_20 - 3600).await;
-    r.allow(|a| a.kind == "read" || a.tool.starts_with("tasks__"))
+    r.allow(|a| a.kind == "read" || a.tool == "google__manage_task")
         .await;
     r.run().await;
     assert_eq!(r.actions().await["todo:1"].state, "applied");
     let created = r.gateway.writes().len();
-    assert_eq!(created, 4);
+    assert_eq!(created, 6);
 
     // It is in the list now, renamed by hand, and Moodle has the report. One
     // for another assignment has a URL that begins like the reading log's.
     r.gateway.answers(
-        "tasks__list_tasks",
-        json!({"tasks": [
+        "google__list_tasks",
+        json!({"next_page_token": null, "tasks": [
             {"id": "t-other", "title": "Essay", "notes": "https://moodle.example/mod/assign/view.php?id=10040", "completed": false},
             {"id": "t-new", "title": "Report!", "notes": "", "completed": false},
             {"id": "t-log", "title": "IoT reading log", "notes": "", "completed": false}
@@ -799,11 +871,14 @@ async fn a_handed_in_assignment_ticks_off_its_to_do() {
     assert_eq!(
         done,
         [(
-            "tasks__complete_task".to_string(),
-            json!({"list": "School", "id": "t-new"})
+            "google__manage_task".to_string(),
+            json!({"action": "update", "task_list_id": "school-list", "task_id": "t-new", "status": "completed"})
         )]
     );
-    assert!(!r.pushed().iter().any(|p| p.starts_with("ring")));
+    // Only the one Moodle still misses rings.
+    let mut rings = r.pushed();
+    rings.retain(|p| p.starts_with("ring"));
+    assert_eq!(rings, ["ring Not handed in: Lab safety form"]);
 }
 
 #[tokio::test]
@@ -889,4 +964,228 @@ async fn pausing_holds_and_time_ends_what_was_approved() {
     super::prune(&r.work).await.unwrap();
     assert!(r.actions().await.is_empty());
     assert!(r.client.subscription_options().await.unwrap().is_empty());
+}
+
+const TEACHER: &str = "!iot-teacher:school.example";
+const FRIEND: &str = "!friend:chat.example";
+
+/// A chat in the shape of `matrix__read_recent_messages`, newest first.
+fn chat_answer(messages: &[(&str, i64, &str)]) -> Value {
+    let mut events: Vec<Value> = messages
+        .iter()
+        .map(|(sender, at, text)| {
+            json!({
+                "event_id": format!("$m{at}"), "sender": sender, "origin_server_ts": at * 1000, "status": "decrypted",
+                "event": {"type": "m.room.message", "content": {"msgtype": "m.text", "body": text}},
+            })
+        })
+        .collect();
+    // What a bridge adds, and a message this account has no key for.
+    events.push(json!({"event_id": "$x", "sender": "@bot:x", "origin_server_ts": 1, "event": {"type": "m.room.member", "content": {}}}));
+    events.push(json!({"event_id": "$y", "sender": "@other:x", "origin_server_ts": 2, "event": null, "status": "unable_to_decrypt"}));
+    events.reverse();
+    json!({ "events": events })
+}
+
+impl Rig {
+    /// The week with messages written from the chats, and a friend to ask.
+    async fn with_chats(now: i64) -> Self {
+        let r = Rig::new("week", now).await;
+        let written = |room: &str, hours: i64, instructions: &str| {
+            json!({
+                "readTool": "matrix__read_recent_messages", "readArguments": {"room_id": room}, "me": "@me:chat.example",
+                "draftHours": hours, "instructions": instructions,
+            })
+        };
+        let mut config = example_json("week.json")["config"].clone();
+        config["askOnline"]["write"] = written(TEACHER, 16, "Ask the teacher about {subject}.");
+        config["transit"]["pickUp"] = json!({
+            "who": "Sam", "waitMinutes": 15, "askAt": "18:00", "withinHours": 4, "rideMinutes": 40,
+            "tool": "matrix__send_text_message", "arguments": {"room_id": FRIEND}, "textArgument": "body",
+            "write": written(FRIEND, 10, "Ask Sam for a lift, {subject} starts at {time}."),
+        });
+        let mut access = example_json("week.json")["access"].clone();
+        let more = access.as_array_mut().unwrap();
+        more.push(json!({"kind": "read", "tool": "matrix__read_recent_messages"}));
+        more.push(json!({"kind": "apply", "tool": "matrix__send_text_message", "arguments": {"room_id": FRIEND}}));
+        r.client
+            .put_subscription_options(
+                "week",
+                Some(config),
+                Some(serde_json::from_value(access).unwrap()),
+                now,
+            )
+            .await
+            .unwrap();
+        r.allow_reads().await;
+        r.chat(
+            TEACHER,
+            &[("@teacher:x", SUNDAY - 900_000, "passt, dann online")],
+        );
+        r.chat(FRIEND, &[("@me:chat.example", SUNDAY - 900_000, "danke!")]);
+        r.writes_text(&[
+            (
+                "Ask the teacher about IoT",
+                "hi, wär iot morgen wieder online möglich?",
+            ),
+            ("Ask Sam", "nimmst mi morgen mit?"),
+        ]);
+        r
+    }
+
+    fn chat(&self, room: &str, messages: &[(&str, i64, &str)]) {
+        let mut f = self.gateway.fixtures.lock().unwrap();
+        let cases = f
+            .tools
+            .entry("matrix__read_recent_messages".into())
+            .or_default();
+        cases.retain(|c| c.arguments["room_id"] != room);
+        cases.push(
+            serde_json::from_value(
+                json!({"arguments": {"room_id": room}, "result": chat_answer(messages)}),
+            )
+            .unwrap(),
+        );
+    }
+
+    fn writes_text(&self, texts: &[(&str, &str)]) {
+        self.gateway.fixtures.lock().unwrap().write = texts
+            .iter()
+            .map(|(contains, text)| actions::WriteCase {
+                contains: contains.to_string(),
+                text: text.to_string(),
+            })
+            .collect();
+    }
+}
+
+#[tokio::test]
+async fn a_message_is_written_from_the_chat_and_stays_until_they_write_again() {
+    let mut r = Rig::with_chats(SUNDAY).await;
+    assert_eq!(r.run().await, "");
+    let key = "online:2027-01-12";
+    let action = r.actions().await.remove(key).unwrap();
+    assert_eq!(
+        action.action.arguments,
+        json!({"room_id": TEACHER, "body": "hi, wär iot morgen wieder online möglich?"})
+    );
+    let given = r.gateway.texts.lock().unwrap().clone();
+    assert_eq!(given.len(), 1);
+    assert!(
+        given[0].contains("They: passt, dann online"),
+        "{}",
+        given[0]
+    );
+    r.approve(&[key]).await;
+
+    // The model would write something else now: nobody asks it, and the approval holds.
+    r.writes_text(&[("Ask the teacher", "servus, geht iot wieder online?")]);
+    r.at(SUNDAY + 3600);
+    assert_eq!(r.run().await, "");
+    assert_eq!(r.gateway.texts.lock().unwrap().len(), 1);
+    assert_eq!(r.actions().await[key].state, "approved");
+
+    // The teacher writes: another text, which nobody has approved.
+    r.chat(
+        TEACHER,
+        &[("@teacher:x", SUNDAY + 3700, "wer kommt am dienstag?")],
+    );
+    r.at(SUNDAY + 7200);
+    assert_eq!(r.run().await, "");
+    let action = r.actions().await.remove(key).unwrap();
+    assert_eq!(
+        (
+            action.state.as_str(),
+            action.action.arguments["body"].as_str()
+        ),
+        ("pending", Some("servus, geht iot wieder online?"))
+    );
+
+    // The chat settles it by itself: nothing to ask.
+    r.chat(
+        TEACHER,
+        &[("@teacher:x", SUNDAY + 7300, "dienstag ist online")],
+    );
+    r.writes_text(&[("Ask the teacher", "SKIP")]);
+    r.at(SUNDAY + 10_800);
+    assert_eq!(r.run().await, "");
+    assert_eq!(r.actions().await[key].state, "withdrawn");
+
+    // No model, no message: the run fails and changes nothing.
+    r.chat(TEACHER, &[("@teacher:x", SUNDAY + 10_900, "doch nicht")]);
+    r.writes_text(&[]);
+    r.at(SUNDAY + 14_400);
+    assert!(
+        r.run()
+            .await
+            .contains("write: The text model answered HTTP 502")
+    );
+    assert!(r.gateway.writes().is_empty());
+}
+
+#[tokio::test]
+async fn a_friend_is_asked_for_a_lift_when_the_bus_is_there_too_early() {
+    let mut r = Rig::with_chats(SUNDAY).await;
+    r.run().await;
+    // Too early to ask about Tuesday, whose bus is there 34 minutes before the class.
+    assert!(!r.actions().await.contains_key("lift:2027-01-12"));
+    r.at(MONDAY_9);
+    assert_eq!(r.run().await, "");
+    let all = r.actions().await;
+    let lifts: Vec<&String> = all.keys().filter(|k| k.starts_with("lift:")).collect();
+    // Friday's is there 14 minutes before: no need.
+    assert_eq!(lifts, ["lift:2027-01-12"]);
+    let evening = MONDAY_9 + 9 * 3600;
+    assert_eq!(all["lift:2027-01-12"].action.at, evening);
+    r.approve(&["lift:2027-01-12", "alarm:2027-01-12"]).await;
+    r.at(evening);
+    r.apply().await;
+    assert_eq!(
+        r.gateway.writes().last().unwrap().1,
+        json!({"room_id": FRIEND, "body": "nimmst mi morgen mit?"})
+    );
+
+    // No answer, or no clear one: the bus it is.
+    r.at(evening + 600);
+    assert_eq!(r.run().await, "");
+    assert!(!r.actions().await.contains_key("alarm:2027-01-12:lift"));
+    r.writes_text(&[("Did they agree", "unclear")]);
+    r.chat(
+        FRIEND,
+        &[
+            ("@me:chat.example", evening + 1, "nimmst mi morgen mit?"),
+            ("@friend:x", evening + 700, "muas schaun"),
+        ],
+    );
+    r.at(evening + 1200);
+    assert_eq!(r.run().await, "");
+    assert!(!r.actions().await.contains_key("alarm:2027-01-12:lift"));
+
+    // A yes: a later alarm. The bus's stays until the owner approves it.
+    r.writes_text(&[("Did they agree", "Yes.")]);
+    r.chat(
+        FRIEND,
+        &[
+            ("@friend:x", evening + 700, "muas schaun"),
+            ("@friend:x", evening + 1300, "jo passt"),
+        ],
+    );
+    r.at(evening + 1800);
+    assert_eq!(r.run().await, "");
+    let all = r.actions().await;
+    assert_eq!(all["bus:2027-01-12:out:08:34"].state, "withdrawn");
+    assert_eq!(all["bus:2027-01-12:back:12:48"].state, "pending");
+    assert_eq!(all["alarm:2027-01-12"].state, "approved");
+    assert_eq!(all["alarm:2027-01-12:lift"].state, "pending");
+    // 08:10, 100 minutes before the class; the bus's is at 07:34.
+    assert_eq!(
+        all["alarm:2027-01-12:lift"].action.at - all["alarm:2027-01-12"].action.at,
+        36 * 60
+    );
+    r.approve(&["alarm:2027-01-12:lift"]).await;
+    r.at(evening + 2400);
+    assert_eq!(r.run().await, "");
+    let all = r.actions().await;
+    assert_eq!(all["alarm:2027-01-12"].state, "withdrawn");
+    assert_eq!(all["alarm:2027-01-12:lift"].state, "approved");
 }

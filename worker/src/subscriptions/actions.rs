@@ -338,6 +338,18 @@ pub struct Fixtures {
     /// By URL.
     #[serde(default)]
     pub fetch: BTreeMap<String, FetchCase>,
+    /// What the text model writes: the first case whose `contains` is in the
+    /// instructions or in what it goes by.
+    #[serde(default)]
+    pub write: Vec<WriteCase>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteCase {
+    #[serde(default)]
+    pub contains: String,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -398,5 +410,13 @@ impl Host for Fixtures {
 
     fn read_tool(&self, tool: &str, arguments: Value, _: Instant) -> Result<Value, String> {
         self.tool(tool, &arguments)
+    }
+
+    fn write(&self, instructions: &str, about: &str, _: Instant) -> Result<String, String> {
+        self.write
+            .iter()
+            .find(|c| instructions.contains(&c.contains) || about.contains(&c.contains))
+            .map(|c| c.text.clone())
+            .ok_or_else(|| "the fixtures have no text for it".into())
     }
 }

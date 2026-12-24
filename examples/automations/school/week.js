@@ -80,6 +80,52 @@ for (const l of lessons) {
   if (l.mode === "in_person" && l.end > now && l.start < end) (days[l.date] ||= []).push(l);
 }
 
+// --- Messages ---------------------------------------------------------------
+
+const over = (key) => ["applied", "dismissed", "failed", "unknown"].includes(action(key)?.state);
+const fill = (text, facts) => text.replace(/\{(\w+)\}/g, (all, name) => facts[name] ?? all);
+
+/** The messages in matrix__read_recent_messages' answer, oldest first: [{id, at, mine, text}]. */
+function chat({ readTool, readArguments, me }) {
+  const { events } = tools.read(readTool, readArguments);
+  if (!Array.isArray(events)) throw new Error("The chat's answer wasn't readable.");
+  return events
+    .filter(({ event }) => event?.type === "m.room.message" && event.content?.msgtype === "m.text" && event.content.body)
+    .map((e) => ({ id: e.event_id, at: Math.floor(e.origin_server_ts / 1000), mine: e.sender === me, text: e.event.content.body }))
+    .sort((a, b) => a.at - b.at);
+}
+
+const transcript = (messages) => messages.slice(-15)
+  .map((m) => `${time.local(m.at).date} ${time.local(m.at).time} ${m.mine ? "Me" : "They"}: ${m.text.slice(0, 500)}`).join("\n");
+
+const written = state.drafts || {};
+state.drafts = {};
+
+/** What the model writes about a chat; kept until they write again, so that what the owner approved stays. */
+function draft(key, instructions, messages) {
+  const after = messages.findLast((m) => !m.mine)?.id || "";
+  state.drafts[key] = written[key]?.after === after ? written[key]
+    : { after, text: write({ instructions, about: `The chat so far:\n${transcript(messages) || "(nothing readable)"}` }) };
+  return state.drafts[key].text;
+}
+
+/**
+ * Proposes `ask`'s message for `at`: its `text`, or one written for the
+ * occasion (`write`) from `draftHours` before. The model answers SKIP when
+ * the chat has settled it already.
+ */
+function send(key, title, ask, at, facts) {
+  const expires = at + ask.withinHours * HOUR;
+  if (over(key) || now >= expires) return;
+  let text = fill(ask.text || "", facts);
+  if (ask.write) {
+    if (now < at - ask.write.draftHours * HOUR) return;
+    text = draft(key, fill(ask.write.instructions, facts), chat(ask.write));
+    if (/^\W*SKIP\b/.test(text)) return;
+  }
+  propose({ key, title, detail: text, tool: ask.tool, arguments: { ...ask.arguments, [ask.textArgument]: text }, at, expires });
+}
+
 // --- Days somebody else drives ----------------------------------------------
 
 const rides = new Set();
@@ -97,27 +143,81 @@ if (config.transit && config.rides) {
 const clock = (t) => time.local(t).time;
 const margin = config.transit ? config.transit.marginMinutes * 60 : 0;
 
-function journeys(from, to, when) {
-  const r = tools.read(config.transit.tool, { from, to, ...when });
-  if (!Array.isArray(r.journeys)) throw new Error("The transit answer has no journeys.");
-  return r.journeys.map((j) => ({ ...j, departure: time.at(j.departure), arrival: time.at(j.arrival) }));
+// What was found, to ask less often about days that are still far off.
+const known = state.trips || {};
+state.trips = {};
+
+/**
+ * The last trip that arrives by (`arrive_by`), or the first that departs
+ * after (`depart_after`), the time `t` on `date`: {line, from, to, departure,
+ * arrival}, "none", or "unknown" when the timetable doesn't cover that day.
+ */
+function trip(date, from, to, side, t) {
+  const { transit } = config;
+  const key = [date, from, to, side, t].join(" ");
+  const last = known[key];
+  const far = date > time.local(time.after(today.date, { days: 1 })).date;
+  if (last && far && now < last.at + (transit.refreshHours || 0) * HOUR) {
+    state.trips[key] = last;
+    return last.found;
+  }
+  const r = tools.read(transit.tool, { from, to, [side]: time.local(t).iso, max_results: 6 });
+  let found = "unknown";
+  if (r.status !== "outside_timetable") {
+    if (!Array.isArray(r.connections)) throw new Error("The answer has no connections.");
+    const fit = r.connections
+      .filter((c) => !c.cancelled && !c.legs.some((l) => l.missed))
+      // Planned times: with live ones every minute of delay would be a new plan.
+      .map((c) => ({
+        line: c.legs.filter((l) => l.line).map((l) => l.line).join(" + ") || "Walk",
+        from: c.legs[0].from.name, to: c.legs.at(-1).to.name,
+        departure: time.at(c.departure.planned), arrival: time.at(c.arrival.planned),
+      }))
+      // When nothing suitable runs, the answer goes on to the day before or after.
+      .filter((c) => time.local(c.departure).date === date && (side === "arrive_by" ? c.arrival <= t : c.departure >= t))
+      .sort((a, b) => a.departure - b.departure);
+    found = (side === "arrive_by" ? fit.at(-1) : fit[0]) || "none";
+  }
+  state.trips[key] = { at: now, found };
+  return found;
+}
+
+const missing = (found) => (found === "unknown" ? "The bus timetable doesn't cover that day yet." : "Nothing suitable runs.");
+
+/**
+ * Asks for a lift the evening before, when the bus is there long before the
+ * class. True once they said yes; anything unclear is a no.
+ */
+function lift(date, first, out) {
+  const { pickUp } = config.transit;
+  if (!pickUp || (out.departure && first.start - out.arrival <= pickUp.waitMinutes * 60)) return false;
+  const key = `lift:${date}`;
+  const asked = action(key);
+  if (asked?.state === "applied") {
+    const messages = chat(pickUp.write).filter((m) => m.at >= asked.updatedAt);
+    return messages.some((m) => !m.mine)
+      && /^\W*yes\W*$/i.test(draft(`${key}:answer`, "I asked them for a lift to a class. Did they agree to it? Answer with exactly one word: yes, no or unclear.", messages));
+  }
+  send(key, `Ask ${pickUp.who} for a lift on ${date}`, pickUp, time.before(`${date}T${pickUp.askAt}`, { days: 1 }),
+    { date, time: clock(first.start), subject: first.subject });
+  return false;
 }
 
 state.entries ||= {};
 const planned = new Set();
 
-function entry(date, leg, bus, from, to) {
+function entry(date, leg, bus) {
   const key = `bus:${date}:${leg}:${clock(bus.departure)}`;
   planned.add(key);
   const earlier = Object.keys(state.entries).filter((k) => k !== key && k.startsWith(`bus:${date}:${leg}:`) && action(k)?.state === "applied");
   propose({
     key,
-    title: `${date} ${clock(bus.departure)}: ${bus.line} to ${to}`,
+    title: `${date} ${clock(bus.departure)}: ${bus.line} to ${bus.to}`,
     detail: `Arrives ${clock(bus.arrival)}.` + (earlier.length ? " An earlier entry for this trip is still in the calendar." : ""),
     tool: config.calendar.writeTool,
     arguments: {
       action: "create", calendar_id: config.calendar.id, send_updates: "none",
-      summary: `${bus.line}: ${from} → ${to}`, location: from,
+      summary: `${bus.line}: ${bus.from} → ${bus.to}`, location: bus.from,
       start_time: time.local(bus.departure).iso, end_time: time.local(bus.arrival).iso,
     },
     expires: bus.departure,
@@ -135,14 +235,23 @@ for (const [date, classes] of config.transit ? Object.entries(days) : []) {
   const last = classes.reduce((a, b) => (b.end > a.end ? b : a));
 
   if (first.start > now) {
-    const by = first.start - margin;
-    const out = journeys(home, school, { arriveBy: time.local(by).iso })
-      .filter((j) => j.arrival <= by)
-      .sort((a, b) => b.departure - a.departure)[0];
-    if (!out) {
-      notify({ key: `nobus:${date}:out`, title: `No bus found for ${date}`, body: `${first.subject} starts at ${clock(first.start)}.` });
+    const out = trip(date, home, school, "arrive_by", first.start - margin);
+    const riding = lift(date, first, out);
+    const byCar = riding && propose({
+      key: `alarm:${date}:lift`, ring: true,
+      at: first.start - (config.transit.pickUp.rideMinutes + config.transit.getReadyMinutes) * 60,
+      title: `Get up: ${config.transit.pickUp.who} picks you up`,
+      detail: `${first.subject} starts at ${clock(first.start)}. The alarm for the bus stays until you approve this one.`,
+    });
+    if (riding) {
+      log(date, "no bus there: riding along");
+    } else if (!out.departure) {
+      notify({ key: `nobus:${date}:out`, title: `No bus found for ${date}`, body: `${missing(out)} ${first.subject} starts at ${clock(first.start)}.` });
     } else if (out.departure > now) {
-      entry(date, "out", out, home, school);
+      entry(date, "out", out);
+    }
+    // Nobody oversleeps because an approval is missing.
+    if (out.departure > now && !["approved", "applied"].includes(byCar?.state)) {
       propose({
         key: `alarm:${date}`, ring: true, at: out.departure - config.transit.getReadyMinutes * 60,
         title: `Get up: ${out.line} at ${clock(out.departure)}`,
@@ -151,14 +260,11 @@ for (const [date, classes] of config.transit ? Object.entries(days) : []) {
     }
   }
 
-  const from = last.end + margin;
-  const back = journeys(school, home, { departAfter: time.local(from).iso })
-    .filter((j) => j.departure >= from)
-    .sort((a, b) => a.departure - b.departure)[0];
-  if (!back) {
-    notify({ key: `nobus:${date}:back`, title: `No bus home found for ${date}`, body: `${last.subject} ends at ${clock(last.end)}.` });
+  const back = trip(date, school, home, "depart_after", last.end + margin);
+  if (!back.departure) {
+    notify({ key: `nobus:${date}:back`, title: `No bus home found for ${date}`, body: `${missing(back)} ${last.subject} ends at ${clock(last.end)}.` });
   } else if (back.departure > now) {
-    entry(date, "back", back, school, home);
+    entry(date, "back", back);
   }
 }
 
@@ -178,32 +284,34 @@ if (config.askOnline) {
   for (const [date, classes] of Object.entries(days)) {
     // Only when it is all that day has in person; other days don't matter.
     if (!classes.every((l) => match.test(l.subject)) || classes[0].start <= now) continue;
-    const at = time.before(`${date}T${ask.sendAt}`, { days: 1 });
     const [year, month, day] = date.split("-");
-    const says = { subject: classes[0].subject, date, year, month, day, time: clock(classes[0].start) };
-    const text = ask.text.replace(/\{(\w+)\}/g, (all, name) => says[name] ?? all);
-    propose({
-      key: `online:${date}`, title: `Ask whether ${classes[0].subject} on ${date} can be online`, detail: text,
-      tool: ask.tool, arguments: { ...ask.arguments, [ask.textArgument]: text },
-      at, expires: at + ask.withinHours * HOUR,
-    });
+    send(`online:${date}`, `Ask whether ${classes[0].subject} on ${date} can be online`, ask, time.before(`${date}T${ask.sendAt}`, { days: 1 }),
+      { subject: classes[0].subject, date, year, month, day, time: clock(classes[0].start) });
   }
 }
 
 // --- Study to-dos -----------------------------------------------------------
+
+/** Every to-do of a list, also what was completed long ago. */
+function allTasks(tool, list) {
+  const r = tools.read(tool, { task_list_id: list, show_hidden: true, max_results: 10000 });
+  if (!Array.isArray(r.tasks)) throw new Error("The answer has no tasks.");
+  if (r.next_page_token) throw new Error("The to-do list has more tasks than fit.");
+  return r.tasks;
+}
 
 if (config.study) {
   const { study } = config;
   const exams = lessons
     .filter((l) => l.exam && l.start > now && now >= time.before(l.start, { days: study.daysBefore }))
     .filter((l, i, all) => all.findIndex((o) => o.id === l.id) === i);
-  const tasks = exams.length ? tools.read(study.listTool, { list: study.list }).tasks : [];
+  const tasks = exams.length ? allTasks(study.listTool, study.list) : [];
   for (const l of exams) {
     const link = `exam ${l.id}`;
     if (tasks.some((t) => (t.notes || "").split("\n").includes(link))) continue;
     propose({
       key: `study:${l.id}`, title: `To-do: study for ${l.subject}`, detail: `The exam is on ${l.date}.`,
-      tool: study.createTool, arguments: { list: study.list, title: `Study for ${l.subject}`, notes: link, due: l.date },
+      tool: study.writeTool, arguments: { action: "create", task_list_id: study.list, title: `Study for ${l.subject}`, notes: link, due: l.date },
       expires: l.start,
     });
   }
