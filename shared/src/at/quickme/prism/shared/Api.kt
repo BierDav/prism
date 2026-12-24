@@ -141,11 +141,17 @@ data class AgentActivity(
      * The step that says T3 couldn't prepare the thread's workspace, or was
      * stopped while it did, so the task never started: T3's Retry does it
      * again (`POST /v1/threads/{id}/retry`), and then no step says so any
-     * more. Null while the agent works, and for any other failure.
+     * more. Null while the agent works, for any other failure, and once a
+     * later message ran: only messages wait behind a failed preparation.
      */
-    val failedSetup: ActivityItem? get() = if (agent.active) null else items.lastOrNull {
-        (it.title == "Workspace preparation failed" && it.status == "failed") ||
-            (it.title == "Workspace preparation interrupted" && it.status == "interrupted")
+    val failedSetup: ActivityItem? get() {
+        if (agent.active) return null
+        val at = items.indexOfLast {
+            (it.title == "Workspace preparation failed" && it.status == "failed") ||
+                (it.title == "Workspace preparation interrupted" && it.status == "interrupted")
+        }
+        val failed = items.getOrNull(at) ?: return null
+        return failed.takeIf { items.drop(at).all { it.runId == failed.runId || it.type == "user_message" } }
     }
 }
 

@@ -280,7 +280,13 @@ internal class ThreadTools(private val context: Context) {
     /** Has T3 prepare thread [id]'s workspace again, as its own Retry does; fails with why T3 or Prism wouldn't. */
     suspend fun retrySetup(id: String) {
         val requestId = PrismClient.requestId()
-        direct("POST", "/v1/threads/${T3Links.encode(id)}/retry", buildJsonObject { put("requestId", requestId) }, requestId)
+        try {
+            direct("POST", "/v1/threads/${T3Links.encode(id)}/retry", buildJsonObject { put("requestId", requestId) }, requestId)
+        } catch (e: HttpException) {
+            // The worker's 502 and 503 say what to do next.
+            val why = parse(e.responseBody)?.string("error").orEmpty()
+            throw if (why.isBlank()) e else PrismError(e.status, "", why)
+        }
     }
 
     private suspend fun sendMessage(id: String, text: String, mode: String, current: () -> Boolean): String {
