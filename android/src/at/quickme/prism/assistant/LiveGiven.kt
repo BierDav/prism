@@ -4,7 +4,7 @@
 // about. So each counts for one result, the first that Live had as the reply
 // began. What it had besides, or got meanwhile, counts once Live falls silent
 // after it: with more to say, it goes on. Heard twice is better than never
-// heard.
+// heard. (A reply that goes on below a line of the owner's counts as two.)
 //
 // No Android here (tested on a plain JVM: android/test/LiveGivenTest.kt).
 
