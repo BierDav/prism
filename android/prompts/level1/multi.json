@@ -30,6 +30,14 @@
             "is_timer": {
                 "instructions": "Does the user want to start a timer?",
                 "type": "noul"
+            },
+            "is_live_on": {
+                "instructions": "Does the user want to turn on Prism's Live mode, the spoken conversation with the assistant?",
+                "type": "noul"
+            },
+            "is_live_off": {
+                "instructions": "Does the user want to turn off Prism's Live mode, the spoken conversation with the assistant?",
+                "type": "noul"
             }
         }
     }

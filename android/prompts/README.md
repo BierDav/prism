@@ -107,5 +107,5 @@ The Snowman on the Apple TV", "Continue watching"): the router until then
 sent six of the nine to `open_app` or `smarthome`. The same day twelve for
 navigation did: "Navigate to … with Google Maps" went to `open_app`. Then 41
 for Live mode did, among them live streams, scores and changes to Live itself,
-which aren't it. The router here routes 205 of 206; the miss is "Can you start
-a live conversation?", which goes to Koog, and Koog has `live_mode`.
+which aren't it. The router here routes 205 or 206 of 206: "Can you start a live
+conversation?" is on the edge, and goes to Koog at times, which has `live_mode`.
