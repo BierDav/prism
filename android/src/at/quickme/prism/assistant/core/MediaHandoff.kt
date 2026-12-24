@@ -191,7 +191,7 @@ class MediaHandoff(private val live: LiveSide, private val waitsFor: (app: Strin
 
     /** Asks the app, and waits until it plays; null if it doesn't. */
     private suspend fun begins(line: MediaLine, ask: suspend () -> Unit): MediaWatch? = coroutineScope {
-        val watch = MediaWatch(line.read())
+        val watch = MediaWatch(line.read(), askedAt = line.now())
         val answer = CompletableDeferred<Unit>()
         val asking = launch {
             try {

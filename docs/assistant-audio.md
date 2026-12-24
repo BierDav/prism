@@ -336,7 +336,7 @@ brings it back too.
 | The assistant, asked to in a background turn or another chat | `media_control` paused or stopped it within 10 s (`MediaPlaybacks.stopping`); your tap on its card is yours | Live stays paused |
 | A call comes in or is made | the call state, within 2 s | waited for, and 20 s longer; when the app goes on by itself, it is still the assistant's; else Live stays paused |
 | Another app's sound for a moment | the audio focus is lent, or was within 2 s (`dumpsys audio`, through Prism's shell) | the same |
-| Another app plays | the audio focus is gone, or was taken within 2 s; without the shell, another app plays | Live stays paused |
+| Another app plays | the audio focus is gone, or was taken within 4 s (Android fades a player out for 2 s first); without the shell, another app plays | Live stays paused |
 | Headphones off or disconnected | Android's "becoming noisy", or the device is gone, within 2 s | Live stays paused |
 | The phone is locked, and the app pauses with it | the screen went off, within 2 s | Live stays paused |
 | The track or film ends | within 1.5 s of its end, or stopped there | the next one that starts within 20 s is still the assistant's; else Live stays paused |

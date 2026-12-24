@@ -62,10 +62,11 @@ class MediaWatchTest {
 
     @Test
     fun focus_taken_and_given_up_again_before_prism_looks_is_not_the_owners_pause() {
-        val taken = kept.copy(focusTakenAt = PAUSE - 100)
-        assertEquals(Step.Over("OtherApp"), pausedWith(taken.copy(focusTakenForGood = true)))
-        // For a moment only: the app may go on by itself.
-        assertEquals(Step.Follow, pausedWith(taken))
+        // Android fades a player out for 2 s before it tells it (seen on Android 17).
+        assertEquals(Step.Over("OtherApp"), pausedWith(kept.copy(focusTakenAt = PAUSE - 2_004, focusTakenForGood = true)))
+        // For a moment only: it is told at once, and may go on by itself.
+        assertEquals(Step.Follow, pausedWith(kept.copy(focusTakenAt = PAUSE - 100)))
+        assertEquals(Step.PausedByOwner, pausedWith(kept.copy(focusTakenAt = PAUSE - 2_500)), "it had gone on")
         // A prompt that has long passed explains nothing.
         assertEquals(Step.PausedByOwner, pausedWith(kept.copy(focusTakenAt = PAUSE - 60_000, focusTakenForGood = true)))
     }
@@ -76,6 +77,16 @@ class MediaWatchTest {
         // On a TV too, which takes longer to pause.
         assertEquals(Step.Over("Agent"), playing(remote = true).settled(media(Paused, at = 90_000, remote = true), kept.copy(agentAt = PAUSE - 5_000)))
         assertEquals(Step.PausedByOwner, pausedWith(kept.copy(agentAt = PAUSE - 60_000)))
+    }
+
+    @Test
+    fun what_the_assistant_or_another_app_stopped_before_it_was_asked_to_play_again_doesnt_count() {
+        // "Pause the music", "go on", and seconds later the owner pauses it.
+        for (earlier in listOf(kept.copy(agentAt = PAUSE - 3_100), kept.copy(focusTakenAt = PAUSE - 3_100, focusTakenForGood = true))) {
+            val watch = MediaWatch(media(Paused), askedAt = PAUSE - 3_000)
+            assertTrue(watch.began(media(Playing), PAUSE - 2_500, done = true))
+            assertEquals(Step.PausedByOwner, watch.settled(media(Paused, at = 62_500), earlier), "$earlier")
+        }
     }
 
     @Test
