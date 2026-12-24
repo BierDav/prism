@@ -13,6 +13,7 @@ class AppTest {
     @Test fun outbox() = outboxChecks()
     @Test fun hotspot() = hotspotChecks()
     @Test fun portSearch() = portSearchChecks()
+    @Test fun shellStart() = shellStartChecks()
     @Test fun clickNLoad() = clickNLoadChecks()
     @Test fun attachment() = attachmentChecks()
     @Test fun circleSelect() = circleSelectChecks()
