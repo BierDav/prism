@@ -17,6 +17,10 @@
 //      shell user, through the transport it keeps, once `adb pair` succeeded)
 //      or a server that attaches, or gives up after RESULT_MS with "Try again".
 //
+// On the watch the phone shows the notifications and asks for the code
+// (watch/PhonePairing.kt), so nothing covers the dialog: set() tells it how
+// it goes, and code() and cancel() take what the owner does there.
+//
 // The code lives only in the reply's Intent and in memory until it is sent:
 // never in logcat, preferences or a file. Nothing comes back from the hosts
 // but that broadcast and the server's start, so a failure can't say more.
@@ -40,6 +44,8 @@ import android.provider.Settings
 import android.util.Log
 import at.quickme.prism.R
 import at.quickme.prism.core.ShellPairing
+import at.quickme.prism.watch.Watch
+import at.quickme.prism.watch.WatchSide
 import java.text.DateFormat
 import java.util.Date
 
@@ -106,7 +112,7 @@ internal object Pairing {
     private val NO_PORT = Runnable {
         if (pendingCode != null && port == null) {
             pendingCode = null
-            set(Phase.WAITING, "Prism didn't find the pairing service. Keep “Pair device with pairing code” open and type the code again.")
+            set(Phase.WAITING, "Prism didn't find the pairing service. Keep the pairing dialog open and type the code again.")
             notifyWaiting(alert = true)
         }
     }
@@ -116,7 +122,8 @@ internal object Pairing {
         app = c.applicationContext
         createChannel()
         val nm = app.getSystemService(NotificationManager::class.java)
-        if (!nm.areNotificationsEnabled() || nm.getNotificationChannel(CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) {
+        val off = !nm.areNotificationsEnabled() || nm.getNotificationChannel(CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
+        if (off && !Watch.on(app)) {
             fail("Prism's notifications are off; the code is typed into one. Turn them on in Settings › Apps › Prism.", notify = false)
             return
         }
@@ -145,8 +152,25 @@ internal object Pairing {
         }
     }
 
+    /** What the owner typed as the code, into the notification here or, for a watch, on the phone. */
+    fun code(c: Context, text: CharSequence?) {
+        main.post { typed(c, text) }
+    }
+
     /** The owner cancelled from the notification. */
-    fun cancel() = stop(Phase.IDLE, "")
+    fun cancel(c: Context) {
+        main.post {
+            if (!::app.isInitialized) app = c.applicationContext
+            stop(Phase.IDLE, "")
+        }
+    }
+
+    /** On the watch: the phone, where the code is typed, isn't connected. */
+    fun noPhone() {
+        main.post {
+            if (state.phase == Phase.WAITING) fail("The phone isn't connected: the code is typed there.", here = true)
+        }
+    }
 
     /** A shell server attached (Shell.attach): after the code went out, that is a dev host's doing. */
     fun serverUp() = succeeded("Paired at ${time()}: a dev host started the shell server.")
@@ -167,7 +191,7 @@ internal object Pairing {
                 .setAutoCancel(true)
                 .setTimeoutAfter(60_000)
                 .build()
-            app.getSystemService(NotificationManager::class.java).notify(NOTIFICATION, n)
+            post(n)
         }
     }
 
@@ -330,7 +354,8 @@ internal object Pairing {
         val code = pendingCode
         if (code != null) return send(p, code)
         if (state.phase == Phase.WAITING || state.phase == Phase.FAILED) {
-            set(Phase.WAITING, "The pairing dialog is open: type its six-digit code into Prism's notification.", p)
+            val where = if (Watch.on(app)) "on the phone" else "into Prism's notification"
+            set(Phase.WAITING, "The pairing dialog is open: type its six-digit code $where.", p)
             notifyWaiting(alert = true) // over the dialog, as a heads-up
         }
     }
@@ -350,9 +375,17 @@ internal object Pairing {
     private fun set(phase: Phase, text: String, p: Int? = port) {
         state = State(phase, text, p)
         Shell.changed()
+        if (::app.isInitialized && Watch.on(app)) WatchSide.pairing(app)
     }
 
-    private fun fail(text: String, notify: Boolean = true) {
+    /** Shows [n], but not on a watch: there the phone does (WatchSide.pairing), and what the watch still shows is over. */
+    private fun post(n: Notification, here: Boolean = !Watch.on(app)) {
+        val nm = app.getSystemService(NotificationManager::class.java)
+        if (here) nm.notify(NOTIFICATION, n) else nm.cancel(NOTIFICATION)
+    }
+
+    /** [here]: the notification shows on this device, on a watch too. */
+    private fun fail(text: String, notify: Boolean = true, here: Boolean = !Watch.on(app)) {
         stop(Phase.FAILED, text)
         if (!notify) return
         val n = builder()
@@ -363,7 +396,7 @@ internal object Pairing {
             .addAction(Notification.Action.Builder(null, "Try again", openScreen(true)).build())
             .setAutoCancel(true)
             .build()
-        app.getSystemService(NotificationManager::class.java).notify(NOTIFICATION, n)
+        post(n, here)
     }
 
     private fun stop(phase: Phase, text: String) {
@@ -380,7 +413,8 @@ internal object Pairing {
     }
 
     private fun waitingText() =
-        "In Wireless debugging, tap “Pair device with pairing code”, then type the code into Prism's notification."
+        if (Watch.on(app)) "On the watch, in Wireless debugging, tap “Pair new device”, then type its code on the phone."
+        else "In Wireless debugging, tap “Pair device with pairing code”, then type the code into Prism's notification."
 
     private fun createChannel() {
         val channel = NotificationChannel(CHANNEL, "Pairing with the dev hosts", NotificationManager.IMPORTANCE_HIGH)
@@ -422,7 +456,7 @@ internal object Pairing {
             .setOngoing(true)
             .setOnlyAlertOnce(!alert)
             .build()
-        app.getSystemService(NotificationManager::class.java).notify(NOTIFICATION, n)
+        post(n)
     }
 
     /** Sending or sent: no reply field any more (this also ends the reply's spinner). */
@@ -437,7 +471,7 @@ internal object Pairing {
             .setOnlyAlertOnce(true)
             .addAction(Notification.Action.Builder(null, "Cancel", cancelIntent()).build())
             .build()
-        app.getSystemService(NotificationManager::class.java).notify(NOTIFICATION, n)
+        post(n)
     }
 
     private fun cancelIntent(): PendingIntent = PendingIntent.getBroadcast(
@@ -458,14 +492,8 @@ internal object Pairing {
     class Receiver : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                ACTION_CODE -> {
-                    val text = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(KEY_CODE)
-                    main.post { typed(context, text) }
-                }
-                ACTION_CANCEL -> main.post {
-                    if (!::app.isInitialized) app = context.applicationContext
-                    cancel()
-                }
+                ACTION_CODE -> code(context, RemoteInput.getResultsFromIntent(intent)?.getCharSequence(KEY_CODE))
+                ACTION_CANCEL -> cancel(context)
             }
         }
     }

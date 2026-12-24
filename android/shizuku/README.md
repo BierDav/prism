@@ -177,6 +177,13 @@ the Shell access screen, as Shizuku's manager pairs on Android 11+
    dev hosts didn't finish" with "Try again" after 90 s. Without a code for 10 minutes it gives up
    quietly; Cancel on the notification ends it.
 
+For the watch it starts on the watch ("Pair with the cluster") and goes the
+same way, but the phone shows the notifications and asks for the code
+(`../src/at/quickme/prism/watch/PhonePairing.kt`), since typing it on the
+watch would leave the dialog. What the owner types goes to the watch over the
+Data Layer, in memory only, and the watch sends the `pair` message. Without the
+phone connected, pairing on the watch says so and ends.
+
 ntfy ACL (in selfhosted-platform's ntfy-auth Sealed Secret, maintained by the
 owner): the phone's user `write` on `prism-shell`; the user
 `shizuku-bootstrap` `read` on `prism-shell` (its token is the hosts').
