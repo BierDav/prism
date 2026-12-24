@@ -108,6 +108,16 @@ internal object MediaPlaybacks {
         stopped[app.orEmpty()] = SystemClock.elapsedRealtime()
     }
 
+    /** The same for [ask], which may pause [app] any time until it is done: moving a film to a TV waits for the TV. */
+    suspend fun <T> stopping(app: String, ask: suspend () -> T): T {
+        stopped[app] = Long.MAX_VALUE
+        try {
+            return ask()
+        } finally {
+            stopping(app)
+        }
+    }
+
     /** When the assistant last did so. */
     fun stoppedAt(app: String?): Long? = listOfNotNull(stopped[""], stopped[app.orEmpty()]).maxOrNull()
 

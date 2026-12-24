@@ -47,8 +47,13 @@ internal interface AppActionHost {
     /** The allowed apps with their actions as last read, at once: what the direct tools are made of. */
     fun known(): List<ActionApp>
 
-    /** Runs [f] with [args] (checked), and opens the [screen] it returns, if one is named. */
-    suspend fun run(f: AppFunction, args: JsonObject, screen: AppScreen?): AppActionResults.Printed
+    /**
+     * Runs [f] with [args] (checked), and opens the [screen] it returns, if
+     * one is named. Unless it [playsHere], it may pause what the app plays on
+     * this phone (a pause, a stop, a move to the TV; its name doesn't tell for
+     * sure): that is no pause of the owner's.
+     */
+    suspend fun run(f: AppFunction, args: JsonObject, screen: AppScreen?, playsHere: Boolean): AppActionResults.Printed
 
     /** What [pkg] plays on this phone now. */
     fun playing(pkg: String): PlayingNow?
@@ -60,9 +65,6 @@ internal interface AppActionHost {
      * let go comes back. [elsewhere]: it is to play on another device.
      */
     suspend fun play(pkg: String, elsewhere: Boolean, ask: suspend () -> AppActionResults.Printed): Played
-
-    /** To be called before [pkg] is asked for something that may pause what it plays here: that is no pause of the owner's. */
-    fun stopping(pkg: String)
 
     /** Lets a playback start ([mark] names this very call, AppActionArgs.mark), or throws what the model must do first. */
     fun guard(mark: String, app: String)
@@ -92,15 +94,13 @@ internal class AppActionRunner(private val host: AppActionHost) {
         val args = AppActionArgs.check(f, given)
         val on = PlaysOn.of(f, said)
         val screen = AppScreens.toOpen(f, open, on.starts)
-        // A pause, a stop, a move to the TV: an app's names don't tell for sure which action does it.
-        if (on != PlaysOn.PHONE) host.stopping(app.pkg)
-        if (!on.starts) return ToolOutput(tell(app, f, host.run(f, args, screen), screen, null))
+        if (!on.starts) return ToolOutput(tell(app, f, host.run(f, args, screen, playsHere = false), screen, null))
 
         // During a phone call, wherever it plays: "on the TV" is only the model's word.
         host.guard(AppActionArgs.mark(f, args), app.name)
         val before = host.playing(app.pkg)
         val (printed, outcome) = host.play(app.pkg, elsewhere = on == PlaysOn.OTHER_DEVICE) {
-            host.run(f, args, screen).also { if (it is AppActionResults.Printed.Failed) throw failure(app, f, it) }
+            host.run(f, args, screen, playsHere = on == PlaysOn.PHONE).also { if (it is AppActionResults.Printed.Failed) throw failure(app, f, it) }
         }
         val after = if (on == PlaysOn.PHONE) host.playing(app.pkg) else null
         // An app that played before counts as playing at once, whatever came of this: only another title says more.
