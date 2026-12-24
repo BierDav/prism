@@ -6089,12 +6089,7 @@ mod tests {
     }
 
     async fn close_arc(client: Arc<PrismClient>) {
-        Arc::try_unwrap(client)
-            .ok()
-            .expect("one holder")
-            .close()
-            .await
-            .expect("close");
+        client.close().await.expect("close");
     }
 
     /// Pod 0 and two hosts, every replica promoted to admin: what the mesh
