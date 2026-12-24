@@ -21,7 +21,7 @@ asks the owner when an app wants the shell.
 | Screen | `ShellActivity.kt` | "Shell access", from the Phone tab's Shell row |
 | adb endpoint | `adb/` | adb's device side on NetBird port 15555 (on the watch: loopback, behind the phone's bridge), for the dev hosts' adb when wireless debugging is off (below) |
 
-The server can't start itself, and Android ends it at every reboot. The
+Android ends the server at every reboot, and Prism can't start it. The
 owner's dev hosts start it over adb, through NetBird, whenever Prism reports
 it down: `prism host` (`../../worker/src/shizuku.rs`, docs/worker.md, "adb
 to the owner's devices") on each host fleet gives the devices' adb key. In
@@ -79,7 +79,12 @@ sh -c 'l=/data/local/tmp/prism-start.lock; if ! mkdir "$l" 2>/dev/null; then if 
   allow a computer's key, deny it: the hosts' key is paired, and neither
   wireless debugging nor 15555 asks.
 - The server exits by itself when Prism is updated or removed (its APK is
-  gone); Prism then reports it down and a host starts the new one.
+  gone). After an update it leaves a shell behind that waits for its end and
+  then runs the command above for the new version (`core/ShellStart.kt`), so an
+  update needs no host, no adb and no Wi-Fi. A host that is faster wins the
+  lock. A server that ran for less than 30 s leaves none (two that found each
+  other outdated would take turns), and if the new one doesn't come up, Prism
+  reports it down and a host starts it.
 
 ### Signal: relay topic `prism-shell`
 
@@ -240,7 +245,7 @@ run as uid 2000 in `u:r:shell:s0` with adbd's environment (`HOME=/`,
 is hung up (SIGHUP, then SIGKILL after 3 s) when the stream closes. The PTY comes
 from `/dev/ptmx` without native code; `stty` sets its window size.
 
-The endpoint runs only while the server does: after a reboot or a Prism update a
+The endpoint runs only while the server does: after a reboot a
 host starts the server over wireless debugging, and switches to 15555 when the
 phone leaves Wi-Fi. A phone that reboots on cellular has neither until it is on
 an allowed Wi-Fi once.
@@ -287,11 +292,11 @@ so 5557 then leads to its adb endpoint, over Bluetooth: a host's connection
 breaks with Wi-Fi and its adb server connects again on the same port. To the
 hosts it stays `adbd` on 5557 (`shizuku` stays `null`). The phone hands the watch
 its `adb_keys` with the relay settings; without them the endpoint doesn't
-listen. Only a new server needs Wi-Fi: after a reboot or an update of Prism
-(which the watch installs while it charges).
-After a reboot or an update of Prism it asks for Wi-Fi (for wireless
-debugging) for up to 10 minutes, at its start and while it charges, until the
-server runs.
+listen. Only a reboot needs Wi-Fi, for a host to start the server: the watch
+then asks for Wi-Fi (for wireless debugging) for up to 10 minutes, at its start
+and while it charges, until the server runs. An update of Prism (which the watch
+installs while it charges) starts the new server without it; if that fails, the
+watch asks for Wi-Fi as well.
 
 ### The TV
 

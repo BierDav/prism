@@ -81,7 +81,7 @@ primitives:
   - id: android-shell
     group: clients
     name: Android shell server and adb endpoint
-    summary: Prism's Shizuku-compatible shell server (uid 2000, started over adbd by the dev hosts' `prism host`) and its adb device endpoint on NetBird port 15555 (TLS 1.3, allowlisted adb keys only), through which the hosts' adb servers reach the phone and the TV when wireless debugging is off; on the watch it listens on loopback only, behind the phone's bridge (android/src/at/quickme/prism/watch/AdbBridge.kt).
+    summary: Prism's Shizuku-compatible shell server (uid 2000, started over adbd by the dev hosts' `prism host`, and after an update of Prism by the server it replaces) and its adb device endpoint on NetBird port 15555 (TLS 1.3, allowlisted adb keys only), through which the hosts' adb servers reach the phone and the TV when wireless debugging is off; on the watch it listens on loopback only, behind the phone's bridge (android/src/at/quickme/prism/watch/AdbBridge.kt).
     code:
       - android/src/at/quickme/prism/shell/
       - android/shizuku/

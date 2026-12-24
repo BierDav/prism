@@ -18,6 +18,7 @@ private fun check(ok: Boolean, what: String) {
 /** A watch: its setting, adbd's port, a clock, and what a restarted process still knows. */
 private class FakeWatch(var on: Boolean? = true, @Volatile var port: Int? = null) {
     var now = 1_000L
+    var wifi: Long? = 101
     var told: Int? = null
     val probes = AtomicInteger()
     @Volatile var duringScan: () -> Unit = {}
@@ -26,6 +27,7 @@ private class FakeWatch(var on: Boolean? = true, @Volatile var port: Int? = null
 
     fun process() = PortSearch(
         on = { on },
+        link = { wifi },
         told = { told },
         answers = { probes.incrementAndGet(); it == port },
         scan = { skip -> duringScan(); port.takeIf { it != skip } },
@@ -100,6 +102,26 @@ internal fun portSearchChecks() {
     check(late.search.find() == 40_005, "switched on: found once adbd listens")
     late.on = false
     check(late.search.find() == null && late.kept == PortSearch.State(), "switched off: the port is forgotten")
+
+    // Left on without Wi-Fi, where adbd doesn't listen: nothing is tried, and the port is found once there is Wi-Fi.
+    val away = FakeWatch()
+    away.wifi = null
+    repeat(1_000) { away.search.find(); away.now += 60_000 }
+    check(away.search.scans == 0L && away.probes.get() == 0, "no Wi-Fi: scans and probes nothing")
+    away.wifi = 102
+    away.port = 40_010
+    check(away.search.find() == 40_010, "Wi-Fi is back: found at once")
+
+    // Another Wi-Fi connection after long misses, though nobody asked in between and the process is a new one.
+    val joined = FakeWatch()
+    repeat(20) { joined.search.find(); joined.now += HOUR }
+    joined.wifi = 103
+    joined.port = 40_011
+    joined.search = joined.process()
+    check(joined.search.find() == 40_011, "another Wi-Fi connection: found at once, not in six hours")
+    joined.port = null
+    repeat(100) { joined.search.find(); joined.now += 1_000 }
+    check(joined.search.scans == 2L, "the same connection: the waits go on")
 
     // The pairing port is never tried, and no scan runs while the owner pairs.
     val pairing = FakeWatch(port = 40_006)
