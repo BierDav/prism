@@ -14,6 +14,7 @@ import android.speech.SpeechRecognizer
 import android.util.Log
 import android.app.KeyguardManager
 import android.app.assist.AssistStructure
+import at.quickme.prism.assistant.LiveCall
 import at.quickme.prism.assistant.ScreenPrivacy
 import at.quickme.prism.assistant.core.FullScreenGuard
 import at.quickme.prism.assistant.core.ScreenContext
@@ -77,6 +78,18 @@ class PrismAssistantService : VoiceInteractionService() {
                 if (session.expand()) return
             }
             ready?.showSession(Bundle().apply { putBoolean(FROM_LIVE, true) }, 0)
+        }
+
+        /**
+         * Live was asked for in words (LiveCall.ask): the overlay in front
+         * starts it, else one opens on that chat. False when none can: Prism
+         * isn't the digital assistant. Main thread.
+         */
+        fun openForLive(): Boolean {
+            if (PrismAssistantSession.current?.inFront == true) return true
+            val service = ready ?: return false
+            service.showSession(Bundle().apply { putBoolean(FROM_LIVE, true) }, 0)
+            return true
         }
     }
 
@@ -192,6 +205,9 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
 
     /** The overlay if it is open and in front. */
     private fun shownOverlay(): AssistActivity? = overlay?.takeIf { !it.isFinishing && it.shown }
+
+    /** Whether the overlay is open and in front. Main thread. */
+    val inFront: Boolean get() = shownOverlay() != null
 
     /** Has the open overlay listen ([Relisten]); false when it isn't open and in front, or already listens. Main thread. */
     fun relisten(r: Relisten): Boolean = shownOverlay()?.relisten(r) == true
@@ -342,8 +358,8 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         // The owner may talk as they press: what they say from now on is kept
         // for the dictation while the overlay opens (PressMic.kt). After
         // "Sarah" the dictation starts where the word ended instead. Not
-        // while Live runs: Live has the microphone, and the overlay opens on it.
-        if (!fromWake && at.quickme.prism.assistant.LiveCall.current == null) PressMic.press(context)
+        // while Live runs, or starts as the overlay opens: Live has the microphone.
+        if (!fromWake && LiveCall.current == null && LiveCall.asked == null) PressMic.press(context)
         // Without a window animation, as Gemini starts its overlay (the Google
         // app's befc.d: NEW_TASK | NO_ANIMATION | NO_USER_ACTION): the window
         // is there at once and the glow fades in on it. With the default

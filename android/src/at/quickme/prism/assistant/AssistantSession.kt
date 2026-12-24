@@ -63,6 +63,7 @@ import at.quickme.prism.assistant.core.Event
 import at.quickme.prism.assistant.core.HandNotes
 import at.quickme.prism.assistant.core.HandoffCard
 import at.quickme.prism.assistant.core.Problems
+import at.quickme.prism.assistant.core.LiveMode
 import at.quickme.prism.assistant.core.MapParts
 import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.SettingCard
@@ -173,7 +174,7 @@ class AssistantSession(
             is Entry.Answer -> "assistant" to entry.text.take(2_000)
             else -> null
         }?.takeIf { it.second.isNotBlank() }
-    }
+    }.let(LiveMode::forSession)
 
     /** Conversation [id] for Live to talk in; nothing once this session has moved on to another. */
     internal fun liveChat(id: String): LiveChat = object : LiveChat {
@@ -495,6 +496,7 @@ class AssistantSession(
                 phone.firstOrNull { it.name == Tools.SCREENSHOT && turnCapture != ScreenCapture.None },
                 escalationTool(turn),
                 statusTool(),
+                liveModeTool(turn),
             ) + appTools(guard) + ThreadTools(app).chatTools()
         }
         return Harness(
@@ -594,6 +596,19 @@ class AssistantSession(
             val title = ThreadStatuses.title(app, id) ?: return ToolOutput("Prism couldn't find that thread; use an ID from list_threads.")
             StatusThreads.attach(app, mine, id, title)
             return ToolOutput("The live status of \"${title.ifBlank { id }}\" shows in the chat now.")
+        }
+    }
+
+    /** live_mode: turns Live on, once this turn has answered (LiveCall.ask), or off. */
+    private fun liveModeTool(turn: Turns.Turn) = object : AssistantTool(
+        Tools.LIVE_MODE,
+        SystemPrompt.LIVE_MODE,
+        required = listOf(boolParam("on", "true to turn Live on, false to turn it off")),
+    ) {
+        override suspend fun run(args: Args): ToolOutput = withContext(Dispatchers.Main) {
+            if (!args.boolean("on")) return@withContext ToolOutput(LiveCall.turnOff(app))
+            val said = LiveCall.ask(app, turn.conversation)
+            ToolOutput(if (said == LiveMode.STARTING) LiveMode.STARTS_AFTER else said)
         }
     }
 
@@ -895,7 +910,11 @@ class AssistantSession(
     }
 
     /** Stops the active turn; the queue still belongs to this conversation. */
-    fun stop() = turns.stop()
+    fun stop() {
+        // The turn may have asked for Live, which would start as it ends.
+        LiveCall.forgetAsked()
+        turns.stop()
+    }
 
     /** Warms the gateway and model selection while the owner speaks. */
     fun warm() {

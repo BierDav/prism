@@ -27,6 +27,7 @@ import at.quickme.prism.AudioContext
 import at.quickme.prism.Earcons
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.LiveConversationProtocol.string
+import at.quickme.prism.assistant.core.LiveMode
 import at.quickme.prism.assistant.core.PlayedPace
 import at.quickme.prism.assistant.core.TimedPace
 import at.quickme.prism.assistant.core.Tools
@@ -288,6 +289,8 @@ internal class LiveConversation(
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = updateCommunicationRoute()
     }
     private var ended = false
+    /** The owner said or typed something in this call. */
+    private var ownerSpoke = false
     private var ready = false
     private var held = false
     /**
@@ -841,6 +844,7 @@ internal class LiveConversation(
                 val turn = event["turn"] as? JsonObject
                 val user = turn?.string("role") == "user"
                 liveSpeaker = user
+                if (user) ownerSpoke = true
                 if (user) liveHeard = turn.string("transcript")
                 phase = if (user) Phase.Listening else Phase.Speaking
                 if (!user) liveWords(event)
@@ -1658,6 +1662,7 @@ internal class LiveConversation(
      */
     fun sendText(text: String, files: List<AssistAttachment> = emptyList()): Boolean {
         if (ended || held || (text.isBlank() && files.isEmpty())) return false
+        ownerSpoke = true
         if (parked) return askPrism(text, files)
         if (!ready) return false
         stopAnnouncement()
@@ -1733,6 +1738,7 @@ internal class LiveConversation(
         when (type) {
             "input_audio_buffer.speech_started" -> if (!held) {
                 stopAnnouncement()
+                ownerSpoke = true
                 speechActive = true
                 // Nothing of a chime that waits was sent: these words began before it.
                 muteChimeOverWords = true
@@ -2359,6 +2365,26 @@ internal class LiveConversation(
         if (warning) Log.w("PrismLive", line) else Log.i("PrismLive", line)
     }
 
+    /**
+     * The owner asked Live itself to end (live_mode): it does once what it
+     * says now is out. False, and it stays on, when they said nothing in this
+     * call yet: a new session may hand on the chat's last task, which is then
+     * the "Stop Live" that ended the call before.
+     */
+    fun endAsked(): Boolean {
+        if (ended || !ownerSpoke) return false
+        scope.launch {
+            // The tool's result reaches the chat first.
+            delay(END_PAUSE_MS)
+            withTimeoutOrNull(END_WAIT_MS) { snapshotFlow { phase }.first { it != Phase.Speaking } }
+            if (ended) return@launch
+            // Answered in the chat too, so the next session doesn't take it up.
+            lines.prism(LiveMode.OFF)
+            end()
+        }
+        return true
+    }
+
     fun end(message: String? = null) {
         if (ended) return
         ended = true
@@ -2423,10 +2449,13 @@ internal class LiveConversation(
                 "Always speak in English, even when the owner speaks another language; messages the owner asks you to send keep their language. " +
                 "Talk and answer what you know yourself. Hand everything else to Prism by delegating: the phone, calls and messages, " +
                 "the owner's mail, calendar and other accounts, the smart home, the web and anything current, " +
-                "T3 Code threads (finding, reading, sending to, watching), updates from watched threads, and anything about what the owner's camera shows: you can't see it, Prism sees the current view. " +
+                "T3 Code threads (finding, reading, sending to, watching), updates from watched threads, ending Live itself when the owner asks to stop it or hang up, and anything about what the owner's camera shows: you can't see it, Prism sees the current view. " +
                 "Put everything Prism needs into the task, in the owner's words. While Prism works, say at most one short sentence. " +
                 "Then tell the owner what Prism found, confirmed or couldn't do, in your own words; never claim more than it said. " +
                 "Updates from watched threads never interrupt you; when the owner asks for them, delegate."
+        /** Asked to end, Live waits for the tool's result, then for its own words, but no longer than this. */
+        private const val END_PAUSE_MS = 500L
+        private const val END_WAIT_MS = 4_000L
         /** 2 s: Live says only after a while that it hears the owner speak. */
         private const val UNSURE = 2 * LiveBacklog.RATE
         /** 1 s: GPT-Live says that the owner's turn is done 1.4 s after its last word at the earliest. */

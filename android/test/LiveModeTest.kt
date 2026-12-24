@@ -1,0 +1,57 @@
+import at.quickme.prism.assistant.core.LiveMode
+import at.quickme.prism.assistant.core.LocalActionResult
+import at.quickme.prism.assistant.core.LocalCapability
+import at.quickme.prism.assistant.core.LocalExecution
+import at.quickme.prism.assistant.core.LocalRouteResult
+import at.quickme.prism.assistant.core.RouteDecision
+import at.quickme.prism.assistant.core.Tools
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+
+class LiveModeTest {
+    @Test
+    fun level_1_answers_that_live_starts_and_reports_it_as_its_own_route() = runBlocking<Unit> {
+        for (cap in listOf(LocalCapability.LIVE_ON, LocalCapability.LIVE_OFF)) {
+            val summary = LocalExecution.run<Unit>(
+                RouteDecision.Local(listOf(cap)), koogConfigured = true, call1Failed = false,
+                execute = { _, _ -> LocalActionResult.Done(LiveMode.STARTING) },
+            )
+            assertEquals(LocalRouteResult.Handled(LiveMode.STARTING), summary.result)
+            assertEquals("local_live", summary.routeTaken)
+        }
+    }
+
+    @Test
+    fun a_live_asked_for_long_ago_no_longer_opens_the_microphone() {
+        val asked = LiveMode.Asked("chat", at = 1_000)
+        assertTrue(asked.holds(1_000))
+        assertTrue(asked.holds(1_000 + LiveMode.WAIT_MS - 1))
+        assertFalse(asked.holds(1_000 + LiveMode.WAIT_MS))
+    }
+
+    @Test
+    fun lives_session_does_not_hear_of_the_request_that_started_it() {
+        val before = listOf("user" to "How tall is the Großglockner?", "assistant" to "3,798 m.")
+        val start = listOf("user" to "Start live mode.", "assistant" to LiveMode.STARTING)
+        val after = listOf("user" to "And the Matterhorn?", "assistant" to "4,478 m.")
+        assertEquals(before, LiveMode.forSession(before + start))
+        assertEquals(before + after, LiveMode.forSession(before + start + after + start))
+        // One that did more, and one Live refused, stay.
+        val more = listOf("user" to "Lights on and start live", "assistant" to "Done: Dresser on.\n${LiveMode.STARTING}")
+        assertEquals(more, LiveMode.forSession(more))
+        assertEquals(emptyList(), LiveMode.forSession(emptyList()))
+    }
+
+    @Test
+    fun the_chat_says_which_way_live_mode_goes() {
+        fun label(on: Boolean) = Tools.label(Tools.LIVE_MODE, JsonObject(mapOf("on" to JsonPrimitive(on))))
+        assertEquals("Starting Live", label(true))
+        assertEquals("Ending Live", label(false))
+        assertEquals("Live", Tools.noun(Tools.LIVE_MODE))
+    }
+}

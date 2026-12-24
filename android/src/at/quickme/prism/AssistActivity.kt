@@ -575,8 +575,8 @@ private fun Assist(
     }
     DisposableEffect(voice) { onDispose { if (!LiveCall.keepsFocus) AssistFocus.release() } }
     var session by remember {
-        // While Live runs (as a call, the overlay closed), the overlay opens on its conversation.
-        val inCall = LiveCall.conversationId?.let { AssistantSession.live(it) }?.also { it.attach(context, capture) }
+        // While Live runs (as a call, the overlay closed), or was asked for, the overlay opens on its conversation.
+        val inCall = (LiveCall.conversationId ?: LiveCall.asked)?.let { AssistantSession.live(it) }?.also { it.attach(context, capture) }
         mutableStateOf(inCall ?: AssistantSession.forOverlay(context, capture))
     }
     DisposableEffect(session) {
@@ -1027,6 +1027,7 @@ private fun Assist(
         }
         if (leaving) return
         leaving = true
+        LiveCall.forgetAsked()
         keyboard?.hide()
         voice.cancel()
         // As Gemini: the window slides down and away (AssistActivity.close).
@@ -1189,6 +1190,18 @@ private fun Assist(
         }
     }
 
+    // "Start live mode" (LiveCall.ask): as Live's button, once the turn that asked has answered.
+    LaunchedEffect(Unit) {
+        snapshotFlow { LiveCall.asked.takeIf { !sending && !leaving } }.collectLatest { id ->
+            val target = AssistantSession.live(id ?: return@collectLatest) ?: return@collectLatest
+            snapshotFlow { target.canStartLive }.first { it }
+            if (!LiveCall.takeAsked(id)) return@collectLatest
+            // Asked on the watch, say, with another chat open here.
+            if (session !== target) showSession(target)
+            goLive()
+        }
+    }
+
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startListening() else sendError = "Prism may not use the microphone."
     }
@@ -1217,8 +1230,8 @@ private fun Assist(
     // After "Sarah" the dictation starts where the word ended, so what was
     // said while the overlay opened is heard too (wake/WakeWordService.kt).
     LaunchedEffect(Unit) {
-        // Not while Live runs: it has the microphone.
-        if (callLine == null && live == null && (text.isEmpty() || fromWake) && voice.permitted()) {
+        // Not while Live runs, or is about to: it has the microphone.
+        if (callLine == null && live == null && LiveCall.asked == null && (text.isEmpty() || fromWake) && voice.permitted()) {
             startListening(if (fromBuds) ::close else null, chimed = fromBuds, from = wakeFrom.takeIf { fromWake })
         } else {
             // Not listening: the mic the press opened closes, what it heard unsent (PressMic.kt).

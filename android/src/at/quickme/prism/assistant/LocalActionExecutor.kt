@@ -1,5 +1,5 @@
 // Deterministic local action executor for the Jev fast local assistant router.
-// Handles Call, Smart Home, Weather, Open App, Device Setting, Timer and Messaging
+// Handles Call, Smart Home, Weather, Open App, Device Setting, Timer, Live and Messaging
 // without creating a T3 thread or running a full agent loop.
 
 package at.quickme.prism.assistant
@@ -73,6 +73,9 @@ internal class LocalActionExecutor(
         LocalCapability.OPEN_APP -> executeOpenApp(utterance)
         LocalCapability.DEVICE_SETTING -> executeDeviceSetting(utterance, earlier, record)
         LocalCapability.TIMER -> executeTimer(utterance)
+        // Refused (a phone call is on, say), it is said, not handed on: the next tier would only hear the same.
+        LocalCapability.LIVE_ON -> LocalActionResult.Done(withContext(Dispatchers.Main) { LiveCall.ask(app, conversation) })
+        LocalCapability.LIVE_OFF -> LocalActionResult.Done(withContext(Dispatchers.Main) { LiveCall.turnOff(app) })
     }
 
     // -------------------------------------------------------------------------
