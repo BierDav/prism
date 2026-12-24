@@ -490,6 +490,8 @@ internal fun keepsFocus(runs: Boolean, away: Away?): Boolean = runs && away == n
 
 /**
  * The notification's line for Live in [phase] (null: ended), as Gemini words it: muted first, then what the conversation does.
+ * Not when it thinks or answers: it listens all the while, and each change is a notification posted again, which
+ * costs its buttons the room between them if it shows ([LiveCallService.pausedLook]).
  * [resuming]: its process ended, and it is on its way back. [hearing]: unmuted, it listens already while its session still opens.
  * [away]: what it makes way for, and [media] the app that plays, while pausing that brings Live back.
  */
@@ -507,8 +509,6 @@ internal fun liveState(
     hearing -> "Listening, connecting…"
     phase == LiveConversation.Phase.Reconnecting -> "Reconnecting…"
     phase == LiveConversation.Phase.Connecting -> "Starting up…"
-    phase == LiveConversation.Phase.Thinking -> "Thinking…"
-    phase == LiveConversation.Phase.Speaking -> "Responding…"
     phase == LiveConversation.Phase.OnHold -> "On hold"
     else -> "Listening…"
 }
@@ -583,7 +583,8 @@ class LiveCallService : Service() {
             }
             scope.launch {
                 snapshotFlow {
-                    LiveCall.current?.let { listOf(it.phase, it.muted, it.hearing, it.away, LiveCall.media, it.inbox.unread, it.inbox.focus) }
+                    // What it shows, not each change behind that.
+                    LiveCall.current?.let { listOf(it, line(it), it.muted, it.away, it.phase == LiveConversation.Phase.OnHold) }
                         ?: LiveCall.resuming
                 }.collect { state ->
                     val now = LiveCall.current
@@ -647,15 +648,7 @@ class LiveCallService : Service() {
             .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
             .setImportant(true)
             .build()
-        val state = liveState(conversation?.phase, muted, conversation?.hearing == true, conversation?.away, LiveCall.media, resuming = resuming != null)
-        // Watched threads' updates: a silent count, and Focus, which keeps them silent (turned on and off by voice).
-        val unread = conversation?.inbox?.unread ?: 0
-        val focus = conversation?.inbox?.focus == true
-        val extra = listOfNotNull(
-            if (unread > 0) "$unread update${if (unread == 1) "" else "s"}" else null,
-            if (focus) "Focus" else null,
-        ).joinToString(" · ")
-        val text = if (extra.isEmpty()) state else "$state · $extra"
+        val text = if (conversation != null) line(conversation) else liveState(null, muted, resuming = resuming != null)
         val button = Notification.Action.Builder(Icon.createWithResource(this, icon), label, action(act))
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_prism)
@@ -678,6 +671,16 @@ class LiveCallService : Service() {
             // the chronometer, Live's time so far.
             .apply { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) setRequestPromotedOngoing(true) }
             .build()
+    }
+
+    /** What the notification says of [conversation]: its state, watched threads' updates (a silent count), and Focus, which keeps them silent (turned on and off by voice). */
+    private fun line(conversation: LiveConversation): String {
+        val unread = conversation.inbox.unread
+        return listOfNotNull(
+            liveState(conversation.phase, conversation.muted, conversation.hearing, conversation.away, LiveCall.media),
+            if (unread > 0) "$unread update${if (unread == 1) "" else "s"}" else null,
+            if (conversation.inbox.focus) "Focus" else null,
+        ).joinToString(" · ")
     }
 
     /**

@@ -15,6 +15,12 @@ class LiveCallTest {
     }
 
     @Test
+    fun a_live_that_thinks_or_answers_still_says_that_it_listens() {
+        // Its notification isn't posted again for each of them.
+        for (phase in listOf(Phase.Listening, Phase.Thinking, Phase.Speaking)) assertEquals("Listening…", liveState(phase, muted = false))
+    }
+
+    @Test
     fun a_muted_live_says_so_even_while_it_reconnects() {
         assertEquals("Mic muted", liveState(Phase.Reconnecting, muted = true))
         assertEquals("Reconnecting…", liveState(Phase.Reconnecting, muted = false))
