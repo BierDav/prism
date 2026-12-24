@@ -12,7 +12,8 @@
 // with the APK as class path, a main looper, the binder handed to each app
 // through its content provider, processes whose pipes die with their owner,
 // exiting when the APK is replaced) and its API's semantics, codes and
-// parcels. Changed: Prism is the manager (its uid may do everything; it gets
+// parcels. Changed: an update's server is started by the one it replaces
+// (handOver), Prism is the manager (its uid may do everything; it gets
 // the binder through its own provider, keeps the owner's decisions per
 // package and shows the prompts), no rish, no config file, no hidden-API
 // compat library (Hidden.kt, by reflection), user 0 only. The parcels are
@@ -45,6 +46,7 @@ import android.os.RemoteException
 import android.os.SystemClock
 import android.system.Os
 import android.util.Log
+import at.quickme.prism.core.ShellStart
 import moe.shizuku.api.BinderContainer
 import java.io.File
 import java.io.IOException
@@ -60,6 +62,9 @@ class Server private constructor() : Binder() {
         private const val EXIT_APK_GONE = 10
         private const val EXIT_NOT_PRISM = 11
         private const val EXIT_REQUESTED = 0
+
+        /** A server that ran for less starts no successor: two that found each other outdated would take turns for ever. */
+        private const val HAND_OVER_AFTER_MS = 30_000L
 
         /** How often the package manager is asked for installed or updated apps. */
         private const val PACKAGES_POLL_MS = 30_000L
@@ -175,6 +180,7 @@ class Server private constructor() : Binder() {
     internal val apk: String = System.getProperty("java.class.path") ?: ""
     internal val prismPackage = packageOfApk(apk)
     private val started = System.currentTimeMillis()
+    private val startedElapsed = SystemClock.elapsedRealtime()
 
     // Must stay referenced, or it stops watching.
     private val apkObserver: FileObserver
@@ -220,16 +226,43 @@ class Server private constructor() : Binder() {
         Hidden.waitService("user")
         // Shizuku's ApkChangedObservers: watch the folder, not the file (a
         // deleted file stays alive while processes have it open). When Prism
-        // is updated or removed, this server's code is stale: exit, and Prism
-        // asks the cluster for a new one.
+        // is updated or removed, this server's code is stale: exit, after
+        // starting the new version's server (handOver).
         val dir = File(apk).parentFile ?: File("/")
         apkObserver = object : FileObserver(dir, DELETE or MOVED_FROM) {
             override fun onEvent(event: Int, path: String?) {
-                if (path == "base.apk" || !File(apk).exists()) exit(EXIT_APK_GONE, "the APK was replaced or removed")
+                if (path == "base.apk" || !File(apk).exists()) apkGone("the APK was replaced or removed")
             }
         }
         apkObserver.startWatching()
         worker.post(::deliver)
+    }
+
+    /** Prism was updated or removed: this server ends, and after an update the new version's takes over. */
+    @Synchronized // the folder's observer and the worker may both notice; the first one's exit ends the other
+    private fun apkGone(why: String) {
+        if (SystemClock.elapsedRealtime() - startedElapsed >= HAND_OVER_AFTER_MS) handOver()
+        exit(EXIT_APK_GONE, why)
+    }
+
+    /**
+     * Leaves a shell running that starts the new version's server once this
+     * one ended (core/ShellStart.kt), as a dev host would over adb. So an
+     * update needs no host and no wireless debugging, which the watch has only
+     * on Wi-Fi. If it fails, Prism reports the server down as before, and a
+     * host starts it.
+     */
+    private fun handOver() {
+        try {
+            val nothing = File("/dev/null")
+            val abi = if (Process.is64Bit()) "arm64-v8a" else "armeabi-v7a" // what this server runs as
+            // A session of its own, and no pipes: both would end with this process.
+            ProcessBuilder("setsid", "sh", "-c", ShellStart.successor(Process.myPid(), prismPackage, abi))
+                .redirectInput(nothing).redirectOutput(nothing).redirectError(nothing)
+                .start()
+        } catch (e: Throwable) { // an Error too: this server must end, or no host starts another
+            Log.w(TAG, "can't start the next server; a dev host will", e)
+        }
     }
 
     private fun exit(code: Int, why: String) {
@@ -240,7 +273,7 @@ class Server private constructor() : Binder() {
     // --- Handing the binder to Prism (Shizuku's sendBinderToManager) ---
 
     private fun deliver() {
-        if (!File(apk).exists()) exit(EXIT_APK_GONE, "the APK is gone")
+        if (!File(apk).exists()) apkGone("the APK is gone")
         val authority = prismPackage + Protocol.AUTHORITY_SUFFIX
         var ok = false
         try {
@@ -255,7 +288,7 @@ class Server private constructor() : Binder() {
                 val ai = info.applicationInfo
                 when {
                     ai == null || info.packageName != prismPackage -> exit(EXIT_NOT_PRISM, "the provider $authority is not Prism's")
-                    ai.sourceDir != apk -> exit(EXIT_APK_GONE, "Prism now runs from " + ai.sourceDir)
+                    ai.sourceDir != apk -> apkGone("Prism now runs from " + ai.sourceDir)
                     else -> prismUid = ai.uid
                 }
                 true
