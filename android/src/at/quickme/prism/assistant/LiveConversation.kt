@@ -726,9 +726,10 @@ internal class LiveConversation(
         askingAgain?.cancel()
         // A task under way goes on: its result goes to the next session (runDelegation).
         // The next one answers what this one had not finished answering; else what came of the answer stays.
+        val unsaid = takeBack()
         val again = if (!started) unanswered
         else !delegating && replies.isEmpty && (unwritten != null || history().lastOrNull()?.first == "user")
-        if (again) lines.drop() else lines.whole()
+        if (again || unsaid) lines.drop() else lines.whole()
         unwritten?.let { liveTurn(user = true, it) }
         unwritten = null
         liveSpeaker = null
@@ -753,6 +754,13 @@ internal class LiveConversation(
             liveRetry++
             connectLive()
         }
+    }
+
+    /** What tasks came to, and the lost session took but never said, waits again: for the next one, or while muted for Prism itself. */
+    private fun takeBack(): Boolean {
+        val unsaid = tasks.filter { it.over && !it.answered && !it.silent }.mapNotNull { it.done }.filter { replies.left(it) == null }
+        for (done in unsaid) replies.restore(LiveReplies.Kept(done, next = 0, begun = false))
+        return unsaid.isNotEmpty()
     }
 
     /** Turns the camera on or off; GPT-Live sees it, and the overlay shows it behind the composer. */
@@ -1096,6 +1104,8 @@ internal class LiveConversation(
             // Never one that ran a tool: that would run again.
             unanswered = toolTurn != turnVersion && (needsResponse || responseRequested || responseActive)
         }
+        val unsaid = takeBack()
+        if (unsaid) unanswered = false
         socket = null
         ready = false
         deadline?.cancel()
@@ -1107,7 +1117,7 @@ internal class LiveConversation(
         if (responseActive) {
             playing?.cancel()
             // The next session answers it; else what came of the answer stays.
-            if (unanswered) lines.drop() else lines.whole()
+            if (unanswered || unsaid) lines.drop() else lines.whole()
             clearPlayback()
             answer = ""
             stopCalls()

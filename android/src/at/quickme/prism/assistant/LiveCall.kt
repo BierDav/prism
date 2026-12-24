@@ -49,6 +49,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
 import kotlinx.coroutines.withContext
 
 /** The one Live conversation, wherever the overlay is. */
@@ -106,7 +107,7 @@ internal object LiveCall {
         if (current != null || resuming != null) return
         val app = context.applicationContext
         val saved = LiveKeep.load(app) ?: return
-        StateChanges.tell(scope)
+        StateChanges.tell(scope + Dispatchers.Main)
         resuming = saved
         inFront = CompletableDeferred()
         coming = scope.launch {
@@ -155,7 +156,7 @@ internal object LiveCall {
     fun muteResuming(context: Context, on: Boolean) {
         val saved = resuming?.copy(muted = on) ?: return
         resuming = saved
-        LiveKeep.save(context, saved)
+        LiveKeep.save(context, saved, now = true)
     }
 
     /** The kept Live doesn't come back. */
@@ -170,7 +171,7 @@ internal object LiveCall {
     fun start(context: Context, target: AssistantSession, instructions: String, saved: LiveSaved? = null): LiveConversation? {
         if (current != null) return null
         val app = context.applicationContext
-        StateChanges.tell(scope)
+        StateChanges.tell(scope + Dispatchers.Main)
         // A new one takes the place of one on its way back.
         if (saved == null) giveUp(app)
         // Settings that can't work: said at once, with no call service started.
@@ -231,25 +232,27 @@ internal object LiveCall {
             endedWith = "Live couldn't start. Try again."
             return null
         }
+        conversation.start(instructions, { if (target.conversationId == id) target.liveHistory() else emptyList() }, saved)
+        if (current !== conversation) return conversation
+        if (conversation.away == null) joinTelecom(app, conversation) else followAgain(app, conversation, saved?.app)
+        // Once it is as it was: kept before, a second end of the process would find it unmuted and its tasks gone.
         watch = scope.launch {
             // Live's mute, from wherever it changed, is the call's: the buds show it too.
             launch {
                 snapshotFlow { conversation.muted }.collect {
                     telecom?.mute(it)
-                    keep(app, target, id, conversation, saved)
+                    keep(app, target, id, conversation, saved, now = true)
                 }
             }
             launch { snapshotFlow { conversation.away to media }.collect { keep(app, target, id, conversation, saved) } }
             // A call that comes in ends Live; one the owner asked Prism for only pauses it.
             AudioContext.state.collect { audio -> if (conversation.away == null) audio.voiceOff()?.let { conversation.end(it) } }
         }
-        conversation.start(instructions, { if (target.conversationId == id) target.liveHistory() else emptyList() }, saved)
-        if (current === conversation) if (conversation.away == null) joinTelecom(app, conversation) else followAgain(app, conversation, saved?.app)
         return conversation
     }
 
-    /** What [conversation] needs to go on should the process end now. */
-    private fun keep(app: Context, target: AssistantSession, id: String, conversation: LiveConversation, saved: LiveSaved?) {
+    /** What [conversation] needs to go on should the process end now; [now]: on the disk before this returns. */
+    private fun keep(app: Context, target: AssistantSession, id: String, conversation: LiveConversation, saved: LiveSaved?, now: Boolean = false) {
         if (current !== conversation) return
         val boot = boot ?: LiveKeep.boot(app).also { boot = it }
         LiveKeep.save(app, LiveSaved(
@@ -265,7 +268,7 @@ internal object LiveCall {
             during = conversation.during,
             resumedAt = saved?.resumedAt ?: 0,
             tasks = conversation.unfinished(),
-        ))
+        ), now)
     }
 
     private const val DEATH_TRIES = 6
@@ -416,7 +419,7 @@ internal fun liveState(
 internal object StateChanges {
     private var told = false
 
-    /** Main thread, as is [scope]. */
+    /** Main thread. [scope] runs there too, but after the writes, never within one: two that belong together are seen as one. */
     fun tell(scope: CoroutineScope) {
         if (told) return
         told = true

@@ -98,9 +98,9 @@ internal object LiveKeep {
 
     private fun prefs(c: Context) = c.applicationContext.getSharedPreferences("prism-live-call", Context.MODE_PRIVATE)
 
-    fun save(c: Context, saved: LiveSaved) {
-        // On its way to the disk at once: nothing tells of the process's end.
-        prefs(c).edit().putString(CALL, json.encodeToString(LiveSaved.serializer(), saved)).apply()
+    /** [now]: on the disk before this returns. Muted a moment before the process ends, Live mustn't come back listening. */
+    fun save(c: Context, saved: LiveSaved, now: Boolean = false) {
+        prefs(c).edit().putString(CALL, json.encodeToString(LiveSaved.serializer(), saved)).let { if (now) it.commit() else it.apply() }
     }
 
     fun load(c: Context): LiveSaved? = prefs(c).getString(CALL, null)?.let { text ->
