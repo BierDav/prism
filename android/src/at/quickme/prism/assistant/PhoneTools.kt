@@ -506,7 +506,8 @@ internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): L
         },
         object : AssistantTool(
             Tools.NAVIGATE,
-            "Start driving there: opens Google Maps with turn-by-turn navigation from where the phone is. By car only.",
+            "Start driving there now: opens Google Maps with turn-by-turn navigation from where the phone is. By car only. " +
+                "Only when the owner asks to go there, never for a question about a place or the way.",
             required = listOf(stringParam("destination", "An address, or a place's name with its town")),
         ) {
             override suspend fun run(args: Args): ToolOutput {
