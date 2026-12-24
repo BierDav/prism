@@ -152,17 +152,16 @@ object PrismCatalog {
     )
 
     private val PLACE = listOf(p("latitude", Kind.DYN_NUMBER, true), p("longitude", Kind.DYN_NUMBER, true))
-    private val COLOR = Prop("color", Kind.ENUM, false, MapParts.COLORS)
 
     /** A map in the chat; not for a thread's status, which loads nothing. */
     val map = Spec(
         "Map",
-        "A map with places marked on it; the owner can open it large and move it. A marker's badge is a number, letter or emoji in its pin; " +
-            "a line joins points in order (it is no route); a circle's radius is in metres.",
+        "A map with places marked on it; the owner can open it large and move it. In a marker's pin stands its badge (a number or a letter) " +
+            "or its icon (a Material Symbols name); a line joins points in order, straight or as a route along the streets; a circle's radius is in metres.",
         listOf(
-            Prop("markers", Kind.ITEMS, true, item = PLACE + listOf(p("label", Kind.DYN_STRING, true), p("detail", Kind.DYN_STRING), p("badge", Kind.DYN_STRING), COLOR)),
-            Prop("lines", Kind.ITEMS, item = listOf(Prop("points", Kind.ITEMS, true, item = PLACE), COLOR, p("dashed", Kind.BOOLEAN))),
-            Prop("circles", Kind.ITEMS, item = PLACE + listOf(p("radius", Kind.DYN_NUMBER, true), COLOR)),
+            Prop("markers", Kind.ITEMS, true, item = PLACE + listOf(p("label", Kind.DYN_STRING, true), p("detail", Kind.DYN_STRING), p("badge", Kind.DYN_STRING), p("icon", Kind.DYN_STRING))),
+            Prop("lines", Kind.ITEMS, item = listOf(Prop("points", Kind.ITEMS, true, item = PLACE), Prop("route", Kind.ENUM, false, MapParts.TRAVEL))),
+            Prop("circles", Kind.ITEMS, item = PLACE + p("radius", Kind.DYN_NUMBER, true)),
         ),
     )
 
@@ -414,7 +413,11 @@ object PrismCatalog {
             number(o, "longitude")?.let { if (it !in -180.0..180.0) errors += "$at: longitude $it must be from -180 to 180" }
             number(o, "radius")?.let { if (it <= 0) errors += "$at: a circle's radius must be above 0" }
         }
-        for (l in lines) if ((l["points"] as? JsonArray)?.let { it.size < 2 } == true) errors += "$at: a line needs at least two points"
+        for (l in lines) {
+            val n = (l["points"] as? JsonArray)?.size ?: continue
+            if (n < 2) errors += "$at: a line needs at least two points"
+            if ("route" in l && n > MapParts.MAX_STOPS) errors += "$at: a route takes at most ${MapParts.MAX_STOPS} points"
+        }
     }
 
     private fun isNull(v: JsonElement) = v is kotlinx.serialization.json.JsonNull

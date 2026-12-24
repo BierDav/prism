@@ -148,12 +148,12 @@ object Sample {
     /** show_map's arguments. */
     val RENDER_MAP = """
         {"markers": [
-          {"latitude": 48.308522, "longitude": 14.288806, "label": "Lentos Kunstmuseum", "detail": "10–18, Thursday until 20", "badge": "1", "color": "purple"},
-          {"latitude": 48.30969, "longitude": 14.28434, "label": "Ars Electronica Center", "detail": "10–17", "badge": "2", "color": "blue"},
-          {"latitude": 48.29023, "longitude": 14.29166, "label": "Linz Hauptbahnhof", "badge": "🚆", "color": "green"},
+          {"latitude": 48.308522, "longitude": 14.288806, "label": "Lentos Kunstmuseum", "detail": "10–18, Thursday until 20", "icon": "museum"},
+          {"latitude": 48.30969, "longitude": 14.28434, "label": "Ars Electronica Center", "detail": "10–17", "icon": "science"},
+          {"latitude": 48.29023, "longitude": 14.29166, "label": "Linz Hauptbahnhof", "icon": "train"},
           {"latitude": 48.3059, "longitude": 14.2865, "label": "Hauptplatz"}],
-         "lines": [{"points": [{"latitude": 48.29023, "longitude": 14.29166}, {"latitude": 48.3059, "longitude": 14.2865}, {"latitude": 48.308522, "longitude": 14.288806}], "dashed": true}],
-         "circles": [{"latitude": 48.3059, "longitude": 14.2865, "radius": 400, "color": "orange"}]}
+         "lines": [{"points": [{"latitude": 48.29023, "longitude": 14.29166}, {"latitude": 48.3059, "longitude": 14.2865}, {"latitude": 48.308522, "longitude": 14.288806}], "route": "walk"}],
+         "circles": [{"latitude": 48.3059, "longitude": 14.2865, "radius": 400}]}
     """.trimIndent()
 
     private val RENDER_PAGE = """

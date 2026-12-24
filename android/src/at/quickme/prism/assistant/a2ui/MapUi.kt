@@ -8,10 +8,7 @@
 package at.quickme.prism.assistant.a2ui
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.graphics.Path
+import android.graphics.Typeface
 import android.os.Bundle
 import android.view.View
 import androidx.a2ui.compose.runtime.A2uiComponentProperties
@@ -44,16 +41,19 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -62,24 +62,18 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import at.quickme.prism.R
+import at.quickme.prism.assistant.MapRoutes
 import at.quickme.prism.assistant.core.MapParts
 import at.quickme.prism.assistant.core.PrismCatalog
+import at.quickme.prism.ui.BrandFamily
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.maps.CameraUpdateFactory
 import com.google.android.gms.maps.GoogleMap
 import com.google.android.gms.maps.GoogleMapOptions
 import com.google.android.gms.maps.MapView
-import com.google.android.gms.maps.model.BitmapDescriptorFactory
-import com.google.android.gms.maps.model.CircleOptions
-import com.google.android.gms.maps.model.Dash
-import com.google.android.gms.maps.model.Gap
-import com.google.android.gms.maps.model.LatLng
 import com.google.android.gms.maps.model.LatLngBounds
 import com.google.android.gms.maps.model.MapColorScheme
-import com.google.android.gms.maps.model.MapStyleOptions
-import com.google.android.gms.maps.model.MarkerOptions
-import com.google.android.gms.maps.model.PolylineOptions
 
 /** A map with places marked on it. */
 internal object MapComponent : A2uiComponent {
@@ -109,23 +103,40 @@ internal fun PlacesMap(content: MapParts.Content, modifier: Modifier = Modifier)
     val available = remember { !preview && mapsAvailable(context) }
     if (!available) return PlacesList(content, modifier)
     var full by remember { mutableStateOf(false) }
-    Box(modifier.fillMaxWidth().height(220.dp).clip(RoundedCornerShape(16.dp))) {
-        MapCanvas(content, interactive = false, Modifier.fillMaxSize())
-        Box(
-            Modifier.fillMaxSize().semantics { contentDescription = "Map: " + MapParts.summary(content) }
-                .clickable(onClickLabel = "Open full screen", role = Role.Button) { full = true },
-        )
+    // The routes come from the network, unless show_map has just asked for them; until then their points are joined by dots.
+    val drawn by produceState(MapRoutes.known(content), content) { value = MapRoutes.load(context.applicationContext, content) }
+    Column(modifier.fillMaxWidth()) {
+        Box(Modifier.fillMaxWidth().height(220.dp).clip(RoundedCornerShape(16.dp))) {
+            MapCanvas(drawn, interactive = false, Modifier.fillMaxSize())
+            Box(
+                Modifier.fillMaxSize().semantics { contentDescription = "Map: " + MapParts.summary(content) }
+                    .clickable(onClickLabel = "Open full screen", role = Role.Button) { full = true },
+            )
+        }
+        WalkWarning(drawn, Modifier.padding(top = 6.dp))
     }
     if (full) Dialog(onDismissRequest = { full = false }, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
             Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-                MapCanvas(content, interactive = true, Modifier.fillMaxSize())
+                Column(Modifier.fillMaxSize()) {
+                    MapCanvas(drawn, interactive = true, Modifier.weight(1f).fillMaxWidth())
+                    WalkWarning(drawn, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                }
                 FilledTonalIconButton(onClick = { full = false }, modifier = Modifier.align(Alignment.TopStart).padding(8.dp)) {
                     Icon(Icons.Rounded.Close, "Close")
                 }
             }
         }
     }
+}
+
+/** Google wants this shown with every walking route. */
+@Composable
+private fun WalkWarning(content: MapParts.Content, modifier: Modifier) {
+    if (content.lines.any { it.route == "walk" && it.path != null }) Text(
+        "Walking routes are in beta and may be missing sidewalks or pedestrian paths.",
+        modifier, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 /** The places in words, where no map can be drawn. */
@@ -149,10 +160,12 @@ private fun mapsAvailable(context: Context): Boolean = context.getString(R.strin
 private fun MapCanvas(content: MapParts.Content, interactive: Boolean, modifier: Modifier) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val dark = isSystemInDarkTheme()
+    val digits = LocalFontFamilyResolver.current.resolve(BrandFamily, FontWeight.SemiBold).value as Typeface
     key(content, interactive, dark, lifecycle) {
         val context = LocalContext.current
+        val ink = remember { MapInk(dark, context.resources.displayMetrics.density, digits, context.resources.getFont(R.font.material_symbols_rounded)) }
         val view = remember {
-            // Always the light scheme: in lite mode any other can throw. A style makes the map dark (NIGHT).
+            // Always the light scheme: in lite mode any other can throw. A style makes the map dark (MapInk.kt).
             MapView(context, GoogleMapOptions().liteMode(!interactive).mapToolbarEnabled(false).mapColorScheme(MapColorScheme.LIGHT))
         }
         DisposableEffect(view) {
@@ -169,8 +182,8 @@ private fun MapCanvas(content: MapParts.Content, interactive: Boolean, modifier:
             }
             lifecycle.addObserver(observer)
             view.getMapAsync { map ->
-                if (dark) map.setMapStyle(MapStyleOptions(NIGHT))
-                draw(view, map, content)
+                ink.draw(map, content)
+                show(view, map, content)
             }
             onDispose {
                 lifecycle.removeObserver(observer)
@@ -183,19 +196,9 @@ private fun MapCanvas(content: MapParts.Content, interactive: Boolean, modifier:
     }
 }
 
-private fun draw(view: MapView, map: GoogleMap, content: MapParts.Content) {
+/** Puts all of [content] in view. */
+private fun show(view: MapView, map: GoogleMap, content: MapParts.Content) {
     val density = view.resources.displayMetrics.density
-    for (l in content.lines) map.addPolyline(
-        PolylineOptions().addAll(l.points.map(::latLng)).color(argb(l.color)).width(5 * density)
-            .pattern(if (l.dashed) listOf(Dash(14 * density), Gap(8 * density)) else null),
-    )
-    for (c in content.circles) map.addCircle(
-        CircleOptions().center(latLng(c.center)).radius(c.radius).strokeColor(argb(c.color)).strokeWidth(2 * density).fillColor(argb(c.color) and 0x00FFFFFF or 0x33000000),
-    )
-    for (m in content.markers) map.addMarker(
-        MarkerOptions().position(latLng(m.at)).title(m.label).snippet(m.detail.ifEmpty { null })
-            .icon(BitmapDescriptorFactory.fromBitmap(pin(m.badge, argb(m.color), density))),
-    )
     val b = MapParts.bounds(content) ?: return
     // Room for the pins, which stand above their places; a small map has less, as the SDK throws when nothing is left.
     fun fit() = map.moveCamera(
@@ -214,66 +217,4 @@ private fun draw(view: MapView, map: GoogleMap, content: MapParts.Content) {
             v.post { fit() }
         }
     })
-}
-
-/** Google's map in the dark theme. */
-private const val NIGHT = """[
-{"elementType":"geometry","stylers":[{"color":"#242f3e"}]},
-{"elementType":"labels.text.fill","stylers":[{"color":"#a3adbd"}]},
-{"elementType":"labels.text.stroke","stylers":[{"color":"#242f3e"}]},
-{"featureType":"administrative.locality","elementType":"labels.text.fill","stylers":[{"color":"#e3e8f0"}]},
-{"featureType":"poi","elementType":"labels.text.fill","stylers":[{"color":"#c2a98a"}]},
-{"featureType":"poi.park","elementType":"geometry","stylers":[{"color":"#263c3f"}]},
-{"featureType":"poi.park","elementType":"labels.text.fill","stylers":[{"color":"#7fa98a"}]},
-{"featureType":"road","elementType":"geometry","stylers":[{"color":"#38414e"}]},
-{"featureType":"road","elementType":"geometry.stroke","stylers":[{"color":"#212a37"}]},
-{"featureType":"road","elementType":"labels.text.fill","stylers":[{"color":"#9ca5b3"}]},
-{"featureType":"road.highway","elementType":"geometry","stylers":[{"color":"#5b6472"}]},
-{"featureType":"transit","elementType":"geometry","stylers":[{"color":"#2f3948"}]},
-{"featureType":"water","elementType":"geometry","stylers":[{"color":"#17263c"}]},
-{"featureType":"water","elementType":"labels.text.fill","stylers":[{"color":"#6f8098"}]}
-]"""
-
-private fun latLng(p: MapParts.Point) = LatLng(p.latitude, p.longitude)
-
-/** A colour of [MapParts.COLORS] that reads on the light and the dark map, with white on it. */
-private fun argb(color: String): Int = when (color) {
-    "orange" -> 0xFFC75B00.toInt()
-    "yellow" -> 0xFF8A6D00.toInt()
-    "green" -> 0xFF1B7F3B.toInt()
-    "blue" -> 0xFF1967D2.toInt()
-    "purple" -> 0xFF8430CE.toInt()
-    else -> 0xFFC5221F.toInt()
-}
-
-/** A pin with its tip at the place: [badge] in its head, or a dot. */
-private fun pin(badge: String, color: Int, density: Float): Bitmap {
-    val r = 16 * density
-    val edge = 2 * density
-    val bitmap = Bitmap.createBitmap((2 * (r + edge)).toInt(), (2 * r + 12 * density + edge).toInt(), Bitmap.Config.ARGB_8888)
-    val canvas = Canvas(bitmap)
-    val cx = bitmap.width / 2f
-    val cy = r + edge
-    val shape = Path().apply {
-        addCircle(cx, cy, r, Path.Direction.CW)
-        op(
-            Path().apply { moveTo(cx - 0.62f * r, cy + 0.72f * r); lineTo(cx, bitmap.height.toFloat()); lineTo(cx + 0.62f * r, cy + 0.72f * r); close() },
-            Path.Op.UNION,
-        )
-    }
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    paint.color = color
-    canvas.drawPath(shape, paint)
-    paint.color = android.graphics.Color.WHITE
-    canvas.drawPath(shape, Paint(paint).apply { style = Paint.Style.STROKE; strokeWidth = edge })
-    if (badge.isEmpty()) canvas.drawCircle(cx, cy, 0.36f * r, paint)
-    else {
-        paint.textAlign = Paint.Align.CENTER
-        paint.isFakeBoldText = true
-        paint.textSize = 17 * density
-        val width = paint.measureText(badge)
-        if (width > 1.6f * r) paint.textSize *= 1.6f * r / width
-        canvas.drawText(badge, cx, cy - (paint.ascent() + paint.descent()) / 2, paint)
-    }
-    return bitmap
 }
