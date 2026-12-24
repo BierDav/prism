@@ -223,10 +223,11 @@ spec:
               value: BierDav/CLIProxyAPI,BierDav/mautrix-teams,BierDav/palpo,BierDav/seaweedfs,BierDav/t3code
             - name: PRISM_FORK_KIT_TOKEN_FILE
               value: /secrets/fork-kit/token
-            # Workflows whose failure on main blocks nothing; a failed run
-            # opens a CiWorkflowFailed alert until a later run passes.
+            # Workflows whose failure on main nobody would notice; a failed
+            # run opens a CiWorkflowFailed alert until a later run passes.
+            # fleet's traits/prism-host/config.nix has the same list.
             - name: PRISM_CI_WATCH
-              value: BierDav/prism/android.yaml
+              value: BierDav/prism/android.yaml,BierDav/prism/worker.yaml,BierDav/prism/mac-programs.yaml
           ports:
             - name: rocky
               containerPort: 7411
