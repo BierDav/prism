@@ -53,6 +53,7 @@ impl AssistantRouteRecord {
                 | "local_open_app"
                 | "local_setting"
                 | "local_timer"
+                | "local_live"
                 | "local_multi"
                 | "koog"
                 | "t3_fallback"
@@ -267,11 +268,13 @@ mod tests {
     }
 
     #[test]
-    fn accepts_a_timer_level_1_started() {
-        let mut timer = record();
-        timer["route_taken"] = json!("local_timer");
-        let parsed: AssistantRouteRecord = serde_json::from_value(timer).unwrap();
-        assert_eq!(parsed.validate(), Ok(()));
+    fn accepts_a_timer_or_live_level_1_started() {
+        for route in ["local_timer", "local_live"] {
+            let mut started = record();
+            started["route_taken"] = json!(route);
+            let parsed: AssistantRouteRecord = serde_json::from_value(started).unwrap();
+            assert_eq!(parsed.validate(), Ok(()), "{route}");
+        }
         let mut unknown = record();
         unknown["route_taken"] = json!("local_alarm");
         let parsed: AssistantRouteRecord = serde_json::from_value(unknown).unwrap();

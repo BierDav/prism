@@ -34,7 +34,9 @@ the levels again.
      before them and with the number of photos or files sent with them:
      [`level1/state.json`](level1/state.json).
      - A local action (`call`, `message`, `smarthome`, `weather`,
-       `open_app`, `device_setting`, `timer`): Level 1 does it and answers.
+       `open_app`, `device_setting`, `timer`, `live_on`, `live_off`): Level 1
+       does it and answers. The last two turn Live mode on and off
+       ([docs/assistant-audio.md](../../docs/assistant-audio.md#live)).
        Some ask System One a second question:
        [`level1/smart-home.json`](level1/smart-home.json),
        [`level1/device-setting.json`](level1/device-setting.json). `multi`
@@ -51,7 +53,8 @@ the levels again.
    the smart home, the owner's accounts). [`level2/quick.md`](level2/quick.md)
    is its prompt; it starts a T3 thread for work that needs a computer with
    `escalate_to_t3`, and decides whether the owner needs its live status
-   (`status`, `show_thread_status`).
+   (`status`, `show_thread_status`). `live_mode` turns Live on or off, for
+   requests that Level 1 left to it.
    [`level2/background.md`](level2/background.md) is the prompt of a turn
    run in the background when a wait it set is met.
 3. **Level 3: a new T3 thread** on one of the owner's machines, with its
@@ -76,7 +79,7 @@ thread Level 1 starts.
   actions it offers ([docs/app-actions.md](../../docs/app-actions.md)), and
   phone settings Level 1 doesn't switch.
 - **Level 1 itself**: calls, messages, the smart home, weather, opening an
-  app, flashlight, Do Not Disturb, volume, mute, timers.
+  app, flashlight, Do Not Disturb, volume, mute, timers, Live mode on and off.
 - **A T3 thread (`agent`)**: the owner asks for T3, a thread or a hand-off;
   coding; building, fixing or changing an app or Prism itself; repositories,
   servers, the fleet; files on a notebook; installing apps; analysing logs
@@ -102,5 +105,7 @@ and "Analyse my phone's battery usage" to Koog, and every timer to `other`.
 On 2026-12-24 nine cases for playing something in an app joined them ("Play
 The Snowman on the Apple TV", "Continue watching"): the router until then
 sent six of the nine to `open_app` or `smarthome`. The same day twelve for
-navigation did: "Navigate to … with Google Maps" went to `open_app`. The
-router here routes 164 of 165; the miss is "Turn the Table Led off again".
+navigation did: "Navigate to … with Google Maps" went to `open_app`. Then 41
+for Live mode did, among them live streams, scores and changes to Live itself,
+which aren't it. The router here routes 205 or 206 of 206: "Can you start a live
+conversation?" is on the edge, and goes to Koog at times, which has `live_mode`.

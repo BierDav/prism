@@ -103,12 +103,32 @@ once per process. `sh android/live/rtc-demo/build.sh` builds a test app that
 opens two sessions on the phone with Live's own code, each with a question
 spoken before it was up, and checks that GPT-Live heard it.
 
+You can also ask for Live: "Start live mode", "Go live", "Live-Modus an".
+Level 1 recognizes it (`live_on`, `live_off`), and what it leaves to the
+assistant, the assistant does with its `live_mode` tool. Both ask
+`LiveCall.ask`, and the overlay then starts Live as its button does, once the
+answer is in the chat. If the overlay isn't open (you asked on the watch or in
+the app), it opens on that chat; a locked phone asks to be unlocked first. So
+that the microphone never goes on unexpectedly, a request is dropped two minutes
+after you made it, and when you close the overlay, go to another chat or stop
+the turn, on the watch too. That holds as well for a turn that asks for Live only
+after you left.
+
+"Stop Live" ends it, said in Live too: Live finishes its sentence first. GPT-Live
+hands that on as a task, which waits for the one before it (the field's × doesn't);
+gpt-realtime calls `live_mode` itself. A new session
+often takes up the chat's last request, so a call in which you haven't said
+anything yet can't be ended that way, and a "Start live mode" that Level 1
+answered with "Starting Live." isn't in what the session gets of the chat
+(`core/LiveMode.kt`). One that the assistant answered, or that was dropped, is;
+if the session takes it up, `live_mode` tells it that Live is on already.
+
 Live runs as a call (`assistant/LiveCall.kt`). Closing the overlay keeps it
 listening behind a call-style notification with a timer, its state, Hang up
 and Mute. On Android 16 and later it is a Live Update: a status bar chip shows
 how long Live has run. Tapping the notification opens Live's chat full screen;
 opening the assistant again returns to its chat. It ends with the
-field's ×, Hang up, or a call that comes in; a call you ask Prism for only
+field's ×, Hang up, your word, or a call that comes in; a call you ask Prism for only
 pauses it ("Phone calls from Live" below), and so does media that the assistant
 or you start ("Media from Live"). A T3 thread started from the chat
 doesn't end it: the chat stays the assistant's

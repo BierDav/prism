@@ -28,7 +28,9 @@ gpt-realtime, that model calls the thread tools directly, as before.
 
 The chat's assistant has the same tools (`ThreadTools.chatTools`), in both
 its quick and its full tier, except `set_attention`, which only sets how
-Live speaks. Watches and the inbox belong to the device, so a watch set in
+Live speaks, and Live's `live_mode`, which only ends it. (The quick tier has a
+`live_mode` of its own, which starts Live too:
+[Live](assistant-audio.md#live).) Watches and the inbox belong to the device, so a watch set in
 the chat shows up in Live and the other way round. In the chat,
 `check_inbox` reads Prism's inbox directly (`PrismInbox`), and what it hands
 the model is marked read as the call returns. Only Live speaks reports. Here

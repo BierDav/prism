@@ -104,4 +104,23 @@ class LocalWordsTest {
         assertTrue("timer" in options, options.toString())
         assertTrue(JevProtocol.MULTI_QUESTIONS.any { it.id == LocalCapability.TIMER.id })
     }
+
+    @Test
+    fun theRouterTurnsLiveOnAndOff() {
+        fun routed(choice: String, p: Double) =
+            JevProtocol.route(JevResponse(mapOf(JevProtocol.ROUTE_ID to JevAnswer(JevProtocol.ROUTE_ID, probability = p, choice = choice))))
+        assertEquals(RouteDecision.Local(listOf(LocalCapability.LIVE_ON)), routed("live_on", 0.99))
+        assertEquals(RouteDecision.Local(listOf(LocalCapability.LIVE_OFF)), routed("live_off", 0.99))
+        // Unsure, the microphone stays off: the assistant decides, with live_mode.
+        assertTrue(routed("live_on", 0.4) is RouteDecision.Fallback)
+    }
+
+    @Test
+    fun everyLocalActionIsAnOptionAndAQuestion() {
+        val options = (JevProtocol.ROUTER_QUESTIONS.single() as JevQuestion.Choice).criteria.keys
+        for (cap in LocalCapability.entries) {
+            assertTrue(JevProtocol.routeOption(cap) in options, "$cap in $options")
+            assertTrue(JevProtocol.MULTI_QUESTIONS.any { it.id == cap.id }, "$cap")
+        }
+    }
 }
