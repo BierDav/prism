@@ -1,0 +1,104 @@
+# Builds what the Macs install from this repository (flake.nix,
+# `hostPrograms`), so that they needn't compile it: `prism` and `prism-worker`
+# with cargo, and PrismShared.framework (shared/), which goes into the Mac app,
+# with Nix. worker.yaml does it for Linux, and tests the code: the hosts get
+# neither before both are done (fleet-prism in selfhosted-platform). It is a
+# workflow of its own because GitHub's Mac runners can take long to start, and
+# the cluster doesn't wait for them.
+name: Mac programs
+on:
+  push:
+    branches: [main]
+    # hostSources in flake.nix, which name what a build is from.
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - cli/**
+      - ereader/**
+      - rocky-prism/**
+      - rocky-prism-ffi/**
+      - uniffi-bindgen/**
+      - worker/**
+      - shared/**
+      - .github/workflows/mac-programs.yaml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mac-programs-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  RUST_TOOLCHAIN: "1.99"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  LIBSQLITE3_SYS_USE_PKG_CONFIG: 0
+jobs:
+  # No cache: the repository's 10 GB are full with the other workflows'.
+  programs:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Build
+        run: |
+          cargo build --locked --release -p prism-worker -p prism-cli
+          # They must run on a Mac without this runner's Homebrew.
+          for program in prism prism-worker; do
+            "target/release/$program" --help > /dev/null
+            if otool -L "target/release/$program" | tail -n +2 | grep -vE '^\s+/(usr/lib|System)/'; then exit 1; fi
+          done
+          tar -C target/release -czf programs.tar.gz prism prism-worker
+      - uses: actions/upload-artifact@v4
+        with:
+          name: programs
+          path: programs.tar.gz
+          compression-level: 0
+          retention-days: 3
+  framework:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: Build
+        run: |
+          # Without an earlier build to download.
+          echo '{}' > host-programs.json
+          framework=$(nix build --no-link --print-out-paths -L .#prism-shared-framework)
+          # The store's directories are read-only: nothing could unpack them.
+          cp -R "$framework/PrismShared.framework" .
+          chmod -R u+w PrismShared.framework
+          tar -czf framework.tar.gz PrismShared.framework
+      - uses: actions/upload-artifact@v4
+        with:
+          name: framework
+          path: framework.tar.gz
+          compression-level: 0
+          retention-days: 3
+  publish:
+    needs: [programs, framework]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python3 scripts/host-programs.py \
+            "aarch64-darwin:programs:$RUNNER_TEMP/programs.tar.gz" \
+            "aarch64-darwin:framework:$RUNNER_TEMP/framework.tar.gz"

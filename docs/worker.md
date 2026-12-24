@@ -407,10 +407,12 @@ its default branch and can still be dispatched manually.
 
 ### Watched CI workflows
 
-Some workflows hold back no release, such as `android.yaml`, which publishes
-the APK before it runs the tests. The leader checks each one that
-`PRISM_CI_WATCH` lists (comma-separated `owner/repo/workflow-file`; the
-deployment sets `BierDav/prism/android.yaml`) every 5 minutes. It reads that
+Nobody would notice when some workflows fail: `android.yaml` publishes the
+APK before it runs the tests, and the hosts just stay on an older Prism until
+`worker.yaml` and `mac-programs.yaml` have built a newer one. The leader
+checks each one that `ci_watch` (or `PRISM_CI_WATCH`, comma-separated
+`owner/repo/workflow-file`) lists every 5 minutes; fleet's `prism-host`
+config and the deployment set these three. It reads that
 workflow's latest completed run on `main` that passed or failed; cancelled
 and skipped runs don't count. A failed run opens one `CiWorkflowFailed` alert
 per workflow, naming the run, its commit and the failed jobs and steps, with

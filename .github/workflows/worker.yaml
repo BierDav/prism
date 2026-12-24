@@ -11,6 +11,10 @@
 # so they don't hold the pin back: a failure there fails the run after the
 # pin. Tags carry the run id, so a rerun never retags (and orphans) a pinned
 # digest.
+#
+# The Linux hosts install the same binaries: once the same jobs pass, host
+# publishes them for flake.nix (scripts/host-programs.py). mac-programs.yaml
+# builds the Macs'.
 name: Worker image
 on:
   push:
@@ -131,6 +135,13 @@ jobs:
         run: |
           cargo build --locked --release -p prism-worker -p prism-cli
           install -D -t dist target/release/prism-worker target/release/prism
+          tar -C dist -czf "programs-${{ matrix.arch }}.tar.gz" prism prism-worker
+      - uses: actions/upload-artifact@v4
+        with:
+          name: programs-${{ matrix.arch }}
+          path: programs-${{ matrix.arch }}.tar.gz
+          compression-level: 0
+          retention-days: 3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -217,3 +228,25 @@ jobs:
             sleep 5
           done
           exit 1
+  host:
+    needs: [test, build]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}
+          pattern: programs-*
+          merge-multiple: true
+      - name: Publish the hosts' programs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python3 scripts/host-programs.py \
+            "x86_64-linux:programs:$RUNNER_TEMP/programs-amd64.tar.gz" \
+            "aarch64-linux:programs:$RUNNER_TEMP/programs-arm64.tar.gz"
