@@ -111,6 +111,32 @@ class LiveGptLiveTest {
         assertTrue(task.endsWith("Do what the owner's latest words ask."))
         // Typed text comes with no words heard.
         assertFalse(LiveConversationProtocol.delegationTask("", recent).contains("as it heard them"))
+        // Typed while Live had no session, it comes whole, however long.
+        val long = "please " + "really ".repeat(200) + "do it"
+        val typed = LiveConversationProtocol.delegationTask("", recent, typed = long)
+        assertTrue("Live: reply 11\n" in typed && "the owner typed: \"$long\"" in typed)
+        assertFalse(typed.contains("as it heard them"))
+    }
+
+    @Test
+    fun gptRealtimeHearsOfAResultAsPrismsNotTheOwners() {
+        val event = parse(LiveConversationProtocol.realtimeResult("The lights are off."))
+        val item = event["item"]!!.jsonObject
+        assertEquals("system", item["role"]!!.jsonPrimitive.content)
+        val part = item["content"]!!.jsonArray.single().jsonObject
+        assertEquals("input_text", part["type"]!!.jsonPrimitive.content)
+        assertTrue(part["text"]!!.jsonPrimitive.content.endsWith("The lights are off."))
+    }
+
+    @Test
+    fun aSessionKnowsWhatPrismSaidItselfWhileMuted() {
+        val told = LiveConversationProtocol.alreadyTold("The lights are off.")
+        assertTrue("don't say it again" in told && "The lights are off." in told)
+        val rest = LiveConversationProtocol.restOfReply("It is sunny.")
+        assertTrue("Say only this rest" in rest && "It is sunny." in rest)
+        // Context, not something to say.
+        val underWay = parse(LiveConversationProtocol.LIVE_TASK_UNDER_WAY)
+        assertEquals("commentary", underWay["channel"]!!.jsonPrimitive.content)
     }
 
     @Test

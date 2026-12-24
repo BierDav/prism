@@ -119,6 +119,30 @@ internal object LiveConversationProtocol {
     fun callOver(text: String) =
         "The phone call was placed and is over by now: nothing is left to do, don't place it again. (What Prism reported as the call began: $text)"
 
+    /** For a session that begins while Prism does what the chat ends with (muted meanwhile, say): Live would answer it, too. */
+    val LIVE_TASK_UNDER_WAY = liveContext(
+        "Prism is already doing what the owner last asked for, and its result comes to you by itself. " +
+            "Don't answer that or hand it on again, and don't announce this.",
+    )
+
+    /** A task's result that Prism told the owner itself while Live was muted, for a session that hands the task on again. */
+    fun alreadyTold(text: String) =
+        "Prism told the owner this itself while they had Live muted: don't say it again, and nothing is left to do. (What it said: $text)"
+
+    /** What is left to say of a result that Prism began to tell the owner itself, when they unmuted Live. */
+    fun restOfReply(rest: String) =
+        "(Prism was telling the owner this itself while they had Live muted, and was cut off. Say only this rest now, without mentioning that, unless they have moved on: $rest)"
+
+    /** What Prism says of a task that its restart cut off. Whether it got done isn't known, so it never runs again by itself. */
+    fun cutOff(asked: String) =
+        "Prism restarted while it was working on this: \"${asked.trim().take(300)}\". I don't know whether it got done. Shall I check, or try again?"
+
+    /** A task's result for gpt-realtime, which didn't run the task itself: it says it with its next response. */
+    fun realtimeResult(text: String) = text(
+        "system",
+        "What Prism found, confirmed or couldn't do for the owner. Tell them now, in your own words, and don't do it again: $text",
+    )
+
     /**
      * A phone call the owner asked for is over, for the session after it: its
      * chat ends with the owner asking for that call, which Live mustn't place
@@ -201,8 +225,9 @@ internal object LiveConversationProtocol {
      * A delegated task for the assistant model: GPT-Live hands on the owner's
      * words as it heard them ([heard], empty for typed text), so the recent
      * conversation ([recent], role to line, latest last) says what they ask.
+     * [typed]: typed while Live had no session, so it comes whole.
      */
-    fun delegationTask(heard: String, recent: List<Pair<String, String>>): String = buildString {
+    fun delegationTask(heard: String, recent: List<Pair<String, String>>, typed: String = ""): String = buildString {
         val lines = recent.takeLast(MAX_TASK_LINES)
         if (lines.isNotEmpty()) {
             appendLine("The conversation with Live so far, latest last:")
@@ -210,6 +235,7 @@ internal object LiveConversationProtocol {
             appendLine()
         }
         if (heard.isNotBlank()) appendLine("Live handed you the owner's words as it heard them: \"${heard.trim()}\"")
+        if (typed.isNotBlank()) appendLine("Now the owner typed: \"${typed.trim()}\"")
         append("Do what the owner's latest words ask.")
     }
 

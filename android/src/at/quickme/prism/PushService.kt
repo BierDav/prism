@@ -176,6 +176,8 @@ class PushService : Service() {
             Gmessages.start(this)
             // Click'n'Load into Ferry on 127.0.0.1:9666 (docs/click-n-load.md).
             ClickNLoad.apply(this)
+            // Android ended the process under a Live: it goes on.
+            at.quickme.prism.assistant.LiveCall.resume(this)
         }
         return START_STICKY
     }

@@ -165,9 +165,9 @@ internal class AssistantLevelCoordinator(
     internal suspend fun handoffFiles(turn: Turns.Turn): List<AssistAttachment> =
         conversationFiles(turnFiles(turn), transcript(), keptFile)
 
-    /** What a thread Live starts gets: the camera's view while it is on, then the conversation's files. */
-    internal suspend fun liveFiles(camera: AssistAttachment?): List<AssistAttachment> =
-        conversationFiles(listOfNotNull(camera), transcript(), keptFile)
+    /** What a thread Live starts gets: the task's own [files] (the camera's view while it is on), then the conversation's. */
+    internal suspend fun liveFiles(files: List<AssistAttachment>): List<AssistAttachment> =
+        conversationFiles(files, transcript(), keptFile)
 
     /** Clears in-memory pending handoff pictures and launches when leaving a conversation. */
     fun clearPendingPictures() {

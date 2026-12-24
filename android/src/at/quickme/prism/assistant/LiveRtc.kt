@@ -287,10 +287,29 @@ internal class LiveRtc(
     fun micEnabled(on: Boolean) {
         val hook = catchUp ?: return // not ready yet: nothing would keep a muted microphone out
         hook.open = on
-        if (on) ending = false
+        if (on) {
+            ending = false
+            record(true)
+        }
         // The track stays on until nothing waits any more, whatever the microphone does.
         mic?.setEnabled(on || ending || waits())
         if (!on) micLevel = 0f
+    }
+
+    /** Whether WebRTC's microphone runs; its frames are also the clock of what [backlog] sends. */
+    var recording = true
+        private set
+
+    /**
+     * Turns WebRTC's microphone on or off: muted, and with nothing left to
+     * send, the phone's microphone is free, and Android's indicator goes.
+     */
+    private fun record(on: Boolean) {
+        if (closed || recording == on) return
+        val pc = peer ?: return
+        recording = on
+        // It waits on WebRTC's threads. A close comes behind it on the same thread.
+        closer.execute { runCatching { pc.setAudioRecording(on) }.onFailure { Log.w(TAG, "WebRTC's microphone didn't turn " + if (on) "on" else "off", it) } }
     }
 
     /** Muted: Live still hears what was said until now, and that it has ended ([LiveCatchUp] turns the track off then). */
@@ -303,6 +322,7 @@ internal class LiveRtc(
     /** What Live got never arrived, and waits again. */
     fun hearAgain() {
         if (!waits()) return
+        record(true)
         ending = catchUp?.open == false
         mic?.setEnabled(true)
     }
@@ -333,8 +353,10 @@ internal class LiveRtc(
             onDone = {
                 scope.launch {
                     if (closed) return@launch
+                    if (catchUp !== next) return@launch
                     ending = false
                     micEnabled(next.open)
+                    if (!next.open) record(false)
                 }
             },
         )
@@ -344,6 +366,7 @@ internal class LiveRtc(
         ending = !open && waits()
         // The track last: muted, only the hook keeps the microphone out of it.
         micEnabled(open)
+        record(open || ending)
     }
 
     /** Whether Live's voice plays (off while held). */

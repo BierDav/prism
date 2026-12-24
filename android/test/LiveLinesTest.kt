@@ -68,6 +68,17 @@ class LiveLinesTest {
     private val chat = Chat()
     private val lines = LiveLines(chat) { now }
 
+    @Test
+    fun what_prism_says_itself_is_a_line_also_after_a_reply_was_cut() {
+        lines.owner("Did the build pass?")
+        lines.words("I'm ", null) { TimedPace(VoiceClock()) }
+        lines.cut()
+        lines.prism(" The build is green. ")
+        lines.prism(" ")
+        assertEquals("The build is green.", chat.lines().last())
+        assertTrue(lines.isEmpty)
+    }
+
     /** A pace that has the first [n] characters out. */
     private fun out(n: Int) = object : AnswerPace {
         override fun out(text: String, now: Long) = n
