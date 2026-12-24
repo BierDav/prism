@@ -1,7 +1,8 @@
-// How Prism draws on Google's map (MapUi.kt): everything in one ink, dark on
-// the light map and light on the dark one. Google's own map steps back for
-// it, in quiet greys and without its coloured icons. What stands where, and
-// how a map of places differs from a map of a way, is core/MapLayout.kt's.
+// How Prism draws on Google's map (MapUi.kt). Google's own map steps back for
+// it, in quiet greys and without its coloured icons. The colours mean what
+// they do on Google Maps, only muted: what sort of place it is, the way in
+// blue, where it ends in red. What stands where, and how a map of places
+// differs from a map of a way, is core/MapLayout.kt's.
 
 package at.quickme.prism.assistant.a2ui
 
@@ -17,6 +18,7 @@ import android.text.TextPaint
 import android.text.TextUtils
 import at.quickme.prism.assistant.core.MapLayout
 import at.quickme.prism.assistant.core.MapLayout.Box
+import at.quickme.prism.assistant.core.MapLayout.Kind
 import at.quickme.prism.assistant.core.MapLayout.Look
 import at.quickme.prism.assistant.core.MapLayout.Side
 import at.quickme.prism.assistant.core.MapLayout.Size
@@ -39,10 +41,14 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /** [px] is how many pixels a dp has; [text] writes names, numbers and times, [symbols] (Material Symbols) the icons. */
-internal class MapInk(private val dark: Boolean, private val px: Float, private val text: Typeface, private val symbols: Typeface, private val tinted: Boolean = false) {
-    private val ink = if (dark) 0xFFF0F1F4.toInt() else 0xFF23262D.toInt()
-    /** Around and inside what is drawn in ink. */
-    private val paper = if (dark) 0xFF17181B.toInt() else 0xFFFFFFFF.toInt()
+internal class MapInk(private val dark: Boolean, private val px: Float, private val text: Typeface, private val symbols: Typeface) {
+    private val ink = shade(0xFF23262D, 0xFFF0F1F4)
+    /** Around and inside what is drawn in a colour. */
+    private val paper = shade(0xFFFFFFFF, 0xFF17181B)
+    /** The map's own ground. */
+    private val land = shade(0xFFF3F3F2, 0xFF1C1D20)
+    private val way = shade(0xFF2F6FC4, 0xFF7FB2F0)
+    private val end = shade(0xFFCB4335, 0xFFE8705F)
     private var plan: MapLayout.Plan? = null
     private val shown = mutableListOf<Marker>()
 
@@ -87,7 +93,7 @@ internal class MapInk(private val dark: Boolean, private val px: Float, private 
         shown.forEach { it.remove() }
         shown.clear()
         for (p in next.pins) {
-            val name = p.name?.let { side -> name(p.marker.label, side, toneOfName(p)) }
+            val name = p.name?.let { side -> name(p.marker.label, side, if (p.stop) ink else tone(p)) }
             val beside = name?.let { MapLayout.name(p.look, p.name, it.size()) }
             shown += map.show(
                 p.marker.at, listOfNotNull(p.look.box, beside), if (p.look == Look.END) 4f else if (p.look == Look.STOP) 2f else 1f,
@@ -128,8 +134,8 @@ internal class MapInk(private val dark: Boolean, private val px: Float, private 
         when (pin.look) {
             Look.PLACE -> {
                 val y = -16.5f * px
-                drawPath(drop(0f, y, 12.5f * px, 0f), edge(rim).shadowed())
-                drawCircle(0f, y, 11.25f * px, paint(tone(pin.marker)))
+                drawPath(drop(0f, y, 12.5f * px, 0f), edge(paper).shadowed())
+                drawCircle(0f, y, 11.25f * px, paint(tone(pin)))
                 val icon = paint(paper, symbols, 15.5f)
                 when {
                     badge.isNotEmpty() -> centre(badge, 0f, y, paint(paper, text, 13f), 18 * px)
@@ -140,7 +146,7 @@ internal class MapInk(private val dark: Boolean, private val px: Float, private 
             }
             Look.DOT -> {
                 drawCircle(0f, 0f, 5f * px, paint(paper).shadowed())
-                drawCircle(0f, 0f, 3.75f * px, paint(tone(pin.marker)))
+                drawCircle(0f, 0f, 3.75f * px, paint(tone(pin)))
             }
             Look.STOP -> {
                 val r = (if (badge.isEmpty()) 7.5f else 9f) * px
@@ -278,19 +284,14 @@ internal class MapInk(private val dark: Boolean, private val px: Float, private 
         drawText(s, x - drawn.exactCenterX(), y - drawn.exactCenterY(), paint)
     }
 
-    // --- lab: tints
-    private val land = if (dark) 0xFF1C1D20.toInt() else 0xFFF3F3F2.toInt()
-    private val rim = paper
-    private val way = if (!tinted) ink else if (dark) 0xFF7FB2F0.toInt() else 0xFF2F6FC4.toInt()
-    private val end = if (!tinted) ink else if (dark) 0xFFE8705F.toInt() else 0xFFCB4335.toInt()
-    private fun kind(m: MapParts.Marker) = when {
-        Regex("restaurant|cafe|coffee|bar$|bakery|food|dining|ramen|ice|cake|pizza").containsMatchIn(m.icon) -> 0
-        Regex("park|forest|nature|hiking|pool|beach|sport|stadium|castle_garden").containsMatchIn(m.icon) -> 1
-        Regex("shop|store|mall|grocery").containsMatchIn(m.icon) -> 2
-        else -> 3
+    private fun shade(light: Long, dark: Long) = (if (this.dark) dark else light).toInt()
+
+    private fun tone(pin: MapLayout.Pin) = if (pin.stop) way else when (Kind.of(pin.marker.icon)) {
+        Kind.FOOD -> shade(0xFFB9662A, 0xFFE9B07F)
+        Kind.OUTDOORS -> shade(0xFF3F7F54, 0xFF93C7A0)
+        Kind.SHOP -> shade(0xFF2F6FC4, 0xFF8DB9EE)
+        Kind.OTHER -> shade(0xFF4E6577, 0xFFA9BBC9)
     }
-    private fun tone(m: MapParts.Marker) = if (!tinted) ink else (if (dark) intArrayOf(0xFFE9B07F.toInt(), 0xFF93C7A0.toInt(), 0xFF8DB9EE.toInt(), 0xFFA9BBC9.toInt()) else intArrayOf(0xFFB9662A.toInt(), 0xFF3F7F54.toInt(), 0xFF2F6FC4.toInt(), 0xFF4E6577.toInt()))[kind(m)]
-    private fun toneOfName(p: MapLayout.Pin) = if (tinted && p.look == Look.PLACE) tone(p.marker) else ink
 
     private companion object {
         /** Where a pin's tail leaves its head: an angle below the middle. */

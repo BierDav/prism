@@ -6,6 +6,7 @@ package at.quickme.prism
 
 import at.quickme.prism.assistant.core.MapLayout
 import at.quickme.prism.assistant.core.MapLayout.Box
+import at.quickme.prism.assistant.core.MapLayout.Kind
 import at.quickme.prism.assistant.core.MapLayout.Look
 import at.quickme.prism.assistant.core.MapLayout.Side
 import at.quickme.prism.assistant.core.MapLayout.Size
@@ -61,6 +62,12 @@ class MapLayoutTest {
             assertTrue(heads.none(box::hits) && texts.filterIndexed { n, _ -> n != i }.none(box::hits), "$box covers nothing")
         }
         assertTrue(plan(content.copy(lines = listOf(line.copy(way = null)))).times.isEmpty(), "no time for a route that isn't known")
+    }
+
+    @Test
+    fun anIconSaysWhatSortOfPlaceItIs() {
+        val kinds = listOf("local_cafe", "wine_bar", "sports_bar", "park", "sports_soccer", "shopping_bag", "museum", "wifi_4_bar", "").map { it to Kind.of(it) }
+        assertEquals(listOf(Kind.FOOD, Kind.FOOD, Kind.FOOD, Kind.OUTDOORS, Kind.OUTDOORS, Kind.SHOP, Kind.OTHER, Kind.OTHER, Kind.OTHER), kinds.map { it.second }, "$kinds")
     }
 
     @Test

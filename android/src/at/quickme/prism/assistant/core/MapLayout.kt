@@ -32,6 +32,26 @@ object MapLayout {
 
     enum class Side { RIGHT, LEFT, BELOW }
 
+    /** What sort of place a marker is, which gives it its colour, by the words in its icon's name. */
+    enum class Kind(vararg names: String) {
+        FOOD(
+            "restaurant", "cafe", "coffee", "dining", "bakery", "food", "meal", "pizza", "icecream", "cake", "liquor", "nightlife", "tapas", "bento", "soup",
+            "local_bar", "wine_bar", "sports_bar", "table_bar",
+        ),
+        OUTDOORS(
+            "park", "forest", "nature", "grass", "hiking", "landscape", "mountain", "beach", "pool", "camping", "playground", "attractions", "pets", "florist",
+            "sports", "stadium", "golf", "surfing", "kayaking", "sailing", "skiing", "snowboarding", "sledding",
+        ),
+        SHOP("shop", "shopping", "store", "storefront", "mall", "grocery", "pharmacy", "apparel", "checkroom"),
+        OTHER;
+
+        private val names = names.toSet()
+
+        companion object {
+            fun of(icon: String): Kind = entries.firstOrNull { icon in it.names || icon.split('_').any(it.names::contains) } ?: OTHER
+        }
+    }
+
     data class Size(val width: Double, val height: Double)
 
     data class Box(val left: Double, val top: Double, val right: Double, val bottom: Double) {
@@ -43,8 +63,8 @@ object MapLayout {
         fun shrunk(by: Double) = Box(left + by, top + by, right - by, bottom - by)
     }
 
-    /** A marker, and where its name stands, if there is room for it. */
-    data class Pin(val marker: Marker, val look: Look, val name: Side?)
+    /** A marker, whether it is a [stop] on a way, and where its name stands, if there is room for it. */
+    data class Pin(val marker: Marker, val look: Look, val stop: Boolean, val name: Side?)
 
     /** How long [line] takes, in a bubble beside its way [at] a point of it. */
     data class Time(val line: Line, val at: Point, val side: Side)
@@ -88,7 +108,7 @@ object MapLayout {
             val box = look.box.at(m.at)
             // A place that would cover one before it steps back; where a way ends is always shown.
             val fits = look == Look.END || heads.none { it.shrunk(3.0).hits(box) }
-            (if (fits) look else Look.DOT).let { heads += it.box.at(m.at); Pin(m, it, null) }
+            (if (fits) look else Look.DOT).let { heads += it.box.at(m.at); Pin(m, it, m in stops, null) }
         }
 
         val full = (taken + heads).toMutableList()
@@ -100,7 +120,8 @@ object MapLayout {
                 if (heads.any { it.shrunk(-6.0).has(spot.x, spot.y) }) emptyList()
                 else listOf(Side.RIGHT, Side.LEFT).map { Time(l, spot.place, it) to time(it, times(l)).at(spot.x, spot.y) }
             }
-            wanted.filter { (_, box) -> box.inside(map) && full.none(box::hits) }.minByOrNull { (_, box) -> covers(box) }?.let { full += it.second; it.first }
+            // Nearest to the middle; touching the way a little is no harm.
+            wanted.filter { (_, box) -> box.inside(map) && full.none(box::hits) }.minByOrNull { (_, box) -> covers(box) / 4 }?.let { full += it.second; it.first }
         }
         val named = pins.map { pin ->
             if (pin.marker.label.isEmpty() || pin.look == Look.DOT) return@map pin
