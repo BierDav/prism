@@ -251,12 +251,12 @@ class MediaHandoff(private val live: LiveSide, private val waitsFor: (app: Strin
                 }
                 val media = line.read()
                 val now = line.now()
-                if (watch.began(media, now, done = answered != null)) return@coroutineScope watch
                 val left = when {
                     answered == null -> from + ASK_MS - now
                     media.state == MediaState.Loading -> answered + LOAD_MS - now
                     else -> answered + START_MS - now
                 }
+                if (watch.began(media, now, done = answered != null, waited = left <= 0)) return@coroutineScope watch
                 if (left <= 0) break
                 line.changed(POLL_MS)
             }
