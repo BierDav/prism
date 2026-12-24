@@ -33,6 +33,7 @@ use crate::agent_status::{OwnedThreadError, check_owned_thread, valid_thread_id}
 use crate::authorize::{DeviceIdentity, MachineIdentity};
 use crate::http::AppState;
 use crate::t3::{T3Error, T3Hub, THREAD_NOT_FOUND};
+use crate::thread_reach::{self, ThreadRoute};
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
@@ -192,21 +193,6 @@ fn device_of(device: Option<Extension<DeviceIdentity>>) -> Result<String, Respon
     }
 }
 
-/// Where a thread runs and what it is called, from what Prism observed.
-pub(crate) async fn thread_route(state: &AppState, id: &str) -> Result<Option<(String, String, String, String)>, PrismError> {
-    let now = (state.now_fn)();
-    if let Some(t) = state.client.running_thread_for_owner(id, now).await? {
-        return Ok(Some((t.host, t.client, t.via, t.title)));
-    }
-    Ok(state
-        .client
-        .list_thread_finishes(&[])
-        .await?
-        .into_iter()
-        .find(|r| r.thread_id == id)
-        .map(|r| (r.host, r.client, r.via, r.title)))
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct WatchRequest {
@@ -261,12 +247,19 @@ pub(crate) async fn create_watch(
         Ok(w) => w,
         Err(e) => return storage(e),
     };
-    let (host, client, via, title) = match &existing {
-        Some(w) => (w.host.clone(), w.client.clone(), w.via.clone(), w.title.clone()),
-        None => match thread_route(&state, &req.thread_id).await {
-            Ok(Some(route)) => route,
-            Ok(None) => return error(StatusCode::NOT_FOUND, "Prism hasn't seen that thread recently.", "not_found"),
-            Err(e) => return storage(e),
+    let (ThreadRoute { host, client, via, title }, hub) = match &existing {
+        Some(w) => (
+            ThreadRoute {
+                host: w.host.clone(),
+                client: w.client.clone(),
+                via: w.via.clone(),
+                title: w.title.clone(),
+            },
+            thread_reach::Reach::of(&state).await.hub(),
+        ),
+        None => match thread_reach::route(&state, &req.thread_id).await {
+            Ok(found) => found,
+            Err(e) => return e.into_response(),
         },
     };
     let row = LiveWatchRow {
@@ -288,7 +281,6 @@ pub(crate) async fn create_watch(
         Ok((w, _)) => w,
         Err(e) => return storage(e),
     };
-    let hub = crate::agent_attachments::hub_for_thread(&state, &w.host, &w.client).await;
     let outcome = match dispatch(&state.client, &hub, &w, now).await {
         Ok(o) => o,
         Err(e) => return storage(e),
@@ -449,7 +441,7 @@ pub(crate) struct ReadQuery {
 const CHANGE_TYPES: &[&str] = &["file_change", "diff", "command_execution"];
 
 /// `GET /v1/threads/{id}/read?view=&before=&limit=`: a bounded page of a
-/// thread Prism observed, newest first, with the cursor to read older:
+/// thread on any of the owner's T3s, newest first, with the cursor to read older:
 /// its messages, or its file changes and commands (`changes`), for a code
 /// walk without fetching the transcript.
 pub(crate) async fn read_thread_page(
@@ -469,11 +461,6 @@ pub(crate) async fn read_thread_page(
         "changes" => true,
         _ => return error(StatusCode::BAD_REQUEST, "view is messages or changes.", "invalid"),
     };
-    let (host, client, via, _) = match thread_route(&state, &id).await {
-        Ok(Some(r)) => r,
-        Ok(None) => return error(StatusCode::NOT_FOUND, "Prism hasn't seen that thread recently.", "not_found"),
-        Err(e) => return storage(e),
-    };
     let limit = q.limit.unwrap_or(8).clamp(1, 20);
     let mut args = json!({
         "threadId": id,
@@ -484,15 +471,9 @@ pub(crate) async fn read_thread_page(
     if let Some(before) = q.before {
         args["beforePosition"] = json!(before);
     }
-    let hub = crate::agent_attachments::hub_for_thread(&state, &host, &client).await;
-    let (source, environment) = hub.thread_route(&host, &client, &via);
-    let raw = match hub.call(source, environment, "t3_thread_read", args).await {
-        Ok(v) => v,
-        Err(e) if e.code() == THREAD_NOT_FOUND => return error(StatusCode::NOT_FOUND, "T3 couldn't find that thread.", "not_found"),
-        Err(e) => {
-            eprintln!("prism-worker: reading thread {id} on {host} failed: {e}");
-            return error(StatusCode::BAD_GATEWAY, "T3 couldn't read the thread.", "unavailable");
-        }
+    let raw = match thread_reach::read(&state, &id, args).await {
+        Ok((_, raw)) => raw,
+        Err(e) => return e.into_response(),
     };
     let thread = raw.get("thread").cloned().unwrap_or(Value::Null);
     let mut matching: Vec<&Value> = raw

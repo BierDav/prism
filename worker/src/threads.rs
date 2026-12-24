@@ -881,45 +881,25 @@ struct ThreadRead {
     items: Vec<ReadItem>,
 }
 
-/// A recent thread already observed by Prism, with its routing taken from the
-/// replica. The caller supplies only the thread ID.
-async fn conversation_route(
-    state: &crate::http::AppState,
-    id: &str,
-) -> Result<(String, String, String), (axum::http::StatusCode, &'static str)> {
-    use axum::http::StatusCode;
-    if !crate::agent_status::valid_thread_id(id) {
-        return Err((StatusCode::BAD_REQUEST, "Invalid thread ID."));
-    }
-    let unavailable = |_| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Prism couldn't resolve the thread's current host.",
-        )
-    };
-    if let Some(row) = state
-        .client
-        .running_thread_for_owner(id, (state.now_fn)())
-        .await
-        .map_err(unavailable)?
-    {
-        return Ok((row.host, row.client, row.via));
-    }
-    state
-        .client
-        .list_thread_finishes(&[])
-        .await
-        .map_err(unavailable)?
-        .into_iter()
-        .find(|row| row.thread_id == id)
-        .map(|row| (row.host, row.client, row.via))
-        .ok_or((
-            StatusCode::NOT_FOUND,
-            "Prism hasn't seen that thread recently.",
+type ConversationError = (axum::http::StatusCode, String);
+type ConversationReply = Result<axum::Json<Value>, ConversationError>;
+
+/// The thread ID a conversation request names, checked.
+fn conversation_id(id: &str) -> Result<(), ConversationError> {
+    if crate::agent_status::valid_thread_id(id) {
+        Ok(())
+    } else {
+        Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            "Invalid thread ID.".into(),
         ))
+    }
 }
 
-type ConversationReply = Result<axum::Json<Value>, (axum::http::StatusCode, &'static str)>;
+fn unreached(err: crate::thread_reach::Unreached) -> ConversationError {
+    let (status, message, _) = err.status();
+    (status, message)
+}
 
 pub(crate) async fn read_conversation(
     axum::extract::State(state): axum::extract::State<crate::http::AppState>,
@@ -930,27 +910,20 @@ pub(crate) async fn read_conversation(
     if device.is_none() {
         return Err((
             StatusCode::FORBIDDEN,
-            "A configured Prism device is required.",
+            "A configured Prism device is required.".into(),
         ));
     }
-    let (host, machine, via) = conversation_route(&state, &id).await?;
-    let hub = crate::agent_attachments::hub_for_thread(&state, &host, &machine).await;
-    let (source, environment) = hub.thread_route(&host, &machine, &via);
-    let raw = hub
-        .call(
-            source,
-            environment,
-            "t3_thread_read",
-            json!({
-                "threadId": id, "view": "messages", "limit": 8, "maxCharsPerItem": 1500,
-            }),
-        )
+    conversation_id(&id)?;
+    let args = json!({
+        "threadId": id, "view": "messages", "limit": 8, "maxCharsPerItem": 1500,
+    });
+    let (_, raw) = crate::thread_reach::read(&state, &id, args)
         .await
-        .map_err(conversation_error)?;
+        .map_err(unreached)?;
     let read: ThreadRead = serde_json::from_value(raw).map_err(|_| {
         (
             StatusCode::BAD_GATEWAY,
-            "T3 returned an invalid conversation.",
+            "T3 returned an invalid conversation.".into(),
         )
     })?;
     let messages: Vec<_> = read
@@ -987,7 +960,7 @@ pub(crate) async fn send_conversation_message(
     let Some(axum::Extension(crate::authorize::DeviceIdentity(device))) = device else {
         return Err((
             StatusCode::FORBIDDEN,
-            "A configured Prism device is required.",
+            "A configured Prism device is required.".into(),
         ));
     };
     let text = message.text.trim();
@@ -995,23 +968,24 @@ pub(crate) async fn send_conversation_message(
     if text.is_empty() || text.chars().count() > 10_000 || !valid_request_id(request_id) {
         return Err((
             StatusCode::BAD_REQUEST,
-            "A message and request ID are required.",
+            "A message and request ID are required.".into(),
         ));
     }
     let mode = message.mode.as_deref().unwrap_or("auto");
     if !matches!(mode, "auto" | "queue" | "steer" | "restart") {
         return Err((
             StatusCode::BAD_REQUEST,
-            "mode is queue, steer, restart or auto.",
+            "mode is queue, steer, restart or auto.".into(),
         ));
     }
-    let (host, machine, via) = conversation_route(&state, &id).await?;
-    let hub = crate::agent_attachments::hub_for_thread(&state, &host, &machine).await;
-    let (source, environment) = hub.thread_route(&host, &machine, &via);
+    conversation_id(&id)?;
+    let (route, hub) = crate::thread_reach::route(&state, &id)
+        .await
+        .map_err(unreached)?;
     let sent = hub
         .call(
-            source,
-            environment,
+            &route.client,
+            &route.via,
             "t3_thread_send",
             json!({
                 "threadId": id, "message": text, "mode": mode,
@@ -1058,20 +1032,22 @@ async fn prepare_again(
     request: RetryRequest,
 ) -> ConversationReply {
     use axum::http::StatusCode;
-    const NOTHING: (StatusCode, &str) = (
-        StatusCode::CONFLICT,
-        "This thread has no failed workspace preparation to retry now.",
-    );
+    let nothing = || {
+        (
+            StatusCode::CONFLICT,
+            "This thread has no failed workspace preparation to retry now.".to_string(),
+        )
+    };
     let Some(axum::Extension(crate::authorize::DeviceIdentity(device))) = device else {
         return Err((
             StatusCode::FORBIDDEN,
-            "A configured Prism device is required.",
+            "A configured Prism device is required.".into(),
         ));
     };
     if !crate::agent_status::valid_thread_id(&id) || !valid_request_id(&request.request_id) {
         return Err((
             StatusCode::BAD_REQUEST,
-            "A thread ID and request ID are required.",
+            "A thread ID and request ID are required.".into(),
         ));
     }
     let now = (state.now_fn)();
@@ -1079,16 +1055,28 @@ async fn prepare_again(
         eprintln!("prism-worker: retrying thread {id}: storage failed: {err}");
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            "Prism's storage is unavailable; try again.",
+            "Prism's storage is unavailable; try again.".into(),
         )
     };
     // Prism's own agents first: once ended, no scan lists them.
     let agent = state.client.get_agent(&id).await.map_err(unavailable)?;
-    let (host, machine, via) = match &agent {
-        Some(a) => (a.host.clone(), a.client.clone(), a.environment_id.clone()),
-        None => conversation_route(state, &id).await?,
+    let (host, machine, via, hub) = match &agent {
+        Some(a) => {
+            let hub = crate::agent_attachments::hub_for_thread(state, &a.host, &a.client).await;
+            (
+                a.host.clone(),
+                a.client.clone(),
+                a.environment_id.clone(),
+                hub,
+            )
+        }
+        None => {
+            let (route, hub) = crate::thread_reach::route(state, &id)
+                .await
+                .map_err(unreached)?;
+            (route.host, route.client, route.via, hub)
+        }
     };
-    let hub = crate::agent_attachments::hub_for_thread(state, &host, &machine).await;
     let (source, environment) = hub.thread_route(&host, &machine, &via);
     let raw = hub
         .call(
@@ -1102,7 +1090,7 @@ async fn prepare_again(
     let read: ThreadRead = serde_json::from_value(raw).map_err(|_| {
         (
             StatusCode::BAD_GATEWAY,
-            "T3 returned an invalid conversation.",
+            "T3 returned an invalid conversation.".into(),
         )
     })?;
     // Messages sent since wait behind the failed run, so it needn't be the
@@ -1116,7 +1104,7 @@ async fn prepare_again(
         .max_by_key(|r| r.ordinal)
         .filter(|r| r.started_at.is_empty())
     else {
-        return Err(NOTHING);
+        return Err(nothing());
     };
     let runs_on = if host.is_empty() { &machine } else { &host };
     let Some(session) = state
@@ -1126,7 +1114,7 @@ async fn prepare_again(
     else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "Prism has no T3 client session for the thread's machine now.",
+            "Prism has no T3 client session for the thread's machine now.".into(),
         ));
     };
     if let Err(err) = crate::approvals::T3Rpc::new(&session.origin, &session.token)
@@ -1143,11 +1131,11 @@ async fn prepare_again(
     {
         eprintln!("prism-worker: retrying thread {id} on {runs_on} failed: {err}");
         return Err(if err == crate::approvals::T3_REFUSED {
-            NOTHING
+            nothing()
         } else {
             (
                 StatusCode::BAD_GATEWAY,
-                "T3 couldn't confirm the retry. Check the thread before trying again.",
+                "T3 couldn't confirm the retry. Check the thread before trying again.".into(),
             )
         });
     }
@@ -1184,12 +1172,18 @@ async fn follow_again(client: &PrismClient, id: &str, run: &str, now: i64) -> Re
     replace_finish(client, Some(prior), &row, now).await
 }
 
-fn conversation_error(error: crate::t3::T3Error) -> (axum::http::StatusCode, &'static str) {
+fn conversation_error(error: crate::t3::T3Error) -> ConversationError {
     use axum::http::StatusCode;
     if error.code() == crate::t3::THREAD_NOT_FOUND {
-        (StatusCode::NOT_FOUND, "T3 couldn't find that thread.")
+        (
+            StatusCode::NOT_FOUND,
+            "T3 couldn't find that thread.".into(),
+        )
     } else {
-        (StatusCode::BAD_GATEWAY, "T3 couldn't confirm the request.")
+        (
+            StatusCode::BAD_GATEWAY,
+            "T3 couldn't confirm the request.".into(),
+        )
     }
 }
 

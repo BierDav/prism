@@ -50,5 +50,6 @@ pub mod t3;
 pub mod telemetry;
 #[cfg(test)]
 mod testutil;
+mod thread_reach;
 pub mod threads;
 pub mod workloads;

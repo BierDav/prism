@@ -422,11 +422,40 @@ observed finish outside its agent list over the last seven days. It uses
 the same response shape, with `updatedAt` set to the last finish time and
 project fields omitted.
 
+`GET /v1/threads/search?q=&limit=` on the worker searches every machine's T3
+with T3's own search: titles, branches, pull requests, projects and messages,
+without archived and subagent threads. It answers `{threads, more, unanswered}`.
+Each thread has `id`, `environmentId`, `host`, `title`, `source` (`title`,
+`user` or `assistant`: where it matched), and for a message `snippet` and
+`at`. A query of several words also finds threads with only some of them,
+after those with all; their `words` name them, rarer words first in rank.
+`more` says that others match too. `unanswered` names the machines that
+weren't searched. It needs a configured
+device's token and logs neither the query nor what it found.
+
+Without `q` it lists every open thread on every machine, read from T3 now:
+those the owner has not settled, snoozed or archived, without subagents and
+the copies left behind when a thread moves. Each has `id`, `environmentId`,
+`host`, `title`, `status` (T3's), `updatedAt` and `state`: `asks` (a question
+or an approval), `ended` (its turn is over, so it waits for the owner) or
+`working` (a turn runs, or its own background work will start the next one).
+Those that wait for the owner come first, each group newest change first,
+with the start and end of what they last said (`starts`, `ends`; the first 40,
+and empty when T3 didn't answer in time). The list is never cut short;
+`unanswered` names the machines that are missing from it.
+
 For a thread started directly in T3, Prism Live uses
 `GET /v1/threads/{id}/conversation` on the worker to read its title, current
-status and up to eight recent user or assistant messages. The worker resolves
-the route from the running-thread or thread-finish records. Send a follow-up
-with `POST /v1/threads/{id}/conversation` and a JSON body containing `text`
+status and up to eight recent user or assistant messages. The worker calls
+the T3 that the running-thread or thread-finish records name. When they name
+none, name a machine it has no session with, or can't be read because the
+replica is busy, and when that T3 doesn't answer a read, it asks every T3 it
+reaches: this host's own, the paired ones, and those they link
+(`worker/src/thread_reach.rs`). So a thread opens by its ID however old it is,
+and a busy replica doesn't make reads fail. `404` means every T3 answered and
+none has the thread; `502` names the machines that didn't answer.
+
+Send a follow-up with `POST /v1/threads/{id}/conversation` and a JSON body containing `text`
 and `requestId`, and optionally `mode`: `queue` (a new turn after the running
 one), `steer` (into the running turn), `restart` (interrupts it) or `auto`
 (T3 decides; the default, for older apps). Live sends `queue` unless the owner
@@ -440,8 +469,8 @@ above for threads Prism launched.
 prepare the thread's workspace again after that failed ("Workspace
 preparation failed") or was stopped, so its task never started: the Retry
 button on the thread's status page in a chat, and the assistant's and Live's
-`retry_thread`. It works for the agents Prism launched and for any thread the
-scans know. The worker sends T3 the command T3's own Retry sends
+`retry_thread`. It works for the agents Prism launched and for any thread on
+a T3 Prism reaches. The worker sends T3 the command T3's own Retry sends
 (`prepared-run.retry`, through the client API session of the thread's
 machine), for the newest run that failed before it started. `200`: T3 is at
 it, in the same thread and run. `409`: T3 has nothing to prepare again there.
@@ -452,8 +481,8 @@ the push of its failure carries the time in its key, and how the retried run
 ends is pushed too.
 
 `GET /v1/threads/{id}/read?view=messages|changes&before=&limit=` reads one
-bounded page of such a thread, newest first, with `earlierPosition` to read
-on; `changes` keeps its file changes, diffs and commands. Live's watches,
+bounded page of a thread, found the same way, newest first, with
+`earlierPosition` to read on; `changes` keeps its file changes, diffs and commands. Live's watches,
 reports and inbox (`/v1/live/*`, `POST /v1/threads/{id}/reports`) are in
 [live-watches.md](live-watches.md).
 

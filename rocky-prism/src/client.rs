@@ -1007,6 +1007,13 @@ impl PrismClient {
         })
     }
 
+    /// Closes the database under everyone who holds this client: reads and
+    /// writes fail from then on, as they do while Rocky refuses them.
+    #[cfg(feature = "test-support")]
+    pub async fn refuse_storage(&self) -> Result<(), PrismError> {
+        self.db.close().await.map_err(storage_err)
+    }
+
     /// Seals the followed tip now (an admin device). Rocky seals on its own
     /// as history grows; tests seal at a chosen moment. Rocky beta.16 offers
     /// it with its `test-support` feature only.

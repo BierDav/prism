@@ -997,7 +997,7 @@ impl T3Hub {
         })
     }
 
-    fn has_client(&self, machine: &str) -> bool {
+    pub(crate) fn has_client(&self, machine: &str) -> bool {
         let key = if self.is_cluster_client(machine) {
             ""
         } else {
