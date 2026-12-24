@@ -446,9 +446,10 @@ scans know. The worker sends T3 the command T3's own Retry sends
 machine), for the newest run that failed before it started. `200`: T3 is at
 it, in the same thread and run. `409`: T3 has nothing to prepare again there.
 `502`: T3 didn't confirm, so look at the thread first. `503`: Prism has no
-client session for that machine now. T3 keeps the run's ID, so the push for a
-run that never started carries the time it failed in its key, and how the
-retried run ends is pushed too.
+client session for that machine now. A preparation the thread has gone on
+without (a later message ran) isn't retried either. T3 keeps the run's ID, so
+the push of its failure carries the time in its key, and how the retried run
+ends is pushed too.
 
 `GET /v1/threads/{id}/read?view=messages|changes&before=&limit=` reads one
 bounded page of such a thread, newest first, with `earlierPosition` to read
@@ -857,7 +858,7 @@ own notification from the JSON.
 | `question.closed` | A question was answered (in the app or in T3) or is no longer pending | `questionId`, `host`, `environmentId`, `threadId` | Remove the notification whose `agent.question` had this `questionId` and refresh the questions. Don't notify. |
 | `agent.finished` | A turn ended | `agentId`, `alertId`, `state` (`finished`/`failed`), `host`, `environmentId`, `threadId` | Notify quietly. `body` is the start of `lastMessage`. Tap opens the thread. |
 | `thread.finished` | A T3 thread Prism did not start finished a turn while the owner was away from their Macs (see "Presence") | `state` (`finished`/`failed`), `host`, `environmentId`, `threadId` | The phone notifies (one notification per thread, the newest turn's); a Mac ignores it. `title` is "Finished: <thread title> · <host>", `body` the turn's final message. Tap opens the thread. |
-| `thread.cleared` | A turn the phone heard of in `thread.finished` no longer matters: the thread runs again, or in T3 the owner read it after the turn ended (`lastVisitedAt`, where T3 reports it), settled, snoozed or archived it | `host`, `environmentId`, `threadId` | Remove the thread's notification if it is still that turn's: the `key`s are `thread.finished:<thread>:<run>` and `thread.cleared:<thread>:<run>`. Don't notify. |
+| `thread.cleared` | A turn the phone heard of in `thread.finished` no longer matters: the thread runs again, or in T3 the owner read it after the turn ended (`lastVisitedAt`, where T3 reports it), settled, snoozed or archived it | `host`, `environmentId`, `threadId` | Remove the thread's notification if it is still that turn's: the `key`s are `thread.finished:<turn>` and `thread.cleared:<turn>`, with the same `<turn>` (`<thread>:<run>`, and `:<time>` for one that failed). Don't notify. |
 | `app.settings` | A phone's settings changed | `device` | The phone with that name applies its settings. Don't notify. No values in the push. |
 | `notice` | Something the owner should do (e.g. a T3 session expires soon) | — | Notify quietly. |
 | `app.release` | A new version of an Android package is published | `package`, `versionCode` | The app with that package checks for its update. Don't notify. |

@@ -52,9 +52,10 @@ class ThreadLinesTest {
     fun onlyAFailedSetupCanBeRetried() {
         val setup = item("1", "command_execution", "$ Preparing workspace", "failed", "Workspace preparation failed")
         val why = item("2", "error", "Git command timed out.", "failed", "Workspace preparation failed")
-        val waiting = item("3", "user_message", "go on")
+        val waiting = item("3", "user_message", "go on").copy(runId = "run2")
         fun activity(state: String, vararg items: ActivityItem) = AgentActivity(Agent("a", state = state), items = items.toList())
         assertEquals(why, activity("failed", setup, why, waiting).failedSetup)
+        assertNull(activity("finished", setup, why, waiting, item("4", "assistant_message", "Done.").copy(runId = "run2")).failedSetup, "the thread went on")
         val stopped = item("1", "command_execution", "$ Preparing workspace", "interrupted", "Workspace preparation interrupted")
         assertEquals(stopped, activity("failed", stopped).failedSetup)
         // Retried: T3 renames the step and cancels the error.

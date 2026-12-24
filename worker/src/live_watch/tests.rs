@@ -433,7 +433,10 @@ async fn a_failed_workspace_preparation_is_retried_as_t3s_own_button_does() {
         );
         reads.insert(
             "thread-a".into(),
-            runs(json!([{"runId": "run:9", "ordinal": 1, "status": "failed", "startedAt": "2026-12-24T00:00:00Z"}])),
+            runs(json!([
+                {"runId": "run:9", "ordinal": 2, "status": "failed", "startedAt": "2026-12-24T00:00:00Z"},
+                {"runId": "run:8", "ordinal": 1, "status": "failed", "startedAt": null},
+            ])),
         );
     }
 
@@ -476,7 +479,8 @@ async fn a_failed_workspace_preparation_is_retried_as_t3s_own_button_does() {
     let now = r.client.get_agent("t-setup").await.unwrap().unwrap();
     assert_eq!((now.state.as_str(), now.reported_run.as_str(), now.next_check), ("active", "", NOW));
 
-    // Work that failed after it started isn't T3's to prepare again.
+    // Work that failed after it started isn't T3's to prepare again, nor is a
+    // preparation the thread has gone on without.
     let (status, _) = r.call("POST", "/v1/threads/thread-a/retry", &phone, Some(retry("r3"))).await;
     assert_eq!(status, StatusCode::CONFLICT);
     let (status, _) = r.call("POST", "/v1/threads/unseen/retry", &phone, Some(retry("r4"))).await;

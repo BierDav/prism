@@ -504,7 +504,7 @@ fn dealt_with(row: &ThreadFinishRow, thread: &ReadMeta) -> bool {
 pub fn cleared_notification(row: &ThreadFinishRow, now: i64) -> Notification {
     Notification {
         kind: "thread.cleared".into(),
-        key: format!("thread.cleared:{}:{}", row.thread_id, row.run_id),
+        key: format!("thread.cleared:{}", turn(row)),
         time: now,
         host: row.host.clone(),
         environment_id: row.environment_id.clone(),
@@ -1093,14 +1093,16 @@ pub(crate) async fn retry_preparation(
             "T3 returned an invalid conversation.",
         )
     })?;
-    // Messages sent since wait behind the failed run, so it needn't be the latest.
+    // Messages sent since wait behind the failed run, so it needn't be the
+    // latest. Once a later one ran, the thread went on without it.
     let Some(run) = read
         .recent_runs
         .iter()
         .filter(|r| {
-            matches!(r.status.as_str(), "failed" | "interrupted") && r.started_at.is_empty()
+            matches!(r.status.as_str(), "failed" | "interrupted") || !r.started_at.is_empty()
         })
         .max_by_key(|r| r.ordinal)
+        .filter(|r| r.started_at.is_empty())
     else {
         return Err(NOTHING);
     };
@@ -1226,6 +1228,17 @@ async fn conclude(
     replace_finish(client, prior, &row, now).await
 }
 
+/// The turn `row`'s pushes name in their keys. A key is pushed once, and T3's
+/// Retry runs a failed run again under its ID, so a failure carries its time.
+pub fn turn(row: &ThreadFinishRow) -> String {
+    let run = format!("{}:{}", row.thread_id, row.run_id);
+    if row.status == "failed" {
+        format!("{run}:{}", row.finished_at)
+    } else {
+        run
+    }
+}
+
 /// The phone's notification of a turn that ended.
 pub fn finished_notification(row: &ThreadFinishRow, now: i64) -> Notification {
     let title = if row.title.trim().is_empty() {
@@ -1249,7 +1262,7 @@ pub fn finished_notification(row: &ThreadFinishRow, now: i64) -> Notification {
     };
     Notification {
         kind: "thread.finished".into(),
-        key: format!("thread.finished:{}:{}", row.thread_id, row.run_id),
+        key: format!("thread.finished:{}", turn(row)),
         time: now,
         title: heading,
         body,
@@ -1536,6 +1549,40 @@ mod tests {
         r.scan(NOW + 90).await;
         assert_eq!(r.sent().len(), 2);
         assert_eq!(r.cleared().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_retried_as_the_same_run_notifies_again() {
+        let r = rig().await;
+        for t in ["t1", "t2"] {
+            r.list(t, "running", "run-1", NOW, json!({}));
+        }
+        r.scan(NOW).await;
+        for t in ["t1", "t2"] {
+            r.ended(t, "failed", "run-1", NOW + 20, "");
+        }
+        r.scan(NOW + 30).await;
+        assert_eq!(r.sent().len(), 2);
+
+        // Dealt with in T3: the push that takes it back names the same turn.
+        r.set_read("t2", "settled", json!(true));
+        r.list("t1", "running", "run-1", NOW + 40, json!({}));
+        r.scan(NOW + 60).await;
+        let turn = format!("t2:run-1:{}", NOW + 20);
+        let cleared = r.cleared();
+        assert_eq!(cleared.len(), 1, "{cleared:?}");
+        assert_eq!(cleared[0]["key"], format!("thread.cleared:{turn}"));
+        assert!(
+            r.sent()
+                .iter()
+                .any(|m| m["key"] == format!("thread.finished:{turn}"))
+        );
+
+        r.ended("t1", "completed", "run-1", NOW + 70, "Done.");
+        r.scan(NOW + 90).await;
+        let sent = r.sent();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[2]["key"], "thread.finished:t1:run-1");
     }
 
     #[tokio::test]

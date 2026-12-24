@@ -1014,6 +1014,8 @@ async fn check_agent(
                 "limit": 60,
                 "beforePosition": 1_i64 << 30,
                 "maxCharsPerItem": ACTIVITY_TEXT,
+                // The thread's latest run may have later ones queued behind it.
+                "runLimit": 50,
             }),
         )
         .await
