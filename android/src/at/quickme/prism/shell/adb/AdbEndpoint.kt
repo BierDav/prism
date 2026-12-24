@@ -9,6 +9,11 @@
 //    interface (a VPN's; checked every 10 s), never on a wildcard address. A
 //    new address moves it; no address stops it and ends its connections.
 //  - Connections come from 100.64.0.0/10 (NetBird) only.
+//  - The watch has no NetBird: there it listens on loopback only, for
+//    connections from the watch itself, and the phone's bridge
+//    (watch/AdbBridge.kt) brings the hosts' (AdbAddress has both rules).
+//    Everything below holds there too: an app on the watch that connects
+//    has no allowed key.
 //  - Before TLS only the host's CNXN and STLS are accepted (AdbWire.handshake),
 //    as adbd does for wireless debugging. TLS 1.3 only, with a client
 //    certificate whose public key is in the setting `adb_keys` (AdbKeys);
@@ -27,7 +32,6 @@ package at.quickme.prism.shell.adb
 import android.util.Log
 import java.io.IOException
 import java.net.Inet4Address
-import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
@@ -60,22 +64,6 @@ internal class AdbEndpoint(private val banner: String) {
         private const val HANDSHAKE_MS = 10_000L
         private const val CHECK_MS = 10_000L
         private const val ALIAS = "prism_shell"
-
-        /** A dotted-quad NetBird address (100.64.0.0/10), or null. */
-        fun netbirdAddress(ip: String): Inet4Address? {
-            if (!Regex("\\d{1,3}(\\.\\d{1,3}){3}").matches(ip)) return null
-            val a = try {
-                InetAddress.getByName(ip) as? Inet4Address
-            } catch (e: IOException) {
-                null
-            } ?: return null
-            return a.takeIf { inNetbird(it) }
-        }
-
-        fun inNetbird(a: InetAddress): Boolean {
-            val b = a.address
-            return a is Inet4Address && (b[0].toInt() and 0xff) == 100 && (b[1].toInt() and 0xc0) == 64
-        }
     }
 
     /** Configuration and the listener: one thread, so they never race. */
@@ -101,7 +89,7 @@ internal class AdbEndpoint(private val banner: String) {
         control.scheduleWithFixedDelay(::update, CHECK_MS, CHECK_MS, TimeUnit.MILLISECONDS)
     }
 
-    /** From Prism: the setting `adb_keys` and the phone's NetBird address ("" while NetBird is down). */
+    /** From Prism: the setting `adb_keys` and the phone's NetBird address ("" while NetBird is down), or the watch's loopback. */
     fun configure(keysText: String, ip: String) {
         control.execute {
             val (k, bad) = AdbKeys.parse(keysText)
@@ -122,7 +110,7 @@ internal class AdbEndpoint(private val banner: String) {
 
     /** Listens on the wanted address, or stops; on the control thread. */
     private fun update() {
-        val want = if (keys.isEmpty()) null else netbirdAddress(wantedIp)?.takeIf(::onTunnel)
+        val want = if (keys.isEmpty()) null else AdbAddress.listen(wantedIp)?.takeIf { it.isLoopbackAddress || onTunnel(it) }
         val ip = want?.hostAddress ?: ""
         val s = server
         if (ip == boundIp && (want == null || (s != null && !s.isClosed))) return
@@ -167,7 +155,7 @@ internal class AdbEndpoint(private val banner: String) {
                 return // closed by update()
             }
             val from = c.inetAddress
-            if (!inNetbird(from)) {
+            if (!AdbAddress.mayConnect(server.inetAddress, from)) {
                 Log.w(TAG, "refused ${from.hostAddress}: not a NetBird address")
                 closeQuietly(c)
                 continue

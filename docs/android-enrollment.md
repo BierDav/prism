@@ -167,7 +167,9 @@ sends its battery metrics to the phone.
    into Prism's notification. The cluster reaches the watch through the
    phone (`david-pixel` ports 5557-5558 on its NetBird address,
    `AdbBridge.kt`) over wireless debugging and starts the shell server there
-   (battery stats per app). After a reboot the watch turns Wi-Fi on for up to
+   (battery stats per app). While that server runs, adb works without Wi-Fi
+   too, through the server's own endpoint (`android/shizuku/README.md`, "The
+   watch"). After a reboot or an update of Prism the watch turns Wi-Fi on for up to
    10 minutes (at the start, and while it charges) until the cluster has done
    that again. Agents reach it
    as `adb -s david-watch` (fleet's adb, through shizuku-bootstrap's container

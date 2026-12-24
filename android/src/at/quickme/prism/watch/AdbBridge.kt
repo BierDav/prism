@@ -3,9 +3,10 @@
 // keeps Wi-Fi off while the phone is near. So the phone listens on its
 // NetBird address and hands each connection to the watch over a Data Layer
 // channel (Bluetooth, or Wi-Fi when Play services picks it for a busy
-// channel), where WatchAdb connects it to the watch's own adbd on loopback:
+// channel), where WatchAdb connects it to the watch's own adb on loopback:
 //
-//   david-pixel.netbird.cloud:5557  →  the watch's wireless-debugging port (TLS; Signal finds it by mDNS)
+//   david-pixel.netbird.cloud:5557  →  the watch's wireless-debugging port (TLS; AdbdPort finds it),
+//                                      else the shell server's adb endpoint (15555, TLS)
 //   david-pixel.netbird.cloud:5558  →  its pairing port, while the owner pairs (Pairing.kt)
 //
 // The listeners are bound to the phone's NetBird address only (never every
@@ -14,23 +15,32 @@
 // (shizuku-bootstrap) uses them as it uses the phone's wireless-debugging
 // port: the watch's Signal reports "down" on the relay as the phone's does
 // (phone: david-watch), the cluster connects to 5557 (serial
-// david-watch:5557) and starts the shell server. adbd still asks for the
-// cluster's adb key, over TLS. There is no path to the watch's plain adbd on
-// 5555 any more.
+// david-watch:5557) and starts the shell server. Android turns wireless
+// debugging off whenever the watch leaves Wi-Fi, which it does while the phone
+// is near. The shell server outlives that, so 5557 then leads to its own adb
+// endpoint (shell/adb/AdbEndpoint.kt), as port 15555 does on the phone on
+// cellular: the hosts connect again on the same port. adbd goes first while it
+// listens: it can start a new server, and each connection renews the cluster's
+// key there. Both ask for the cluster's adb key, over TLS. There is no path to
+// the watch's plain adbd on 5555 any more.
 //
 // Nothing runs while nobody connects: the phone's listeners block in accept,
 // and the watch sleeps until a channel opens, which the phone does only once
 // the client has sent something (adb's host speaks first), so a bare probe
-// (bootstrap.py's tcp_probe) never wakes the watch. While a connection to
-// adbd is open, the watch holds a foreground service (WatchAdbService) so
-// Android doesn't freeze the copy.
+// (bootstrap.py's tcp_probe) never wakes the watch. While a connection is
+// open, the watch holds a foreground service (WatchAdbService) so Android
+// doesn't freeze the copy.
 
 package at.quickme.prism.watch
 
 import android.content.Context
 import android.util.Log
+import at.quickme.prism.Settings
 import at.quickme.prism.shell.AdbdPort
 import at.quickme.prism.shell.Pairing
+import at.quickme.prism.shell.Shell
+import at.quickme.prism.shell.adb.AdbAddress
+import at.quickme.prism.shell.adb.AdbEndpoint
 import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.Wearable
 import kotlinx.coroutines.runBlocking
@@ -167,16 +177,19 @@ object AdbBridge {
     }
 }
 
-/** The watch's end: a channel from the phone to one of its adbd's ports. */
+/** The watch's end: a channel from the phone to one of its adbd's ports, or to the shell server's adb endpoint. */
 object WatchAdb {
     private const val TAG = "PrismWatchAdb"
 
     /** The port a channel's target means on the watch, if it listens. */
     private fun port(c: Context, target: String): Int? = when (target) {
-        "tls" -> tlsPort(c)
+        "tls" -> tlsPort(c) ?: AdbEndpoint.PORT.takeIf { endpointListens(c) }
         "pair" -> pairingPort(Pairing.state)
         else -> null
     }
+
+    /** Without a key the endpoint doesn't listen, and another app on the watch could have its port. */
+    private fun endpointListens(c: Context) = Shell.available() && Settings.value(c, "adb_keys").isNotBlank()
 
     /** The pairing dialog's port; once the code is sent, the one it went to: the cluster connects only then. */
     private fun pairingPort(pairing: Pairing.State): Int? = pairing.port ?: Pairing.pairingPort()
@@ -220,17 +233,17 @@ object WatchAdb {
         val channels = Wearable.getChannelClient(app)
         var held = false
         try {
-            val port = port(app, target) ?: throw IOException("adbd has no $target port now")
+            val port = port(app, target) ?: throw IOException("adb has no $target port now")
             val (input, output) = runBlocking {
                 channels.getInputStream(channel).await() to channels.getOutputStream(channel).await()
             }
             Socket().use { s ->
-                s.connect(InetSocketAddress("127.0.0.1", port), 5_000)
-                // adbd took it: kept from freezing while it lasts.
+                s.connect(InetSocketAddress(AdbAddress.LOOPBACK, port), 5_000)
+                // Taken: kept from freezing while it lasts.
                 WatchAdbService.opened(app)
                 held = true
                 s.tcpNoDelay = true
-                Log.i(TAG, "the phone → adbd's $target ($port)")
+                Log.i(TAG, "the phone → " + (if (port == AdbEndpoint.PORT) "the shell server's endpoint" else "adbd's $target") + " ($port)")
                 splice(input, output, s.getInputStream(), s.getOutputStream(), s, input, output)
             }
         } catch (e: Exception) {

@@ -27,8 +27,9 @@
 //  - Metrics: the watch's battery readings and batterystats, as the phone's
 //    Metrics takes them, go to the phone (METRICS), which pushes them with
 //    its own credentials, instance david-watch.
-//  - adb: the cluster reaches the watch's adbd through the phone (AdbBridge),
-//    without NetBird or Wi-Fi on the watch.
+//  - adb: the cluster reaches the watch through the phone (AdbBridge),
+//    without NetBird on the watch: its adbd while wireless debugging is on
+//    (Wi-Fi), else the shell server's own adb endpoint, without Wi-Fi.
 //
 // Every message is JSON (WireJson) of the classes below.
 
@@ -109,7 +110,7 @@ object Watch {
     /** Phone → watch: [AgentReply] to an [AGENT] request. */
     const val AGENT_RESULT = "/prism/agent/result"
 
-    /** Channels phone → watch, one per connection to the watch's adbd: the suffix is AdbBridge's target. */
+    /** Channels phone → watch, one per connection to the watch's adb: the suffix is AdbBridge's target. */
     const val ADB = "/prism/adb/"
 }
 
@@ -127,7 +128,8 @@ data class Inbox(
 
 /**
  * The phone's settings the watch needs itself: the relay, for the shell
- * server's signal (shell/Signal.kt).
+ * server's signal (shell/Signal.kt), and the public adb keys its adb endpoint
+ * lets in (shell/adb/AdbEndpoint.kt).
  */
 @Serializable
 data class WatchSettings(
@@ -135,6 +137,7 @@ data class WatchSettings(
     val relayToken: String = "",
     val prismUrl: String = "",
     val deviceName: String = "",
+    val adbKeys: String = "",
 )
 
 /**

@@ -1398,7 +1398,7 @@ Each device in `PRISM_HOST_ADB_DEVICES` gets a keeper:
 | Field | Meaning |
 | --- | --- |
 | `address` | its NetBird address (never taken from its messages) |
-| `adbd` | adbd's TLS port when fixed (the watch's, through the phone's bridge); unset: the port its `down` reports, or the one the shell server finds |
+| `adbd` | adbd's TLS port when fixed (the watch's, through the phone's bridge, which leads to the shell server's endpoint while wireless debugging is off); unset: the port its `down` reports, or the one the shell server finds |
 | `shizuku` | the shell server's adb endpoint (default 15555); `null` without one |
 | `start` | a plain adbd port used only to start the shell server (the TV's network debugging) |
 | `pair`, `abi` | a fixed pairing port; the starter's ABI |

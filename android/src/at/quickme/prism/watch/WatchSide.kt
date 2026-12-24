@@ -17,6 +17,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.util.Log
 import at.quickme.prism.Approver
 import at.quickme.prism.Metrics
@@ -100,7 +101,27 @@ object WatchSide {
         Metrics.schedule(app)
         Updater.schedule(app)
         WatchAdb.start(app)
-        scope.launch { send(app, Watch.SYNC, ByteArray(0)) }
+        scope.launch {
+            storedSettings(app)
+            send(app, Watch.SYNC, ByteArray(0))
+        }
+    }
+
+    /**
+     * The settings as the phone last wrote them. Play services tells only of
+     * changes, so what an older Prism here didn't know (adb_keys) wouldn't
+     * come again after its update.
+     */
+    private suspend fun storedSettings(app: Context) {
+        val node = phone(app) ?: return
+        try {
+            val item = Wearable.getDataClient(app).getDataItem(Uri.parse("wear://$node${Watch.SETTINGS}")).await()
+            item?.data?.let { settings(app, String(it)) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "can't read the phone's settings: ${e.message}")
+        }
     }
 
     /**
@@ -185,6 +206,7 @@ object WatchSide {
             "relay_token" to s.relayToken.ifEmpty { null },
             "prism_url" to s.prismUrl.ifEmpty { null },
             "device_name" to s.deviceName.ifEmpty { null },
+            "adb_keys" to s.adbKeys.ifEmpty { null },
         )
         try {
             if (Settings.provision(app, values).isNotEmpty()) Settings.announce(app)
