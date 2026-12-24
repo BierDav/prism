@@ -107,6 +107,8 @@ enum class PauseCause {
         const val END_MS = 1_500L
         /** How far apart a cause and the pause it brings may be seen. */
         const val NEAR_MS = 2_000L
+        /** The same when another app took the focus for good: Android fades a player out for 2 s before it tells it to stop. */
+        const val FADE_MS = 4_000L
         /** How long an app may take to pause when the assistant asks it to: one that plays on a TV has to ask that first. */
         const val AGENT_MS = 10_000L
 
@@ -115,16 +117,20 @@ enum class PauseCause {
          * of the pause; [now] what the session says, since [at].
          */
         fun of(before: MediaNow, now: MediaNow, at: Long, around: Around): PauseCause {
-            fun near(time: Long?) = time != null && time >= at - NEAR_MS
+            fun near(time: Long?, within: Long = NEAR_MS) = time != null && time >= at - within
             val next = now.item.isNotEmpty() && now.item != before.item
-            val focus = if (around.focus != FocusFate.Kept || !near(around.focusTakenAt)) around.focus
-                else if (around.focusTakenForGood) FocusFate.Lost else FocusFate.Lent
+            val focus = when {
+                around.focus != FocusFate.Kept -> around.focus
+                around.focusTakenForGood && near(around.focusTakenAt, FADE_MS) -> FocusFate.Lost
+                !around.focusTakenForGood && near(around.focusTakenAt) -> FocusFate.Lent
+                else -> FocusFate.Kept
+            }
             return when {
                 near(around.callAt) -> Call
                 !next && (atEnd(before) || now.state != MediaState.Gone && atEnd(now)) -> Ended
                 now.state != MediaState.Paused -> if (atEnd(before)) Ended else Stopped
                 next && now.positionMs < END_MS -> BeforeNext
-                around.agentAt != null && around.agentAt >= at - AGENT_MS -> Agent
+                near(around.agentAt, AGENT_MS) -> Agent
                 // What this phone's sound does pauses nothing on another device.
                 now.remote -> Owner
                 near(around.unpluggedAt) -> Unplugged
@@ -140,8 +146,8 @@ enum class PauseCause {
     }
 }
 
-/** One playback from the asking on; [before] is what the app did as it was asked. */
-class MediaWatch(private val before: MediaNow) {
+/** One playback from the asking on, at [askedAt]; [before] is what the app did as it was asked. */
+class MediaWatch(private val before: MediaNow, private val askedAt: Long = Long.MIN_VALUE) {
     sealed interface Step {
         /** It plays, or waits for what interrupted it: look again on a change. */
         data object Follow : Step
@@ -220,7 +226,10 @@ class MediaWatch(private val before: MediaNow) {
             val left = (freeFrom ?: return Step.Follow) + NEXT_MS - at
             return if (left > 0) Step.Settle(left) else Step.Over(waited.name)
         }
-        val found = PauseCause.of(playing.copy(positionMs = lastPosition(stoppedAt)), now, stoppedAt, around)
+        // What the assistant or another app stopped before it asked is played again since.
+        fun Long?.since() = this?.takeIf { it >= askedAt }
+        val found = PauseCause.of(playing.copy(positionMs = lastPosition(stoppedAt)), now, stoppedAt,
+            around.copy(agentAt = around.agentAt.since(), focusTakenAt = around.focusTakenAt.since()))
         if (found == PauseCause.Owner) return Step.PausedByOwner
         if (!found.passes) return Step.Over(found.name)
         cause = found
