@@ -118,8 +118,10 @@ after you left.
 hands that on as a task, which waits for the one before it (the field's × doesn't);
 gpt-realtime calls `live_mode` itself. A new session
 often takes up the chat's last request, so a call in which you haven't said
-anything yet can't be ended that way, and "Start live mode" isn't in what the
-session gets of the chat (`core/LiveMode.kt`).
+anything yet can't be ended that way, and a "Start live mode" that Level 1
+answered with "Starting Live." isn't in what the session gets of the chat
+(`core/LiveMode.kt`). One that the assistant answered, or that was dropped, is;
+if the session takes it up, `live_mode` tells it that Live is on already.
 
 Live runs as a call (`assistant/LiveCall.kt`). Closing the overlay keeps it
 listening behind a call-style notification with a timer, its state, Hang up
