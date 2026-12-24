@@ -383,6 +383,57 @@ class MediaHandoffTest {
         assertTrue(film.closed && music.closed)
     }
 
+    /** As a music app does that is asked by name for another song: it answers at once, plays on while it searches, and is silent as it loads. */
+    @Test
+    fun an_app_that_stops_one_song_before_it_plays_the_next_was_not_paused_by_the_owner() {
+        val phone = Phone()
+        val music = phone.App("music").apply { item = "a cover" }
+        val outcome = CompletableDeferred<PlayOutcome>()
+        phone.instead(music, 3_000) {
+            phone.at(3_600) { music.set(MediaState.Paused) }
+            phone.at(5_900) {
+                assertFalse(outcome.isCompleted, "it doesn't play yet")
+                music.item = "the original"
+                music.set(MediaState.Loading, at = 0)
+            }
+            phone.at(9_100) { music.set(MediaState.Playing) }
+            phone.at(60_000) { music.set(MediaState.Paused) }
+            phone.handoff.run(music, outcome) { }
+        }
+        assertEquals(PlayOutcome.Playing, outcome.getCompleted())
+        assertEquals(listOf("pause", "leave Telecom", "music plays", "began", "began", "resume"), phone.log)
+        assertTrue(phone.clock in 60_800..62_000, "back for the owner's pause, at ${phone.clock}")
+    }
+
+    /** The owner pauses the wrong song, or the app stops it and finds nothing else. */
+    @Test
+    fun a_song_that_stops_while_the_app_looks_for_another_in_vain_brings_live_back() {
+        val phone = Phone()
+        val music = phone.App("music")
+        val outcome = CompletableDeferred<PlayOutcome>()
+        phone.instead(music, 3_000) {
+            phone.at(5_000) { music.set(MediaState.Paused) }
+            phone.handoff.run(music, outcome) { }
+        }
+        assertEquals(PlayOutcome.NotPlaying, outcome.getCompleted())
+        assertEquals("resume", phone.log.last())
+        assertTrue(phone.clock <= 3_000 + MediaHandoff.START_MS + 1_000, "back at ${phone.clock}")
+    }
+
+    @Test
+    fun asked_for_what_plays_already_the_app_plays_on_and_is_followed() {
+        val phone = Phone()
+        val music = phone.App("music")
+        val outcome = CompletableDeferred<PlayOutcome>()
+        phone.instead(music, 3_000) {
+            phone.at(60_000) { music.set(MediaState.Paused) }
+            phone.handoff.run(music, outcome) { }
+        }
+        assertEquals(PlayOutcome.Playing, outcome.getCompleted())
+        assertEquals("resume", phone.log.last())
+        assertFalse(phone.log.any { "called off" in it }, "${phone.log}")
+    }
+
     @Test
     fun another_playback_that_never_starts_leaves_the_first_one_followed() {
         val phone = Phone()
@@ -403,14 +454,13 @@ class MediaHandoffTest {
         val phone = Phone()
         val (film, silent) = phone.App("film") to phone.App("silent")
         phone.instead(film, 60_000) {
-            // By whom shows only later, when nothing around it tells any more.
             phone.at(61_000) {
                 film.around = film.around.copy(unpluggedAt = phone.clock)
                 film.set(MediaState.Paused)
             }
             phone.handoff.run(silent, CompletableDeferred()) { }
         }
-        assertEquals("stays paused: stopped meanwhile", phone.log.last())
+        assertEquals("stays paused: Unplugged", phone.log.last())
         assertFalse(phone.listening)
         assertTrue(film.closed && silent.closed)
     }
