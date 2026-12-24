@@ -220,6 +220,11 @@ pub fn api_routes(state: AppState) -> Router {
         )
         .route("/v1/ping", Permission::Machine, get(ping))
         .route(
+            "/v1/threads/search",
+            Permission::Mcp,
+            get(crate::thread_reach::search_threads),
+        )
+        .route(
             "/v1/threads/{id}/conversation",
             Permission::Mcp,
             get(crate::threads::read_conversation)

@@ -302,10 +302,12 @@ primitives:
   - id: running-threads
     group: runtime
     name: Running threads
-    summary: Replicated top-level T3 threads with project metadata, plus live conversation reads and follow-ups for threads Prism has seen.
+    summary: Replicated top-level T3 threads with project metadata, plus search, conversation reads and follow-ups for any thread on the owner's T3s.
     code:
       - rocky-prism/src/running_threads.rs
       - worker/src/threads.rs
+      - worker/src/thread_reach.rs
+      - android/src/at/quickme/prism/assistant/core/ThreadList.kt
       - android/src/at/quickme/prism/ui/ProjectIconView.kt
     docs:
       - docs/prism-api.md

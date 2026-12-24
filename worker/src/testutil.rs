@@ -320,6 +320,11 @@ pub struct FakeT3 {
     pub prepared: Arc<Mutex<Vec<Value>>>,
     /// Uploads answer this HTTP status (0: 204, as T3 answers).
     pub upload_status: Arc<std::sync::atomic::AtomicU16>,
+    /// The T3s this one links, by environment ID: the link's label and
+    /// status, and the T3 that answers calls with that `environmentId`.
+    pub links: Arc<Mutex<BTreeMap<String, (String, String, FakeT3)>>>,
+    /// What `t3_thread_search` answers per query (none: no matches).
+    pub searches: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
     /// SEP-3415 milestones (`events/poll`), as T3's hub keeps them.
     pub milestones: Arc<Mutex<FakeMilestones>>,
     /// `events/poll` calls so far.
@@ -494,6 +499,17 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
     }
     let args = &req["params"]["arguments"];
     let tool = req["params"]["name"].as_str().unwrap_or("");
+    let linked = match args["environmentId"].as_str() {
+        Some(env) => match f.links.lock().expect("links").get(env).cloned() {
+            Some((_, _, t3)) => Some(t3),
+            None => return tool_failure("environment_not_found", "No such environment."),
+        },
+        None => None,
+    };
+    let f = linked.unwrap_or(f);
+    if f.stalled.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+    }
     if let Some((code, message)) = f.failing_tools.lock().expect("failing").get(tool).cloned() {
         return tool_failure(&code, &message);
     }
@@ -505,7 +521,17 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
             "repositoryIdentity": {"canonicalKey": "gitea.quickme.at/x/selfhosted-platform",
                 "locator": {"source": "git-remote", "remoteName": "origin"}}
         }]}),
-        "t3_environment_links" => json!({"links": []}),
+        "t3_environment_links" => {
+            let links = f.links.lock().expect("links");
+            json!({"links": links.iter().map(|(env, (label, status, _))| {
+                json!({"environmentId": env, "label": label, "status": status})
+            }).collect::<Vec<_>>()})
+        }
+        "t3_thread_search" => {
+            let searches = f.searches.lock().expect("searches");
+            let query = args["query"].as_str().unwrap_or("");
+            json!({"matches": searches.get(query).cloned().unwrap_or_default()})
+        }
         "t3_thread_list" => {
             f.thread_lists
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
