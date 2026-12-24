@@ -147,6 +147,16 @@ class OwnerPlayTest {
     }
 
     @Test
+    fun an_app_may_load_for_long_and_ask_for_the_focus_only_as_its_sound_starts() {
+        val phone = Phone()
+        phone.at(60_000) { phone.set("film", Loading) }
+        phone.at(70_000) { phone.play("film") }
+        val (app, at) = phone.started()!!
+        assertEquals("film", app)
+        assertTrue(at in 70_000..70_500, "seen at $at")
+    }
+
+    @Test
     fun a_clip_doesnt_hide_the_film_that_starts_beside_it() {
         val phone = Phone()
         phone.at(5_000) { phone.set("clip", Playing) }

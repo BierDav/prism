@@ -30,6 +30,7 @@ object OwnerPlay {
         var looks = 0
         /** Its app's requests could be read, and none was for good. */
         var read = false
+        var loads = false
     }
 
     /** Returns the session that the owner has started to play here, once there is one. */
@@ -40,7 +41,13 @@ object OwnerPlay {
             val on = media.sessions().filterValues { it.on && !it.remote }
             val now = media.now()
             val before = seen
-            seen = on.mapValues { (session, _) -> before?.get(session) ?: Seen(now, new = before != null) }
+            seen = on.mapValues { (session, it) ->
+                val was = before?.get(session)
+                // One that has loaded is looked at anew: its app may ask only as the sound starts.
+                val loaded = was?.loads == true && it.state == MediaState.Playing
+                val seenNow = if (was == null || loaded) Seen(now, new = was?.new ?: (before != null)) else was
+                seenNow.apply { loads = it.state == MediaState.Loading }
+            }
             seen.entries.firstOrNull { (session, it) ->
                 !it.read && it.looks == LOOKS_MS.size && it.new && on[session]?.state == MediaState.Playing
             }?.let { return it.key }
@@ -64,10 +71,11 @@ object OwnerPlay {
     private val Seen.due get() = at + LOOKS_MS[looks]
 
     /**
-     * When its app's requests are read, from its beginning on: some ask only
-     * after their session says that they play. After the last time it is
-     * taken for what it is until it stops; never read by then, for the
-     * owner's: what Live paused has faded out by that time (2 s).
+     * When its app's requests are read, from its beginning on, and again from
+     * when it has loaded: some ask only after their session says that they
+     * play. After the last time it is taken for what it is until it stops;
+     * never read by then, for the owner's: what Live paused has faded out by
+     * that time (2 s).
      */
     private val LOOKS_MS = longArrayOf(200, 1_000, 3_000)
 }
