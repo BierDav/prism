@@ -302,6 +302,16 @@ class MediaWatchTest {
     }
 
     @Test
+    fun what_played_before_is_not_what_was_asked_for_until_it_gives_way() {
+        fun asked() = MediaWatch(media(Playing)).also { assertFalse(it.began(media(Playing), START, done = true, waited = false)) }
+        assertTrue(asked().began(media(Playing, item = "another"), START + 500, done = true, waited = false))
+        val again = asked()
+        assertFalse(again.began(media(Paused), START + 500, done = true, waited = false))
+        assertTrue(again.began(media(Playing), START + 3_000, done = true, waited = false), "the same one, from anew")
+        assertTrue(asked().began(media(Playing), START + 12_000, done = true, waited = true), "nothing else came")
+    }
+
+    @Test
     fun a_live_stream_has_no_end_to_be_near() {
         val stream = MediaNow(Playing, positionMs = 60_000, durationMs = 0, item = "radio")
         assertEquals(PauseCause.Owner, PauseCause.of(stream, stream.copy(state = Paused), PAUSE, kept))
