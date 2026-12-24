@@ -493,8 +493,9 @@ internal object Signal {
     /**
      * Whether wireless debugging is on (Settings.Global adb_wifi_enabled), or
      * null if an app may not read it. Asked of the settings provider itself:
-     * through Settings.Global, Android 17 tells an app 0 whatever it is, with
-     * WRITE_SECURE_SETTINGS too, until the process has seen it change.
+     * through Settings.Global the owner's Pixel Watch (Android 17) tells an app
+     * 0 whatever it is, with WRITE_SECURE_SETTINGS too, until the process has
+     * seen it change. An Android 17 emulator doesn't.
      */
     internal fun wirelessDebugging(c: Context): Boolean? = try {
         val told = c.contentResolver.call(Settings.Global.CONTENT_URI, "GET_global", ADB_WIFI, null)?.getString("value")
