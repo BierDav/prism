@@ -103,8 +103,8 @@ private class FakeHost(
     var onFresh: () -> Unit = {}
     /** What was asked to play, in order with the runs in [order]. */
     val order = ArrayList<String>()
-    /** How much of [order] had happened each time an app was said to pause for the assistant. */
-    val mayPause = ArrayList<Int>()
+    /** The runs that may pause what the app plays here. */
+    val mayPause = ArrayList<String>()
 
     override suspend fun apps(fresh: Boolean): List<ActionApp> {
         reads++
@@ -125,15 +125,12 @@ private class FakeHost(
         }
     }
 
-    override suspend fun run(f: AppFunction, args: JsonObject, screen: AppScreen?): Printed {
+    override suspend fun run(f: AppFunction, args: JsonObject, screen: AppScreen?, playsHere: Boolean): Printed {
+        if (!playsHere) mayPause += f.name
         order += f.name
         ran += f.name to args
         screens += screen
         return answer(f, args)
-    }
-
-    override fun stopping(pkg: String) {
-        mayPause += order.size
     }
 
     override fun guard(mark: String, app: String) {
@@ -382,7 +379,7 @@ class AppActionsTest {
     fun whatPlaysIsKnownBeforeTheCall() {
         fun f(id: String, about: String = "") = AppFunction(LANTERN, "S#$id", about)
         for (id in listOf("play", "playFilm", "resumePlayback", "continueWatching", "start_video")) assertTrue(PlaysOn.hint(f(id)), id)
-        for (id in listOf("playlists", "playHistory", "searchFilms", "resume", "startTimer", "listDevices", "startVideoCall", "playGame")) assertFalse(PlaysOn.hint(f(id)), id)
+        for (id in listOf("playlists", "playHistory", "searchFilms", "resume", "startTimer", "listDevices", "startVideoCall", "startVideoCallWithContact", "playGame")) assertFalse(PlaysOn.hint(f(id)), id)
         assertTrue(PlaysOn.hint(f("resume", "Resumes the last episode.")))
         assertEquals(PlaysOn.PHONE, PlaysOn.of(f("resume", "Resumes the last episode."), null))
         assertEquals(PlaysOn.NOTHING, PlaysOn.of(f("startRecording", "Starts recording audio."), "none"), "a description doesn't outweigh the model")
@@ -426,7 +423,7 @@ class AppActionsTest {
         val host = FakeHost(listOf(lantern.copy(functions = listOf(play, pause))))
         val run = tool(host, Tools.APP_ACTION_RUN)
         run.with("""{"action":"$LANTERN/pausePlayback"}""")
-        assertEquals(listOf(0), host.mayPause, "before the app is asked")
+        assertEquals(listOf("pausePlayback"), host.mayPause)
         run.with("""{"action":"$LANTERN/play","arguments":{"id":"f1"}}""")
         assertEquals(1, host.mayPause.size, "a playback here pauses nothing of its own")
         run.with("""{"action":"$LANTERN/play","arguments":{"id":"f1","device":"TV"},"playback":"other_device"}""")

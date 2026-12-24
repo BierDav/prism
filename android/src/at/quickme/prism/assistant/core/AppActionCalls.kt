@@ -197,7 +197,7 @@ enum class PlaysOn(val word: String) {
             val words = f.name.replace(Regex("([a-z0-9])([A-Z])"), "$1 $2").split(Regex("[^A-Za-z0-9]+")).map { it.lowercase() }.filter { it.isNotEmpty() }
             val verb = words.firstOrNull() ?: return false
             val what = words.getOrNull(1)
-            if (verb !in STARTS || what in NOT_PLAYING || what in GAMES && verb !in WATCHING || words.last() == "call") return false
+            if (verb !in STARTS || what in NOT_PLAYING || what in GAMES && verb !in WATCHING || "call" in words && verb != "play") return false
             return if (verb == "play" || MEDIA.containsMatchIn(words.drop(1).joinToString(" "))) true else null
         }
     }

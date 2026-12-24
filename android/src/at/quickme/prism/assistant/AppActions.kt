@@ -170,12 +170,14 @@ internal object AppActions {
 
             override fun known(): List<ActionApp> = last?.let { named(c, it, allowed = true) }.orEmpty()
 
-            override suspend fun run(f: AppFunction, args: JsonObject, screen: AppScreen?): AppActionResults.Printed {
+            override suspend fun run(f: AppFunction, args: JsonObject, screen: AppScreen?, playsHere: Boolean): AppActionResults.Printed {
                 val route = read(c, FRESH_MS).route
                 // As it is now: making way for a playback and reading the apps take time, and the owner may have switched it off.
                 check(consent(c).allows(f.pkg, certificate(c, f.pkg))) { "Not run: the owner no longer lets Prism use ${label(c, f.pkg)}." }
                 return running.async {
-                    route.run(f, args, screen).also { if (it is AppActionResults.Printed.Failed) stale = true }
+                    val printed = if (playsHere) route.run(f, args, screen) else MediaPlaybacks.stopping(f.pkg) { route.run(f, args, screen) }
+                    if (printed is AppActionResults.Printed.Failed) stale = true
+                    printed
                 }.await()
             }
 
@@ -198,8 +200,6 @@ internal object AppActions {
             override fun playing(pkg: String): PlayingNow? = MediaSessions.list(c).map { it.info }.filter { it.pkg == pkg }
                 .let { of -> of.firstOrNull { it.playing } ?: of.firstOrNull() }
                 ?.let { PlayingNow(it.playing, it.title, cast = it.remote) }
-
-            override fun stopping(pkg: String) = MediaPlaybacks.stopping(pkg)
 
             override fun guard(mark: String, app: String) =
                 guard.allow(c, Tools.APP_ACTION_RUN, mapOf(CallGuard.REQUEST to mark, "app" to app))
