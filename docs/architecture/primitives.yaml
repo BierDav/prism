@@ -27,6 +27,7 @@ primitives:
     docs:
       - android/prompts/README.md
       - docs/android-enrollment.md
+      - docs/app-actions.md
       - docs/assistant-audio.md
       - docs/calls.md
       - docs/click-n-load.md
@@ -40,6 +41,24 @@ primitives:
       - docs/decisions/0005-prism-mcp-replaces-sdk.md
       - docs/decisions/0006-home-changes-without-confirmation.md
       - docs/decisions/0007-chat-stays-the-assistants.md
+      - docs/decisions/0008-app-actions.md
+
+  - id: assistant-app-actions
+    group: clients
+    name: Assistant's app actions
+    summary: What other apps offer through Android's AppFunctions, found and run by the Android assistant from their metadata, through Android's own API or, once the owner switches it on, Prism's shell; allowed app by app, with one seam for what starts playback.
+    code:
+      - android/src/at/quickme/prism/AppActionsActivity.kt
+      - android/src/at/quickme/prism/assistant/AppActionRoutes.kt
+      - android/src/at/quickme/prism/assistant/AppActionTools.kt
+      - android/src/at/quickme/prism/assistant/AppActions.kt
+      - android/src/at/quickme/prism/assistant/core/AppActionCalls.kt
+      - android/src/at/quickme/prism/assistant/core/AppActionCatalog.kt
+      - android/src/at/quickme/prism/assistant/core/AppFunctions.kt
+    docs:
+      - docs/app-actions.md
+    adrs:
+      - docs/decisions/0008-app-actions.md
 
   - id: assistant-t3-threads
     group: clients

@@ -71,6 +71,10 @@
          docs/pixel-buds.md): their assistant channels over RFCOMM. Granted by
          Prism itself as the Device Owner. -->
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- What other apps offer through AppFunctions (assistant/AppActionRoutes.kt).
+         A normal permission: Android gives it, and checks its own list of
+         agents, which Prism isn't on, at every call. -->
+    <uses-permission android:name="android.permission.EXECUTE_APP_FUNCTIONS" />
 
     <!-- Also on Android TV, which has neither a touchscreen nor
          a phone's hardware; the TV opens Prism from its home screen
@@ -108,6 +112,10 @@
         </intent>
         <intent>
             <action android:name="android.intent.action.SET_TIMER" />
+        </intent>
+        <!-- The apps that offer actions (assistant/AppActions.kt): their names and signatures. -->
+        <intent>
+            <action android:name="android.app.appfunctions.AppFunctionService" />
         </intent>
         <!-- The apps that play something by name (assistant/MediaSearch.kt). -->
         <intent>
@@ -351,6 +359,10 @@
             <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="true" />
         </service>
         <receiver android:name=".Hotspot$ScanReceiver" android:exported="false" />
+        <!-- Which apps the assistant may use, and how it reaches them (from the Phone tab). -->
+        <activity android:name=".AppActionsActivity" android:exported="false" android:label="App actions"
+            android:launchMode="singleTop" />
+
         <!-- The hotspot page (HotspotActivity): from the Phone tab, and the
              tile's long press (QS_TILE_PREFERENCES, which System UI starts). -->
         <activity
