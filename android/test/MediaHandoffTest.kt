@@ -168,6 +168,25 @@ class MediaHandoffTest {
     }
 
     @Test
+    fun an_app_that_played_before_live_is_asked_once_it_is_quiet_again() {
+        // Its old song gets the audio back as Live's call ends, and fades out for the focus Prism took.
+        val phone = Phone()
+        val music = phone.App().apply { item = "old song" }
+        music.set(MediaState.Paused)
+        phone.at(1_450) { music.set(MediaState.Playing) }
+        phone.at(3_400) { music.set(MediaState.Paused) }
+        phone.at(60_000) { music.set(MediaState.Paused) }
+        val outcome = phone.start(music) {
+            assertEquals(MediaState.Paused, music.state)
+            // It answers at once, and searches for longer than a pause has to last.
+            phone.at(phone.clock + 1_500) { music.item = "jazz"; music.play() }
+        }
+        assertEquals(PlayOutcome.Playing, outcome.getCompleted())
+        assertEquals(listOf("pause", "leave Telecom", "app plays", "began", "resume"), phone.log)
+        assertTrue(phone.clock in 60_800..62_000, "back at ${phone.clock}")
+    }
+
+    @Test
     fun an_agent_resume_is_the_agent_starting_it_again() {
         val phone = Phone()
         val film = phone.App()
@@ -241,7 +260,8 @@ class MediaHandoffTest {
         assertEquals(PlayOutcome.NotPlaying, phone.start(silent) { silent.set(MediaState.Paused) }.getCompleted())
         assertEquals(listOf("pause", "leave Telecom", "app called off", "resume"), phone.log)
         assertTrue(phone.listening)
-        assertTrue(phone.clock < 1_000 + MediaHandoff.START_MS + 1_000, "back at ${phone.clock}")
+        // Telecom lets go, the app has a moment to go quiet, then its time to play.
+        assertTrue(phone.clock < 1_000 + 400 + MediaHandoff.BRIEF_MS + MediaHandoff.START_MS + 500, "back at ${phone.clock}")
     }
 
     @Test
@@ -480,10 +500,21 @@ class MediaHandoffTest {
         val series = phone.App(remote = true)
         phone.at(3_000) { series.play() }
         phone.at(600_000) { series.set(MediaState.Paused) }
-        assertTrue(runBlocking { phone.handoff.join(series, MediaNow(MediaState.Gone)) })
+        assertTrue(runBlocking { phone.handoff.join(series, MediaNow(MediaState.Gone), phone.clock) })
         assertEquals(listOf("app plays", "pause", "leave Telecom", "began", "resume"), phone.log)
         // Prism held the focus in between: music Live had paused on the phone doesn't go on while the TV plays.
         assertTrue(series.held)
+    }
+
+    @Test
+    fun what_the_assistant_stopped_before_it_asked_for_the_tv_doesnt_count() {
+        val phone = Phone()
+        val series = phone.App(remote = true)
+        series.around = series.around.copy(agentAt = phone.clock - 500)
+        phone.at(3_000) { series.play() }
+        phone.at(8_000) { series.set(MediaState.Paused) }
+        assertTrue(runBlocking { phone.handoff.join(series, MediaNow(MediaState.Gone), phone.clock) })
+        assertEquals("resume", phone.log.last())
     }
 
     @Test
@@ -493,7 +524,7 @@ class MediaHandoffTest {
         series.set(MediaState.Playing)
         phone.at(60_000) { series.set(MediaState.Paused) }
         // (Without the audio focus, which Live's call had.)
-        assertTrue(runBlocking { phone.handoff.join(series, MediaNow(MediaState.Gone)) })
+        assertTrue(runBlocking { phone.handoff.join(series, MediaNow(MediaState.Gone), phone.clock) })
         assertFalse(series.held)
     }
 
@@ -501,7 +532,7 @@ class MediaHandoffTest {
     fun without_a_session_for_the_tv_live_goes_on() {
         val phone = Phone()
         val series = phone.App(remote = true)
-        assertFalse(runBlocking { phone.handoff.join(series, MediaNow(MediaState.Gone)) })
+        assertFalse(runBlocking { phone.handoff.join(series, MediaNow(MediaState.Gone), phone.clock) })
         assertEquals(emptyList<String>(), phone.log)
         assertTrue(phone.listening)
         assertTrue(series.closed)

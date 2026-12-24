@@ -31,6 +31,7 @@ import at.quickme.prism.AudioContext
 import at.quickme.prism.MediaSessions
 import at.quickme.prism.PrismNotificationListener
 import at.quickme.prism.assistant.core.Around
+import at.quickme.prism.assistant.core.FocusDump
 import at.quickme.prism.assistant.core.FocusFate
 import at.quickme.prism.assistant.core.MediaHandoff
 import at.quickme.prism.assistant.core.MediaLine
@@ -264,14 +265,16 @@ internal class AppMedia(private val c: Context, private var pkg: String?) : Medi
 
     override suspend fun around(): Around {
         val app = pkg
-        val busy = AudioContext.latest(c).busy
-        if (busy) callAt = now()
         val (focus, others) = withContext(Dispatchers.IO) { AudioContext.focus() to othersPlay() }
+        // After the dump, which may take seconds: a call that goes on is one now.
+        if (AudioContext.latest(c).busy) callAt = now()
+        fun FocusDump.Request.at() = agoMs(LocalDateTime.now())?.let { now() - it }
         val taken = app?.let { focus?.lastTaken(it, c.packageName) }
         return Around(
             focus = if (focus == null || app == null) FocusFate.Unknown else focus.fate(app, c.packageName),
             focusAsked = app?.let { focus?.lastAsked(it) },
-            focusTakenAt = taken?.agoMs(LocalDateTime.now())?.let { now() - it }, focusTakenForGood = taken?.forGood == true,
+            focusTakenAt = taken?.at(), focusTakenForGood = taken?.forGood == true,
+            soundAt = app?.let { focus?.lastOther(it) }?.at(),
             agentAt = MediaPlaybacks.stoppedAt(app),
             callAt = callAt, unpluggedAt = unpluggedAt, screenOffAt = screenOffAt, othersPlay = others,
         ).also { Log.i(TAG, "$app stopped or plays again: $it at ${now()}") }
