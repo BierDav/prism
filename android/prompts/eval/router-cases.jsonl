@@ -151,3 +151,15 @@
 {"text": "Continue watching", "want": ["other"]}
 {"text": "Play the next episode on the TV in the living room", "want": ["other"]}
 {"text": "Find me a film about a lighthouse keeper in Lantern and play it", "want": ["other"]}
+{"text": "Navigate to the Lentos in Linz", "want": ["other"]}
+{"text": "Navigate to Lentos with Google Maps", "want": ["other"]}
+{"text": "Navigiere zum Hauptbahnhof Linz", "want": ["other"]}
+{"text": "Navigier mich nach Hause", "want": ["other"]}
+{"text": "Bring mich zum nächsten Billa", "want": ["other"]}
+{"text": "Drive me to Salzburg", "want": ["other"]}
+{"text": "Start directions to Hagenberg", "want": ["other"]}
+{"text": "Starte die Navigation nach Wien", "want": ["other"]}
+{"text": "Open Google Maps and navigate to the airport", "want": ["other"]}
+{"text": "Öffne Maps", "want": ["open_app"]}
+{"text": "Take me to the nearest petrol station", "want": ["other"]}
+{"text": "Route zur FH Hagenberg", "want": ["other"]}

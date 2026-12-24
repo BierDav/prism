@@ -74,7 +74,6 @@ import at.quickme.prism.assistant.core.Weather
 import at.quickme.prism.assistant.core.formatDuration
 import at.quickme.prism.assistant.core.texts
 import at.quickme.prism.shell.Shell
-import java.net.URLEncoder
 import java.text.DateFormat
 import java.util.Calendar
 import java.util.Date
@@ -507,17 +506,14 @@ internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): L
         },
         object : AssistantTool(
             Tools.NAVIGATE,
-            "Start directions to a place in Google Maps.",
-            required = listOf(stringParam("destination", "An address or place name")),
-            optional = listOf(choiceParam("mode", "How to travel (default driving)", "driving", "walking", "bicycling", "transit")),
+            "Start driving there: opens Google Maps with turn-by-turn navigation from where the phone is. By car only.",
+            required = listOf(stringParam("destination", "An address, or a place's name with its town")),
         ) {
             override suspend fun run(args: Args): ToolOutput {
-                val to = args.string("destination")
-                val mode = args.optChoice("mode", listOf("driving", "walking", "bicycling", "transit")) ?: "driving"
-                val url = "https://www.google.com/maps/dir/?api=1&destination=" + URLEncoder.encode(to, "UTF-8") +
-                    "&travelmode=$mode&dir_action=navigate"
-                c.launch(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                return ToolOutput("Directions to $to ($mode) are open in Maps.", SettingCard("navigation", to, "Directions, $mode"))
+                val to = args.string("destination").trim()
+                // Starts the navigation itself; Maps' web links (maps/dir) can stop at the route's preview.
+                c.launch(Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:mode=d&q=" + Uri.encode(to))).setPackage("com.google.android.apps.maps"))
+                return ToolOutput("Google Maps is starting the navigation to $to, by car.", SettingCard("navigation", to, "Navigation, by car"))
             }
         },
         object : AssistantTool(
