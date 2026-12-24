@@ -103,6 +103,8 @@ private class FakeHost(
     var onFresh: () -> Unit = {}
     /** What was asked to play, in order with the runs in [order]. */
     val order = ArrayList<String>()
+    /** How much of [order] had happened each time an app was said to pause for the assistant. */
+    val mayPause = ArrayList<Int>()
 
     override suspend fun apps(fresh: Boolean): List<ActionApp> {
         reads++
@@ -128,6 +130,10 @@ private class FakeHost(
         ran += f.name to args
         screens += screen
         return answer(f, args)
+    }
+
+    override fun stopping(pkg: String) {
+        mayPause += order.size
     }
 
     override fun guard(mark: String, app: String) {
@@ -412,6 +418,19 @@ class AppActionsTest {
         val failing = FakeHost(listOf(lantern)) { _, _ -> Printed.Failed("no licence") }
         assertFailsWith<IllegalStateException> { tool(failing, Tools.APP_ACTION_RUN).with("""{"action":"$LANTERN/play","arguments":{"id":"f1"}}""") }
         assertEquals("back", failing.order.last(), "whoever made way hears that nothing plays")
+    }
+
+    @Test
+    fun whatAnAppPausesForTheAssistantIsNotTheOwnersPause() = runBlocking {
+        val pause = AppFunction(LANTERN, "S#pausePlayback")
+        val host = FakeHost(listOf(lantern.copy(functions = listOf(play, pause))))
+        val run = tool(host, Tools.APP_ACTION_RUN)
+        run.with("""{"action":"$LANTERN/pausePlayback"}""")
+        assertEquals(listOf(0), host.mayPause, "before the app is asked")
+        run.with("""{"action":"$LANTERN/play","arguments":{"id":"f1"}}""")
+        assertEquals(1, host.mayPause.size, "a playback here pauses nothing of its own")
+        run.with("""{"action":"$LANTERN/play","arguments":{"id":"f1","device":"TV"},"playback":"other_device"}""")
+        assertEquals(2, host.mayPause.size, "the film may leave this phone")
     }
 
     @Test
