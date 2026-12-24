@@ -246,11 +246,13 @@ class MediaHandoff(private val live: LiveSide, private val waitsFor: (app: Strin
      * What Live had paused gets the audio back for a moment as Live's call
      * ends, and plays until Android tells it that Prism has it now, after a
      * fade of 2 s. Asked before that, it would seem to play what was asked for.
+     * What plays on another device goes on, and a [line] whose app isn't known
+     * yet tells nothing: neither is waited for.
      */
     private suspend fun quiet(line: MediaLine) {
         val from = line.now()
-        while (line.now() < from + BRIEF_MS) line.changed(POLL_MS)
-        while (line.read().on && line.now() < from + QUIET_MS) line.changed(POLL_MS)
+        while (live.runs && line.now() < from + BRIEF_MS) line.changed(POLL_MS)
+        while (live.runs && line.read().let { it.on && !it.remote } && line.now() < from + QUIET_MS) line.changed(POLL_MS)
     }
 
     private suspend fun comeBack(line: MediaLine) {
