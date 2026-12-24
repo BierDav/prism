@@ -36,7 +36,7 @@ internal object MapRoutes {
 
     /** [content] with the ways known by now. */
     fun known(content: MapParts.Content): MapParts.Content =
-        content.copy(lines = content.lines.map { l -> l.copy(path = kept[l]?.path) })
+        content.copy(lines = content.lines.map { l -> l.copy(way = kept[l]) })
 
     /** [content] with every way that can be had; a line without one stays straight. */
     suspend fun load(app: Context, content: MapParts.Content): MapParts.Content {
