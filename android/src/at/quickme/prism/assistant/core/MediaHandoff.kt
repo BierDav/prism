@@ -93,11 +93,6 @@ class MediaHandoff(private val live: LiveSide, private val waitsFor: (app: Strin
             follow()
         } else if (before != null) {
             line.close()
-            if (before.watch.played && !before.line.read().on) {
-                // While the other one was asked for: seen too late to tell what stopped it.
-                drop()
-                return giveUp("stopped meanwhile")
-            }
             waitsFor(before.line.name)
             follow()
         } else if (stays) {
@@ -249,6 +244,8 @@ class MediaHandoff(private val live: LiveSide, private val waitsFor: (app: Strin
                     answer.await()
                     answered = line.now()
                 }
+                // What played until now may stop meanwhile: seen as it does, it can be told by whom, should nothing follow.
+                following?.let { it.watch.at(it.line.read(), it.line.now()) }
                 val media = line.read()
                 val now = line.now()
                 val left = when {
