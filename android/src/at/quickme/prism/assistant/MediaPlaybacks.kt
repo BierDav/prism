@@ -323,8 +323,10 @@ internal class AppMedia(private val c: Context, private var pkg: String?, sessio
     }
 
     override fun callOff() {
-        MediaPlaybacks.stopping(pkg)
-        followed[chosen]?.controller?.transportControls?.pause()
+        val controller = followed[chosen]?.controller
+        // Paused already, it was stopped by something else.
+        if (controller?.playbackState?.state != PlaybackState.STATE_PAUSED) MediaPlaybacks.stopping(pkg)
+        controller?.transportControls?.pause()
     }
 
     private companion object {

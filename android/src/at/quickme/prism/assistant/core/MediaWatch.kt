@@ -180,9 +180,6 @@ class MediaWatch(private val before: MediaNow, private val askedAt: Long = Long.
     private var interrupted = Around()
     private var freeFrom: Long? = null
 
-    /** It played when it was last looked at. */
-    val played: Boolean get() = stopped == null
-
     /**
      * Whether it began, with [now] seen at [at]; [done]: the app has answered the asking. What played before may
      * go on after that, and stop only once the app has found what to play instead: until then it isn't what was
