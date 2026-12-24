@@ -73,8 +73,8 @@ class PhoneHandoffTest {
             log += "leave Telecom"
             telecomFreeAt = telecomLetsGoAfter?.let { clock + it }
         }
-        override fun callBegan() { log += "began" }
-        override fun resume(): Boolean {
+        override fun began() { log += "began" }
+        override suspend fun resume(): Boolean {
             assertTrue(runs, "an ended Live doesn't come back")
             assertFalse(onCall(), "Live comes back during a call")
             if (clock < (calls.maxOfOrNull { it.last } ?: 0) + focusBackAfter) return false
@@ -82,7 +82,7 @@ class PhoneHandoffTest {
             listening = !muted
             return true
         }
-        override fun giveUp() { log += "give up" }
+        override fun giveUp(why: String) { log += "give up" }
 
         fun handOver(dial: () -> Unit = ::dial): CompletableDeferred<Boolean> {
             val placed = CompletableDeferred<Boolean>()

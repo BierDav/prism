@@ -145,7 +145,8 @@ own on-device voice rather than the model, for an unread `done`, `failed`,
 watch the owner asked to hear about. It speaks only when all of these hold:
 
 - Focus is off, and Android's Do Not Disturb is off.
-- Live is ready, not on hold, and listening.
+- Live is ready, not on hold, and listening. While it makes way for media or a
+  phone call, a tone takes the sentence's place (below).
 - The owner is not speaking and no reply is pending.
 - No response is running, no audio is playing and no tool is running.
 - At least 10 seconds have passed since anything happened.
@@ -158,6 +159,42 @@ unread. A row counts as read
 has played to the end, or after the `check_inbox` output carrying it was
 sent. An ack names a version, so a newer version of the same row is unread
 again, and a repeated ack writes nothing.
+
+### The tone
+
+While media plays that the assistant started, and in a phone call, updates
+aren't spoken. A short soft tone of two notes (`UpdateTones.kt`,
+`core/UpdateTone.kt`) says that there is one. It follows the same rules as a
+sentence: only watches you asked to hear about, never progress, not in Focus or
+Do Not Disturb, and once a minute at most. All updates waiting by then share one
+tone. It takes no audio focus, so nothing pauses or ducks for it. The updates
+stay unread and counted, and Live doesn't say them later: pause the media and ask.
+
+In a phone call, only you may hear it. Android's telephony mixes an app's sound
+into what the other side hears only when that is played to the phone line itself,
+which takes a privileged app that asks for it. Prism plays the tone as in-call
+signalling (`USAGE_VOICE_COMMUNICATION_SIGNALLING`), the usage for a busy signal
+or a keypad's beeps. Android plays that where you hear the call, at the call's
+volume. That leaves the way through the air, from a loudspeaker into the
+microphone. So Prism plays it only when all of these hold (`UpdateTone.callBlocker`):
+
+- The call is on this phone, not on the Mac (docs/calls.md).
+- It is talked on. No tone while it dials, rings or is on hold, or while a second
+  call rings. Prism reads this from Telecom through its shell; without that, or
+  for an internet call that its app doesn't tell Telecom of, there is no tone.
+- You hear it at your ear: the earpiece, wired or USB headphones, a hearing aid, or
+  a Bluetooth device whose class says headset or headphones. No tone on the
+  speaker, in a car, on a watch, or on a device that doesn't say what it is.
+  (A USB speakerphone may pass for a headset: docs/assistant-audio.md, "Media from Live".)
+- Android would play the tone there too. It starts with 0.2 s of silence, in which
+  Prism checks where it really goes, and stops it if that is anywhere else.
+
+Otherwise the update waits. Prism tries again every few seconds, so you get
+the tone once you take the phone from the speaker to your ear. It is so in a call that Live made
+way for, in one that came in and ended Live, and in one without Live
+(`CallUpdates`, while Prism's push stream runs). In the last two, only updates
+that come once the call rings or dials get a tone, or once Prism runs, should it
+restart during the call.
 
 Turn Focus on and off by voice ("focus mode" and "normal mode" call
 `set_attention`); Live's call notification shows it while it is on. Focus is

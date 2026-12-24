@@ -130,6 +130,17 @@ internal object LiveConversationProtocol {
             if (done.isEmpty()) "" else " What Prism reported meanwhile, for when the owner asks: " + done.joinToString(" "),
     )
 
+    /** As [callOver], for a task that started media. */
+    fun mediaOver(text: String) =
+        "The media was started, and it isn't playing any more: nothing is left to do, don't start it again. (What Prism reported as it began: $text)"
+
+    /** As [liveAfterCall], for media the owner asked for: its chat ends with them asking for it. */
+    fun liveAfterMedia(done: List<String>): String = liveContext(
+        "The media the owner asked for was started; you were paused while it played. You are back because the owner paused it or opened you again, " +
+            "to talk to you, and it isn't playing now. Start it again only when they ask for that. Don't announce this." +
+            if (done.isEmpty()) "" else " What Prism reported meanwhile, for when the owner asks: " + done.joinToString(" "),
+    )
+
     /** A delegation's result whose session is gone, for the session now: GPT-Live says it. */
     fun liveLateResult(text: String): List<String> = utf8Chunks(text, MAX_DELEGATION_APPEND_BYTES).map { chunk ->
         event("session.context.append") {

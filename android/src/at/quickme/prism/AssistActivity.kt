@@ -377,11 +377,11 @@ class AssistActivity : ComponentActivity() {
         if (!awaitingResult && !Browser.shown && !isChangingConfigurations && interactive) close()
         // Out of sight, Prism neither listens nor keeps the owner's music
         // paused; Live, running on as a call, keeps its focus.
-        if (LiveCall.current == null) AssistFocus.release()
+        if (!LiveCall.keepsFocus) AssistFocus.release()
     }
 
     override fun onDestroy() {
-        if (LiveCall.current == null) AssistFocus.release()
+        if (!LiveCall.keepsFocus) AssistFocus.release()
         session?.detach(this)
         super.onDestroy()
     }
@@ -570,9 +570,9 @@ private fun Assist(
     // the overlay goes (unless Live, which holds its own, runs on).
     var voiceTurn by remember { mutableStateOf(false) }
     LaunchedEffect(voice) {
-        snapshotFlow { voice.active || voiceTurn || LiveCall.current != null }.collect { if (!it) AssistFocus.release() }
+        snapshotFlow { voice.active || voiceTurn || LiveCall.keepsFocus }.collect { if (!it) AssistFocus.release() }
     }
-    DisposableEffect(voice) { onDispose { if (LiveCall.current == null) AssistFocus.release() } }
+    DisposableEffect(voice) { onDispose { if (!LiveCall.keepsFocus) AssistFocus.release() } }
     var session by remember {
         // While Live runs (as a call, the overlay closed), the overlay opens on its conversation.
         val inCall = LiveCall.conversationId?.let { AssistantSession.live(it) }?.also { it.attach(context, capture) }
@@ -2718,7 +2718,7 @@ private fun Composer(
                                             }.graphicsLayer { alpha = 1f - liveShown })
                                         // Live's, untouched: in the middle of Live's field, as
                                         // Gemini Live's. Its field is a camera's width narrower.
-                                        if (liveShown > 0f) Text(if (live?.onPhoneCall == true) "Live is paused" else placeholder, style = textStyle, color = hintColor, maxLines = 1,
+                                        if (liveShown > 0f) Text(if (live?.away != null) "Live is paused" else placeholder, style = textStyle, color = hintColor, maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             textAlign = if (liveHintCentred) androidx.compose.ui.text.style.TextAlign.Center else null,
                                             modifier = Modifier.fillMaxWidth()
@@ -2780,8 +2780,10 @@ private fun Composer(
                                         } else if (l != null && (live != null || liveShown > 0f)) Box(
                                             Modifier.graphicsLayer { alpha = liveShown }.then(if (live == null) outgoing else Modifier),
                                         ) {
+                                            // Paused for media, it brings Live back.
+                                            val paused = l.away == at.quickme.prism.assistant.Away.Media
                                             IconButton(
-                                                onClick = { if (live === l) l.toggleMute() },
+                                                onClick = { if (live === l) if (paused) LiveCall.reopen() else l.toggleMute() },
                                                 colors = IconButtonDefaults.iconButtonColors(
                                                     containerColor = if (l.muted) colors.onSurface.copy(alpha = 0.12f) else Color.Transparent,
                                                     contentColor = colors.onSurface,
@@ -2789,7 +2791,7 @@ private fun Composer(
                                                 modifier = Modifier.semantics { selected = l.muted },
                                             ) {
                                                 Icon(if (l.muted) GeminiIcons.MicOff else GeminiIcons.Mic,
-                                                    if (l.muted) "Unmute" else "Mute", Modifier.size(28.dp))
+                                                    if (paused) "Resume Live" else if (l.muted) "Unmute" else "Mute", Modifier.size(28.dp))
                                             }
                                             // Watched threads' unread updates: shown, never spoken
                                             // (docs/live-watches.md); "check my updates" reads them.

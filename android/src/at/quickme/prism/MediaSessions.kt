@@ -7,17 +7,24 @@
 
 package at.quickme.prism
 
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.os.IBinder
+import android.service.media.MediaBrowserService
 import android.util.Log
 import at.quickme.prism.assistant.core.MediaSessionInfo
 
 object MediaSessions {
     private const val TAG = "PrismMedia"
+    /** Its session is a headset's button during a call, Live's too, and comes first then. Nothing plays in it. */
+    private const val TELECOM = "com.android.server.telecom"
 
     /** A session as MediaPick sees it, and its controller to act on. */
     class Session(val info: MediaSessionInfo, val controller: MediaController)
@@ -34,7 +41,7 @@ object MediaSessions {
             Log.w(TAG, "reading media sessions: $e")
             return emptyList()
         }
-        return controllers.filter { it.packageName != c.packageName }.map { Session(info(c, it), it) }
+        return controllers.filter { it.packageName != c.packageName && it.packageName != TELECOM }.map { Session(info(c, it), it) }
     }
 
     private fun info(c: Context, m: MediaController): MediaSessionInfo {
@@ -49,7 +56,32 @@ object MediaSessions {
         )
     }
 
-    private fun label(c: Context, pkg: String): String = try {
+    /**
+     * Shows Prism to the app with package [pkg], before it is asked for
+     * anything. Android hides apps from each other, and a media3 player that
+     * can't look a controller up drops what it asks for without a word. An app
+     * sees whoever binds its service; one that doesn't run isn't started.
+     */
+    fun introduce(c: Context, pkg: String) {
+        val service = MEDIA_SERVICES.firstNotNullOfOrNull { c.packageManager.queryIntentServices(Intent(it).setPackage(pkg), 0).firstOrNull()?.serviceInfo } ?: return
+        val connection = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName, binder: IBinder) {}
+            override fun onServiceDisconnected(name: ComponentName) {}
+        }
+        try {
+            c.bindService(Intent().setClassName(service.packageName, service.name), connection, 0)
+        } catch (e: SecurityException) {
+            Log.w(TAG, "$pkg doesn't let itself be bound: ${e.message}")
+        } finally {
+            // Bound or not: Android keeps the connection until told.
+            c.unbindService(connection)
+        }
+    }
+
+    private val MEDIA_SERVICES = listOf("androidx.media3.session.MediaSessionService", "androidx.media3.session.MediaLibraryService", MediaBrowserService.SERVICE_INTERFACE)
+
+    /** The name of the app with package [pkg]. */
+    fun label(c: Context, pkg: String): String = try {
         val pm = c.packageManager
         pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
     } catch (e: PackageManager.NameNotFoundException) {

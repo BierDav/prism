@@ -89,20 +89,20 @@ interface PhoneLine {
     }
 }
 
-/** Live, as [PhoneHandoff] needs it. */
+/** Live, as [PhoneHandoff] and [MediaHandoff] need it. */
 interface LiveSide {
     /** Whether this Live still runs: the owner may end it at any time. */
     val runs: Boolean
-    /** Live lets go of the microphone, its voice, the audio focus and its session, and says it is paused. */
+    /** Live lets go of the microphone, its voice, the audio focus and its session, and says it is paused; paused already, it stays so. */
     fun pause()
     /** Ends Live's own call in Telecom, and waits until Telecom has let go of it. */
     suspend fun leaveTelecom()
-    /** The phone took the call. */
-    fun callBegan()
+    /** The phone took the call, or the media plays. */
+    fun began()
     /** Live goes on as the owner left it (muted stays muted); false while Android keeps the audio focus from it. */
-    fun resume(): Boolean
-    /** Live can't go on. */
-    fun giveUp()
+    suspend fun resume(): Boolean
+    /** Live doesn't come back by itself: after a call it ends, after media it stays paused. */
+    fun giveUp(why: String)
 }
 
 /** Live makes way for one phone call. */
@@ -123,7 +123,7 @@ class PhoneHandoff(private val live: LiveSide, private val line: PhoneLine) {
                 dial()
                 val call = PhoneCallWatch(line.now())
                 val began = line.follow(call) { it != PhoneCallWatch.Step.Starting } == PhoneCallWatch.Step.OnCall
-                if (began) live.callBegan()
+                if (began) live.began()
                 placed.complete(began)
                 if (began) line.follow(call) { it == PhoneCallWatch.Step.Over }
             }
@@ -159,7 +159,7 @@ class PhoneHandoff(private val live: LiveSide, private val line: PhoneLine) {
                 // The owner may have ended Live while the phone was asked.
                 if (!live.runs || live.resume()) return
                 val since = refusedSince ?: line.now().also { refusedSince = it }
-                if (line.now() - since >= FOCUS_MS) return live.giveUp()
+                if (line.now() - since >= FOCUS_MS) return live.giveUp("no audio focus")
             }
             line.changed(PhoneLine.POLL_MS)
         }
