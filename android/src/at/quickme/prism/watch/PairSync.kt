@@ -33,16 +33,19 @@ object PhoneSync {
 
     /** [document] says [value] now: written, which wakes the watch, unless it said so already. */
     fun <T> say(c: Context, document: PairDocument<T>, value: T) {
-        val app = c.applicationContext
         val text = document.encode(value)
-        if (said.put(document, text) == text) return
-        scope.launch {
-            // One at a time, and each as it is by then, so an older one never comes last.
-            writing.withLock {
-                val now = said[document] ?: return@withLock
-                // It didn't go (no Play services, as on a TV): the next time it is said, it is tried again.
-                if (!Link.write(app, DOCUMENTS + document.name, now.toByteArray())) said.remove(document, now)
-            }
+        if (said.put(document, text) != text) write(c.applicationContext, document)
+    }
+
+    /** Writes them all once more, in case the watch lost them: what it has already doesn't wake it. */
+    fun again(c: Context) = said.keys.forEach { write(c.applicationContext, it) }
+
+    private fun write(app: Context, document: PairDocument<*>) = scope.launch {
+        // One at a time, and each as it is by then, so an older one never comes last.
+        writing.withLock {
+            val now = said[document] ?: return@withLock
+            // It didn't go (no Play services, as on a TV): the next time it is said, it is tried again.
+            if (!Link.write(app, DOCUMENTS + document.name, now.toByteArray())) said.remove(document, now)
         }
     }
 }

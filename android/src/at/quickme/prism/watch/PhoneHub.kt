@@ -209,7 +209,9 @@ object PhoneHub : LinkEnd {
                 adbKeys = Settings.value(app, "adb_keys"),
             ),
         )
-        PhoneSync.say(app, Watch.INBOX, Inbox(approvals ?: return, known.orEmpty()))
+        // Not loaded since Prism started: load them, which publishes.
+        val pending = approvals ?: return Approver.load(app)
+        PhoneSync.say(app, Watch.INBOX, Inbox(pending, known.orEmpty()))
     }
 
     /** Something came from the watch (HubService). */
@@ -218,6 +220,7 @@ object PhoneHub : LinkEnd {
         when {
             path.startsWith(Watch.TASK) -> scope.launch(Dispatchers.IO) { PhoneTasks.serve(app, path, data) }
             path == Watch.SHOWING -> {
+                PhoneSync.again(app)
                 publishSoon(app)
                 publishAgentsSoon(app, Read.OPEN)
             }

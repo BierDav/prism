@@ -56,7 +56,7 @@ interface LinkEnd {
 object Link {
     private const val TAG = "PrismLink"
 
-    /** The other device while it is connected, or null; [near]: only while it is in Bluetooth's range. */
+    /** The other device (the owner has one watch) while it is connected, or null; [near]: only while it is in Bluetooth's range. */
     suspend fun other(c: Context, near: Boolean = false): String? = attempt("looking for the other device") {
         val nodes = Wearable.getNodeClient(c).connectedNodes.await()
         (nodes.firstOrNull { it.isNearby } ?: nodes.firstOrNull().takeUnless { near })?.id

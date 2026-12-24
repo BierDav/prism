@@ -5,7 +5,7 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 
 /** A document that the owner's phone and watch both have: one of them writes it, the other reads it. */
-class PairDocument<T>(val name: String, internal val serializer: KSerializer<T>) {
+class PairDocument<T>(val name: String, private val serializer: KSerializer<T>) {
     /** [value] as text: two values that say the same are the same text. */
     fun encode(value: T): String = json.encodeToString(serializer, value)
 
