@@ -201,7 +201,6 @@ async fn lead_fast(work: &LeaderWork) {
             }
         }
     };
-    // On its own, too: a tool that takes a minute holds back no ring.
     let apply = async {
         let mut ticker = tokio::time::interval(FAST_TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -212,7 +211,18 @@ async fn lead_fast(work: &LeaderWork) {
             }
         }
     };
-    tokio::join!(post, test, apply);
+    // On its own, too: a tool that takes a minute holds back no ring.
+    let call = async {
+        let mut ticker = tokio::time::interval(FAST_TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Err(err) = actions::call_due(work).await {
+                eprintln!("prism-worker: subscription tool calls failed; retrying: {err}");
+            }
+        }
+    };
+    tokio::join!(post, test, apply, call);
 }
 
 /// Runs the dry runs devices asked for.

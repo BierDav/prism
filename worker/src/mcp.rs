@@ -487,7 +487,7 @@ fn tool_definitions(caller: &Caller) -> Vec<Value> {
                     },
                     "fixtures": {
                         "type": "object",
-                        "description": "Run on these answers only, reaching neither the internet nor any tool: {tools: {name: [{arguments?, result | error}]}, fetch: {url: {status?, body}}}. For a tool, the first case whose arguments the call includes answers."
+                        "description": "Run on these answers only, reaching neither the internet nor any tool: {tools: {name: [{arguments?, result | error}]}, fetch: {url: {status?, body}}, write: [{contains?, text}]}. For a tool, the first case whose arguments the call includes answers; for write(), the first whose contains is in the instructions or in what they go by."
                     }
                 },
                 "additionalProperties": false

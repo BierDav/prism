@@ -63,6 +63,10 @@ private fun objectTests() {
     check(subs.subscriptions[1].access.isEmpty() && subs.subscriptions[1].config.isEmpty()) { "an older server's subscription" }
     check(subs.asks.map { it.id } == listOf("x1") && subs.actionsOf("s1").size == 2 && subs.actionsOf("s2").isEmpty()) { "actions: ${subs.actions}" }
     check(subs.actions[1].rings && subs.actions[1].troubled && !subs.actions[1].coming) { "a ring nobody knows about: ${subs.actions[1]}" }
+    val failed = SubscriptionAction("x", state = "failed", expiresAt = 100)
+    check(failed.again(99) && !failed.again(100) && failed.copy(expiresAt = 0).again(100)) { "too late to do it again" }
+    val expired = failed.copy(state = "expired")
+    check(!expired.troubled && expired.copy(error = "Too late.").troubled && !expired.again(99)) { "only an approved one is missed" }
     // GET /v1/threads (rocky-prism-ffi's api.rs).
     val threads = json.decodeFromString(
         RunningThreadList.serializer(),

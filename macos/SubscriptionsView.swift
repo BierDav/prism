@@ -49,7 +49,7 @@ struct SubscriptionsView: View {
                     self.list(list)
                 }
             } else if !store.spaces.isEmpty {
-                self.list(SubscriptionList(subscriptions: [], events: []))
+                self.list(SubscriptionList(subscriptions: [], events: [], actions: []))
             } else if let error = store.subscriptionsError {
                 EmptyState(symbol: "exclamationmark.icloud", title: "No rules", detail: error, tint: .orange)
             } else {

@@ -156,12 +156,15 @@ internal fun ActionCard(a: SubscriptionAction, shape: Shape, now: Long, onDecide
                 from?.let {
                     Text(it, style = MaterialTheme.typography.labelSmall, color = c.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                if (a.asks || a.troubled) {
+                val again = a.again(now)
+                if (a.asks || (a.troubled && a.state != "expired")) {
                     Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        FilledTonalButton(onClick = { onDecide(listOf(a), emptyList()) }, shapes = ButtonDefaults.shapes()) {
-                            Icon(Icons.Rounded.Check, null, Modifier.size(18.dp))
-                            Spacer(Modifier.size(8.dp))
-                            Text(if (a.asks) "Approve" else "Do it again")
+                        if (a.asks || again) {
+                            FilledTonalButton(onClick = { onDecide(listOf(a), emptyList()) }, shapes = ButtonDefaults.shapes()) {
+                                Icon(Icons.Rounded.Check, null, Modifier.size(18.dp))
+                                Spacer(Modifier.size(8.dp))
+                                Text(if (a.asks) "Approve" else "Do it again")
+                            }
                         }
                         TextButton(onClick = { onDecide(emptyList(), listOf(a)) }) { Text("Dismiss") }
                     }

@@ -918,6 +918,7 @@ impl PrismClient {
         }
         let _guard = self.alerts_lock.lock().await;
         let mut out = Decision::default();
+        let mut writes = Vec::new();
         for (id, revision) in approve {
             let have = self
                 .actions_where("action_id = ?", params![id.clone()])
@@ -936,12 +937,11 @@ impl PrismClient {
                 out.changed.push(id.clone());
                 continue;
             }
-            self.exec_one(
+            writes.push((
                 "UPDATE subscription_actions SET state = 'approved', approved_by = ?, error = '', updated_at = ? \
                  WHERE action_id = ? AND revision = ? AND state IN ('pending', 'failed', 'unknown')",
                 params![device, now, id.clone(), revision.clone()],
-            )
-            .await?;
+            ));
             out.approved.push(id.clone());
         }
         for id in dismiss {
@@ -958,55 +958,108 @@ impl PrismClient {
                 out.changed.push(id.clone());
                 continue;
             }
-            self.exec_one(
+            writes.push((
                 "UPDATE subscription_actions SET state = 'dismissed', updated_at = ? \
                  WHERE action_id = ? AND state IN ('pending', 'approved', 'failed', 'unknown')",
                 params![now, id.clone()],
-            )
-            .await?;
+            ));
             out.dismissed.push(id.clone());
         }
+        // All or none: a retry finds them as the owner saw them.
+        self.db
+            .write(async move |tx| {
+                for (sql, args) in &writes {
+                    tx.execute(*sql, args.clone()).await?;
+                }
+                Ok::<_, rocky_sdk::Error>(())
+            })
+            .await
+            .map_err(storage_err)?;
         Ok(out)
     }
 
-    /// Moves an action from the state and revision `from` has to `to`, with
-    /// `error`, unless it changed meanwhile (leader only).
-    pub async fn close_subscription_action(
+    /// Moves actions from the state and revision they have here to `to`, with
+    /// `error` and what a tool answered, and records `event`, all in one write
+    /// (leader only). What changed meanwhile stays as it is; when all of them
+    /// did, the event isn't recorded either.
+    pub async fn move_subscription_actions(
         &self,
-        from: &SubscriptionActionRow,
+        actions: &[SubscriptionActionRow],
         to: &str,
         error: &str,
+        result: &Value,
+        event: Option<&SubscriptionEventRow>,
         now: i64,
     ) -> Result<(), PrismError> {
-        let approved_by = if to == ACTION_APPROVED {
-            from.approved_by.as_str()
-        } else {
-            ""
-        };
-        self.exec_one(
-            "UPDATE subscription_actions SET state = ?, error = ?, approved_by = ?, updated_at = ? \
-             WHERE action_id = ? AND state = ? AND revision = ?",
-            params![
+        let _guard = self.alerts_lock.lock().await;
+        let mut writes = Vec::new();
+        for from in actions {
+            let still = self
+                .actions_where(
+                    "action_id = ? AND state = ? AND revision = ? AND claimed_by = ?",
+                    params![
+                        from.id.clone(),
+                        from.state.clone(),
+                        from.revision.clone(),
+                        from.claimed_by.clone()
+                    ],
+                )
+                .await?;
+            if still.is_empty() {
+                continue;
+            }
+            // No approval outlives what ends it or asks again.
+            let approved_by = match to {
+                ACTION_PENDING | ACTION_EXPIRED | ACTION_WITHDRAWN => "",
+                _ => from.approved_by.as_str(),
+            };
+            writes.push(params![
                 to,
                 error,
+                result.to_string(),
                 approved_by,
                 now,
                 from.id.clone(),
                 from.state.clone(),
-                from.revision.clone()
-            ],
-        )
-        .await
+                from.revision.clone(),
+                from.claimed_by.clone()
+            ]);
+        }
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let event = event.cloned();
+        self.db
+            .write(async move |tx| {
+                for args in &writes {
+                    tx.execute(
+                        "UPDATE subscription_actions SET state = ?, error = ?, result_json = ?, approved_by = ?, \
+                         updated_at = ? WHERE action_id = ? AND state = ? AND revision = ? AND claimed_by = ?",
+                        args.clone(),
+                    )
+                    .await?;
+                }
+                if let Some(event) = &event {
+                    let id = tx.next_id("subscription_events").await?;
+                    let (sql, mut args) = insert_event(event);
+                    args.insert(0, id.into());
+                    tx.execute(sql, args).await?;
+                }
+                Ok::<_, rocky_sdk::Error>(())
+            })
+            .await
+            .map_err(storage_err)
     }
 
-    /// Takes an approved action to apply it (leader only): false when it is
-    /// no longer approved as `action` has it.
+    /// Takes an approved action to apply it (leader only), and returns it as
+    /// taken: None when it is no longer approved as `action` has it. Tried
+    /// again with the same `now`, it finds its own claim.
     pub async fn claim_subscription_action(
         &self,
         action: &SubscriptionActionRow,
         worker: &str,
         now: i64,
-    ) -> Result<bool, PrismError> {
+    ) -> Result<Option<SubscriptionActionRow>, PrismError> {
         let _guard = self.alerts_lock.lock().await;
         self.exec_one(
             "UPDATE subscription_actions SET state = 'applying', claimed_by = ?, updated_at = ? \
@@ -1017,66 +1070,12 @@ impl PrismClient {
         let rows = self
             .actions_where("action_id = ?", params![action.id.clone()])
             .await?;
-        Ok(rows.first().is_some_and(|a| {
+        Ok(rows.into_iter().next().filter(|a| {
             a.state == ACTION_APPLYING
                 && a.claimed_by == worker
                 && a.updated_at == now
                 && a.revision == action.revision
         }))
-    }
-
-    /// Records how a claimed action went (leader only).
-    pub async fn finish_subscription_action(
-        &self,
-        id: &str,
-        worker: &str,
-        state: &str,
-        result: &Value,
-        error: &str,
-        now: i64,
-    ) -> Result<(), PrismError> {
-        self.exec_one(
-            "UPDATE subscription_actions SET state = ?, result_json = ?, error = ?, updated_at = ? \
-             WHERE action_id = ? AND state = 'applying' AND claimed_by = ?",
-            params![state, result.to_string(), error, now, id, worker],
-        )
-        .await
-    }
-
-    /// Rings for an approved ring (leader only): the action is applied and
-    /// its notification recorded in one write, so it rings once.
-    pub async fn ring_subscription_action(
-        &self,
-        action: &SubscriptionActionRow,
-        event: &SubscriptionEventRow,
-        now: i64,
-    ) -> Result<(), PrismError> {
-        let _guard = self.alerts_lock.lock().await;
-        let approved = self
-            .actions_where("action_id = ?", params![action.id.clone()])
-            .await?
-            .first()
-            .is_some_and(|a| a.state == ACTION_APPROVED && a.revision == action.revision);
-        if !approved {
-            return Ok(());
-        }
-        let (action, event) = (action.clone(), event.clone());
-        self.db
-            .write(async move |tx| {
-                tx.execute(
-                    "UPDATE subscription_actions SET state = 'applied', error = '', updated_at = ? \
-                     WHERE action_id = ? AND state = 'approved' AND revision = ?",
-                    params![now, action.id.clone(), action.revision.clone()],
-                )
-                .await?;
-                let id = tx.next_id("subscription_events").await?;
-                let (sql, mut args) = insert_event(&event);
-                args.insert(0, id.into());
-                tx.execute(sql, args).await
-            })
-            .await
-            .map(drop)
-            .map_err(storage_err)
     }
 
     /// Forgets the actions of deleted subscriptions and those long over
@@ -1450,32 +1449,43 @@ mod tests {
             (ACTION_APPROVED, "phone")
         );
 
-        // One claim, one outcome.
-        assert!(
-            client
-                .claim_subscription_action(&a, "w0", NOW + 4)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !client
-                .claim_subscription_action(&a, "w1", NOW + 4)
-                .await
-                .unwrap()
-        );
+        // One claim, which a retry finds again, and one outcome.
+        let claim = |worker: &'static str, now| client.claim_subscription_action(&a, worker, now);
+        let mine = claim("w0", NOW + 4).await.unwrap().unwrap();
+        assert_eq!(claim("w0", NOW + 4).await.unwrap(), Some(mine.clone()));
+        assert_eq!(claim("w0", NOW + 5).await.unwrap(), None);
+        assert_eq!(claim("w1", NOW + 4).await.unwrap(), None);
+        let event = SubscriptionEventRow {
+            id: "failed".into(),
+            subscription_id: "s".into(),
+            at: NOW + 5,
+            ..Default::default()
+        };
+        let other = SubscriptionActionRow {
+            claimed_by: "w1".into(),
+            ..mine.clone()
+        };
         client
-            .finish_subscription_action(
-                &a.id,
-                "w1",
+            .move_subscription_actions(
+                &[other],
                 ACTION_FAILED,
-                &Value::Null,
                 "not mine",
+                &Value::Null,
+                Some(&event),
                 NOW + 5,
             )
             .await
             .unwrap();
+        assert!(client.subscription_events(0, 10).await.unwrap().is_empty());
         client
-            .finish_subscription_action(&a.id, "w0", ACTION_APPLIED, &json!({"id": 7}), "", NOW + 5)
+            .move_subscription_actions(
+                &[mine],
+                ACTION_APPLIED,
+                "",
+                &json!({"id": 7}),
+                None,
+                NOW + 5,
+            )
             .await
             .unwrap();
         let a = client

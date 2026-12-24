@@ -41,3 +41,5 @@ in a conversation: nobody is there to ask, and it acts again and again.
 - The leader needs a key for the gateway, which it had no use for before.
 - Planned alarms depend on the leader and the push. Setting them on the phone
   itself would need an alarm of Prism's own there.
+- "Once" holds as long as there is one leader. One that is cut off, or dies
+  before its claim reaches the others, can lead to a second call.
