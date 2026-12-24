@@ -8,10 +8,11 @@ import at.quickme.prism.shared.ActivityItem
 import at.quickme.prism.shared.Agent
 import at.quickme.prism.shared.AgentThread
 import at.quickme.prism.shared.Question
-import at.quickme.prism.watch.AgentList
 import at.quickme.prism.watch.AgentReply
+import at.quickme.prism.watch.Watch
 import at.quickme.prism.watch.WatchAgents
-import at.quickme.prism.watch.WireJson
+import at.quickme.prism.watch.WatchSettings
+import at.quickme.prism.watch.wire
 
 private var failed = 0
 
@@ -71,14 +72,18 @@ internal fun watchAgentsChecks() {
 
     // The largest reply: every step at its longest, in multi-byte characters.
     val worst = AgentReply(
-        "id", agent = run,
+        agent = run,
         steps = WatchAgents.steps(List(40) { ActivityItem("$it", type = "assistant_message", text = "ü\"".repeat(4000)) }),
     )
-    val bytes = WireJson.encodeToString(AgentReply.serializer(), worst).toByteArray().size
-    check(bytes < 50_000, "the largest reply fits a Data Layer message ($bytes bytes)")
-    val big = WireJson.encodeToString(AgentList.serializer(), WatchAgents.list(agents.map { it.copy(title = "t".repeat(500)) })).toByteArray().size
+    val bytes = wire<AgentReply>().encode(worst).size
+    check(bytes < 50_000, "the largest reply fits a message of the link ($bytes bytes)")
+    val big = Watch.AGENTS.encode(WatchAgents.list(agents.map { it.copy(title = "t".repeat(500)) })).toByteArray().size
     check(big < 20_000, "the list is small ($big bytes)")
-    check(WireJson.decodeFromString(AgentReply.serializer(), WireJson.encodeToString(AgentReply.serializer(), worst)) == worst, "a reply round-trips")
+    check(wire<AgentReply>().run { decode(encode(worst)) } == worst, "a reply round-trips")
+
+    // A phone with a newer Prism says more than this watch knows.
+    check(Watch.SETTINGS.decode("""{"deviceName":"w","later":[1]}""") == WatchSettings(deviceName = "w"), "a field from a newer version is left out")
+    check(Watch.SETTINGS.decode("not json") == null, "what isn't readable is no document")
 
     check(failed == 0, "watchAgents: all checks")
     if (failed > 0) throw AssertionError("$failed watchAgents checks failed")

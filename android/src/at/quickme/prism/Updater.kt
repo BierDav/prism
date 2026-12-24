@@ -24,6 +24,9 @@ import android.content.pm.Signature
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import at.quickme.prism.watch.PhoneTasks
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.Serializable
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
@@ -152,35 +155,22 @@ object Updater {
     fun check(c: Context): Boolean {
         val app = c.applicationContext
         try {
-            var channel = channel(app)
-            val github = app.packageName == RELEASE_PACKAGE
-            val legacyUrl = Settings.prismUrl(app).trimEnd('/')
-            val release = if (github) {
-                val index = getJson("$RELEASE_URL/updates.json")
-                    ?: throw IOException("GitHub has no Android update index yet")
-                val channels = index.getJSONObject("channels")
-                channels.optJSONObject(channel) ?: run {
-                    channel = RELEASE_PACKAGE
-                    channels.getJSONObject(channel)
-                }
-            } else {
-                getJson("$legacyUrl/v1/android/release?package=$channel")
-            }
+            // The phone looks for the watch (watch/PhoneTasks.kt); the APK itself, mostly
+            // what is installed already (ApkDelta), comes while the watch charges.
+            val channel = channel(app)
+            val release = runBlocking { PhoneTasks.run(app, PhoneTasks.RELEASE, channel) }
             if (release == null) {
                 note(app, "no version published for $channel")
                 return true
             }
-            val code = release.getLong("versionCode")
-            val name = release.optString("versionName", code.toString())
-            if (code <= ownVersion(app)) {
+            val name = release.versionName
+            if (release.versionCode <= ownVersion(app)) {
                 note(app, "up to date")
                 return true
             }
-            val url = if (github) "$RELEASE_URL/$channel-$code.apk"
-                else "$legacyUrl/v1/android/release.apk?package=$channel&versionCode=$code"
             note(app, "downloading $name")
-            val apk = download(app, url, release.getLong("size"), release.getString("sha256"))
-            verify(app, apk, code)
+            val apk = download(app, release.url, release.size, release.sha256)
+            verify(app, apk, release.versionCode)
             install(app, apk, name)
             note(app, "installing $name")
             return true
@@ -197,6 +187,36 @@ object Updater {
             note(app, "update refused: " + e.message)
             return true
         }
+    }
+
+    /** A published version: where its APK is, and what it must be. */
+    @Serializable
+    data class Release(val versionCode: Long, val versionName: String, val url: String, val size: Long, val sha256: String)
+
+    /** The newest release on [channel] (PhoneTasks.RELEASE), or null when none is published. */
+    internal fun release(c: Context, channel: String): Release? {
+        val github = c.packageName == RELEASE_PACKAGE
+        val prism = Settings.prismUrl(c).trimEnd('/')
+        var found = channel
+        val r = if (github) {
+            val index = getJson("$RELEASE_URL/updates.json")
+                ?: throw IOException("GitHub has no Android update index yet")
+            val channels = index.getJSONObject("channels")
+            channels.optJSONObject(channel) ?: run {
+                found = RELEASE_PACKAGE
+                channels.getJSONObject(found)
+            }
+        } else {
+            getJson("$prism/v1/android/release?package=$channel") ?: return null
+        }
+        val code = r.getLong("versionCode")
+        return Release(
+            versionCode = code,
+            versionName = r.optString("versionName", code.toString()),
+            url = if (github) "$RELEASE_URL/$found-$code.apk" else "$prism/v1/android/release.apk?package=$channel&versionCode=$code",
+            size = r.getLong("size"),
+            sha256 = r.getString("sha256"),
+        )
     }
 
     /**

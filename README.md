@@ -300,6 +300,9 @@ one package and signature share. On a watch none of the phone's services
 run (no replica, no relay connection, no NetBird). Its own screens are Wear
 Compose: the inbox and the agents, one approval, one question, one agent,
 the assistant.
+- **The phone first:** costly work (update checks, the shell server's signal)
+  runs on the phone while it is in Bluetooth's range, on the watch only when
+  it isn't (`PhoneTasks.kt`, `core/PhoneFirst.kt`, ADR 0011).
 - **Approvals and questions:** the phone writes its pending approvals and
   open questions to the watch whenever they change (`PhoneHub.kt`), and the
   watch shows each as its own notification and screen (the phone's are

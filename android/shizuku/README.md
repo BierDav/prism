@@ -270,7 +270,7 @@ without one, pair again.
 The owner's watch runs the same server (`phone: "david-watch"` in its
 messages; `../src/at/quickme/prism/watch/`). The hosts can't reach the
 watch itself, so it connects to the phone's NetBird address, and phone
-Prism forwards each connection to the watch over a Data Layer channel
+Prism forwards each connection to the watch over the link between the two
 (`watch/AdbBridge.kt`):
 
 | The phone's port | On the watch |
@@ -285,7 +285,10 @@ listen while NetBird is down. There is no port for the watch's plain adbd on
 (fleet's device entry `"adbd": 5557, "shizuku": null, "pair": 5558`), a host
 connects on 5557 in place of the reported `adb_port` (serial
 `<phone's NetBird IP>:5557`), pairs on 5558 in place of `pair_port`, and runs
-the starter from `lib/armeabi-v7a/` (the watch's userspace is 32-bit). The watch says "down" every 30 minutes, not every 5.
+the starter from `lib/armeabi-v7a/` (the watch's userspace is 32-bit). The
+watch says "down" every 30 minutes, not every 5, and the phone tells the relay
+for it while it is in range, after it woke the nodes' tunnels, which lead to
+the phone (`watch/PhoneTasks.kt`, SIGNAL).
 
 **Without Wi-Fi.** The watch keeps Wi-Fi off while the phone is near, and
 adbd doesn't listen for wireless debugging without it. The shell server keeps running,

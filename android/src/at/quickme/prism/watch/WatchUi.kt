@@ -151,7 +151,7 @@ class WatchActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         // The phone writes the inbox and the agents again if they changed while its replica slept.
-        WatchSide.sync(this)
+        WatchSide.showing(this)
     }
 
     private data class Status(
@@ -164,7 +164,7 @@ class WatchActivity : ComponentActivity() {
         companion object {
             suspend fun read(c: Context): Status = withContext(Dispatchers.IO) {
                 Status(
-                    phone = WatchSide.phone(c) != null,
+                    phone = Link.other(c) != null,
                     shell = Shell.statusText(),
                     adbTcp = WatchAdb.tcpListening(),
                     metrics = Metrics.statusText(),

@@ -19,8 +19,8 @@ and WireGuard's keepalives woke the modem every 25 s. Every series has `job="pri
 **The watch** (`instance="david-watch"`, the phone's `watch_name`) has the
 same series under the same names. The watch takes its readings and its
 batterystats itself (through its own shell server, which the cluster starts
-through the phone), but it sends them to the phone over the Data Layer
-(`watch/WatchSide.kt`), and the phone pushes them with its own credentials.
+through the phone), but it has the phone push them with its own credentials
+(`watch/PhoneTasks.kt`, METRICS).
 So the watch needs no telemetry password and no NetBird. It pushes at most
 hourly while it's off the charger with the screen off, like the phone.
 The phone's background policy and hotspot series aren't there.
@@ -141,6 +141,7 @@ restarts keeps counting. Only the top ones by total go out, without an
 | `phone_prism_replica_open` | | 1 while the Rocky replica is open and syncing (PrismApi: screen on, charging, or shortly after a push or a call) |
 | `phone_prism_replica_opens_total`, `phone_prism_replica_closes_total` | | How often it opened and closed since Prism's process started |
 | `phone_prism_adbd_port_scans_total` | | On the watch: scans for its own wireless-debugging port since Prism's process started (`core/PortSearch.kt`). Each costs seconds of CPU; more than a few a day means something is wrong |
+| `phone_prism_tasks_by_phone_total`, `phone_prism_tasks_by_watch_total` | | On the watch: the costly work the phone did for it, and what it did itself because no phone answered (`core/PhoneFirst.kt`) |
 
 ## Background policy
 

@@ -14,3 +14,4 @@ Durable decisions that shape Prism's primitives. When adding or superseding an A
 | [0008](0008-app-actions.md) | Other apps' actions through AppFunctions, allowed app by app | proposed | 2026-12-24 |
 | [0009](0009-health-data-through-health-connect.md) | Health data comes from Health Connect into a ClickHouse database of its own | accepted | 2026-12-24 |
 | [0010](0010-automations-propose-and-the-owner-approves.md) | Automations are subscriptions that propose, and the owner approves | proposed | 2026-12-24 |
+| [0011](0011-the-phone-does-the-watchs-costly-work.md) | The phone does the watch's costly work | accepted | 2026-12-24 |

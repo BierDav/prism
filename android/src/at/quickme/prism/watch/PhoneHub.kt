@@ -1,10 +1,10 @@
-// The phone's half of the watch (Watch.kt): it writes the inbox (pending
-// approvals and open questions), the agents and the settings the watch needs
-// as DataItems, and does what the watch asks: answers approvals and questions
-// as the watch's device, shows, steers and stops agents, runs the assistant
-// for it, and pushes its metrics.
+// The phone's half of the watch (Watch.kt): it says what the watch should show
+// (the pending approvals, the open questions, the agents) and the settings the
+// watch needs, which PairSync.kt brings there, and does what the watch asks
+// (PhoneTasks.kt): answers approvals and questions as the watch's device,
+// shows, steers and stops agents. It also runs the assistant for the watch.
 //
-// Cheap when there is no watch: a DataItem is a local write that Play
+// Cheap when there is no watch: a document is a local write that Play
 // services syncs once a watch connects, and nothing here runs on a timer.
 
 package at.quickme.prism.watch
@@ -12,7 +12,6 @@ package at.quickme.prism.watch
 import android.content.Context
 import android.util.Log
 import at.quickme.prism.Approver
-import at.quickme.prism.Metrics
 import at.quickme.prism.PrismApi
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.AssistantRouteSource
@@ -27,9 +26,6 @@ import at.quickme.prism.shared.Approvals
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
 import at.quickme.prism.shared.Question
-import com.google.android.gms.wearable.MessageEvent
-import com.google.android.gms.wearable.PutDataRequest
-import com.google.android.gms.wearable.Wearable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,10 +34,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 
-object PhoneHub {
+object PhoneHub : LinkEnd {
     private const val TAG = "PrismWatchHub"
 
     /** Changes that come together (a load posts approvals and questions) go as one write. */
@@ -52,12 +47,12 @@ object PhoneHub {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    @Volatile private var approvals: List<Approval> = emptyList()
+    /** Null until the queue is loaded: an inbox without them would take them off the watch. */
+    @Volatile private var approvals: List<Approval>? = null
     @Volatile private var questions: List<Question>? = null
     private var publishing: Job? = null
-    /** The agents as last read, and as last written for the watch. */
+    /** The agents as last read. */
     @Volatile private var agentRows: List<Agent>? = null
-    @Volatile private var agents: AgentList? = null
     /** The write under way, which writes again while requests come; one at a time, never cut short. */
     private var publishingAgents: Job? = null
     /** Whether a request came since the last write began, and how it gets the agents: the most any asked for. */
@@ -78,8 +73,9 @@ object PhoneHub {
     @JvmStatic
     fun start(c: Context) {
         if (Watch.on(c) || at.quickme.prism.DeviceKey.tv(c)) return
-        publishSoon(c.applicationContext)
-        publishAgentsSoon(c.applicationContext, Read.OPEN)
+        val app = c.applicationContext
+        publishSoon(app)
+        publishAgentsSoon(app, Read.OPEN)
     }
 
     /** The pending approvals changed (Approver's queue). */
@@ -146,7 +142,7 @@ object PhoneHub {
     private fun publishAgentsSoon(app: Context, read: Read) {
         if (read > agentsRead) agentsRead = read
         agentsWanted = true
-        // A write under way writes again after it: a Data Layer write cut short would still land, after its successor.
+        // A write under way writes again after it.
         if (publishingAgents != null) return
         publishingAgents = scope.launch {
             delay(PUBLISH_AFTER_MS)
@@ -165,7 +161,7 @@ object PhoneHub {
         return agentsRead.also { agentsRead = Read.NONE }
     }
 
-    /** Writes the agents for the watch when they differ from what it has: waiting while a question of theirs is open. */
+    /** Says the agents for the watch: waiting while a question of theirs is open. */
     private suspend fun publishAgents(app: Context, read: Read) {
         if (!PrismApi.enrolled(app)) return
         val rows = try {
@@ -180,9 +176,7 @@ object PhoneHub {
             null
         } ?: return
         agentRows = rows
-        val now = WatchAgents.list(rows, questions.orEmpty())
-        if (now == agents) return
-        if (put(app, Watch.AGENTS, WireJson.encodeToString(AgentList.serializer(), now).toByteArray())) agents = now
+        PhoneSync.say(app, Watch.AGENTS, WatchAgents.list(rows, questions.orEmpty()))
     }
 
     @Synchronized
@@ -205,74 +199,35 @@ object PhoneHub {
             }
             return
         }
-        val inbox = Inbox(approvals, known.orEmpty())
-        put(app, Watch.INBOX, WireJson.encodeToString(Inbox.serializer(), inbox).toByteArray())
-        val settings = WatchSettings(
-            relayUrl = Settings.relayUrl(app),
-            relayToken = Settings.relayToken(app),
-            prismUrl = Settings.prismUrl(app),
-            deviceName = Settings.watchName(app),
-            adbKeys = Settings.value(app, "adb_keys"),
+        PhoneSync.say(
+            app, Watch.SETTINGS,
+            WatchSettings(
+                relayUrl = Settings.relayUrl(app),
+                relayToken = Settings.relayToken(app),
+                prismUrl = Settings.prismUrl(app),
+                deviceName = Settings.watchName(app),
+                adbKeys = Settings.value(app, "adb_keys"),
+            ),
         )
-        put(app, Watch.SETTINGS, WireJson.encodeToString(WatchSettings.serializer(), settings).toByteArray())
+        // Not loaded since Prism started: load them, which publishes.
+        val pending = approvals ?: return Approver.load(app)
+        PhoneSync.say(app, Watch.INBOX, Inbox(pending, known.orEmpty()))
     }
 
-    /** Writes a DataItem; Play services syncs it to the watch (urgent: at once, not batched). False when it can't. */
-    private suspend fun put(app: Context, path: String, data: ByteArray): Boolean = try {
-        Wearable.getDataClient(app).putDataItem(PutDataRequest.create(path).setData(data).setUrgent()).await()
-        true
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        // No Play services (a TV), or none of its Wearable API.
-        Log.w(TAG, "can't write $path: ${e.message}")
-        false
-    }
-
-    /** Sends the watch a message; false when it didn't go. */
-    internal suspend fun reply(app: Context, node: String, path: String, data: ByteArray): Boolean = try {
-        Wearable.getMessageClient(app).sendMessage(node, path, data).await()
-        true
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        Log.w(TAG, "can't answer the watch on $path: ${e.message}")
-        false
-    }
-
-    private suspend fun result(app: Context, node: String, id: String, error: String?) =
-        reply(app, node, Watch.RESULT, WireJson.encodeToString(Result.serializer(), Result(id, error)).toByteArray())
-
-    /** A message from the watch (HubService). */
-    fun onMessage(c: Context, m: MessageEvent) {
+    /** Something came from the watch (HubService). */
+    override fun onMessage(c: Context, path: String, data: ByteArray) {
         val app = c.applicationContext
-        val node = m.sourceNodeId
-        val data = m.data
-        when (m.path) {
-            Watch.SYNC -> {
+        when {
+            path.startsWith(Watch.TASK) -> scope.launch(Dispatchers.IO) { PhoneTasks.serve(app, path, data) }
+            path == Watch.SHOWING -> {
+                PhoneSync.again(app)
                 publishSoon(app)
-                // Whatever the watch last had: it may have missed a write.
-                agents = null
                 publishAgentsSoon(app, Read.OPEN)
             }
-            Watch.AGENT -> scope.launch {
-                val r = decode(data, AgentRequest.serializer()) ?: return@launch
-                val reply = agent(app, r)
-                reply(app, node, Watch.AGENT_RESULT, WireJson.encodeToString(AgentReply.serializer(), reply).toByteArray())
+            path == Watch.ASSIST -> data.unwire<AssistRequest>()?.let { r ->
+                scope.launch(Dispatchers.Main) { assist(app, r) }
             }
-            Watch.APPROVAL -> scope.launch {
-                val a = decode(data, ApprovalAnswer.serializer()) ?: return@launch
-                result(app, node, a.id, approval(app, a))
-            }
-            Watch.QUESTION -> scope.launch {
-                val q = decode(data, QuestionAnswer.serializer()) ?: return@launch
-                result(app, node, q.id, question(app, q))
-            }
-            Watch.ASSIST -> {
-                val r = decode(data, AssistRequest.serializer()) ?: return
-                scope.launch(Dispatchers.Main) { assist(app, node, r) }
-            }
-            Watch.ASSIST_STOP -> scope.launch(Dispatchers.Main) {
+            path == Watch.ASSIST_STOP -> scope.launch(Dispatchers.Main) {
                 if (assistId == String(data)) {
                     // As in the chat (AssistantSession.stop): a Live it asked for doesn't start.
                     if (assistSent != null) LiveCall.forgetAsked()
@@ -281,25 +236,20 @@ object PhoneHub {
                     speech?.cancel()
                 }
             }
-            Watch.PAIRING -> decode(data, WatchPairing.serializer())?.let { PhonePairing.onState(app, node, it) }
-            Watch.METRICS -> scope.launch(Dispatchers.IO) {
-                val (code, error) = Metrics.post(app, data)
-                reply(app, node, Watch.METRICS_RESULT, WireJson.encodeToString(MetricsResult.serializer(), MetricsResult(error, code)).toByteArray())
-            }
+            path == Watch.PAIRING -> data.unwire<WatchPairing>()?.let { PhonePairing.onState(app, it) }
         }
     }
 
-    private fun <T> decode(data: ByteArray, s: kotlinx.serialization.KSerializer<T>): T? = try {
-        WireJson.decodeFromString(s, String(data))
-    } catch (e: IllegalArgumentException) {
-        Log.w(TAG, "a message from the watch doesn't parse: ${e.message}")
-        null
+    override fun onPipe(c: Context, pipe: Pipe) {
+        if (pipe.path.startsWith(Watch.VOICE)) PhoneVoice.onPipe(c, pipe)
     }
 
-    /** Answers an approval as the watch; returns what went wrong, or null. */
-    private suspend fun approval(app: Context, a: ApprovalAnswer): String? {
+    /** Answers an approval as the watch (PhoneTasks.APPROVAL); returns what went wrong, or null. */
+    internal suspend fun approval(app: Context, a: ApprovalAnswer): String? {
+        // Prism just started here: not loaded isn't "no longer pending".
+        if (approvals == null) Approver.load(app)
         val approval = Approver.queue(app).pending.value.firstOrNull { it.id == a.id }
-            ?: approvals.firstOrNull { it.id == a.id }
+            ?: approvals?.firstOrNull { it.id == a.id }
             ?: return "This approval is no longer pending."
         val answer = if (a.approve) {
             if (a.signature.isNullOrBlank()) return "The watch sent no signature."
@@ -320,8 +270,8 @@ object PhoneHub {
         }
     }
 
-    /** Answers a question as the watch; returns what went wrong, or null. */
-    private suspend fun question(app: Context, q: QuestionAnswer): String? {
+    /** Answers a question as the watch (PhoneTasks.QUESTION); returns what went wrong, or null. */
+    internal suspend fun question(app: Context, q: QuestionAnswer): String? {
         val question = questions?.firstOrNull { it.id == q.id } ?: try {
             PrismApi.call(app) { questions() }.firstOrNull { it.id == q.id }
         } catch (e: PrismError) {
@@ -341,36 +291,36 @@ object PhoneHub {
     }
 
     /**
-     * Does what the watch asked of an agent, as the phone's own agent screen
+     * Does what the watch asked of an agent (PhoneTasks.AGENT), as the phone's own agent screen
      * does (with the phone's identity, as the workers know it there), and
      * answers with the agent's latest steps.
      */
-    private suspend fun agent(app: Context, r: AgentRequest): AgentReply {
+    internal suspend fun agent(app: Context, r: AgentRequest): AgentReply {
         try {
             when (r.action) {
                 "activity" -> Unit
                 "send" -> {
-                    if (r.text.isBlank()) return AgentReply(r.id, "Nothing to send.")
+                    if (r.text.isBlank()) return AgentReply("Nothing to send.")
                     // The watch's id for the tap: sent again, it isn't sent twice.
                     PrismApi.call(app) { sendToAgent(r.agent, r.text, r.id) }
                 }
                 "stop" -> PrismApi.call(app) { stopAgent(r.agent, r.id) }
-                else -> return AgentReply(r.id, "The phone doesn't know \"${r.action}\".")
+                else -> return AgentReply("The phone doesn't know \"${r.action}\".")
             }
         } catch (e: PrismError) {
             // The replica couldn't take it (busy, failed): it may go again as the same request. Else the
             // workers' answer, which the same request id would only read again.
             val uncertain = e.code == "unavailable" || e.code == "busy"
-            return AgentReply(r.id, e.message ?: "The workers refused it.", retry = uncertain)
+            return AgentReply(e.message ?: "The workers refused it.", retry = uncertain)
         }
         if (r.action != "activity") publishAgentsSoon(app, Read.OPEN)
         return try {
             val activity = PrismApi.call(app) { agentActivity(r.agent) }
             val asking = WatchAgents.asking(activity.agent, questions.orEmpty())
-            AgentReply(r.id, agent = WatchAgents.of(activity.agent, asking), steps = WatchAgents.steps(activity.items))
+            AgentReply(agent = WatchAgents.of(activity.agent, asking), steps = WatchAgents.steps(activity.items))
         } catch (e: PrismError) {
             // Sent or stopped all the same: only its steps didn't come.
-            if (r.action == "activity") AgentReply(r.id, e.message ?: "The workers refused it.") else AgentReply(r.id)
+            if (r.action == "activity") AgentReply(e.message ?: "The workers refused it.") else AgentReply()
         }
     }
 
@@ -401,7 +351,7 @@ object PhoneHub {
      * line; the chat stays the assistant's (ADR 0007), so the watch shows
      * the assistant's words, not the thread's.
      */
-    private fun assist(app: Context, node: String, r: AssistRequest) {
+    private fun assist(app: Context, r: AssistRequest) {
         if (assistSent != null) LiveCall.forgetAsked()
         assistSent?.cancel()
         assistSent = null
@@ -413,14 +363,14 @@ object PhoneHub {
                 .edit().remove(WATCH_CONVERSATION).apply()
         }
         assistId = r.id
-        val spoken = PhoneSpeech(app, node, r.id).also { speech = it }
+        val spoken = PhoneSpeech(app, r.id).also { speech = it }
         assistJob = scope.launch(Dispatchers.Main) {
             var lastLines: List<AssistLine> = emptyList()
             var lastSent: AssistUpdate? = null
             suspend fun publish(lines: List<AssistLine>, running: Boolean = true) {
                 lastLines = lines
                 val update = AssistUpdate(r.id, lines, running)
-                if (update != lastSent) send(app, node, update)
+                if (update != lastSent) Link.send(app, Watch.ASSIST_UPDATE, wire<AssistUpdate>().encode(update))
                 lastSent = update
             }
             try {
@@ -463,7 +413,7 @@ object PhoneHub {
                 spoken.finish()
                 withContext(kotlinx.coroutines.NonCancellable) {
                     val final = AssistUpdate(r.id, lastLines, false)
-                    if (final != lastSent) send(app, node, final)
+                    if (final != lastSent) Link.send(app, Watch.ASSIST_UPDATE, wire<AssistUpdate>().encode(final))
                 }
             }
         }
@@ -485,7 +435,4 @@ object PhoneHub {
             is Entry.Page -> AssistLine("card", e.title)
         }
     }
-
-    private suspend fun send(app: Context, node: String, u: AssistUpdate) =
-        reply(app, node, Watch.ASSIST_UPDATE, WireJson.encodeToString(AssistUpdate.serializer(), u).toByteArray())
 }

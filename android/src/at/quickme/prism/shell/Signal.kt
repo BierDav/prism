@@ -14,6 +14,10 @@
 // only): NetBird's lazy connections wake an idle tunnel only from the side
 // that sends, so this opens the way for the cluster's adb connection.
 //
+// The watch says what to tell, and the phone tells it, while it is in range
+// (watch/PhoneTasks.kt, SIGNAL): the phone has the tunnels to wake, as the
+// cluster comes to the watch through it, and a request costs it less.
+//
 // Android turns Wireless debugging off at every boot and when the phone leaves
 // a Wi-Fi network (the watch, on Android 17, leaves the setting on, but adbd
 // doesn't listen without Wi-Fi). Like Shizuku's start on boot, Prism turns it back on when
@@ -71,6 +75,9 @@ import java.util.Collections
 import java.util.concurrent.TimeUnit
 import at.quickme.prism.core.PortSearch
 import at.quickme.prism.core.ShellPairing
+import at.quickme.prism.watch.PhoneTasks
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.Serializable
 import at.quickme.prism.Settings as PrismSettings
 
 internal object Signal {
@@ -287,8 +294,6 @@ internal object Signal {
         }
         handler.post {
             if (!PrismSettings.relayAllowed(PrismSettings.relayUrl(app))) return@post done("no relay is configured")
-            // The cluster connects to the pairing port through NetBird: open the tunnels first.
-            wakeNodes()
             done(if (publish("pair", "pair", fields, cache = false)) null else "the relay can't be reached")
         }
     }
@@ -394,7 +399,6 @@ internal object Signal {
         lastAsked = SystemClock.elapsedRealtime()
         h.removeCallbacks(RETRY)
         retryReason = null
-        wakeNodes()
         if (!publish("down", reason)) {
             retryReason = reason
             h.postDelayed(RETRY, 60_000)
@@ -402,17 +406,12 @@ internal object Signal {
     }
 
     /**
-     * POSTs one message to the topic. [extra] are more fields; a message with
-     * [cache] false is not kept by the relay and its body is not logged.
+     * Sends one message to the topic: this device's, whichever device tells
+     * it. [extra] are more fields; a message with [cache] false is not kept by
+     * the relay and its body is not logged.
      */
     private fun publish(state: String, reason: String, extra: String = "", cache: Boolean = true): Boolean {
-        val base = PrismSettings.relayUrl(app)
-        val token = PrismSettings.relayToken(app)
         val phone = PrismSettings.deviceName(app)
-        if (!PrismSettings.relayAllowed(base)) {
-            Log.w(TAG, "no relay configured; can't tell the dev hosts the shell server is $state")
-            return true // nothing to retry until the relay is configured
-        }
         val port = if (state != "up") currentPort() else null
         val body = "{\"v\":1,\"phone\":" + quote(phone.trim()) +
             ",\"state\":\"" + state + "\",\"reason\":\"" + reason + "\"" +
@@ -423,6 +422,28 @@ internal object Signal {
             ",\"adb_tcp\":" + adbTcp() +
             ",\"app_version\":" + appVersion() + extra +
             ",\"time\":" + System.currentTimeMillis() / 1000 + "}"
+        return try {
+            runBlocking { PhoneTasks.run(app, PhoneTasks.SIGNAL, Message(body, state, reason, cache)) }
+        } catch (e: IOException) {
+            Log.w(TAG, "telling the dev hosts: ${e.message}")
+            false
+        }
+    }
+
+    /** A message for the topic: [body] as the README's contract has it. */
+    @Serializable
+    data class Message(val body: String, val state: String, val reason: String, val cache: Boolean = true)
+
+    /** Tells the cluster [m] from this device (PhoneTasks.SIGNAL): POSTs it to the topic, with the way open for the answer. */
+    fun tell(c: Context, m: Message): Boolean {
+        val base = PrismSettings.relayUrl(c)
+        val token = PrismSettings.relayToken(c)
+        if (!PrismSettings.relayAllowed(base)) {
+            Log.w(TAG, "no relay configured; can't tell the dev hosts the shell server is ${m.state}")
+            return true // nothing to retry until the relay is configured
+        }
+        // The cluster connects next, through NetBird, which the watch doesn't have.
+        if (m.state != "up" && !at.quickme.prism.watch.Watch.on(c)) wakeNodes()
         val url = base.trim().trimEnd('/') + "/" + TOPIC
         for (attempt in 0 until 3) {
             try {
@@ -432,12 +453,12 @@ internal object Signal {
                 http.requestMethod = "POST"
                 http.doOutput = true
                 if (token.isNotBlank()) http.setRequestProperty("Authorization", "Bearer " + token.trim())
-                if (!cache) http.setRequestProperty("Cache", "no")
-                http.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                if (!m.cache) http.setRequestProperty("Cache", "no")
+                http.outputStream.use { it.write(m.body.toByteArray(Charsets.UTF_8)) }
                 val code = http.responseCode
                 http.disconnect()
                 if (code / 100 == 2) {
-                    Log.i(TAG, if (cache) "told the dev hosts: $body" else "told the dev hosts: $state ($reason)")
+                    Log.i(TAG, if (m.cache) "told the dev hosts: ${m.body}" else "told the dev hosts: ${m.state} (${m.reason})")
                     return true
                 }
                 Log.w(TAG, "relay answered HTTP $code on $TOPIC")

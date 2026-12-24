@@ -343,7 +343,7 @@ class WatchAssistActivity : ComponentActivity() {
         val r = AssistRequest(id, text, fresh)
         fresh = false
         lifecycleScope.launch {
-            if (!WatchSide.send(this@WatchAssistActivity, Watch.ASSIST, WireJson.encodeToString(AssistRequest.serializer(), r).toByteArray())) {
+            if (!Link.send(this@WatchAssistActivity, Watch.ASSIST, wire<AssistRequest>().encode(r))) {
                 notice = "The phone isn't connected."
                 phase = Phase.DONE
             }
@@ -370,7 +370,7 @@ class WatchAssistActivity : ComponentActivity() {
         // Left: the phone's turn stops too, unless it is answering already.
         val id = request
         if (id != null && phase == Phase.THINKING) {
-            lifecycleScope.launch { WatchSide.send(applicationContext, Watch.ASSIST_STOP, id.toByteArray()) }
+            lifecycleScope.launch { Link.send(applicationContext, Watch.ASSIST_STOP, id.toByteArray()) }
         }
     }
 }
