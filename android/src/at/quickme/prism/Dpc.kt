@@ -73,6 +73,8 @@ object Dpc {
                     continue // a permission this Android doesn't have
                 }
                 if (p.protection != PermissionInfo.PROTECTION_DANGEROUS) continue
+                // The owner's to give, in Health Connect, for each kind they share (healthdata/).
+                if (ownersToGrant(permission)) continue
                 if (c.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) continue
                 // Per permission: a Device Owner whose admin isn't active ("Active admin for
                 // device owner not found") throws here, and the shell grants them all instead.
@@ -93,6 +95,9 @@ object Dpc {
         }
         if (missing.isNotEmpty()) grantByShell(c.applicationContext, missing)
     }
+
+    /** Permissions Prism never grants itself, whatever the manifest declares: only the owner does. */
+    internal fun ownersToGrant(permission: String): Boolean = permission.startsWith("android.permission.health.")
 
     /** What the Device Owner couldn't grant, for the shell (guarded by itself). */
     private val shellPending = LinkedHashSet<String>()

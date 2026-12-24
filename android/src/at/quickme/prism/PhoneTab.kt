@@ -61,6 +61,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import at.quickme.prism.assistant.ScreenPrivacy
 import at.quickme.prism.assistant.core.ScreenExclusions
+import at.quickme.prism.healthdata.HealthDataActivity
+import at.quickme.prism.healthdata.HealthExport
 import at.quickme.prism.netbird.Netbird
 import at.quickme.prism.shell.Shell
 import at.quickme.prism.assistant.AppActions
@@ -189,6 +191,8 @@ fun PhoneTab(padding: PaddingValues) {
         onWakeWord = { context.startActivity(WakeWordActivity.intent(context)) },
         appActions = if (AppActions.supported) appActionsStatus(context, appActionsChanged) else null,
         onAppActions = { context.startActivity(AppActionsActivity.intent(context)) },
+        healthData = if (Sample.on(context)) null else HealthExport.status(context),
+        onHealthData = { context.startActivity(HealthDataActivity.intent(context)) },
         onRelease = {
             if (!Sample.on(context)) Dpc.release(context)
             released++
@@ -238,6 +242,9 @@ internal fun PhoneContent(
     /** What the assistant may do in other apps (AppActionsActivity), null where Android has no app actions. */
     appActions: Pair<Health, String>? = null,
     onAppActions: () -> Unit = {},
+    /** The health data's line (healthdata/), null without Health Connect. */
+    healthData: Pair<Health, String>? = null,
+    onHealthData: () -> Unit = {},
     onShell: () -> Unit = {},
     onHotspot: () -> Unit = {},
     excludedAppsCount: Int = ScreenExclusions.DEFAULT_PACKAGES.size,
@@ -301,6 +308,17 @@ internal fun PhoneContent(
                     StatusRow(PrismIcons.OpenInNew, "App actions", appActions.second, appActions.first) {
                         FilledTonalIconButton(onClick = onAppActions) {
                             Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "App actions settings")
+                        }
+                    }
+                }
+            }
+        }
+        if (healthData != null) {
+            item {
+                Panel {
+                    StatusRow(PrismIcons.ShieldLock, "Health data", healthData.second, healthData.first) {
+                        FilledTonalIconButton(onClick = onHealthData) {
+                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Health data settings")
                         }
                     }
                 }

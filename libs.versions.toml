@@ -77,6 +77,8 @@ coroutines-play-services = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-
 wear-compose-material3 = { module = "androidx.wear.compose:compose-material3", version = "1.7.2" }
 wear-compose-foundation = { module = "androidx.wear.compose:compose-foundation", version = "1.7.2" }
 wear-input = { module = "androidx.wear:wear-input", version = "1.2.0" }
+# The owner's health data from Health Connect, when they share it (android/src/at/quickme/prism/healthdata).
+health-connect = { module = "androidx.health.connect:connect-client", version = "1.1.0" }
 sentry-android = { module = "io.sentry:sentry-android", version = "8.67.0" }
 # The wake word's two shared models (android/src/at/quickme/prism/wake/WakeModel.kt).
 # 1.4.x, not 2.x: 2.x depends on Play's ai-delivery, which brings WorkManager

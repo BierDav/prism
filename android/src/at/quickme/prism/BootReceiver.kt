@@ -26,6 +26,7 @@ class BootReceiver : BroadcastReceiver() {
         at.quickme.prism.remote.RemoteButtons.apply(context)
         PushService.start(context)
         Metrics.schedule(context)
+        at.quickme.prism.healthdata.HealthExport.schedule(context)
         Netbird.start(context)
         Updater.schedule(context)
         at.quickme.prism.watch.AdbBridge.start(context)

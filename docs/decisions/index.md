@@ -12,3 +12,4 @@ Durable decisions that shape Prism's primitives. When adding or superseding an A
 | [0006](0006-home-changes-without-confirmation.md) | Smart-home changes run at once and leave a card to adjust or undo them | accepted | 2026-12-15 |
 | [0007](0007-chat-stays-the-assistants.md) | The chat stays the assistant's; T3 threads get a card and an optional status | accepted | 2026-12-21 |
 | [0008](0008-app-actions.md) | Other apps' actions through AppFunctions, allowed app by app | proposed | 2026-12-24 |
+| [0009](0009-health-data-through-health-connect.md) | Health data comes from Health Connect into a ClickHouse database of its own | accepted | 2026-12-24 |

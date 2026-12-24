@@ -91,6 +91,17 @@ about one watch, and the phone alone decides whether it is ever spoken.
 | --- | --- | --- |
 | `report` | DevHost only | Report on watch `watchId` of `threadId` (owned by this dev host, open, not expired): `kind` `progress` \| `blocked` \| `done` \| `failed`, a plain `summary` (at most 600 characters) and an `idempotencyKey` (the same key again is the same report). Progress and blocked coalesce, at most one every 20 s per kind; done and failed end the watch. Any other argument (`announce`, `priority`, …) is refused: the owner's watch decides attention. `POST /v1/threads/{id}/reports` is its REST form. |
 
+### Health data
+
+Only for the devices and dev hosts that `health_data.query_devices` and
+`query_hosts` name, none by default; anyone else neither sees nor runs them.
+See [docs/health-data.md](health-data.md).
+
+| Tool | Scope | Purpose |
+| --- | --- | --- |
+| `health_overview` | Named callers | What health data there is: metrics, units, gaps, sources, the views' columns, example questions with SQL, and what can't be answered. |
+| `health_query` | Named callers | Run one read-only SELECT (`sql`) over the aggregate views, as ClickHouse's `health_reader`. At most 400 rows. |
+
 ### Shared memory (verify-first)
 
 Cross-machine personal memory decoupled from any single chat thread or harness
