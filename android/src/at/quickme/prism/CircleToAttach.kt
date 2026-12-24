@@ -62,6 +62,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -95,6 +96,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -108,6 +110,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import at.quickme.prism.core.CircleSelect
 import at.quickme.prism.ui.GeminiIcons
+import at.quickme.prism.ui.cutoutSides
 import kotlin.math.ceil
 import kotlin.math.hypot
 import kotlin.math.max
@@ -487,7 +490,7 @@ internal fun CircleToAttachOverlay(
         Box(
             Modifier
                 .align(Alignment.TopStart)
-                .windowInsetsPadding(WindowInsets.statusBars)
+                .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.cutoutSides))
                 .padding(start = 12.dp, top = 8.dp)
                 .size(48.dp)
                 .clip(CircleShape)
@@ -556,6 +559,10 @@ internal fun CircleToAttachOverlay(
         if (settledBox != null && screenSize.width > 0 && screenSize.height > 0) {
             val navBottom = WindowInsets.navigationBars.getBottom(densityObj)
             val statusTop = WindowInsets.statusBars.getTop(densityObj)
+            val hole = WindowInsets.cutoutSides
+            val direction = LocalLayoutDirection.current
+            val holeLeft = hole.getLeft(densityObj, direction)
+            val holeRight = hole.getRight(densityObj, direction)
             val pillHeightPx = (44f * density).roundToInt()
             val pillWidthApproxPx = (116f * density).roundToInt()
             val gapPx = (16f * density).roundToInt()
@@ -572,7 +579,7 @@ internal fun CircleToAttachOverlay(
             }
             val pillX = (settledBox.centerX - pillWidthApproxPx / 2f)
                 .roundToInt()
-                .coerceIn(sidePadPx, max(sidePadPx, screenSize.width - sidePadPx - pillWidthApproxPx))
+                .coerceIn(holeLeft + sidePadPx, max(holeLeft + sidePadPx, screenSize.width - holeRight - sidePadPx - pillWidthApproxPx))
 
             AnimatedVisibility(
                 visible = showAttach,
