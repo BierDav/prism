@@ -140,7 +140,7 @@ internal object Signal {
 
         val cm = app.getSystemService(ConnectivityManager::class.java)
         cm.registerNetworkCallback(
-            NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(),
+            WIFI,
             object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(n: Network) {
                     // Give NetBird a moment to come up on the new network.
@@ -213,11 +213,14 @@ internal object Signal {
 
     fun hasWifi(): Boolean = wifi(app) != null
 
+    /** Any Wi-Fi network, with the builder's defaults (so no VPN): for the callback and [wifi] alike. */
+    private val WIFI by lazy { NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build() }
+
     /** The Wi-Fi network we are on, asked now rather than remembered from a callback; null without one. */
     @Suppress("DEPRECATION") // allNetworks: its successor is a callback
     internal fun wifi(c: Context): Network? {
         val cm = c.getSystemService(ConnectivityManager::class.java)
-        return cm.allNetworks.firstOrNull { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
+        return cm.allNetworks.firstOrNull { WIFI.canBeSatisfiedBy(cm.getNetworkCapabilities(it)) }
     }
 
     // --- State changes (from Shell) ---
