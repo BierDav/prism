@@ -41,6 +41,8 @@ internal class LiveInbox(
     private val floor: () -> LiveAttention.Floor,
     /** Speaks [text] locally, then calls back whether it played to its end. */
     private val announce: (text: String, done: (Boolean) -> Unit) -> Unit,
+    /** A tone tells only of updates from then on (s since the epoch). */
+    private val since: Long = 0,
 ) : ThreadInbox {
     /** Unread updates, for the silent indicator. */
     var unread by mutableIntStateOf(0)
@@ -141,7 +143,7 @@ internal class LiveInbox(
         if (waiting.isEmpty()) return
         val floor = floor()
         val policy = LiveAttention.Policy(focus, dnd())
-        if (floor.away) return signal(LiveAttention.toSignal(waiting, policy, lastAnnouncedMs, now), now)
+        if (floor.away) return signal(LiveAttention.toSignal(waiting, policy, lastAnnouncedMs, now, since), now)
         val why = LiveAttention.blocker(floor, policy, lastAnnouncedMs, now)
         if (why != null) return
         val item = LiveAttention.next(waiting) ?: return

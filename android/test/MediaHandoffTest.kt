@@ -13,6 +13,8 @@ import at.quickme.prism.assistant.core.MediaState
 import at.quickme.prism.assistant.core.PlayOutcome
 import java.util.PriorityQueue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -48,7 +50,9 @@ class MediaHandoffTest {
                 callAt = clock
             }
         private var callAt: Long? = null
-        val handoff = MediaHandoff(this)
+        /** The app whose pause brings Live back, as its notification says. */
+        var waitsFor: String? = null
+        val handoff = MediaHandoff(this) { waitsFor = it }
 
         fun at(ms: Long, act: () -> Unit) { planned += ms to act }
 
@@ -81,17 +85,23 @@ class MediaHandoffTest {
             if (onCall) return false
             log += "resume"
             paused = false
+            waitsFor = null
             listening = !muted
             telecomFreeAt = Long.MAX_VALUE
             return true
         }
-        override fun giveUp(why: String) { log += "stays paused: $why" }
+        override fun giveUp(why: String) {
+            log += "stays paused: $why"
+            waitsFor = null
+        }
 
         /** An app with a media session. */
-        inner class App(val name: String = "app", val length: Long = 3_600_000, val remote: Boolean = false) : MediaLine {
+        inner class App(override val name: String = "app", val length: Long = 3_600_000, val remote: Boolean = false) : MediaLine {
             var state = MediaState.Gone
             var item = "film"
             var closed = false
+            /** Prism held the audio focus for it. */
+            var held = false
             var around = Around(focus = FocusFate.Kept)
             private var asks = 0
             private var position = 0L
@@ -125,7 +135,11 @@ class MediaHandoffTest {
                 if (state == MediaState.Playing && !remote) assertFalse(listening, "Live listens while the media plays")
                 pass(ms)
             }
-            override fun holdFocus() = !focusLocked()
+            override fun holdFocus(): Boolean {
+                if (focusLocked()) return false
+                held = true
+                return true
+            }
             override fun releaseFocus() {}
             override fun callOff() { log += "$name called off" }
             override fun close() { closed = true }
@@ -204,7 +218,7 @@ class MediaHandoffTest {
         val music = phone.App()
         phone.at(60_000) { phone.onCall = true; music.set(MediaState.Paused) }
         phone.at(400_000) { phone.onCall = false }
-        phone.at(460_000) { music.play() }
+        phone.at(410_000) { music.play() }
         phone.at(500_000) { music.set(MediaState.Paused) }
         phone.start(music)
         assertEquals("stays paused: played by the owner", phone.log.last())
@@ -322,7 +336,7 @@ class MediaHandoffTest {
     }
 
     /** Runs [first] until [ms], then [second] in its place, as LiveCall does. */
-    private fun Phone.instead(first: Phone.App, ms: Long, second: suspend () -> Unit) = runBlocking {
+    private fun Phone.instead(first: Phone.App, ms: Long, second: suspend CoroutineScope.() -> Unit) = runBlocking {
         val taken = CompletableDeferred<Unit>()
         at(ms) { taken.complete(Unit) }
         val run = launch { handoff.run(first, CompletableDeferred()) { first.play() } }
@@ -361,6 +375,90 @@ class MediaHandoffTest {
     }
 
     @Test
+    fun a_playback_that_stops_while_another_one_never_starts_leaves_live_paused() {
+        val phone = Phone()
+        val (film, silent) = phone.App("film") to phone.App("silent")
+        phone.instead(film, 60_000) {
+            // By whom shows only later, when nothing around it tells any more.
+            phone.at(61_000) {
+                film.around = film.around.copy(unpluggedAt = phone.clock)
+                film.set(MediaState.Paused)
+            }
+            phone.handoff.run(silent, CompletableDeferred()) { }
+        }
+        assertEquals("stays paused: stopped meanwhile", phone.log.last())
+        assertFalse(phone.listening)
+        assertTrue(film.closed && silent.closed)
+    }
+
+    @Test
+    fun media_that_never_starts_doesnt_bring_back_a_live_that_stayed_paused() {
+        val phone = Phone()
+        val film = phone.App("film")
+        phone.at(60_000) {
+            film.around = film.around.copy(unpluggedAt = phone.clock)
+            film.set(MediaState.Paused)
+        }
+        phone.start(film)
+        // Asked for in another chat, say.
+        val silent = phone.App("silent")
+        assertEquals(PlayOutcome.NotPlaying, phone.start(silent) { }.getCompleted())
+        assertIs<IllegalStateException>(phone.start(phone.App()) { throw IllegalStateException("no such film") }.getCompletionExceptionOrNull())
+        assertFalse(phone.listening)
+        assertFalse("resume" in phone.log, "${phone.log}")
+        assertTrue(silent.closed)
+        // What does play brings it back once the owner pauses that.
+        phone.at(phone.clock + 60_000) { film.set(MediaState.Paused) }
+        phone.start(film)
+        assertEquals("resume", phone.log.last())
+    }
+
+    @Test
+    fun live_comes_back_when_neither_a_playback_nor_the_one_in_its_place_starts() {
+        val phone = Phone()
+        val (slow, silent) = phone.App("slow") to phone.App("silent")
+        runBlocking {
+            val asked = CompletableDeferred<Unit>()
+            phone.at(5_000) { asked.complete(Unit) }
+            val run = launch { phone.handoff.run(slow, CompletableDeferred()) { awaitCancellation() } }
+            asked.await()
+            assertEquals("slow", phone.waitsFor)
+            run.cancelAndJoin()
+            phone.handoff.run(silent, CompletableDeferred()) { }
+        }
+        assertEquals("resume", phone.log.last())
+    }
+
+    @Test
+    fun live_waits_for_what_was_asked_for_last_and_else_for_what_still_plays() {
+        val phone = Phone()
+        val (film, slow, music) = listOf("film", "slow", "music").map { phone.App(it) }
+        val said = ArrayList<String?>()
+        phone.instead(film, 60_000) {
+            said += phone.waitsFor
+            val first = CompletableDeferred<PlayOutcome>()
+            val taken = CompletableDeferred<Unit>()
+            phone.at(65_000) { taken.complete(Unit) }
+            val run = launch { phone.handoff.run(slow, first) { awaitCancellation() } }
+            taken.await()
+            said += phone.waitsFor
+            // As LiveCall does: the next one runs before the first one hears that it is cancelled.
+            run.cancel()
+            val outcome = CompletableDeferred<PlayOutcome>()
+            val next = launch(start = CoroutineStart.UNDISPATCHED) { phone.handoff.run(music, outcome) { } }
+            assertEquals(PlayOutcome.NotPlaying, first.await())
+            said += phone.waitsFor
+            outcome.await()
+            yield()
+            said += phone.waitsFor
+            film.set(MediaState.Paused)
+            next.join()
+            said += phone.waitsFor
+        }
+        assertEquals(listOf("film", "slow", "music", "film", null), said)
+    }
+
+    @Test
     fun the_owner_can_reopen_live_over_the_media_but_not_in_a_call() {
         val phone = Phone()
         val film = phone.App()
@@ -384,6 +482,19 @@ class MediaHandoffTest {
         phone.at(600_000) { series.set(MediaState.Paused) }
         assertTrue(runBlocking { phone.handoff.join(series, MediaNow(MediaState.Gone)) })
         assertEquals(listOf("app plays", "pause", "leave Telecom", "began", "resume"), phone.log)
+        // Prism held the focus in between: music Live had paused on the phone doesn't go on while the TV plays.
+        assertTrue(series.held)
+    }
+
+    @Test
+    fun what_plays_here_after_all_isnt_paused_as_live_makes_way() {
+        val phone = Phone()
+        val series = phone.App()
+        series.set(MediaState.Playing)
+        phone.at(60_000) { series.set(MediaState.Paused) }
+        // (Without the audio focus, which Live's call had.)
+        assertTrue(runBlocking { phone.handoff.join(series, MediaNow(MediaState.Gone)) })
+        assertFalse(series.held)
     }
 
     @Test

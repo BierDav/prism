@@ -38,6 +38,8 @@ import at.quickme.prism.assistant.core.MediaNow
 import at.quickme.prism.assistant.core.MediaState
 import at.quickme.prism.assistant.core.MediaWatch
 import at.quickme.prism.assistant.core.PlayOutcome
+import java.time.LocalDateTime
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -52,7 +54,9 @@ internal object MediaPlaybacks {
      * Has an app play. [ask] asks it to (a media session's play, an app's own
      * action), once Live, if it runs, has let go of the audio: before that,
      * Android refuses the app its audio focus. It runs on the main thread, for
-     * at most a minute, and what it throws is thrown here.
+     * at most a minute, and what it throws is thrown here. While Live makes way
+     * it is cancelled as soon as the app plays, answered or not: what must
+     * still be done then can't be part of it.
      *
      * [app] is the app's package, or null when only the asking shows which one
      * plays. Returns once it plays, or didn't in time; then a Live that made
@@ -93,6 +97,20 @@ internal object MediaPlaybacks {
             }
         }
 
+    /** When the assistant last stopped each app; "": whichever played. */
+    private val stopped = ConcurrentHashMap<String, Long>()
+
+    /**
+     * To be called before the assistant pauses or stops [app] (null: whichever
+     * plays) other than by the owner's own tap: that brings no Live back.
+     */
+    fun stopping(app: String?) {
+        stopped[app.orEmpty()] = SystemClock.elapsedRealtime()
+    }
+
+    /** When the assistant last did so. */
+    fun stoppedAt(app: String?): Long? = listOfNotNull(stopped[""], stopped[app.orEmpty()]).maxOrNull()
+
     private const val UNREADABLE = "Prism can't see what other apps play, so Live couldn't come back: its notification listener isn't allowed yet"
 }
 
@@ -114,8 +132,7 @@ internal class AppMedia(private val c: Context, private var pkg: String?) : Medi
     private var unpluggedAt: Long? = null
     private var screenOffAt: Long? = null
 
-    /** The app that plays, once known. */
-    val app: String? get() = pkg
+    override val name: String get() = pkg?.let { MediaSessions.label(c, it) }.orEmpty()
 
     private inner class Followed(val controller: MediaController) : MediaController.Callback() {
         override fun onPlaybackStateChanged(state: PlaybackState?) = changed()
@@ -240,9 +257,12 @@ internal class AppMedia(private val c: Context, private var pkg: String?) : Medi
         val busy = AudioContext.latest(c).busy
         if (busy) callAt = now()
         val (focus, others) = withContext(Dispatchers.IO) { AudioContext.focus() to othersPlay() }
+        val taken = app?.let { focus?.lastTaken(it, c.packageName) }
         return Around(
             focus = if (focus == null || app == null) FocusFate.Unknown else focus.fate(app, c.packageName),
             focusAsked = app?.let { focus?.lastAsked(it) },
+            focusTakenAt = taken?.agoMs(LocalDateTime.now())?.let { now() - it }, focusTakenForGood = taken?.forGood == true,
+            agentAt = MediaPlaybacks.stoppedAt(app),
             callAt = callAt, unpluggedAt = unpluggedAt, screenOffAt = screenOffAt, othersPlay = others,
         ).also { Log.i(TAG, "$app stopped or plays again: $it at ${now()}") }
     }
@@ -263,6 +283,7 @@ internal class AppMedia(private val c: Context, private var pkg: String?) : Medi
     }
 
     override fun callOff() {
+        MediaPlaybacks.stopping(pkg)
         followed[chosen]?.controller?.transportControls?.pause()
     }
 

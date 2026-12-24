@@ -67,11 +67,12 @@ internal object LiveAttention {
 
     /**
      * The updates one tone tells of while Live is away: all that a sentence
-     * would have been said for, so that several together stay one tone.
+     * would have been said for, so that several together stay one tone. Of
+     * those from before [since] (s since the epoch) it doesn't.
      */
-    fun toSignal(items: List<LiveInboxItem>, policy: Policy, lastAnnouncedMs: Long, nowMs: Long): List<LiveInboxItem> =
+    fun toSignal(items: List<LiveInboxItem>, policy: Policy, lastAnnouncedMs: Long, nowMs: Long, since: Long = 0): List<LiveInboxItem> =
         if (policy.focus || policy.dnd || lastAnnouncedMs > 0 && nowMs - lastAnnouncedMs < ANNOUNCE_EVERY_MS) emptyList()
-        else items.filter(::spoken)
+        else items.filter { spoken(it) && it.updatedAt >= since }
 
     private fun spoken(item: LiveInboxItem) = item.announce && item.kind in SPOKEN
 

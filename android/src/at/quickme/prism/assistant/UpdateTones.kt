@@ -100,9 +100,9 @@ internal object UpdateTones {
 /**
  * Updates that come while the owner is on a call and no Live runs: a call that
  * came in ended it, or there was none. For as long as the call lasts, an inbox
- * of its own watches for them and signals them as Live's would. It lives in
- * the process that keeps Prism's push stream ([PushService]), with nothing
- * running between calls.
+ * of its own watches for them and signals them as Live's would, but not those
+ * that were there before the call. It lives in the process that keeps Prism's
+ * push stream ([PushService]), with nothing running between calls.
  */
 internal object CallUpdates {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -113,16 +113,19 @@ internal object CallUpdates {
         if (started) return
         started = true
         val app = c.applicationContext
+        // When the call began to ring or dial, or Prism first saw it (ms); 0: there is none.
+        var callFrom = 0L
         scope.launch {
-            combine(AudioContext.state, snapshotFlow { LiveCall.current != null }) { audio, live -> audio.call == AudioState.Call.IN_CALL && !live }
-                .distinctUntilChanged()
-                .collectLatest { alone -> if (alone) watch(app) }
+            combine(AudioContext.state, snapshotFlow { LiveCall.current != null }) { audio, live ->
+                if (audio.call == AudioState.Call.IDLE) callFrom = 0 else if (callFrom == 0L) callFrom = System.currentTimeMillis()
+                audio.call == AudioState.Call.IN_CALL && !live
+            }.distinctUntilChanged().collectLatest { alone -> if (alone) watch(app, callFrom / 1000) }
         }
     }
 
-    private suspend fun watch(app: Context): Unit = coroutineScope {
+    private suspend fun watch(app: Context, since: Long): Unit = coroutineScope {
         // Only signalled: there is no Live to say them.
-        val inbox = LiveInbox(app, this, floor = { AWAY }, announce = { _, done -> done(false) })
+        val inbox = LiveInbox(app, this, floor = { AWAY }, since = since, announce = { _, done -> done(false) })
         inbox.start()
         awaitCancellation()
     }

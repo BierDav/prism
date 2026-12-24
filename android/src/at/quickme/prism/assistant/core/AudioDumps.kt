@@ -15,8 +15,24 @@
 
 package at.quickme.prism.assistant.core
 
+import java.time.Duration
+import java.time.LocalDateTime
+
 /** The audio focus as `dumpsys audio` has it. */
-class FocusDump private constructor(private val stack: List<Entry>, private val requests: List<Pair<String, String>>) {
+class FocusDump private constructor(private val stack: List<Entry>, private val requests: List<Request>) {
+    /** An app's request for the focus, from Android's short log. [gain] is AudioManager's AUDIOFOCUS_GAIN and what follows it. */
+    class Request(val time: String, val pkg: String, private val gain: Int) {
+        val forGood: Boolean get() = gain == 1
+        /** What plays may go on, turned down. */
+        val ducks: Boolean get() = gain == 3
+
+        /** How long before [now] it was; null when Android's time can't be read. It has no year. */
+        fun agoMs(now: LocalDateTime): Long? = runCatching {
+            val then = LocalDateTime.parse("${now.year}-${time.substring(0, 5)}T${time.substring(6, 14)}.${time.substring(15)}")
+            Duration.between(if (then > now.plusDays(1)) then.minusYears(1) else then, now).toMillis()
+        }.getOrNull()
+    }
+
     private class Entry(val pkg: String, val gain: String, val loss: String, val notified: Boolean)
 
     /** What became of [pkg]'s focus. [own] is Prism's package, whose sounds take none that matters here. */
@@ -38,12 +54,15 @@ class FocusDump private constructor(private val stack: List<Entry>, private val 
     }
 
     /** [pkg]'s last request for focus, by its time; null when it isn't in Android's short log. */
-    fun lastAsked(pkg: String): String? = requests.lastOrNull { it.first == pkg }?.second
+    fun lastAsked(pkg: String): String? = requests.lastOrNull { it.pkg == pkg }?.time
+
+    /** The last request of another app that stops what [pkg] plays. Given up again since, [fate] doesn't show it any more. */
+    fun lastTaken(pkg: String, own: String): Request? = requests.lastOrNull { it.pkg != pkg && it.pkg != own && !it.ducks }
 
     companion object {
         private const val DUCKING = "GAIN_TRANSIENT_MAY_DUCK"
         private val ENTRY = Regex("""source:.* -- pack: (\S+) -- client: .* -- gain: (\S+) -- flags: .* -- loss: (\S+) -- notified: (true|false)""")
-        private val REQUEST = Regex("""^\s*(\d\d-\d\d \d\d:\d\d:\d\d[:.]\d{3}) requestAudioFocus\(\) from .* callingPack=(\S+)""")
+        private val REQUEST = Regex("""^\s*(\d\d-\d\d \d\d:\d\d:\d\d[:.]\d{3}) requestAudioFocus\(\) from .* callingPack=(\S+) req=(\d+)""")
 
         /** Null when [text] isn't Android's focus dump. */
         fun parse(text: String): FocusDump? {
@@ -55,7 +74,7 @@ class FocusDump private constructor(private val stack: List<Entry>, private val 
                 val (pkg, gain, loss, notified) = ENTRY.find(line)?.destructured ?: return null
                 Entry(pkg, gain, loss, notified == "true")
             }
-            return FocusDump(stack, lines.mapNotNull { REQUEST.find(it)?.destructured?.let { (time, pkg) -> pkg to time } })
+            return FocusDump(stack, lines.mapNotNull { REQUEST.find(it)?.destructured?.let { (time, pkg, gain) -> Request(time, pkg, gain.toInt()) } })
         }
     }
 }

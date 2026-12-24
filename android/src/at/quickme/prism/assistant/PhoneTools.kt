@@ -131,7 +131,7 @@ internal object Grants {
  * Smart-home changes (home_control) need none: the owner decided so for
  * lights, plugs and switches (ADR 0006).
  */
-internal class TurnGuard private constructor(private var tap: OwnerTap?, private val byHand: Boolean) {
+internal class TurnGuard private constructor(private var tap: OwnerTap?, val byHand: Boolean) {
     /** Goes ahead, or throws what the model must do first. */
     @Synchronized
     fun allow(c: Context, tool: String, args: Map<String, String>) {
@@ -655,6 +655,7 @@ private suspend fun media(c: Context, args: Args, guard: TurnGuard): ToolOutput 
             // Paused, another track alone wouldn't play.
             if (action == "next" || action == "previous") controls.play()
         }, c)
+        if (!starts && !guard.byHand) MediaPlaybacks.stopping(info.pkg)
         if (starts) AssistFocus.afterRelease(act) else act()
         val done = if (action == "toggle") (if (info.playing) "Paused" else "Playing") else said
         return ToolOutput("$done: ${info.app}.", SettingCard("media", info.app, done, on = done == "Playing"))
@@ -673,6 +674,7 @@ private suspend fun media(c: Context, args: Args, guard: TurnGuard): ToolOutput 
         audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))
     }
     if (makesWay) return started("Media", MediaPlaybacks.play(c, null) { press() }, c)
+    if (action in listOf("pause", "stop", "toggle") && !guard.byHand) MediaPlaybacks.stopping(null)
     if (action in CallGuard.MEDIA_STARTS) AssistFocus.afterRelease(press) else press()
     return ToolOutput("$said.", SettingCard("media", "Media", said, on = action == "play"))
 }
