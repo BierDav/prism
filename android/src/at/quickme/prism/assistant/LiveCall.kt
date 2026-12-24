@@ -232,22 +232,24 @@ internal object LiveCall {
             endedWith = "Live couldn't start. Try again."
             return null
         }
+        // A call that comes in ends Live; one the owner asked Prism for only pauses it.
+        val watching = scope.launch {
+            AudioContext.state.collect { audio -> if (conversation.away == null) audio.voiceOff()?.let { conversation.end(it) } }
+        }
+        watch = watching
         conversation.start(instructions, { if (target.conversationId == id) target.liveHistory() else emptyList() }, saved)
         if (current !== conversation) return conversation
         if (conversation.away == null) joinTelecom(app, conversation) else followAgain(app, conversation, saved?.app)
         // Once it is as it was: kept before, a second end of the process would find it unmuted and its tasks gone.
-        watch = scope.launch {
+        val followed = scope + watching
+        followed.launch {
             // Live's mute, from wherever it changed, is the call's: the buds show it too.
-            launch {
-                snapshotFlow { conversation.muted }.collect {
-                    telecom?.mute(it)
-                    keep(app, target, id, conversation, saved, now = true)
-                }
+            snapshotFlow { conversation.muted }.collect {
+                telecom?.mute(it)
+                keep(app, target, id, conversation, saved, now = true)
             }
-            launch { snapshotFlow { conversation.away to media }.collect { keep(app, target, id, conversation, saved) } }
-            // A call that comes in ends Live; one the owner asked Prism for only pauses it.
-            AudioContext.state.collect { audio -> if (conversation.away == null) audio.voiceOff()?.let { conversation.end(it) } }
         }
+        followed.launch { snapshotFlow { conversation.away to media }.collect { keep(app, target, id, conversation, saved) } }
         return conversation
     }
 
