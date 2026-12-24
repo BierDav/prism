@@ -293,6 +293,9 @@ internal class LiveRtc(
         if (!on) micLevel = 0f
     }
 
+    /** Whether WebRTC's microphone runs, as it does while its track is on; its frames are also the clock of what [backlog] sends. */
+    val recording: Boolean get() = mic?.enabled() == true
+
     /** Muted: Live still hears what was said until now, and that it has ended ([LiveCatchUp] turns the track off then). */
     fun mute() {
         catchUp?.open = false
@@ -333,6 +336,7 @@ internal class LiveRtc(
             onDone = {
                 scope.launch {
                     if (closed) return@launch
+                    if (catchUp !== next) return@launch
                     ending = false
                     micEnabled(next.open)
                 }

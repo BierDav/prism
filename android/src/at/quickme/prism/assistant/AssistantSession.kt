@@ -180,7 +180,10 @@ class AssistantSession(
         private val here get() = conversationId == id
 
         override fun said(text: String, before: String, typed: Boolean) {
-            if (here && text.isNotBlank()) apply(Event.Said(text, before = before, sentId = if (typed) "live-" + java.util.UUID.randomUUID() else ""))
+            if (!here || text.isBlank()) return
+            apply(Event.Said(text, before = before, sentId = if (typed) "live-" + java.util.UUID.randomUUID() else ""))
+            // At once: the process may end with the next moment, and Live goes on from the chat.
+            store(now = true)
         }
 
         override fun words(key: String, text: String, pace: AnswerPace) {
@@ -194,6 +197,7 @@ class AssistantSession(
             if (whole != null) history = Harness.withAnswerCut(history, whole.text, text)
             else if (said != null && text.isNotBlank()) history = Harness.withLocalExchange(history, said, text)
             apply(Event.Answer(text, key))
+            store(now = true)
         }
 
         /** Which model Live runs on, say: a finished step in the chat. */
@@ -250,12 +254,13 @@ class AssistantSession(
      * for Live to say, so Live's words are the chat's answer. The delegate
      * keeps its own [memory] for the call (the chat's history the first time):
      * the chat's history gets Live's spoken exchanges, not the task's steps.
-     * [camera] is the camera's view while it is on; no frame stays in memory.
+     * [files]: the camera's view while it is on, or what the owner attached to
+     * a typed one; none stays in memory.
      */
     internal suspend fun liveDelegate(
         id: String,
         task: String,
-        camera: AssistAttachment?,
+        files: List<AssistAttachment>,
         liveTools: List<AssistantTool>,
         memory: List<Message>?,
         progress: (String) -> Unit,
@@ -264,14 +269,14 @@ class AssistantSession(
         if (conversationId != id) return@withContext LiveDelegation("This chat has moved on; Prism didn't do it.", start, failed = true)
         val model = AssistantModel.forTurn(app) ?: return@withContext LiveDelegation(
             Problems.NO_MODEL,
-            Harness.withFailure(start, Problems.NO_MODEL, saved = false, task, listOfNotNull(camera).map { it.name }),
+            Harness.withFailure(start, Problems.NO_MODEL, saved = false, task, files.map { it.name }),
             failed = true,
         )
         val m = matrix.also { matrixClient = it }
         val guard = TurnGuard.turn(null)
         val phone = phoneTools(context, ScreenCapture.None, guard).filterNot { it.name == Tools.SCREENSHOT }
         val delegates = phone + homeTools(app) + matrixTools(m) +
-            t3Agents { requestId, start -> coordinator.withLaunchFiles(id, requestId, coordinator.liveFiles(camera), start) } + webTools(app) +
+            t3Agents { requestId, start -> coordinator.withLaunchFiles(id, requestId, coordinator.liveFiles(files), start) } + webTools(app) +
             waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app) + mapTool() + appActions(guard)
         val tools = listOf(prismRunTool(delegates), statusTool()) + appTools(guard) + liveTools + browserTools(app) { context } +
             uiTools({ ref -> transcript.modelSurface(ref) }, { ref -> transcript.surface(ref)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
@@ -301,7 +306,7 @@ class AssistantSession(
         val told = HashSet<String>()
         try {
             kept = harness.run(
-                start, task, listOfNotNull(camera),
+                start, task, files,
                 emit = { e ->
                     when (e) {
                         // Live shows what the owner said and says the answer itself.
@@ -326,7 +331,7 @@ class AssistantSession(
             val problem = Problems.of(e.message.orEmpty(), model, connection = e is java.io.IOException || e.cause is java.io.IOException)
             LiveDelegation(
                 problem,
-                Harness.withoutFiles(Harness.withFailure(kept, problem, saved, task, listOfNotNull(camera).map { it.name })),
+                Harness.withoutFiles(Harness.withFailure(kept, problem, saved, task, files.map { it.name })),
                 failed = true,
             )
         } finally {
@@ -1462,6 +1467,14 @@ class AssistantSession(
                 },
                 open = { stored -> AssistantSession(c, capture, resume = false).also { it.open(stored) } },
             )
+
+        /** Conversation [id] as it began, for one nothing was said in: it was never stored (Live in a new chat, LiveCall.resume). */
+        internal fun blank(c: Context, id: String, createdAt: Long): AssistantSession? {
+            if (ConversationStore.isDeleted(c, id)) return null
+            return live(id) ?: AssistantSession(c, ScreenCapture.None, resume = false).also {
+                it.open(ConversationSnapshot(id = id, title = "", createdAt = createdAt, updatedAt = 0, entries = emptyList(), history = emptyList()))
+            }
+        }
 
         /** Changes when a session takes or leaves a conversation (Compose state: the strip reads [all]). */
         private val liveChanged = androidx.compose.runtime.mutableIntStateOf(0)

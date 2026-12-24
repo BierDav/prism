@@ -29,7 +29,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.snapshots.Snapshot
 import at.quickme.prism.AudioContext
+import at.quickme.prism.MediaSessions
 import at.quickme.prism.PrismAssistantService
 import at.quickme.prism.R
 import at.quickme.prism.assistant.core.LiveSide
@@ -37,13 +39,17 @@ import at.quickme.prism.assistant.core.MediaHandoff
 import at.quickme.prism.assistant.core.PhoneHandoff
 import at.quickme.prism.assistant.core.PlayOutcome
 import at.quickme.prism.shared.LiveInboxItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
 import kotlinx.coroutines.withContext
 
 /** The one Live conversation, wherever the overlay is. */
@@ -84,10 +90,90 @@ internal object LiveCall {
         if (LiveConversation.setupProblem(app) == null) LiveConversation.gateway(app)?.let(LiveRtc::warmGateway)
     }
 
-    /** Starts Live for [target]'s conversation; null while one runs already. */
-    fun start(context: Context, target: AssistantSession, instructions: String): LiveConversation? {
+    /** A Live whose process ended, on its way back ([resume]). */
+    var resuming by mutableStateOf<LiveSaved?>(null)
+        private set
+    private var coming: Job? = null
+    /** Whether [LiveCallService] may run, once it was asked to for [resuming]. */
+    private var inFront = CompletableDeferred<Boolean>()
+    private var boot: Int? = null
+
+    /**
+     * Brings back the Live that ran when Prism's process ended (LiveKeep.kt):
+     * its chat, its timer, and muted if it was. [updated]: the app was just
+     * replaced. [asked]: the owner tapped to go on. Main thread.
+     */
+    fun resume(context: Context, updated: Boolean = false, asked: Boolean = false) {
+        if (current != null || resuming != null) return
+        val app = context.applicationContext
+        val saved = LiveKeep.load(app) ?: return
+        StateChanges.tell(scope + Dispatchers.Main)
+        resuming = saved
+        inFront = CompletableDeferred()
+        coming = scope.launch {
+            val refusal = withContext(Dispatchers.IO) {
+                var death = LiveKeep.death(app, saved)
+                // Android writes it down as it cleans up, which may still be going on.
+                repeat(DEATH_TRIES) { if (death == null) { delay(DEATH_WAIT_MS); death = LiveKeep.death(app, saved) } }
+                LiveResume.refusal(saved, LiveKeep.boot(app), updated, asked, death, System.currentTimeMillis())
+            }
+            Log.i("PrismLive", "Live's process ended, muted=${saved.muted} updated=$updated: " + (refusal?.let { "stays ended ($it)" } ?: "goes on"))
+            if (refusal != null) return@launch giveUp(app)
+            app.getSystemService(NotificationManager::class.java).cancel(LiveCallService.CUT_OFF)
+            // Refused, the microphone's service can only start with Prism in front: the owner is asked.
+            val starting = inFront.isCompleted || runCatching { app.startForegroundService(Intent(app, LiveCallService::class.java)) }.isSuccess
+            if (!starting || !inFront.await()) {
+                resuming = null
+                LiveCallService.askToGoOn(app, saved)
+                return@launch
+            }
+            val target = try {
+                AssistantSession.resolve(app, saved.conversation)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("PrismLive", "Live's chat didn't load (${e.javaClass.simpleName})")
+                null
+            } ?: if (saved.blank) AssistantSession.blank(app, saved.conversation, saved.startedAt / 1000) else null
+            if (target == null) return@launch giveUp(app)
+            // A phone call meanwhile: after it, as after one that Live made way for.
+            while (withContext(Dispatchers.IO) { AudioContext.now(app) }.voiceOff() != null) delay(CALL_POLL_MS)
+            // As it is by now: the notification mutes and unmutes meanwhile.
+            // Asked for, it takes the audio from the media it was paused for.
+            val now = (resuming ?: return@launch).let { it.copy(paused = it.paused && !asked, resumedAt = System.currentTimeMillis()) }
+            start(app, target, ThreadTools.INSTRUCTIONS, now)
+            resuming = null
+            if (asked && current != null) PrismAssistantService.openLive()
+        }
+    }
+
+    /** [LiveCallService] runs in the foreground, or Android refused it ([ok] false). */
+    fun shown(ok: Boolean) {
+        inFront.complete(ok)
+    }
+
+    /** The owner mutes or unmutes a Live on its way back. */
+    fun muteResuming(context: Context, on: Boolean) {
+        val saved = resuming?.copy(muted = on) ?: return
+        resuming = saved
+        LiveKeep.save(context, saved, now = true)
+    }
+
+    /** The kept Live doesn't come back. */
+    fun giveUp(context: Context) {
+        LiveKeep.clear(context)
+        resuming = null
+        coming?.cancel()
+        coming = null
+    }
+
+    /** Starts Live for [target]'s conversation, or goes on with [saved]; null while one runs already. */
+    fun start(context: Context, target: AssistantSession, instructions: String, saved: LiveSaved? = null): LiveConversation? {
         if (current != null) return null
         val app = context.applicationContext
+        StateChanges.tell(scope + Dispatchers.Main)
+        // A new one takes the place of one on its way back.
+        if (saved == null) giveUp(app)
         // Settings that can't work: said at once, with no call service started.
         LiveConversation.setupProblem(app)?.let {
             endedWith = it
@@ -100,10 +186,12 @@ internal object LiveCall {
         val tools = ThreadTools(app)
         conversation = LiveConversation(app, scope, tools,
             chat = target.liveChat(id),
+            onKeep = { keep(app, target, id, conversation, saved) },
+            startedAt = saved?.startedAt ?: System.currentTimeMillis(),
             // GPT-Live's tasks: the assistant model, with Live's thread tools while this call runs.
-            delegate = { task, camera, progress ->
+            delegate = { task, files, progress ->
                 val read = ArrayList<LiveInboxItem>()
-                val done = target.liveDelegate(id, task, camera, tools.assistantTools(read) { current === conversation }, memory, progress)
+                val done = target.liveDelegate(id, task, files, tools.assistantTools(read) { current === conversation }, memory, progress)
                 memory = done.memory
                 // Reports from a task that failed may never have reached the model: they stay unread.
                 LiveDelegate.Done(done.text, if (done.failed) emptyList() else read)
@@ -116,6 +204,7 @@ internal object LiveCall {
                     conversationId = null
                     endedWith = error
                     target.liveChat(id).working(false)
+                    LiveKeep.clear(app)
                     watch?.cancel()
                     // (What followed the media sees that Live is over, and stops.)
                     media = null
@@ -143,18 +232,50 @@ internal object LiveCall {
             endedWith = "Live couldn't start. Try again."
             return null
         }
-        watch = scope.launch {
-            // Live's mute, from wherever it changed, is the call's: the buds show it too.
-            launch { snapshotFlow { conversation.muted }.collect { telecom?.mute(it) } }
-            // A call that comes in ends Live; one the owner asked Prism for only pauses it.
+        // A call that comes in ends Live; one the owner asked Prism for only pauses it.
+        val watching = scope.launch {
             AudioContext.state.collect { audio -> if (conversation.away == null) audio.voiceOff()?.let { conversation.end(it) } }
         }
-        conversation.start(instructions) {
-            if (target.conversationId == id) target.liveHistory() else emptyList()
+        watch = watching
+        conversation.start(instructions, { if (target.conversationId == id) target.liveHistory() else emptyList() }, saved)
+        if (current !== conversation) return conversation
+        if (conversation.away == null) joinTelecom(app, conversation) else followAgain(app, conversation, saved?.app)
+        // Once it is as it was: kept before, a second end of the process would find it unmuted and its tasks gone.
+        val followed = scope + watching
+        followed.launch {
+            // Live's mute, from wherever it changed, is the call's: the buds show it too.
+            snapshotFlow { conversation.muted }.collect {
+                telecom?.mute(it)
+                keep(app, target, id, conversation, saved, now = true)
+            }
         }
-        if (current === conversation) joinTelecom(app, conversation)
+        followed.launch { snapshotFlow { conversation.away to media }.collect { keep(app, target, id, conversation, saved) } }
         return conversation
     }
+
+    /** What [conversation] needs to go on should the process end now; [now]: on the disk before this returns. */
+    private fun keep(app: Context, target: AssistantSession, id: String, conversation: LiveConversation, saved: LiveSaved?, now: Boolean = false) {
+        if (current !== conversation) return
+        val boot = boot ?: LiveKeep.boot(app).also { boot = it }
+        LiveKeep.save(app, LiveSaved(
+            conversation = id,
+            startedAt = conversation.startedAt,
+            muted = conversation.muted,
+            blank = target.conversationId == id && target.transcript.isEmpty,
+            boot = boot,
+            pid = LiveKeep.pid(),
+            // Asked to play, but not seen to: Live is back then, as when nothing plays.
+            paused = conversation.away == Away.Media && (media == null || handoff?.line != null),
+            app = (handoff?.line as? AppMedia)?.app,
+            during = conversation.during,
+            resumedAt = saved?.resumedAt ?: 0,
+            tasks = conversation.unfinished(),
+        ), now)
+    }
+
+    private const val DEATH_TRIES = 6
+    private const val DEATH_WAIT_MS = 500L
+    private const val CALL_POLL_MS = 1_000L
 
     /** Live as a call Android knows: the Pixel Buds' tap mutes it, as it mutes a call (LiveTelecom.kt). */
     private fun joinTelecom(app: Context, conversation: LiveConversation) {
@@ -232,6 +353,12 @@ internal object LiveCall {
         following = scope.launch { run(handoff) }
     }
 
+    /** Paused as its process ended, Live waits again for the owner's pause of [app] (a package; null: for the owner to reopen or end it). */
+    private fun followAgain(c: Context, conversation: LiveConversation, app: String?) {
+        val line = app?.takeIf { MediaSessions.readable(c) }?.let { AppMedia(c, it) }
+        follow(c, conversation) { it.goOn(line) }
+    }
+
     /** The owner wants a Live that is paused for media back, whatever plays: that pauses for it. */
     fun reopen() {
         val handoff = handoff ?: return
@@ -262,10 +389,13 @@ internal fun keepsFocus(runs: Boolean, away: Away?): Boolean = runs && away == n
 
 /**
  * The notification's line for Live in [phase] (null: ended), as Gemini words it: muted first, then what the conversation does.
- * [hearing]: unmuted, it listens already while its session still opens. [away]: what it makes way for, and [media] the app
- * that plays, while pausing that brings Live back.
+ * [resuming]: its process ended, and it is on its way back. [hearing]: unmuted, it listens already while its session still opens.
+ * [away]: what it makes way for, and [media] the app that plays, while pausing that brings Live back.
  */
-internal fun liveState(phase: LiveConversation.Phase?, muted: Boolean, hearing: Boolean = false, away: Away? = null, media: String? = null): String = when {
+internal fun liveState(
+    phase: LiveConversation.Phase?, muted: Boolean, hearing: Boolean = false, away: Away? = null, media: String? = null, resuming: Boolean = false,
+): String = when {
+    resuming -> if (muted) "Coming back, mic muted" else "Coming back…"
     phase == null -> "Ending…"
     away != null -> when {
         away == Away.PhoneCall -> "Paused for your call"
@@ -280,6 +410,27 @@ internal fun liveState(phase: LiveConversation.Phase?, muted: Boolean, hearing: 
     phase == LiveConversation.Phase.Speaking -> "Responding…"
     phase == LiveConversation.Phase.OnHold -> "On hold"
     else -> "Listening…"
+}
+
+/**
+ * Compose tells of changes to its state only once the app has drawn a window.
+ * Back after an update, Live runs without one: its notification, the call's
+ * mute, what is kept of it and the end of its service would all miss every
+ * change. So it does here what Compose does then; both at once are harmless.
+ */
+internal object StateChanges {
+    private var told = false
+
+    /** Main thread. [scope] runs there too, but after the writes, never within one: two that belong together are seen as one. */
+    fun tell(scope: CoroutineScope) {
+        if (told) return
+        told = true
+        val changed = Channel<Unit>(Channel.CONFLATED)
+        scope.launch { for (change in changed) Snapshot.sendApplyNotifications() }
+        Snapshot.registerGlobalWriteObserver { changed.trySend(Unit) }
+        // What changed before.
+        changed.trySend(Unit)
+    }
 }
 
 /** Keeps Live in the foreground with Gemini's call notification: "Live with Prism", its timer and state, Hang up and Mute. */
@@ -297,13 +448,15 @@ class LiveCallService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Android ended the process and starts its services again: Live goes on.
+        if (intent == null) LiveCall.resume(this)
         val conversation = LiveCall.current
         if (conversation != null) served = conversation
         when (intent?.action) {
-            HANG_UP -> conversation?.end()
+            HANG_UP -> conversation?.end() ?: LiveCall.giveUp(this)
             // What the button said, not a toggle: a second tap doesn't undo the first.
-            MUTE -> conversation?.mute(true)
-            UNMUTE -> conversation?.mute(false)
+            MUTE -> conversation?.mute(true) ?: LiveCall.muteResuming(this, true)
+            UNMUTE -> conversation?.mute(false) ?: LiveCall.muteResuming(this, false)
             RESUME -> LiveCall.reopen()
         }
         if (!shown) {
@@ -316,17 +469,26 @@ class LiveCallService : Service() {
                 // Not allowed the microphone in the background: Live can't run on.
                 Log.w("PrismLive", "Could not keep Live in the foreground", e)
                 conversation?.end("Live couldn't keep the microphone. Try again.")
+                LiveCall.shown(false)
                 stopSelf()
                 return START_NOT_STICKY
             }
-            if (conversation == null) {
+            if (conversation == null && LiveCall.resuming == null) {
                 stopSelf()
                 return START_NOT_STICKY
             }
             scope.launch {
-                snapshotFlow { LiveCall.current?.let { listOf(it.phase, it.muted, it.hearing, it.away, LiveCall.media, it.inbox.unread, it.inbox.focus) } }.collect { state ->
+                snapshotFlow {
+                    LiveCall.current?.let { listOf(it.phase, it.muted, it.hearing, it.away, LiveCall.media, it.inbox.unread, it.inbox.focus) }
+                        ?: LiveCall.resuming
+                }.collect { state ->
                     val now = LiveCall.current
-                    if (state == null || now == null) {
+                    if (state != null && now == null) {
+                        // On its way back: awake until it is.
+                        keepCpuAwake(true)
+                        getSystemService(NotificationManager::class.java).notify(ID, build(null))
+                    }
+                    else if (state == null || now == null) {
                         keepCpuAwake(false)
                         stopSelf()
                     }
@@ -339,8 +501,12 @@ class LiveCallService : Service() {
                 }
             }
         }
-        if (LiveCall.current == null) stopSelf()
-        return START_NOT_STICKY
+        LiveCall.shown(true)
+        if (LiveCall.current == null && LiveCall.resuming == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        return START_STICKY
     }
 
     override fun onDestroy() {
@@ -359,19 +525,11 @@ class LiveCallService : Service() {
     }
 
     private fun build(conversation: LiveConversation?): Notification {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(
-            NotificationChannel(CHANNEL, "Live with Prism", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                description = "While Live is on, so it keeps listening with Prism closed."
-                setSound(null, null)
-                enableVibration(false)
-            },
-        )
+        createChannel(this)
         // Tapped: the overlay on Live's chat, full screen (LiveOpenActivity).
-        val open = PendingIntent.getActivity(this, 0,
-            Intent(this, LiveOpenActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val muted = conversation?.muted == true
+        val open = open(this)
+        val resuming = LiveCall.resuming.takeIf { conversation == null }
+        val muted = conversation?.muted ?: (resuming?.muted == true)
         // Paused for media, the button brings Live back (muted stays muted); there is nothing to mute.
         val (icon, label, act) = when {
             conversation?.away == Away.Media -> Triple(R.drawable.ic_mic, "Resume", RESUME)
@@ -383,7 +541,7 @@ class LiveCallService : Service() {
             .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
             .setImportant(true)
             .build()
-        val state = liveState(conversation?.phase, muted, conversation?.hearing == true, conversation?.away, LiveCall.media)
+        val state = liveState(conversation?.phase, muted, conversation?.hearing == true, conversation?.away, LiveCall.media, resuming = resuming != null)
         // Watched threads' updates: a silent count, and Focus, which keeps them silent (turned on and off by voice).
         val unread = conversation?.inbox?.unread ?: 0
         val focus = conversation?.inbox?.focus == true
@@ -404,7 +562,7 @@ class LiveCallService : Service() {
             .setOnlyAlertOnce(true)
             .setUsesChronometer(true)
             .setShowWhen(true)
-            .setWhen(conversation?.startedAt ?: System.currentTimeMillis())
+            .setWhen(conversation?.startedAt ?: resuming?.startedAt ?: System.currentTimeMillis())
             .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             // A Live Update (Android 16): promoted, its status bar chip shows
             // the chronometer, Live's time so far.
@@ -415,13 +573,39 @@ class LiveCallService : Service() {
     private fun action(name: String) = PendingIntent.getService(this, name.hashCode(),
         Intent(this, LiveCallService::class.java).setAction(name), PendingIntent.FLAG_IMMUTABLE)
 
-    private companion object {
-        const val CHANNEL = "live_call"
-        const val ID = 0x11FE
-        const val HANG_UP = "at.quickme.prism.live.HANG_UP"
-        const val MUTE = "at.quickme.prism.live.MUTE"
-        const val UNMUTE = "at.quickme.prism.live.UNMUTE"
-        const val RESUME = "at.quickme.prism.live.RESUME"
+    internal companion object {
+        private const val CHANNEL = "live_call"
+        private const val ID = 0x11FE
+        /** The notification of a Live that can only go on once the owner taps it. */
+        const val CUT_OFF = 0x11FF
+        private const val HANG_UP = "at.quickme.prism.live.HANG_UP"
+        private const val MUTE = "at.quickme.prism.live.MUTE"
+        private const val UNMUTE = "at.quickme.prism.live.UNMUTE"
+        private const val RESUME = "at.quickme.prism.live.RESUME"
+
+        private fun createChannel(c: Context) = c.getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(CHANNEL, "Live with Prism", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "While Live is on, so it keeps listening with Prism closed."
+                setSound(null, null)
+                enableVibration(false)
+            },
+        )
+
+        private fun open(c: Context) = PendingIntent.getActivity(c, 0,
+            Intent(c, LiveOpenActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+
+        /** Android keeps the microphone's service from starting in the background: [saved] goes on with a tap. */
+        fun askToGoOn(c: Context, saved: LiveSaved) {
+            createChannel(c)
+            c.getSystemService(NotificationManager::class.java).notify(CUT_OFF, Notification.Builder(c, CHANNEL)
+                .setSmallIcon(R.drawable.ic_prism)
+                .setContentTitle("Live was interrupted")
+                .setContentText(if (saved.muted) "Tap to go on, still muted." else "Tap to go on.")
+                .setContentIntent(open(c))
+                .setAutoCancel(true)
+                .build())
+        }
     }
 }
 
@@ -440,6 +624,8 @@ class LiveOpenActivity : Activity() {
         if (!hasFocus || opened) return
         opened = true
         if (LiveCall.current != null) PrismAssistantService.openLive()
+        // Cut off with the process, and Prism is in front now.
+        else LiveCall.resume(this, asked = true)
         finish()
     }
 

@@ -148,6 +148,8 @@ internal class AppMedia(private val c: Context, private var pkg: String?) : Medi
     private var unpluggedAt: Long? = null
     private var screenOffAt: Long? = null
 
+    /** Its package, once known. */
+    val app: String? get() = pkg
     override val name: String get() = pkg?.let { MediaSessions.label(c, it) }.orEmpty()
 
     private inner class Followed(val controller: MediaController) : MediaController.Callback() {
