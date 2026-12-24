@@ -247,7 +247,9 @@ object AppActionText {
             .let { if (it.length > limit) it.take(limit).trimEnd() + "…" else it }
 
     /** A function's name as a name: nothing but letters, digits and underscores. */
-    fun name(f: AppFunction): String = f.name.filter { it.isLetterOrDigit() || it == '_' }.take(60)
+    fun name(f: AppFunction): String = name(f.name)
+
+    private fun name(name: String): String = name.filter { it.isLetterOrDigit() || it == '_' }.take(60)
 
     /** "play(id*, device)". */
     fun signature(f: AppFunction): String =
@@ -298,7 +300,7 @@ object AppActionText {
         val t = f.resolve(type)
         return when (t.kind) {
             AppType.Kind.NOTHING -> "nothing"
-            AppType.Kind.OBJECT -> if (depth > 2) "object" else t.fields.joinToString(", ", "{", "}") { it.name + when (f.resolve(it.type).kind) {
+            AppType.Kind.OBJECT -> if (depth > 2) "object" else t.fields.joinToString(", ", "{", "}") { name(it.name) + when (f.resolve(it.type).kind) {
                 AppType.Kind.OBJECT, AppType.Kind.LIST -> " " + shape(f, it.type, depth + 1)
                 AppType.Kind.PARCELABLE -> " (" + shape(f, it.type, depth + 1) + ")"
                 else -> ""

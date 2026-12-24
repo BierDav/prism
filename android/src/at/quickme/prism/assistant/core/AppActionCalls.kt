@@ -174,8 +174,8 @@ enum class PlaysOn(val word: String) {
         }
 
         private val STARTS = setOf("play", "resume", "continue", "shuffle", "stream", "listen", "watch", "start", "cast")
-        /** "playList", "playStoreOpen", "playCount": not a verb there. */
-        private val NOT_PLAYING = setOf("list", "lists", "store", "count", "history", "status", "services")
+        /** "playList", "playStoreOpen", "playCount": not a verb there; "playGame", "playMove": no media. */
+        private val NOT_PLAYING = setOf("list", "lists", "store", "count", "history", "status", "services", "game", "games", "move")
         private val MEDIA = Regex(
             "\\b(play(s|ing|back)?|media|music|songs?|albums?|podcasts?|radio|audio|videos?|films?|movies?|episodes?|series|streams?|streaming|watching|listening)\\b",
             RegexOption.IGNORE_CASE,
@@ -193,7 +193,7 @@ enum class PlaysOn(val word: String) {
         private fun inName(f: AppFunction): Boolean? {
             val words = f.name.replace(Regex("([a-z0-9])([A-Z])"), "$1 $2").split(Regex("[^A-Za-z0-9]+")).map { it.lowercase() }.filter { it.isNotEmpty() }
             val verb = words.firstOrNull() ?: return false
-            if (verb !in STARTS || words.getOrNull(1) in NOT_PLAYING) return false
+            if (verb !in STARTS || words.getOrNull(1) in NOT_PLAYING || "call" in words) return false
             return if (verb == "play" || MEDIA.containsMatchIn(words.drop(1).joinToString(" "))) true else null
         }
     }
@@ -264,7 +264,7 @@ object AppActionResults {
      * nothing could be seen, the app's own result is all there is.
      */
     fun playback(app: String, on: PlaysOn, outcome: PlayOutcome, before: PlayingNow?, after: PlayingNow?): String {
-        val what = after?.title?.let { AppActionText.line(it, 120) }?.takeIf { it.isNotEmpty() }?.let { "\"$it\"" }
+        val what = after?.title?.let { AppActionText.line(it, 120).replace('"', '\'') }?.takeIf { it.isNotEmpty() }?.let { "\"$it\"" }
         return when {
             on == PlaysOn.OTHER_DEVICE ->
                 "Prism can't see playback on another device: only what $app returned says whether it started and where. " +

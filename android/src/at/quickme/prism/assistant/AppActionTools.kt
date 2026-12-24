@@ -98,8 +98,10 @@ internal class AppActionRunner(private val host: AppActionHost) {
             host.run(f, args, screen).also { if (it is AppActionResults.Printed.Failed) throw failure(app, f, it) }
         }
         val after = if (on == PlaysOn.PHONE) host.playing(app.pkg) else null
-        val playback = AppActionResults.playback(app.name, on, outcome, before, after)
-        if (printed == AppActionResults.Printed.TimedOut && outcome == PlayOutcome.Playing) {
+        // An app that played before counts as playing at once, whatever came of this.
+        val seen = if (before?.playing == true && outcome == PlayOutcome.Playing) PlayOutcome.Unseen else outcome
+        val playback = AppActionResults.playback(app.name, on, seen, before, after)
+        if (printed == AppActionResults.Printed.TimedOut && seen == PlayOutcome.Playing) {
             return ToolOutput("${app.name} didn't answer in time for ${f.ref}, but it plays. $playback")
         }
         return ToolOutput(tell(app, f, printed, screen, playback))
