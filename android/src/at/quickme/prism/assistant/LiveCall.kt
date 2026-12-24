@@ -99,6 +99,8 @@ internal object LiveCall {
     var resuming by mutableStateOf<LiveSaved?>(null)
         private set
     private var coming: Job? = null
+    /** The owner tapped to go on, or its notification meanwhile: it opens once it is there. */
+    private var tapped = false
     /** Whether [LiveCallService] may run, once it was asked to for [resuming]. */
     private var inFront = CompletableDeferred<Boolean>()
     private var boot: Int? = null
@@ -109,19 +111,25 @@ internal object LiveCall {
      * replaced. [asked]: the owner tapped to go on. Main thread.
      */
     fun resume(context: Context, updated: Boolean = false, asked: Boolean = false) {
-        if (current != null || resuming != null) return
+        if (current != null) return
+        if (resuming != null) {
+            if (asked) tapped = true
+            return
+        }
         val app = context.applicationContext
         val saved = LiveKeep.load(app) ?: return
+        tapped = asked
         StateChanges.tell(scope + Dispatchers.Main)
         resuming = saved
         inFront = CompletableDeferred()
         coming = scope.launch {
-            val refusal = withContext(Dispatchers.IO) {
+            val (death, boot) = withContext(Dispatchers.IO) {
                 var death = LiveKeep.death(app, saved)
                 // Android writes it down as it cleans up, which may still be going on.
                 repeat(DEATH_TRIES) { if (death == null) { delay(DEATH_WAIT_MS); death = LiveKeep.death(app, saved) } }
-                LiveResume.refusal(saved, LiveKeep.boot(app), updated, asked, death, System.currentTimeMillis())
+                death to LiveKeep.boot(app)
             }
+            val refusal = LiveResume.refusal(saved, boot, updated, tapped, death, System.currentTimeMillis())
             Log.i("PrismLive", "Live's process ended, muted=${saved.muted} updated=$updated: " + (refusal?.let { "stays ended ($it)" } ?: "goes on"))
             if (refusal != null) return@launch giveUp(app)
             app.getSystemService(NotificationManager::class.java).cancel(LiveCallService.CUT_OFF)
@@ -148,7 +156,7 @@ internal object LiveCall {
             val now = (resuming ?: return@launch).let { it.copy(paused = it.paused && !asked, resumedAt = System.currentTimeMillis()) }
             start(app, target, ThreadTools.INSTRUCTIONS, now)
             resuming = null
-            if (asked && current != null) PrismAssistantService.openLive()
+            if (tapped && current != null) PrismAssistantService.openLive()
         }
     }
 
@@ -332,6 +340,7 @@ internal object LiveCall {
             during = conversation.during,
             resumedAt = saved?.resumedAt ?: 0,
             tasks = conversation.unfinished(),
+            open = conversation.askedSince,
         ), now)
     }
 

@@ -27,6 +27,7 @@ import at.quickme.prism.AudioContext
 import at.quickme.prism.Earcons
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.LiveConversationProtocol.string
+import at.quickme.prism.assistant.core.AnswerPace
 import at.quickme.prism.assistant.core.LiveMode
 import at.quickme.prism.assistant.core.PlayedPace
 import at.quickme.prism.assistant.core.TimedPace
@@ -151,10 +152,12 @@ internal class LiveConversation(
     private var toolTurn = -1
     /** What the owner asked for in it, until the chat has an answer. */
     private var toolAsked: String? = null
+    /** Which of the owner's lines that was ([ownerLines]). */
+    private var toolLine = 0
     /** The session dropped before Live answered what the chat has: the next one does. */
     private var unanswered = false
-    /** The same as the process ended, muted: for the session the unmute opens. */
-    private var unansweredMuted = false
+    /** What it was as the process ended, muted: for the session the unmute opens. */
+    private var unansweredMuted: String? = null
     /** When a muted gpt-realtime was last asked whether all has arrived (elapsed realtime, ms; 0: not since it connected), and whether it said so. */
     private var checkedAt = 0L
     private var inTouch = false
@@ -229,16 +232,16 @@ internal class LiveConversation(
         override fun heard(reply: LiveDelegate.Done) {
             if (reply.read.isNotEmpty()) inbox.delivered(reply.read)
             // The next session may hand the task on again, from the chat.
-            tasks.filter { it.done === reply }.forEach {
-                it.done = LiveDelegate.Done(LiveConversationProtocol.alreadyTold(reply.text))
-                it.answered = true
-            }
+            tasks.filter { it.done === reply }.forEach { it.done = LiveDelegate.Done(LiveConversationProtocol.alreadyTold(reply.text)) }
             onKeep()
         }
         override fun quiet() {
             if (parked) phase = resting()
         }
     })
+    /** Results that Live's session has and may not have said yet. */
+    private val given = LiveGiven()
+    private var settling: Job? = null
     /** The call's tasks. A new session may hand one on again, from the chat it starts with. */
     private val tasks = ArrayList<Task>()
     /** What the owner last said or typed in GPT-Live's session: a task in other words is one from the chat. */
@@ -256,7 +259,7 @@ internal class LiveConversation(
         var over = false
         /** Its result is old news: said only to a session that hands it on again. */
         var silent = false
-        /** The chat went on after its result: no session hands it on again. */
+        /** The chat went on after that: no session hands it on again. */
         var answered = false
     }
     private var announcedToolTurn: Int? = null
@@ -333,19 +336,32 @@ internal class LiveConversation(
     /** How many lines of the owner's the chat got. */
     private var ownerLines = 0
     /** What was said, in the order it was, as the chat gets it. */
-    private val lines = LiveLines(object : LiveChat by chat {
+    private val lines: LiveLines = LiveLines(object : LiveChat by chat {
         override fun said(text: String, before: String, typed: Boolean) {
             chat.said(text, before, typed)
-            ownerLines++
+            // Written down only after the tool it asked for was called.
+            if (++ownerLines == toolLine) toolAsked = text
             onKeep()
+        }
+
+        override fun words(key: String, text: String, pace: AnswerPace) {
+            given.begins(key)
+            chat.words(key, text, pace)
         }
 
         override fun answered(key: String, text: String) {
             chat.answered(key, text)
+            given.ends(key, said = text.isNotBlank())
             if (text.isBlank()) return
             for (task in tasks) if (task.done != null) task.answered = true
             toolAsked = null
             onKeep()
+            settling?.cancel()
+            if (!given.isEmpty) settling = scope.launch {
+                while (!quiet() || SystemClock.elapsedRealtime() - lastActivityMs < GOES_ON_MS) delay(500)
+                given.silent()
+                onKeep()
+            }
         }
     }, SystemClock::elapsedRealtime)
     /** When GPT-Live's words are heard. */
@@ -479,12 +495,12 @@ internal class LiveConversation(
 
     /** What has yet to reach the owner, should the process end now. */
     fun unfinished(): List<LiveSaved.Task> =
-        replies.kept().map { kept ->
+        (given.unsaid() + replies.kept()).map { kept ->
             LiveSaved.Task(tasks.firstOrNull { it.done === kept.done }?.asked.orEmpty(), kept.done.text, kept.next, kept.begun, kept.done.read)
         } + tasks.filterNot { it.over }.map { LiveSaved.Task(it.asked) } +
-            // Live has the result, but the chat still ends with the request: the next session would hand it on again.
-            tasks.filter { it.over && !it.answered && it.done?.let(replies::left) == null }
-                .mapNotNull { task -> task.done?.let { LiveSaved.Task(task.asked, it.text, read = it.read, silent = task.silent) } } +
+            // The chat still ends with the request: the next session would hand it on again.
+            tasks.filter { it.silent && !it.answered }
+                .mapNotNull { task -> task.done?.let { LiveSaved.Task(task.asked, it.text, read = it.read, silent = true) } } +
             listOfNotNull(toolAsked?.let { LiveSaved.Task(it) })
 
     /**
@@ -543,8 +559,10 @@ internal class LiveConversation(
             park()
             return
         }
-        // The process ended before Live had answered: the session does, as after a lost one. (Not what a task was doing: [restore].)
-        val open = saved != null && saved.tasks.isEmpty() && history().lastOrNull()?.first == "user"
+        // The process ended before Live had answered: the session does, as after a lost one.
+        val open = saved?.let { LiveResume.unanswered(it, history().lastOrNull()) }
+        // (Asked after the tasks: [askedSince].)
+        if (open != null) ownerLines++
         if (saved?.muted == true) {
             unansweredMuted = open
             // As it was: no session and no microphone until the owner unmutes.
@@ -555,7 +573,7 @@ internal class LiveConversation(
             parkWhenQuiet()
             return
         }
-        unanswered = open
+        unanswered = open != null
         val limited = gptLiveBackAt - System.currentTimeMillis()
         if (limited > 0) {
             chat.noted("GPT-Live is out of voice usage for another ${minutes(limited)}: Live uses gpt-realtime, without video.")
@@ -659,7 +677,7 @@ internal class LiveConversation(
         if (!replies.isEmpty) scope.launch {
             // Live often asks for them itself first, from the chat (runDelegation).
             delay(ASKS_AGAIN_MS)
-            if (rtc === session && ready) replies.give { deliver(session, null, it) }
+            if (rtc === session && ready) give { deliver(session, null, it) }
             onKeep()
         }
         if (unanswered) {
@@ -764,14 +782,24 @@ internal class LiveConversation(
         }
     }
 
-    /** The owner asked for something after the last task, which nothing has answered yet: no task's result does. */
-    private val askedSince: Boolean
-        get() = unwritten == null && history().lastOrNull()?.first == "user" && ownerLines > (tasks.maxOfOrNull { it.line } ?: 0)
+    /** The owner asked for something after the last task and tool, which nothing has answered yet: no task's result does. */
+    val askedSince: Boolean
+        get() = unwritten == null && history().lastOrNull()?.first == "user" && ownerLines > maxOf(tasks.maxOfOrNull { it.line } ?: 0, toolLine)
+
+    /** Gives Live's session what waits for one, by [send], which tells whether it went out. */
+    private fun give(send: (LiveDelegate.Done) -> Boolean) {
+        val waited = replies.kept()
+        replies.give(send)
+        for (result in waited) if (replies.left(result.done) == null) {
+            // Lost with the session, if a later one failed to go out.
+            if (ready) given.add(result) else replies.restore(result)
+        }
+    }
 
     /** What tasks came to, and the lost session took but never said, waits again: for the next one, or while muted for Prism itself. */
     private fun takeBack(): Boolean {
-        val unsaid = tasks.filter { it.over && !it.answered && !it.silent }.mapNotNull { it.done }.filter { replies.left(it) == null }
-        for (done in unsaid) replies.restore(LiveReplies.Kept(done, next = 0, begun = false))
+        val unsaid = given.takeBack()
+        unsaid.forEach(replies::restore)
         return unsaid.isNotEmpty()
     }
 
@@ -893,7 +921,13 @@ internal class LiveConversation(
             log("gpt-live delegation again, from the chat done=${same.done != null}")
             same.session = session
             same.item = item
-            same.done?.let { if (deliver(session, item, replies.left(it) ?: it)) replies.drop(it) }
+            same.done?.let { done ->
+                val waited = replies.kept().firstOrNull { it.done === done }
+                if (deliver(session, item, replies.left(done) ?: done)) {
+                    replies.drop(done)
+                    waited?.let(given::add)
+                }
+            }
             onKeep()
             return
         }
@@ -956,7 +990,7 @@ internal class LiveConversation(
             } else if (now == null || !ready || !deliver(now, asked.item.takeIf { now === asked.session }, done)) {
                 replies.add(done)
                 tellRealtime()
-            }
+            } else given.add(LiveReplies.Kept(done, next = 0, begun = false))
             active()
             onKeep()
             if (parked && !replies.speaking) phase = resting()
@@ -975,8 +1009,10 @@ internal class LiveConversation(
     /** gpt-realtime says what tasks came to that it didn't run: GPT-Live's from before it, or typed while parked. */
     private fun tellRealtime() {
         if (rtc != null || socket == null || !ready || replies.isEmpty) return
+        // The reply under way isn't about them: after it (response.done).
+        if (responseRequested || responseActive) return
         var told = false
-        replies.give { left ->
+        give { left ->
             send(LiveConversationProtocol.realtimeResult(left.text)).also {
                 if (it) told = true
                 if (it && left.read.isNotEmpty()) inbox.delivered(left.read)
@@ -1610,6 +1646,7 @@ internal class LiveConversation(
         // The overlay can still be typed into; the notification says "Mic muted".
         phase = resting()
         startVoice()
+        takeBack()
         replies.resume()
     }
 
@@ -1617,8 +1654,11 @@ internal class LiveConversation(
     private fun wake() {
         if (!parked || ended) return
         parked = false
-        if (unansweredMuted) unanswered = true
-        unansweredMuted = false
+        val open = unansweredMuted
+        unansweredMuted = null
+        // Prism said something since (a result): then no session takes the question for the chat's last word.
+        val passed = history().lastOrNull()?.first != "user"
+        if (open != null && !passed) unanswered = true
         log("waking from park live=$parkedOnLive")
         if (parkedOnLive && gptLiveBackAt <= System.currentTimeMillis()) {
             liveRetry = 0
@@ -1628,6 +1668,7 @@ internal class LiveConversation(
             phase = Phase.Reconnecting
             connect()
         }
+        if (open != null && passed) ask(open, LiveConversationProtocol.delegationTask(open, history()))
     }
 
     /**
@@ -1640,13 +1681,20 @@ internal class LiveConversation(
         replies.interrupt()
         stopAnnouncement()
         active()
+        // The owner went on from it.
+        unansweredMuted = null
         val before = history()
         val line = typedLine(text, files)
         lines.owner(line, typed = true)
+        ask(line, LiveConversationProtocol.delegationTask("", before, typed = text), files)
+        return true
+    }
+
+    /** Has the assistant model answer the owner's [line], which the chat has, as [prompt] puts it. */
+    private fun ask(line: String, prompt: String, files: List<AssistAttachment> = emptyList()) {
         val asked = Task(line, words(line), session = null, item = null).also { it.line = ownerLines }
         tasks += asked
-        begin(asked, { LiveConversationProtocol.delegationTask("", before, typed = text) }) { files }
-        return true
+        begin(asked, { prompt }) { files }
     }
 
     /** What was typed, as the chat has it: [files] by name. */
@@ -1815,6 +1863,7 @@ internal class LiveConversation(
                     stopCalls()
                     if (!held && playing?.isActive != true) phase = Phase.Listening
                 }
+                tellRealtime()
                 respondWhenReady()
             }
             "error" -> {
@@ -1864,6 +1913,8 @@ internal class LiveConversation(
         val version = turnVersion
         toolTurn = version
         toolAsked = history().lastOrNull { it.first == "user" }?.second
+        // (It may not be written down yet: then [lines] tells.)
+        toolLine = ownerLines + lines.owners
         onKeep()
         val ws = socket
         val replyPlayback = playing
@@ -2424,6 +2475,8 @@ internal class LiveConversation(
         // What a task came to, and nobody said yet, is at least in the chat.
         for (reply in replies.unwritten()) lines.prism(reply.text)
         lines.flush(all = true)
+        // (A reply that ends here starts it.)
+        settling?.cancel()
         onEnd(message)
     }
 
@@ -2465,6 +2518,8 @@ internal class LiveConversation(
         private const val SAY_AGAIN = "(The connection was gone while you answered: the owner didn't hear it. Say that answer again now, without mentioning this.)"
         /** A new GPT-Live session hands a task from the chat on within about 2 s. */
         private const val ASKS_AGAIN_MS = 3_000L
+        /** Silent for this long after a reply, Live has said all it had to. */
+        private const val GOES_ON_MS = 5_000L
         /** GPT-Live's voice above this (16-bit RMS) counts as speaking. */
         private const val VOICE_FLOOR = 300f
         /** How long Live still listens after a mute. */

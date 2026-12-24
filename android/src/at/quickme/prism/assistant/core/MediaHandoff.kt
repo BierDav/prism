@@ -114,12 +114,13 @@ class MediaHandoff(private val live: LiveSide, private val waitsFor: (app: Strin
      */
     suspend fun goOn(line: MediaLine?) {
         if (line == null) return giveUp("it was before Prism's process ended")
-        val watch = MediaWatch(MediaNow(MediaState.Gone), askedAt = line.now())
-        if (!watch.began(line.read(), line.now(), done = true)) {
+        val media = line.read()
+        // (It may be loading just now: it plays as soon as it can.)
+        if (!media.on) {
             line.close()
             return giveUp("stopped while Prism was gone")
         }
-        follows(line, watch)
+        follows(line, MediaWatch(MediaNow(MediaState.Gone), askedAt = line.now()).also { it.at(media, line.now()) })
         follow()
     }
 
