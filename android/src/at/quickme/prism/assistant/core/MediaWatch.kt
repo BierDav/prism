@@ -63,6 +63,11 @@ data class Around(
     val focus: FocusFate = FocusFate.Unknown,
     /** The app's last request for audio focus, however it is named: another one means that someone pressed play. */
     val focusAsked: String? = null,
+    /** When another app last took the focus from what plays, and whether for good: it may have given it up again by now. */
+    val focusTakenAt: Long? = null,
+    val focusTakenForGood: Boolean = false,
+    /** When the assistant itself last paused or stopped the app. */
+    val agentAt: Long? = null,
     /** When the phone was last seen in a call, or ringing. */
     val callAt: Long? = null,
     /** When headphones were last unplugged or disconnected. */
@@ -76,6 +81,8 @@ data class Around(
 enum class PauseCause {
     /** The headphones, the notification, the app's own button: any control the owner has. */
     Owner,
+    /** The assistant, asked to in a background turn or another chat: the owner may not be there. */
+    Agent,
     /** A call rings or is on. */
     Call,
     /** Another app has the sound for a moment (a voice message, a prompt). */
@@ -100,6 +107,8 @@ enum class PauseCause {
         const val END_MS = 1_500L
         /** How far apart a cause and the pause it brings may be seen. */
         const val NEAR_MS = 2_000L
+        /** How long an app may take to pause when the assistant asks it to: one that plays on a TV has to ask that first. */
+        const val AGENT_MS = 10_000L
 
         /**
          * Why it stopped: [before] is what played last, moved on to the moment
@@ -108,18 +117,21 @@ enum class PauseCause {
         fun of(before: MediaNow, now: MediaNow, at: Long, around: Around): PauseCause {
             fun near(time: Long?) = time != null && time >= at - NEAR_MS
             val next = now.item.isNotEmpty() && now.item != before.item
+            val focus = if (around.focus != FocusFate.Kept || !near(around.focusTakenAt)) around.focus
+                else if (around.focusTakenForGood) FocusFate.Lost else FocusFate.Lent
             return when {
                 near(around.callAt) -> Call
                 !next && (atEnd(before) || now.state != MediaState.Gone && atEnd(now)) -> Ended
                 now.state != MediaState.Paused -> if (atEnd(before)) Ended else Stopped
                 next && now.positionMs < END_MS -> BeforeNext
+                around.agentAt != null && around.agentAt >= at - AGENT_MS -> Agent
                 // What this phone's sound does pauses nothing on another device.
                 now.remote -> Owner
                 near(around.unpluggedAt) -> Unplugged
-                around.focus == FocusFate.Lent -> OtherAppForNow
-                around.focus == FocusFate.Lost -> OtherApp
+                focus == FocusFate.Lent -> OtherAppForNow
+                focus == FocusFate.Lost -> OtherApp
                 near(around.screenOffAt) -> ScreenOff
-                around.focus == FocusFate.Unknown && around.othersPlay -> OtherApp
+                focus == FocusFate.Unknown && around.othersPlay -> OtherApp
                 else -> Owner
             }
         }
@@ -151,8 +163,12 @@ class MediaWatch(private val before: MediaNow) {
     private var settledFrom = 0L
     private var seeking = false
     private var cause: PauseCause? = null
-    /** [Around.focusAsked] as it was interrupted. */
-    private var focusAsked: String? = null
+    /** What went on as it was interrupted, and since when that is over. */
+    private var interrupted = Around()
+    private var freeFrom: Long? = null
+
+    /** It played when it was last looked at. */
+    val played: Boolean get() = stopped == null
 
     /** Whether it began, with [now] seen at [at]; [done]: the app has answered the asking (what played before may be about to change). */
     fun began(now: MediaNow, at: Long, done: Boolean): Boolean {
@@ -178,8 +194,8 @@ class MediaWatch(private val before: MediaNow) {
         stopped = now
         when (cause) {
             null -> Unit
-            // Waited for: a call or a prompt as long as it takes, the next episode for a moment.
-            PauseCause.Call, PauseCause.OtherAppForNow -> return if (now.state == MediaState.Gone) Step.Over("closed") else Step.Follow
+            // Waited for: a call or a prompt as long as it lasts, the next episode for a moment.
+            PauseCause.Call, PauseCause.OtherAppForNow -> return if (now.state == MediaState.Gone) Step.Over("closed") else Step.Judge
             else -> {
                 val left = stoppedAt + NEXT_MS - at
                 return if (left > 0) Step.Settle(left) else Step.Over(cause!!.name)
@@ -198,12 +214,18 @@ class MediaWatch(private val before: MediaNow) {
             goOn(now, at)
             return Step.Follow
         }
-        if (waited != null) return Step.Follow
+        if (waited != null) {
+            val lasts = around.focus == FocusFate.Lent || around.callAt != null && around.callAt >= at - PauseCause.NEAR_MS
+            freeFrom = if (lasts) null else freeFrom ?: at
+            val left = (freeFrom ?: return Step.Follow) + NEXT_MS - at
+            return if (left > 0) Step.Settle(left) else Step.Over(waited.name)
+        }
         val found = PauseCause.of(playing.copy(positionMs = lastPosition(stoppedAt)), now, stoppedAt, around)
         if (found == PauseCause.Owner) return Step.PausedByOwner
         if (!found.passes) return Step.Over(found.name)
         cause = found
-        focusAsked = around.focusAsked
+        interrupted = around
+        freeFrom = null
         return Step.Follow
     }
 
@@ -212,7 +234,8 @@ class MediaWatch(private val before: MediaNow) {
      * has its audio focus back. Pressing play asks for the focus anew.
      */
     private fun wentOnByItself(waited: PauseCause, at: Long, around: Around): Boolean = when {
-        focusAsked != null && around.focusAsked != null -> focusAsked == around.focusAsked
+        // (None before, though Prism could read it: that one had left Android's short log.)
+        interrupted.focus != FocusFate.Unknown && around.focusAsked != null -> around.focusAsked == interrupted.focusAsked
         // Unread, only the time tells: apps play on at once.
         waited == PauseCause.Call -> around.callAt != null && at - around.callAt <= RESUME_MS
         else -> true
@@ -251,7 +274,7 @@ class MediaWatch(private val before: MediaNow) {
         const val SEEK_SETTLE_MS = 3_000L
         /** A pause this far from where it played is a seek. */
         const val SEEK_MS = 2_500L
-        /** How long the next episode or track may take to start by itself. */
+        /** How long the next episode or track may take to start by itself, and what a call or a prompt interrupted to go on. */
         const val NEXT_MS = 20_000L
         /** How soon after a call an app goes on by itself. */
         const val RESUME_MS = 5_000L

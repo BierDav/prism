@@ -27,6 +27,8 @@ enum class PlayOutcome {
 
 /** One app's media, as [MediaHandoff] needs it. */
 interface MediaLine {
+    /** The app's name, for the owner; "" while it isn't known. */
+    val name: String
     fun now(): Long
     suspend fun read(): MediaNow
     /** What else goes on; only asked for once the media stopped, or plays again after an interruption. */
@@ -45,11 +47,14 @@ interface MediaLine {
     fun close()
 }
 
-class MediaHandoff(private val live: LiveSide) {
+/** [waitsFor] is told whose pause brings Live back, until Live is told to go on or to give up. */
+class MediaHandoff(private val live: LiveSide, private val waitsFor: (app: String) -> Unit) {
     /** The playback followed now. */
     private class Following(val line: MediaLine, val watch: MediaWatch)
 
     private var following: Following? = null
+    /** Live stays paused, whatever isn't played: only the owner, or their pause of something played since, brings it back. */
+    private var stays = false
 
     /**
      * Pauses Live, asks the app to play ([ask]) and brings Live back once the
@@ -61,13 +66,14 @@ class MediaHandoff(private val live: LiveSide) {
     suspend fun run(line: MediaLine, outcome: CompletableDeferred<PlayOutcome>, ask: suspend () -> Unit) {
         val before = following
         var watch: MediaWatch? = null
+        waitsFor(line.name)
         try {
             if (before == null) {
                 live.pause()
                 live.leaveTelecom()
             }
             if ((before != null || freed(line)) && live.runs) watch = begins(line, ask)
-            if (watch != null) following = Following(line, watch)
+            if (watch != null) follows(line, watch)
             outcome.complete(if (watch != null) PlayOutcome.Playing else PlayOutcome.NotPlaying)
         } catch (e: CancellationException) {
             outcome.complete(PlayOutcome.NotPlaying)
@@ -84,13 +90,30 @@ class MediaHandoff(private val live: LiveSide) {
             follow()
         } else if (before != null) {
             line.close()
+            if (before.watch.played && !before.line.read().on) {
+                // While the other one was asked for: seen too late to tell what stopped it.
+                drop()
+                return giveUp("stopped meanwhile")
+            }
+            waitsFor(before.line.name)
             follow()
+        } else if (stays) {
+            line.close()
+            live.giveUp("nothing played")
         } else comeBack(line)
+    }
+
+    private fun follows(line: MediaLine, watch: MediaWatch) {
+        following = Following(line, watch)
+        stays = false
+        // (Whichever app plays: known by now.)
+        waitsFor(line.name)
     }
 
     /** The owner wants Live back, whatever plays; false while a call has the audio. The run under way is to be cancelled then. */
     suspend fun reopen(): Boolean {
         if (!live.resume()) return false
+        stays = false
         drop()
         return true
     }
@@ -98,6 +121,11 @@ class MediaHandoff(private val live: LiveSide) {
     private fun drop() {
         following?.line?.close()
         following = null
+    }
+
+    private fun giveUp(why: String) {
+        stays = true
+        live.giveUp(why)
     }
 
     /**
@@ -109,18 +137,22 @@ class MediaHandoff(private val live: LiveSide) {
     suspend fun join(line: MediaLine, before: MediaNow): Boolean {
         val watch = MediaWatch(before)
         val until = line.now() + ELSEWHERE_MS
+        var media = line.read()
         try {
-            while (!watch.began(line.read(), line.now(), done = true)) {
+            while (!watch.began(media, line.now(), done = true)) {
                 if (!live.runs || line.now() >= until) return false
                 line.changed(POLL_MS)
+                media = line.read()
             }
             if (!live.runs) return false
-            following = Following(line, watch)
+            follows(line, watch)
         } finally {
             if (following == null) line.close()
         }
         live.pause()
         live.leaveTelecom()
+        // As in [run], what Live had paused here doesn't go on. What plays here itself would pause for it.
+        if (media.remote && freed(line)) line.releaseFocus()
         live.began()
         follow()
         return true
@@ -150,7 +182,7 @@ class MediaHandoff(private val live: LiveSide) {
                 }
                 is MediaWatch.Step.Over -> {
                     drop()
-                    return live.giveUp(step.why)
+                    return giveUp(step.why)
                 }
             }
         }
@@ -214,7 +246,7 @@ class MediaHandoff(private val live: LiveSide) {
             val until = line.now() + BACK_MS
             while (live.runs) {
                 if (live.resume()) return
-                if (line.now() >= until) return live.giveUp("no audio focus")
+                if (line.now() >= until) return giveUp("no audio focus")
                 line.changed(POLL_MS)
             }
         } finally {
