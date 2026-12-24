@@ -148,11 +148,6 @@
         <meta-data android:name="com.google.android.geo.API_KEY" android:value="@string/maps_api_key" />
         <!-- Managed configuration, if an MDM sets it (Settings.kt). -->
         <meta-data android:name="android.content.APP_RESTRICTIONS" android:resource="@xml/app_restrictions" />
-        <!-- Android asks the owner before Prism uses an app's actions, instead of
-             allowing every app from the start (assistant/AppActionRoutes.kt). -->
-        <property
-            android:name="android.app.appfunctions.PROPERTY_SUPPORTS_APP_FUNCTION_USER_CONTROL"
-            android:value="true" />
         <!-- Sentry is initialized programmatically in PrismApplication.kt. -->
         <meta-data android:name="io.sentry.auto-init" android:value="false" />
 

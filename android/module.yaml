@@ -119,13 +119,12 @@ settings:
   android:
     applicationId: at.quickme.prism
     namespace: at.quickme.prism
-    # 37.2 for AppInteractionManager, Android's consent for other apps' actions
-    # (src/at/quickme/prism/assistant/AppActionRoutes.kt); Google's A2UI
-    # renderer asks for 37.1 (its AARs' minCompileSdk). The app still targets
-    # 36: a compile SDK changes no behaviour, a target does.
+    # 37.1, as Google's A2UI renderer asks (its AARs' minCompileSdk 37.1).
+    # The app still targets 36: a compile SDK changes no behaviour, a target
+    # does.
     compileSdk:
       apiLevel: 37
-      minorApiLevel: 2
+      minorApiLevel: 1
     targetSdk: 36
     minSdk: 31
     # arm64-v8a for the phone, armeabi-v7a for 32-bit TVs (a 64-bit SoC
