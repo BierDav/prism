@@ -34,6 +34,9 @@ pub(crate) enum SurfacePermission {
     /// upload token (`device:<name>.<sig>`). It attaches nothing by itself;
     /// the returned worker-signed reference binds it to the agent.
     DeviceUpload,
+    /// Storing health records (`health_data.rs`): the upload token of a
+    /// device that is configured and named in `health_data.export_devices`.
+    HealthWrite,
     /// Prism's MCP endpoint (`/mcp`, `mcp.rs`): a dev host's machine token
     /// (`dev_hosts`, full tool set including `status_set`/`status_clear`) or a
     /// configured device token (`devices`, scoped to notifications,
@@ -215,6 +218,33 @@ pub(crate) fn authorize(
                 "Uploading a picture needs a device upload token or the agent machine's token.",
                 "unauthorized",
             ))
+        }
+        Permission::HealthWrite => {
+            let key = key.ok_or_else(|| {
+                error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Health data needs PRISM_EVENT_KEY.",
+                    "unavailable",
+                )
+            })?;
+            let Some(device) = bearer.and_then(|token| verify_device_upload_token(key, token))
+            else {
+                return Err(error(
+                    StatusCode::UNAUTHORIZED,
+                    "Storing health records needs a device's upload token.",
+                    "unauthorized",
+                ));
+            };
+            if !state.cfg.devices.contains_key(&device)
+                || !state.cfg.health_data.export_devices.contains(&device)
+            {
+                return Err(error(
+                    StatusCode::FORBIDDEN,
+                    format!("{device} may not store health records (health_data.export_devices)."),
+                    "forbidden",
+                ));
+            }
+            Ok(Grant::Device(DeviceIdentity(device)))
         }
         Permission::Mcp => {
             if let Some(own) = state.host_token.as_deref()
