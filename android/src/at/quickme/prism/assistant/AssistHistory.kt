@@ -578,6 +578,8 @@ internal fun HistoryChat(
     statuses: List<ThreadPage> = emptyList(),
     /** In place of the plain field: the overlay's card. */
     composer: (@Composable () -> Unit)? = null,
+    /** [composer] is at the bottom end, where the overlay's card is in a wide window (AssistActivity's wideBox), not in the middle. */
+    composerAtEnd: Boolean = false,
     modifier: Modifier = Modifier,
     /** Its parts in the overlay's shared transition with the card: its background, what is on it, its handle. */
     backgroundModifier: Modifier = Modifier,
@@ -878,8 +880,9 @@ internal fun HistoryChat(
                 }
             }
             Box(
-                // 16 dp from the sides and 12 dp above the bottom; the overlay's
-                // field widens or narrows itself to the card's margins (AssistActivity).
+                // 16 dp from the sides and 12 dp above the bottom (the card's 8 dp
+                // where it stays in the card's place); the overlay's field widens
+                // or narrows itself to the card's margins (AssistActivity).
                 // Coming in from the card, the field is where it ends up from
                 // the first frame (above the keyboard that comes up with it),
                 // zooming in there, not riding up on the keyboard.
@@ -890,14 +893,14 @@ internal fun HistoryChat(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                     .windowInsetsPadding(fieldInsets.only(WindowInsetsSides.Horizontal))
                     .above(::covered)
-                    .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 12.dp)
+                    .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = if (composerAtEnd) 8.dp else 12.dp)
                     .onSizeChanged { cardHeight = it.height }
                     // Aside (down off the screen, where no tap reaches it) while a field in the chat is typed in.
                     .graphicsLayer {
                         alpha = 1f - aside
                         translationY = aside * (size.height + keyboardUp())
                     },
-                contentAlignment = Alignment.BottomCenter,
+                contentAlignment = if (composerAtEnd) Alignment.BottomEnd else Alignment.BottomCenter,
             ) {
                 androidx.compose.runtime.CompositionLocalProvider(LocalKeyboardHeld provides remember(keyboard) { { keyboard.held } }) {
                     if (composer != null) composer() else at.quickme.prism.AssistComposer(
