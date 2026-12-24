@@ -7,11 +7,12 @@ use crate::enroll::{
 use crate::schema::prism_schema;
 use crate::types::PrismError;
 use rocky_sdk::{
-    Access, Configuration, Database, IdentityKey, InvitationCode, Invite, Network, SqlValue,
-    SyncMode, params,
+    Access, Configuration, Database, IdentityKey, InvitationCode, Invite, Network, RoutineSealing,
+    Schema, SqlValue, SyncMode, params,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What opening an absent or empty directory does.
 /// A missing or empty directory: no replica in it yet.
@@ -203,6 +204,34 @@ pub struct PrismClient {
     pub(crate) launching: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
+/// [`seal_routinely`]'s setting.
+static SEALS_ROUTINELY: AtomicBool = AtomicBool::new(true);
+
+/// Whether the replicas this process opens from now on seal their history
+/// routinely once they are admins (they do by default). When two admins seal
+/// at the same time, one side's seals lose and its replica may have to start
+/// again from a seal, so a host can leave them to another admin. Rocky still
+/// seals for a schema change and for writes from an earlier key epoch.
+pub fn seal_routinely(on: bool) {
+    SEALS_ROUTINELY.store(on, Ordering::Relaxed);
+}
+
+/// What every replica in `directory` is opened with.
+fn configuration(
+    directory: &str,
+    schema: &Schema,
+    network: Option<Network>,
+) -> Result<Configuration, PrismError> {
+    let mut config = Configuration::new(directory, schema).map_err(storage_err)?;
+    if let Some(network) = network {
+        config = config.network(network);
+    }
+    if !SEALS_ROUTINELY.load(Ordering::Relaxed) {
+        config = config.routine_sealing(RoutineSealing::Manual);
+    }
+    Ok(config)
+}
+
 impl PrismClient {
     /// Opens an existing Rocky database at `directory`, or creates a new one if absent/empty.
     pub async fn open_or_create(
@@ -335,10 +364,7 @@ impl PrismClient {
             }
             First::Create => None,
         };
-        let mut config = Configuration::new(directory, &schema).map_err(storage_err)?;
-        if let Some(net) = network {
-            config = config.network(net);
-        }
+        let mut config = configuration(directory, &schema, network)?;
         let identity = match (load_identity(dir_path)?, &first) {
             (Some(identity), _) => Some(identity),
             // Rocky's join signs with the joiner's own person key: mint it and
@@ -421,10 +447,7 @@ impl PrismClient {
         network: Option<Network>,
     ) -> Result<Probe, PrismError> {
         let schema = prism_schema()?;
-        let mut config = Configuration::new(directory, &schema).map_err(storage_err)?;
-        if let Some(net) = network {
-            config = config.network(net);
-        }
+        let mut config = configuration(directory, &schema, network)?;
         if let Some(identity) = load_identity(Path::new(directory))? {
             config = config.identity(identity);
         }

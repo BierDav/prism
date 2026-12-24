@@ -26,7 +26,7 @@ pub use assistant::*;
 pub use client::{
     AdminStatus, LinkRequestView, Members, OwnerLink, PeerSync, PrismClient, Promotion,
     PromotionOutcome, RetentionPressure, RockyMember, RockyMemberDevice, Unlink, parse_root_key,
-    retry_unavailable,
+    retry_unavailable, seal_routinely,
 };
 pub use enroll::is_valid_device_name;
 pub use events::*;
