@@ -32,7 +32,6 @@ import androidx.compose.runtime.snapshotFlow
 import at.quickme.prism.AudioContext
 import at.quickme.prism.PrismAssistantService
 import at.quickme.prism.R
-import at.quickme.prism.MediaSessions
 import at.quickme.prism.assistant.core.LiveSide
 import at.quickme.prism.assistant.core.MediaHandoff
 import at.quickme.prism.assistant.core.PhoneHandoff
@@ -56,8 +55,6 @@ internal object LiveCall {
     /** Follows the media [current] made way for, in [following]. */
     private var handoff: MediaHandoff? = null
     private var following: Job? = null
-    /** The app last asked to play, by its name. */
-    private var asked = ""
 
     var current by mutableStateOf<LiveConversation?>(null)
         private set
@@ -70,6 +67,8 @@ internal object LiveCall {
      */
     var media by mutableStateOf<String?>(null)
         private set
+    /** Whether the audio focus is Live's to let go of: not while it makes way, when it holds none and the overlay may take it. */
+    val keepsFocus: Boolean get() = keepsFocus(current != null, current?.away)
     /** Why the last one ended, if it failed; for the overlay to show. */
     var endedWith by mutableStateOf<String?>(null)
 
@@ -210,26 +209,13 @@ internal object LiveCall {
                     line.close()
                     throw e
                 }
-                asked = app?.let { MediaSessions.label(c, it) }.orEmpty()
                 // Paused already, Live goes on following what plays here.
                 if (current === conversation && conversation.away == null) follow(c, conversation) { it.join(line, before) } else line.close()
                 return@withContext PlayOutcome.Unseen
             }
-            val before = media
-            asked = app?.let { MediaSessions.label(c, it) }.orEmpty()
-            media = asked
             val outcome = CompletableDeferred<PlayOutcome>()
             follow(c, conversation) { it.run(line, outcome, ask) }
-            val came = try {
-                outcome.await()
-            } catch (e: Exception) {
-                if (media != null) media = before
-                throw e
-            }
-            // It goes on with what played before, if anything does.
-            if (came != PlayOutcome.Playing && media != null) media = before
-            else if (app == null && media != null) media = line.app?.let { MediaSessions.label(c, it) }.orEmpty()
-            came
+            outcome.await()
         }
 
     /** Live's own job, as for a phone call; another playback asked for takes the place of the one followed. */
@@ -241,7 +227,7 @@ internal object LiveCall {
                 Log.i("PrismLive", "stays paused after the media: $why")
                 if (current === conversation) media = null
             }
-        }).also { this.handoff = it }
+        }) { app -> if (current === conversation) media = app }.also { this.handoff = it }
         following = scope.launch { run(handoff) }
     }
 
@@ -255,10 +241,7 @@ internal object LiveCall {
     /** [conversation], as it makes way for [away] and comes back. */
     private abstract class Side(private val app: Context, private val conversation: LiveConversation, private val away: Away) : LiveSide {
         override val runs get() = current === conversation
-        override fun pause() {
-            conversation.makeWay(away)
-            if (away == Away.Media) media = asked
-        }
+        override fun pause() = conversation.makeWay(away)
         override suspend fun leaveTelecom() { telecom?.finish() }
         override fun began() = conversation.awayBegan()
         override suspend fun resume(): Boolean {
@@ -272,6 +255,9 @@ internal object LiveCall {
         }
     }
 }
+
+/** [LiveCall.keepsFocus] for a Live that [runs], or makes way for [away]. */
+internal fun keepsFocus(runs: Boolean, away: Away?): Boolean = runs && away == null
 
 /**
  * The notification's line for Live in [phase] (null: ended), as Gemini words it: muted first, then what the conversation does.

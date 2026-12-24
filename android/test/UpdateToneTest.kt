@@ -107,6 +107,17 @@ class UpdateToneTest {
     }
 
     @Test
+    fun in_a_call_without_live_only_updates_that_came_since_it_began_get_a_tone() {
+        val call = 1_798_000_000L
+        val old = item("old").copy(createdAt = call - 3 * 86_400, updatedAt = call - 3 * 86_400)
+        // Reported on again during the call: news.
+        val again = item("again").copy(createdAt = call - 3 * 86_400, updatedAt = call + 60)
+        val new = item("new").copy(createdAt = call, updatedAt = call)
+        assertEquals(listOf("again", "new"), LiveAttention.toSignal(listOf(old, again, new), free, 0, 1_000, since = call).map { it.key })
+        assertEquals(3, LiveAttention.toSignal(listOf(old, again, new), free, 0, 1_000).size, "Live's own inbox tells of all")
+    }
+
+    @Test
     fun updates_that_follow_a_tone_wait_for_one_a_minute() {
         val more = listOf(item("a"), item("b"))
         val last = 100_000L
