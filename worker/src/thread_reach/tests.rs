@@ -202,6 +202,42 @@ async fn a_machine_without_a_session_is_reached_through_a_t3_that_links_it() {
     assert!(r.own.sends.lock().unwrap().is_empty());
 }
 
+/// The phone's assistant knows an agent by the thread it started as.
+#[tokio::test]
+async fn an_agent_t3_moved_is_read_and_written_to_where_it_is_now() {
+    let r = rig().await;
+    holds(&r.own, "thread-first", "stopped here");
+    holds(&r.mini, "thread-mini", "from david-mm");
+    let row = |thread: &str, host: &str| rocky_prism::AgentRow {
+        thread_id: thread.into(),
+        host: host.into(),
+        client: host.into(),
+        link: format!("t3-thread://v2/env/{thread}"),
+        state: "active".into(),
+        ..Default::default()
+    };
+    let first = row("thread-first", "david-server");
+    r.client.save_agent(&first).await.unwrap();
+    r.client
+        .move_agent(&first, &row("thread-mini", "david-mm"))
+        .await
+        .unwrap();
+    let (status, page) = r.read("thread-first").await;
+    assert_eq!(
+        (status, &page["items"][0]["text"]),
+        (StatusCode::OK, &json!("from david-mm")),
+        "{page}"
+    );
+    let send = json!({"text": "go on", "requestId": "r1", "mode": "queue"});
+    let (status, out) = r
+        .call("POST", "/v1/threads/thread-first/conversation", Some(send))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let sends = r.mini.sends.lock().unwrap();
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert_eq!(sends[0].1["threadId"], "thread-mini");
+}
+
 #[tokio::test]
 async fn a_thread_prism_never_saw_opens_and_one_nobody_has_is_not_found() {
     let r = rig().await;

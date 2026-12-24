@@ -25,7 +25,8 @@ use crate::{ReplicaError, now_unix, retrying};
 use rocky_prism::{
     ACTION_FIX, ASSISTANT_DELETED, AgentRow, AlertActionRequest, AlertFilter, AlertView,
     AssistantConversationRow, AssistantEntry, PrismClient, PrismError, QuestionRow, RequestOutcome,
-    RequestTable, SubscriptionRow, SubscriptionView, check_subscription, sha256_hex,
+    RequestTable, SubscriptionRow, SubscriptionView, check_subscription, percent_decode,
+    sha256_hex,
 };
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -273,37 +274,17 @@ fn split(path: &str) -> (Vec<String>, Vec<(String, String)>) {
         .trim_matches('/')
         .split('/')
         .filter(|s| !s.is_empty())
-        .map(decode)
+        .map(percent_decode)
         .collect();
     let query = query
         .split('&')
         .filter(|s| !s.is_empty())
         .map(|pair| {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            (decode(k), decode(&v.replace('+', " ")))
+            (percent_decode(k), percent_decode(&v.replace('+', " ")))
         })
         .collect();
     (segments, query)
-}
-
-fn decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(b) = u8::from_str_radix(hex, 16)
-        {
-            out.push(b);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn query<'a>(q: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -472,23 +453,6 @@ async fn host_of(client: &PrismClient, machine: &str) -> Vec<rocky_prism::HostEn
         .flatten()
         .into_iter()
         .collect()
-}
-
-/// A new agent's target as the request is written: `auto` with a project
-/// on one machine (`host:<machine>/<id>`, which the device picked) is that
-/// machine, as the leader would pick it (`prism_worker::agents`), so the row
-/// goes pre-claimed to that machine's live `prism host` and skips the
-/// leader. Anything else as given.
-fn agent_target(target: &str, project: &str) -> String {
-    let auto = target
-        .trim()
-        .trim_start_matches('@')
-        .eq_ignore_ascii_case(prism_worker::magic::AUTO_CHOICE);
-    match prism_worker::magic::host_project(project) {
-        Some((host, _)) if auto && host.is_empty() => CLUSTER_TARGET.to_string(),
-        Some((host, _)) if auto => host.to_string(),
-        _ => target.to_string(),
-    }
 }
 
 /// The machine whose T3 runs an agent, as follow-ups are addressed.
@@ -1066,6 +1030,7 @@ impl Api {
 
     async fn activity(&self, id: &str) -> Result<Reply, ApiError> {
         let agent = self.agent(id).await?;
+        let id = agent.thread_id.as_str();
         let activity = self.client.get_agent_activity(id).await?;
         let (status, items) = match activity {
             Some(a) => (a.status, parse(&a.items_json)),
@@ -1112,9 +1077,8 @@ impl Api {
             _ => String::new(),
         };
         let request_id = self.request_id(body, &format!("agent:{task}:{target}:{request}"))?;
-        let target = agent_target(&target, project);
         let c = &self.client;
-        probe_host_for(c, &target).await;
+        probe_host_for(c, rocky_prism::first_machine(&target, project)).await;
         retrying(|| {
             c.request_agent(
                 &request_id,
@@ -1825,7 +1789,7 @@ fn link_environment(link: &str) -> Option<String> {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._%-".contains(&b))
             {
-                return Some(decode(env));
+                return Some(percent_decode(env));
             }
         }
     }
@@ -1996,7 +1960,7 @@ mod tests {
         assert_eq!(s, ["v1", "agents", "a/b", "activity"]);
         assert_eq!(query(&q, "state"), Some("recent"));
         assert_eq!(query(&q, "x"), Some("a b"));
-        assert_eq!(decode("100%"), "100%");
+        assert_eq!(percent_decode("100%"), "100%");
     }
 
     #[test]
@@ -2070,14 +2034,14 @@ mod tests {
     }
 
     #[test]
-    fn an_auto_agent_on_a_machines_project_goes_to_that_machine() {
-        assert_eq!(agent_target("auto", "host:david-mb/p1"), "david-mb");
-        assert_eq!(agent_target("@Auto", "host:david-mb/p1"), "david-mb");
-        assert_eq!(agent_target("auto", "host:/p1"), CLUSTER_TARGET);
-        assert_eq!(agent_target("auto", "auto"), "auto");
-        assert_eq!(agent_target("auto", "repo:gitea/x"), "auto");
-        assert_eq!(agent_target("auto", ""), "auto");
-        assert_eq!(agent_target("david-tp", "host:david-mb/p1"), "david-tp");
+    fn an_auto_agent_on_a_machines_project_goes_to_that_machine_first() {
+        use rocky_prism::first_machine;
+        assert_eq!(first_machine("auto", "host:david-mb/p1"), "david-mb");
+        assert_eq!(first_machine("@Auto", "host:david-mb/p1"), "david-mb");
+        assert_eq!(first_machine("auto", "auto"), "auto");
+        assert_eq!(first_machine("auto", "repo:gitea/x"), "auto");
+        assert_eq!(first_machine("auto", ""), "auto");
+        assert_eq!(first_machine("david-tp", "host:david-mb/p1"), "david-tp");
     }
 
     #[test]

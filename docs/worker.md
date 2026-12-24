@@ -1677,15 +1677,16 @@ A request addressed to a registered host is written already claimed as
   machine or project takes the workers' text generation, so that request
   stays the leader's and the leader hands it off once chosen, rewriting
   target, project and claim (`host:<machine>`) in one write. A target
-  `auto` with a project on one machine (`host:<machine>/<id>`) is that
-  machine, as the leader would choose it: the phone picks a new thread's
-  project itself (below), so its request goes straight to the host;
+  `auto` with a project on one machine (`host:<machine>/<id>`) goes to that
+  machine's host first, which picks the machine ("The machine of an `auto`
+  agent" below): the phone picks a new thread's project itself, so its
+  request skips the leader;
 - a follow-up or stop for an agent whose T3 is a live registered host;
 - an approval answer for an approval whose machine's host is live to the
   writer and says `approvals` in `/health`;
 - a question answer for a question whose T3's host is live to the writer
   and says `t3`;
-- an alert fix, for the least busy host (by the `load` in `/health`: a
+- an alert fix, for the least busy host, which may hand it on (by the `load` in `/health`: a
   lightly used machine first, then the biggest, then the least loaded) that
   is live to the writer, runs requests, says `t3` and `fixes`, and whose T3
   has the project the fix works in: `t3_workspace`'s for a cluster alert,
@@ -1763,6 +1764,34 @@ of one runner on one session. T3's thread list leaves archived threads out,
 filters by the current title and pages, so no runner can prove that a
 thread wasn't launched. Prism therefore never launches a request a second
 time by itself ("Launch records" below).
+
+#### The machine of an `auto` agent
+
+T3's own Auto picks it, so an agent Prism starts is spread by the same rule,
+weights and machines as a thread started in T3's apps, and Prism keeps no
+rule of its own. Whoever runs the request (the host of the machine its
+project is listed on, or the leader) asks its T3 with `t3_thread_place`.
+When that machine is off, another with a project of the same name is asked.
+No T3 answering, or one too old to know the tool, leaves the agent on its
+project's machine (`pick_machine` in `worker/src/magic.rs`).
+
+A host reaches only its own T3, and a thread launched through another T3's
+link is a restricted one. So a request whose machine is another one is not
+launched but handed over: its launch record is written as attempt 0,
+`unsent`, with the route and arguments for that machine, and then its claim
+moves to that machine's host, which sends attempt 1 as it would after any
+unsent one. An alert fix is handed over the same way, among the hosts that
+can take it.
+
+The launch names the model or profile T3 picked the machine for (another
+machine's default may differ) and says `autoPlaced`, so T3 may move the
+thread to another machine later, as it does its own. A moved thread has a
+new ID there. The runner that finds it moved (`movedTo` in `t3_thread_read`,
+on its scan or before a follow-up or stop) writes a row for the new thread
+and leaves the old one `done` with a link that names the new thread;
+`get_agent` follows that link, so an ID a phone or a chat's card kept still
+leads to the agent. While T3 says `moving`, a stopped turn is not reported
+as the agent's end.
 
 #### Launch records
 
@@ -2144,9 +2173,8 @@ reach other machines' T3 for the leader's scans and unclaimed requests.
 Use paired sessions or configure the file named by `machines.*.t3_token`
 (`T3_ACCESS_TOKEN` by default).
 
-Pushes wait in the pending queue, auto selection falls back to replicated
-load and the chosen machine's workspace, and the
-GitHub polls wait for their token.
+Pushes wait in the pending queue, an `auto` project falls back to the chosen
+machine's workspace, and the GitHub polls wait for their token.
 
 Keep the workers' Lease Role and RoleBinding (`get`, `create` and `update`
 on `leases`): `"lease"` stays the default leader, and the Lease holder keeps

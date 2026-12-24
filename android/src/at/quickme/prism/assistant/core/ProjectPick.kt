@@ -15,6 +15,11 @@ object ProjectPick {
     const val SYSTEM =
         "You route a task to the software project it is about. Reply with exactly one project ID (the first column of the list) as written, and nothing else: no name, no machines. Reply none when the task is about no project in the list."
 
+    /** The projects of [catalog] an agent can work in on [machine] (empty: any). */
+    fun on(machine: String, catalog: List<CatalogProject>): List<CatalogProject> =
+        if (machine.isEmpty()) catalog
+        else catalog.filter { !it.id.startsWith("host:") || it.id.startsWith("host:$machine/", ignoreCase = true) }
+
     /** The user message for [request] over [catalog]; null when there is no project to pick. */
     fun prompt(catalog: List<CatalogProject>, request: String): String? {
         val projects = catalog.filter { it.id.isNotEmpty() }

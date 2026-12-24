@@ -975,6 +975,19 @@ pub async fn run_alert_action(
         // The owner said to launch again, or it never reached T3: the
         // recorded route and arguments, never resolved again.
         Prior::Again(record) if !record.args.is_null() => {
+            // Its hand-over didn't get through ([`crate::launches::hand_over`]).
+            if record.client == record.host && !t3.reaches(&record.client) {
+                client
+                    .hand_over(
+                        rocky_prism::RequestTable::AlertActions,
+                        &req.request_id,
+                        runner,
+                        &record.host,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return Err(format!("handed to {}", record.host));
+            }
             crate::launches::launch_again(client, t3, &record, runner, clock()).await
         }
         // Round 2 of P10 step 6 recorded no launch arguments: they are
@@ -1008,6 +1021,20 @@ pub async fn run_alert_action(
                     match earlier {
                         Ok(Some(launch)) => Ok((launch, first)),
                         Ok(None) => {
+                            let mut first = first;
+                            if let Some(there) =
+                                place_fix_attempt(client, t3, &row, req, &first, clock()).await
+                            {
+                                if there.host != first.host
+                                    && runner != rocky_prism::host_claim(&there.host)
+                                {
+                                    let host = there.host.clone();
+                                    crate::launches::hand_over(client, there, runner, clock())
+                                        .await?;
+                                    return Err(format!("handed to {host}"));
+                                }
+                                first = there;
+                            }
                             match crate::launches::device_claim(req.claimed_by.as_deref()) {
                                 Some(device) => Err(crate::launches::ask_before_launch(
                                     client,
@@ -1064,6 +1091,49 @@ async fn plan_fix_attempt(
     first.runner = runner.to_string();
     first.started_at = now;
     Ok(first)
+}
+
+/// `first` on the machine T3's Auto picks among those that can take the fix
+/// now, None to leave it as planned: only its own runners reach the machine
+/// it is about, or T3 picked none of them.
+async fn place_fix_attempt(
+    client: &PrismClient,
+    t3: &T3Hub,
+    row: &rocky_prism::AlertRow,
+    req: &AlertActionView,
+    first: &rocky_prism::LaunchRecord,
+    now: i64,
+) -> Option<rocky_prism::LaunchRecord> {
+    let machines = client.fix_anywhere_hosts(row, now).await.ok()?;
+    if machines.is_empty() || !t3.reaches(&first.client) {
+        return None;
+    }
+    let placed = t3
+        .place_fix(
+            first,
+            &machines,
+            row,
+            &req.instruction,
+            &req.requested_by,
+            &req.request_id,
+        )
+        .await;
+    match placed {
+        Ok(there) => there.map(|there| rocky_prism::LaunchRecord {
+            table: first.table.clone(),
+            request_id: first.request_id.clone(),
+            runner: first.runner.clone(),
+            started_at: first.started_at,
+            ..there
+        }),
+        Err(err) => {
+            eprintln!(
+                "prism-worker: T3 picked no machine for fix {}: {err}",
+                req.request_id
+            );
+            None
+        }
+    }
 }
 
 /// Records a fix's launched agent (unless it is there already), posts

@@ -1,115 +1,102 @@
-//! Assistant magic picks: `"auto"` target (least-loaded strongest tier) and
-//! `"auto"` project (OpenAI-compatible chat completion), ported from
-//! the Go server's `magic.go`.
+//! Assistant magic picks: `"auto"` target (T3's Auto, asked of a T3) and
+//! `"auto"` project (OpenAI-compatible chat completion, ported from the Go
+//! server's `magic.go`).
 
 use crate::config::{CLUSTER_TARGET, Config};
-use crate::metrics::{HostMetrics, fetch_host_metrics};
-use crate::t3::Secrets;
-use rocky_prism::{MachineLoad, PrismClient, ProjectRow};
+use crate::t3::{Secrets, T3Hub};
+pub use rocky_prism::host_project;
+use rocky_prism::{HostState, PrismClient, ProjectRow};
 use serde::Deserialize;
-use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 pub const AUTO_CHOICE: &str = "auto";
 /// The caller omitted the project; an explicit empty ID means scratch.
 pub const DEFAULT_PROJECT: &str = "default";
 
-/// A catalog ID for a T3 project on one specific machine.
-pub fn host_project(id: &str) -> Option<(&str, &str)> {
-    let (host, project) = id.strip_prefix("host:")?.split_once('/')?;
-    (!project.is_empty()).then_some((host, project))
+/// Where a new agent starts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Placed {
+    /// `cluster` or a machine.
+    pub machine: String,
+    pub project_id: String,
+    /// T3's Auto picked the machine, so it may move the thread on later.
+    pub auto: bool,
+    /// What the launch there says besides: the model or profile T3 picked
+    /// the machine for, and the workspace its project gets.
+    pub launch: Map<String, Value>,
 }
 
-#[derive(Clone, Debug)]
-pub struct HostLoad {
-    pub name: String,
-    pub load: MachineLoad,
-}
-
-/// The best of `hosts` ([`MachineLoad::better_than`]).
-pub fn pick_by_load(hosts: &[HostLoad]) -> Option<String> {
-    let mut best: Option<&HostLoad> = None;
-    for h in hosts {
-        if best.is_none_or(|b| h.load.better_than(&b.load)) {
-            best = Some(h);
-        }
-    }
-    best.map(|h| h.name.clone())
-}
-
-/// Picks the best machine using live ClickHouse host metrics and the
-/// replicated `machines` table, or `"cluster"` if metrics are unavailable.
+/// The machine T3's Auto picks for an `auto` request: the rule, weights and
+/// machines are T3's own (`t3_thread_place`), as for a thread started in
+/// its apps. Any T3 with the project can say, so when the one the project
+/// was picked on is off, another that has a project of that name is asked.
+/// With no answer the agent starts where its project is, as picked.
 pub async fn pick_machine(
     client: &PrismClient,
     cfg: &Config,
-    secrets: &Secrets,
+    t3: &T3Hub,
+    project_id: &str,
+    request: &str,
+    model: Option<&Value>,
     now: i64,
-) -> String {
-    let Ok(machines) = client.list_machines().await else {
-        return CLUSTER_TARGET.into();
+) -> Placed {
+    let mut launch = Map::new();
+    let ask: Vec<(String, String)> = match host_project(project_id) {
+        Some((host, id)) => {
+            let host = if host.is_empty() {
+                &cfg.cluster_machine
+            } else {
+                host
+            };
+            let catalog = client.list_projects().await.unwrap_or_default();
+            let name = catalog.iter().find(|p| p.project_id == project_id);
+            let same = catalog.iter().filter(|p| {
+                p.project_id != project_id && name.is_some_and(|named| named.name == p.name)
+            });
+            std::iter::once((host.to_string(), id.to_string()))
+                .chain(same.filter_map(|p| {
+                    let (host, id) = host_project(&p.project_id)?;
+                    Some((host.to_string(), id.to_string()))
+                }))
+                .collect()
+        }
+        None => match t3.cluster_project(project_id).await {
+            Ok((id, workspace)) => {
+                launch.extend(workspace.map(|w| ("workspaceStrategy".to_string(), w)));
+                vec![(cfg.cluster_machine.clone(), id)]
+            }
+            // Starting it there says what is wrong with the project.
+            Err(_) => Vec::new(),
+        },
     };
-    let live_metrics: BTreeMap<String, HostMetrics> = if cfg.metrics_url.is_empty()
-        || (cfg.text_generation.requires_key && secrets("PRISM_METRICS_PASSWORD").is_none())
-    {
-        BTreeMap::new()
-    } else {
-        match tokio::time::timeout(
-            Duration::from_secs(2),
-            fetch_host_metrics(cfg, secrets, now),
-        )
-        .await
-        {
-            Ok(Ok(view)) => view
-                .hosts
-                .into_iter()
-                .map(|h| (h.name.clone(), h))
-                .collect(),
-            _ => BTreeMap::new(),
-        }
-    };
-    let mut hosts = Vec::new();
-    for m in machines {
-        let Ok(status) = serde_json::from_str::<serde_json::Value>(&m.status_json) else {
-            continue;
-        };
-        let has_t3 = status.get("t3").and_then(|v| v.as_bool()).unwrap_or(false);
-        let reachable = status
-            .get("reachable")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if !has_t3 || !reachable {
+    for (machine, project) in ask {
+        if !t3.reaches(&machine) || client.host_state(&machine, now) == HostState::Down {
             continue;
         }
-        let Some(hm) = live_metrics.get(&m.name).cloned().or_else(|| {
-            (!m.metrics_json.is_empty())
-                .then(|| serde_json::from_str::<HostMetrics>(&m.metrics_json).ok())
-                .flatten()
-        }) else {
-            continue;
-        };
-        if !hm.online {
-            continue;
+        match t3.place(&machine, &project, request, model).await {
+            // It starts on the cluster's machine as ever, in its worktree.
+            Ok(placed) if !placed.auto && host_project(project_id).is_none() => break,
+            Ok(mut placed) => {
+                placed.launch.append(&mut launch);
+                return placed;
+            }
+            Err(err) => eprintln!("prism-worker: {machine}'s T3 picked no machine: {err}"),
         }
-        let (Some(cpu), Some(mem)) = (hm.cpu, hm.memory) else {
-            continue;
-        };
-        if mem.total <= 0 {
-            continue;
-        }
-        hosts.push(HostLoad {
-            name: m.name,
-            load: MachineLoad {
-                cores: hm.cores as f64,
-                mem_gib: (mem.total as f64) / ((1_i64 << 30) as f64),
-                cpu,
-                mem: (mem.used as f64) / (mem.total as f64),
-            },
-        });
     }
-    match pick_by_load(&hosts) {
-        Some(name) if name != cfg.cluster_machine => name,
-        _ => CLUSTER_TARGET.into(),
+    project_machine(project_id)
+}
+
+/// An `auto` request where its project is, for when T3 can't pick.
+pub fn project_machine(project_id: &str) -> Placed {
+    Placed {
+        machine: match host_project(project_id) {
+            Some((host, _)) if !host.is_empty() => host.into(),
+            _ => CLUSTER_TARGET.into(),
+        },
+        project_id: project_id.into(),
+        ..Placed::default()
     }
 }
 
@@ -247,40 +234,6 @@ mod tests {
     use std::sync::Arc;
     use tokio::net::TcpListener;
 
-    #[test]
-    fn picks_strongest_lightly_used_tier() {
-        let hosts = vec![
-            HostLoad {
-                name: "small".into(),
-                load: MachineLoad {
-                    cores: 4.0,
-                    mem_gib: 8.0,
-                    cpu: 0.05,
-                    mem: 0.10,
-                },
-            },
-            HostLoad {
-                name: "big-busy".into(),
-                load: MachineLoad {
-                    cores: 16.0,
-                    mem_gib: 64.0,
-                    cpu: 0.90,
-                    mem: 0.50,
-                },
-            },
-            HostLoad {
-                name: "big-light".into(),
-                load: MachineLoad {
-                    cores: 16.0,
-                    mem_gib: 64.0,
-                    cpu: 0.20,
-                    mem: 0.30,
-                },
-            },
-        ];
-        assert_eq!(pick_by_load(&hosts).as_deref(), Some("big-light"));
-    }
-
     /// What `pick_project` makes of the model's `answer`, for a catalog of one.
     async fn pick_with_answer(answer: &'static str) -> Result<String, String> {
         let app = Router::new().route(
@@ -323,7 +276,13 @@ mod tests {
     #[tokio::test]
     async fn an_answer_naming_no_project_is_scratch() {
         assert_eq!(pick_with_answer("none").await, Ok(String::new()));
-        assert_eq!(pick_with_answer("No project fits.").await, Ok(String::new()));
-        assert!(pick_with_answer(" ").await.is_err(), "no answer still fails");
+        assert_eq!(
+            pick_with_answer("No project fits.").await,
+            Ok(String::new())
+        );
+        assert!(
+            pick_with_answer(" ").await.is_err(),
+            "no answer still fails"
+        );
     }
 }
