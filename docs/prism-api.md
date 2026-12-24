@@ -828,8 +828,8 @@ system and no process. What it has:
 | `now` | The run's time, seconds since 1970. |
 | `first` | `true` on the subscription's first run, so it can remember what exists without notifying. A dry run is a first run when it starts from no state (`{}`). |
 
-Automations have more: `config`, `tools.read`, `propose`, `action`, `time` and
-`fresh` ([automations.md](automations.md)).
+Automations have more: `config`, `tools.read`, `write`, `propose`, `action`, `time`
+and `fresh` ([automations.md](automations.md)).
 
 A run may take 30 seconds. Throwing fails the run: its error shows on the
 subscription, and after 3 failures in a row the leader opens a warning

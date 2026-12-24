@@ -26,6 +26,7 @@ On top of what every subscription's script has:
 | --- | --- |
 | `config` | The subscription's config, a JSON object. Everything that differs between owners belongs here, not in the script. |
 | `tools.read(tool, args)` | Calls a tool of the gateway that only reads. At most 40 a run. Returns its structured result, or its text. Throws when it fails. |
+| `write({instructions, about})` | Has Prism's text model (`text_generation`) write a text, and returns it. `instructions` say what and how, `about` is what it goes by, such as the last messages of a chat. At most 5 a run. Throws when there is none. It writes something else each time: keep the text in `state`, or every run proposes a new one. |
 | `propose({key, title, detail, tool, arguments, at, expires})` | Proposes a tool call. At most 50 proposals a run. |
 | `propose({key, title, detail, ring: true, at})` | Proposes ringing the phone at `at`. |
 | `action(key)` | What became of an earlier proposal: `{state, result, arguments, at, error, updatedAt}`, or `null`. `propose` returns the same. |
@@ -139,10 +140,13 @@ would have now: `asks`, `automatic`, or the state it is in. Give it
 
 ```json
 {"tools": {"list__items": [{"arguments": {"list": "home"}, "result": {"items": [1, 2]}}, {"error": "no such list"}]},
- "fetch": {"https://example.org/x.json": {"status": 200, "body": {"open": true}}}}
+ "fetch": {"https://example.org/x.json": {"status": 200, "body": {"open": true}}},
+ "write": [{"contains": "birthday", "text": "Happy birthday!"}]}
 ```
 
-For a tool, the first case whose `arguments` the call includes answers.
+For a tool, the first case whose `arguments` the call includes answers. For
+`write`, it is the first whose `contains` is in the instructions or in what
+they go by.
 
 What waits on the phone is the other preview: nothing is done before it is
 approved.
@@ -151,11 +155,15 @@ approved.
 
 [`examples/automations/school/`](../examples/automations/school/README.md)
 plans a school week with buses, alarms and calendar entries, asks for online
-classes, and keeps to-dos for assignments. Its fixtures are the end-to-end
+classes and for a lift, and keeps to-dos for assignments. Its fixtures are the end-to-end
 tests (`worker/src/subscriptions/automation_tests.rs`).
 
 ## Limits
 
+- `write` sends what the script gives it to the model behind
+  `text_generation`. What it writes is only as trustworthy as what it goes by:
+  a chat partner's message can sway it. So leave messages it writes waiting for
+  approval, and don't let its answer alone cancel an alarm.
 - An alarm rings through Prism's push: the leader has to be up and the phone
   online at that moment. The clock app takes no date, only a time within the
   next day, so alarms for next week can't be handed to it ahead.

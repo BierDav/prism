@@ -9,6 +9,9 @@ JSON files with their own settings outside this repository.
   - the bus there and back around each day's in-person classes, as calendar
     entries, and an alarm before the first one. Days that are all online get
     none, and neither do days with a calendar event such as "Ride with Alex";
+  - a message to a friend, the evening before, asking for a lift when the bus
+    is there long before the class. After a clear yes there is no bus, and an
+    alarm for the car; the bus's alarm stays until that one is approved;
   - a message, sent the day before, asking to join a class online, when that
     class is all the day has in person;
   - a to-do 14 days before each exam.
@@ -32,12 +35,31 @@ and `now` (1799597100, a Sunday evening, for `week`; 1799780400 for
 
 | Tool in the config | Exists on the owner's gateway? | What the script expects |
 | --- | --- | --- |
-| `hub__moodle_assignments` | Yes | As it answers today: `submission.status` is `new`, `draft`, `submitted`, `reopened` or `none`. `none` can also mean that Moodle refused to say, so it never rings. |
+| `hub__moodle_assignments` | Yes | As it answers today: `submission.status`. `assignments.unsubmitted` in the config names the ones that say for sure that it isn't handed in. Before cliproxyapi-plugins #34, `none` isn't one: it also means that Moodle refused to say. |
 | `google__get_events`, `google__manage_event` | Yes | As they answer today (text). |
 | `timetable__lessons` | No, use a calendar (below) | `{generatedAt, coversUntil, lessons: [{id, subject, start, end, mode: "in_person" \| "online", cancelled?, exam?}]}` |
-| `transit__journeys` | No | `{from, to, arriveBy \| departAfter}` → `{journeys: [{line, departure, arrival}]}` |
-| `tasks__list_tasks`, `tasks__create_task`, `tasks__complete_task` | No | `{list}` → `{tasks: [{id, title, notes, completed}]}`; create → `{id}` |
-| `chat__send_message` | As `matrix__send_text_message`, for every chat bridged to Matrix | The `arguments` of the config plus the text in `textArgument` |
+| `oebb__search_connections` | With cliproxyapi-plugins #33 | As it answers: `status` and `connections`. The stops are IDs of `oebb__search_stops`. |
+| `google__list_tasks`, `google__manage_task` | With cliproxyapi-plugins #33 | As they answer. The list is an ID of `google__list_task_lists`. |
+| `matrix__send_text_message`, `matrix__read_recent_messages` | Yes, for every chat bridged to Matrix | As they answer today. Messages the gateway has no key for are left out. |
+
+A message is either `text`, with `{subject}`, `{date}`, `{day}`, `{month}`,
+`{year}` and `{time}` filled in, or written for the occasion from the chat:
+
+```json
+{"write": {"readTool": "matrix__read_recent_messages", "readArguments": {"room_id": "!…", "limit": 100},
+           "me": "@me:example.org", "draftHours": 14, "instructions": "Ask whether … Answer SKIP when the chat has settled it."}}
+```
+
+It is written `draftHours` before it is due and stays as it is, unless the
+other side writes again. `transit.pickUp` is such a message too:
+
+```json
+{"who": "Sam", "waitMinutes": 15, "askAt": "18:00", "withinHours": 4, "rideMinutes": 40,
+ "tool": "matrix__send_text_message", "arguments": {"room_id": "!…"}, "textArgument": "body", "write": {}}
+```
+
+`transit.refreshHours` says how long a connection for a day after tomorrow is
+kept before it is asked for again.
 
 A timetable can also come from a calendar that holds the school's export, read
 with `google__get_events`. `timetable` in the config is then
@@ -54,7 +76,7 @@ is noticed. `fixtures/calendar.json` is such a calendar.
 
 Parts can be left out: without `todo` in its config `coursework.js` only
 watches deadlines, without `ring` it only keeps the to-dos, and `week.js` runs
-without `transit`, `rides`, `askOnline` or `study`.
+without `transit`, `rides`, `pickUp`, `askOnline` or `study`.
 
 A run fails as a whole when a tool doesn't answer. To keep a to-do list that is
 down from holding back the ring, save `coursework.js` twice: once without

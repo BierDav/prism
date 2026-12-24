@@ -29,6 +29,11 @@ const STACK_LIMIT: usize = 1024 * 1024;
 pub const MAX_FETCHES: usize = 20;
 /// The most `tools.read` calls one run may make.
 pub const MAX_TOOL_READS: usize = 40;
+/// Texts one run may have written.
+pub const MAX_WRITES: usize = 5;
+/// What `write` takes and gives, in characters.
+const MAX_WRITE_CHARS: usize = 16_000;
+const MAX_WRITTEN_CHARS: usize = 4_000;
 /// The most notifications one run may send.
 pub const MAX_NOTIFICATIONS: usize = 5;
 /// The log lines a run keeps (the last ones), and how long each may be.
@@ -43,6 +48,10 @@ pub trait Host: Send + Sync {
     /// Reads with a tool of the owner's tool gateway; refuses one the
     /// subscription may not read with.
     fn read_tool(&self, tool: &str, arguments: Json, deadline: Instant) -> Result<Json, String>;
+
+    /// Has the text model write something: `instructions` say what, `about`
+    /// is what it goes by.
+    fn write(&self, instructions: &str, about: &str, deadline: Instant) -> Result<String, String>;
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -137,8 +146,8 @@ impl RunOutput {
 const PRELUDE: &str = r#"
 (() => {
   const g = globalThis;
-  const F = g.__fetch, N = g.__notify, L = g.__log, R = g.__read, P = g.__propose, A = g.__action, T = g.__time;
-  for (const k of ["__fetch", "__notify", "__log", "__read", "__propose", "__action", "__time"]) delete g[k];
+  const F = g.__fetch, N = g.__notify, L = g.__log, R = g.__read, W = g.__write, P = g.__propose, A = g.__action, T = g.__time;
+  for (const k of ["__fetch", "__notify", "__log", "__read", "__write", "__propose", "__action", "__time"]) delete g[k];
   const call = (fn, arg) => {
     const r = JSON.parse(fn(JSON.stringify(arg)));
     if (r.error) throw new Error(r.error);
@@ -172,6 +181,7 @@ const PRELUDE: &str = r#"
     const s = (v) => (v == null ? "" : String(v));
     call(N, { title: s(n.title), body: s(n.body), url: s(n.url), urgency: s(n.urgency), key: s(n.key) });
   };
+  g.write = (w) => call(W, { instructions: String((w && w.instructions) || ""), about: String((w && w.about) || "") });
   g.tools = Object.freeze({ read: (tool, args) => call(R, { tool: String(tool), arguments: args || {} }) });
   const unix = (t) => (typeof t === "number" ? Math.floor(t) : call(T, { op: "at", text: String(t) }));
   const span = (d) => {
@@ -208,6 +218,12 @@ const PRELUDE: &str = r#"
   g.action = (key) => call(A, { key: String(key) });
 })();
 "#;
+
+#[derive(Deserialize)]
+struct WriteCall {
+    instructions: String,
+    about: String,
+}
 
 #[derive(Deserialize)]
 struct ReadCall {
@@ -475,6 +491,40 @@ pub fn run(input: &RunInput, host: Arc<dyn Host>) -> RunOutput {
                     })())
                 })?,
             )?;
+            let (h, n) = (Arc::clone(&host), Rc::new(RefCell::new(0)));
+            g.set(
+                "__write",
+                Function::new(ctx.clone(), move |req: String| -> String {
+                    answer((|| {
+                        *n.borrow_mut() += 1;
+                        if *n.borrow() > MAX_WRITES {
+                            return Err(format!("write: at most {MAX_WRITES} texts a run"));
+                        }
+                        let req: WriteCall =
+                            serde_json::from_str(&req).map_err(|e| format!("write: {e}"))?;
+                        if req.instructions.trim().is_empty() {
+                            return Err("write: say in `instructions` what to write".into());
+                        }
+                        let chars = req.instructions.chars().count() + req.about.chars().count();
+                        if chars > MAX_WRITE_CHARS {
+                            return Err(format!(
+                                "write: at most {MAX_WRITE_CHARS} characters to go by"
+                            ));
+                        }
+                        let text = h
+                            .write(&req.instructions, &req.about, deadline)
+                            .map_err(|e| format!("write: {e}"))?;
+                        let text = text.trim();
+                        if text.is_empty() {
+                            return Err("write: the text model answered nothing".into());
+                        }
+                        if text.chars().count() > MAX_WRITTEN_CHARS {
+                            return Err("write: the text model answered too much".into());
+                        }
+                        Ok(Json::from(text))
+                    })())
+                })?,
+            )?;
             let ps = Rc::clone(&proposed);
             let known = Rc::new(input.actions.clone());
             let earlier = Rc::clone(&known);
@@ -643,6 +693,52 @@ mod tests {
                 "list__items" => Ok(json!({"items": [1, 2], "asked": arguments})),
                 _ => Err("not allowed".into()),
             }
+        }
+
+        fn write(&self, instructions: &str, about: &str, _: Instant) -> Result<String, String> {
+            match instructions {
+                "nothing" => Ok(" \n".into()),
+                "away" => Err("The text model could not be reached.".into()),
+                _ => Ok(format!(" {instructions}: {about}\n")),
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_is_written_or_the_run_fails() {
+        let out = go(
+            "log(write({instructions: 'short', about: 'tea'}))",
+            "{}",
+            false,
+        );
+        assert_eq!(
+            (out.error.as_str(), &out.logs[..]),
+            ("", &["short: tea".to_string()][..])
+        );
+        for (script, why) in [
+            ("write({instructions: 'nothing'})", "answered nothing"),
+            ("write({instructions: 'away'})", "could not be reached"),
+            ("write({about: 'tea'})", "say in `instructions`"),
+            ("write()", "say in `instructions`"),
+            (
+                "write({instructions: 'x', about: 'y'.repeat(16000)})",
+                "at most 16000 characters",
+            ),
+            (
+                "write({instructions: 'y'.repeat(4001)})",
+                "answered too much",
+            ),
+            (
+                "for (let i = 0; i < 6; i++) write({instructions: 'x'})",
+                "at most 5 texts",
+            ),
+        ] {
+            let out = go(script, "{}", false);
+            assert!(
+                !out.ok && out.error.contains(why),
+                "{script}: {}",
+                out.error
+            );
         }
     }
 
@@ -845,14 +941,14 @@ mod tests {
     #[test]
     fn the_sandbox_has_no_way_out() {
         let out = go(
-            "log(typeof require, typeof process, typeof std, typeof os, typeof setTimeout, typeof __fetch, typeof __read)",
+            "log(typeof require, typeof process, typeof std, typeof os, typeof setTimeout, typeof __fetch, typeof __read, typeof __write)",
             "{}",
             false,
         );
         assert!(out.ok, "{}", out.error);
         assert_eq!(
             out.logs,
-            vec!["undefined undefined undefined undefined undefined undefined undefined"]
+            vec!["undefined undefined undefined undefined undefined undefined undefined undefined"]
         );
     }
 }

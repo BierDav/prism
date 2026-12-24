@@ -35,8 +35,7 @@ in a conversation: nobody is there to ask, and it acts again and again.
 ## Consequences
 
 - A new integration on the gateway is usable without a change to Prism. One
-  that is missing there (to-dos, Teams, transit, timetables today) has to be
-  added there, not here.
+  that is missing there has to be added there, not here.
 - Two replicated tables (`subscription_options`, `subscription_actions`,
   schema version 16) and the script API are contracts now.
 - The leader needs a key for the gateway, which it had no use for before.
