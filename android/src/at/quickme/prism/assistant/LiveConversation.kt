@@ -248,8 +248,8 @@ internal class LiveConversation(
     /** A task: what the owner [asked], and its [words]; its result goes to [item] of [session], GPT-Live's that handed it on (null: typed while parked). */
     private class Task(val asked: String, val words: String, var session: LiveRtc?, var item: String?) {
         var done: LiveDelegate.Done? = null
-        /** What it came to, as the chat can have it. */
-        var result = ""
+        /** Which of the owner's lines asked for it ([ownerLines]). */
+        var line = 0
         var begun = false
         /** It runs no more. */
         var over = false
@@ -325,20 +325,20 @@ internal class LiveConversation(
     private var audioItem = ""
     private var contentIndex = 0
     private var answer = ""
+    /** How many lines of the owner's the chat got. */
+    private var ownerLines = 0
     /** What was said, in the order it was, as the chat gets it. */
     private val lines = LiveLines(object : LiveChat by chat {
         override fun said(text: String, before: String, typed: Boolean) {
             chat.said(text, before, typed)
+            ownerLines++
             onKeep()
         }
 
         override fun answered(key: String, text: String) {
             chat.answered(key, text)
             if (text.isBlank()) return
-            for (task in tasks) if (task.done != null) {
-                task.answered = true
-                task.result = ""
-            }
+            for (task in tasks) if (task.done != null) task.answered = true
             toolAsked = null
             onKeep()
         }
@@ -650,7 +650,7 @@ internal class LiveConversation(
             duringCall.clear()
         }
         // Its chat may end with what the owner asked for: the result is on its way already.
-        if (delegating || !replies.isEmpty) session.send(LiveConversationProtocol.LIVE_TASK_UNDER_WAY)
+        if (!unanswered && (delegating || !replies.isEmpty)) session.send(LiveConversationProtocol.LIVE_TASK_UNDER_WAY)
         if (!replies.isEmpty) scope.launch {
             // Live often asks for them itself first, from the chat (runDelegation).
             delay(ASKS_AGAIN_MS)
@@ -727,8 +727,11 @@ internal class LiveConversation(
         // A task under way goes on: its result goes to the next session (runDelegation).
         // The next one answers what this one had not finished answering; else what came of the answer stays.
         val unsaid = takeBack()
-        val again = if (!started) unanswered
-        else !delegating && replies.isEmpty && (unwritten != null || history().lastOrNull()?.first == "user")
+        val again = when {
+            !started -> unanswered
+            delegating || !replies.isEmpty -> askedSince
+            else -> unwritten != null || history().lastOrNull()?.first == "user"
+        }
         if (again || unsaid) lines.drop() else lines.whole()
         unwritten?.let { liveTurn(user = true, it) }
         unwritten = null
@@ -755,6 +758,10 @@ internal class LiveConversation(
             connectLive()
         }
     }
+
+    /** The owner asked for something after the last task, which nothing has answered yet: no task's result does. */
+    private val askedSince: Boolean
+        get() = unwritten == null && history().lastOrNull()?.first == "user" && ownerLines > (tasks.maxOfOrNull { it.line } ?: 0)
 
     /** What tasks came to, and the lost session took but never said, waits again: for the next one, or while muted for Prism itself. */
     private fun takeBack(): Boolean {
@@ -789,11 +796,7 @@ internal class LiveConversation(
     /** A turn GPT-Live finished, as it transcribed it: a line in the chat. */
     private fun liveTurn(user: Boolean, text: String) {
         if (liveSpeaker == user) liveSpeaker = null
-        if (!user) {
-            // Said now, if it was a task's.
-            for (task in tasks) task.result = ""
-            return lines.whole(text)
-        }
+        if (!user) return lines.whole(text)
         val line = text.trim()
         if (line.isEmpty()) return
         lines.owner(line)
@@ -890,8 +893,10 @@ internal class LiveConversation(
         }
         val asked = Task(task.ifBlank { history().lastOrNull { it.first == "user" }?.second.orEmpty() }, words, session, item)
         tasks += asked
+        asked.line = ownerLines
         // (One from the chat, never begun until now, is written down already.)
         if (task.isNotBlank() && liveSpeaker == true) {
+            asked.line++
             unwritten = task
             // Another session gets the task from the chat (liveLost), not to hear again.
             if (!late) backlog.forget(TURN_DONE)
@@ -931,7 +936,6 @@ internal class LiveConversation(
             }
             if (ended) return@launch
             asked.done = done
-            if (phoneCalls == callsBefore) asked.result = done.text
             val now = rtc
             if (phoneCalls != callsBefore) {
                 // It placed a phone call or started media, over by the time Live can speak: "Calling Anna" isn't said after that,
@@ -1043,12 +1047,7 @@ internal class LiveConversation(
                             // (Not a task of GPT-Live's: it would be done twice.)
                             val asked = lines.lastOrNull()?.takeIf { unanswered && it.first == "user" }?.second
                             unanswered = false
-                            val task = asked?.let { tasks.lastOrNull { task -> task.words == words(it) } }
-                            if (task != null && task.result.isNotBlank()) {
-                                // GPT-Live was lost before it had said what came of it: that can still be read.
-                                send(LiveConversationProtocol.text("assistant", task.result))
-                                this@LiveConversation.lines.whole(task.result)
-                            } else if (asked != null && task == null) {
+                            if (asked != null && tasks.none { it.words == words(asked) }) {
                                 needsResponse = true
                                 if (!held) phase = Phase.Thinking
                                 respondWhenReady()
@@ -1104,8 +1103,10 @@ internal class LiveConversation(
             // Never one that ran a tool: that would run again.
             unanswered = toolTurn != turnVersion && (needsResponse || responseRequested || responseActive)
         }
+        // A reply that is whole says what it was given.
+        if (!responseActive) lines.flush(all = true)
         val unsaid = takeBack()
-        if (unsaid) unanswered = false
+        if (unsaid && !askedSince) unanswered = false
         socket = null
         ready = false
         deadline?.cancel()
@@ -1633,7 +1634,7 @@ internal class LiveConversation(
         val before = history()
         val line = typedLine(text, files)
         lines.owner(line, typed = true)
-        val asked = Task(line, words(line), session = null, item = null)
+        val asked = Task(line, words(line), session = null, item = null).also { it.line = ownerLines }
         tasks += asked
         begin(asked, { LiveConversationProtocol.delegationTask("", before, typed = text) }) { files }
         return true
