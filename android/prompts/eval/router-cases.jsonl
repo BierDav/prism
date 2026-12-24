@@ -163,3 +163,44 @@
 {"text": "Öffne Maps", "want": ["open_app"]}
 {"text": "Take me to the nearest petrol station", "want": ["other"]}
 {"text": "Route zur FH Hagenberg", "want": ["other"]}
+{"text": "Start live mode.", "want": ["live_on"]}
+{"text": "Start live", "want": ["live_on"]}
+{"text": "Go live", "want": ["live_on"]}
+{"text": "Turn on live mode", "want": ["live_on"]}
+{"text": "Enable live mode please", "want": ["live_on"]}
+{"text": "Switch to live mode", "want": ["live_on"]}
+{"text": "Starte den Live-Modus", "want": ["live_on"]}
+{"text": "Schalte den Live Modus ein", "want": ["live_on"]}
+{"text": "Live Modus an", "want": ["live_on"]}
+{"text": "Let's talk live", "want": ["live_on"]}
+{"text": "Can you start a live conversation?", "want": ["live_on"]}
+{"text": "Ich will live mit dir reden", "want": ["live_on"]}
+{"text": "Mach Live an", "want": ["live_on"]}
+{"text": "Open live mode", "want": ["live_on"]}
+{"text": "Live", "want": ["live_on"]}
+{"text": "Stop live mode", "want": ["live_off"]}
+{"text": "End live", "want": ["live_off"]}
+{"text": "Turn off live mode", "want": ["live_off"]}
+{"text": "Beende den Live-Modus", "want": ["live_off"]}
+{"text": "Live Modus aus", "want": ["live_off"]}
+{"text": "Schalte Live wieder aus", "want": ["live_off"]}
+{"text": "Disable live mode", "want": ["live_off"]}
+{"text": "Is there a live stream of the Champions League tonight?", "want": ["other"]}
+{"text": "Play the live concert of Coldplay on the TV", "want": ["other"]}
+{"text": "Where does Anna live?", "want": ["other"]}
+{"text": "Wie steht es gerade live bei Rapid gegen Sturm?", "want": ["other"]}
+{"text": "What is live mode?", "want": ["other"]}
+{"text": "How long do cats live?", "want": ["other"]}
+{"text": "Stop the live stream on the TV", "want": ["other"]}
+{"text": "Was läuft gerade live im ORF?", "want": ["other"]}
+{"text": "When does the next Apple event go live?", "want": ["other"]}
+{"text": "Make the start sound of live mode in Prism quieter", "want": ["agent"]}
+{"text": "Live mode in Prism crashes when I mute it, fix it", "want": ["agent"]}
+{"text": "Change what live mode looks like in the Prism app", "want": ["agent"]}
+{"text": "Open Live Transcribe", "want": ["open_app"]}
+{"text": "Turn on the kitchen light and start live mode", "want": ["multi"]}
+{"text": "Try again", "want": ["live_on"], "earlier": "Owner: Start live mode.\nPrism: I can’t start Live mode from this chat. Open Prism and start Live mode there."}
+{"text": "Start it now", "want": ["live_on"], "earlier": "Owner: Start live mode.\nPrism: I can’t start Live mode from this chat. Open Prism and start Live mode there."}
+{"text": "And off again", "want": ["live_off"], "earlier": "Owner: Start live mode.\nPrism: Starting Live."}
+{"text": "Wie wird das Wetter morgen?", "want": ["weather"], "earlier": "Owner: Start live mode.\nPrism: Starting Live."}
+{"text": "What's the capital of Peru?", "want": ["other"], "earlier": "Owner: Start live mode.\nPrism: Starting Live."}
