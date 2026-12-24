@@ -76,7 +76,8 @@ class MediaWatchTest {
         val chime = kept.copy(soundAt = PAUSE - 50)
         val podcast = playing()
         assertIs<Step.Settle>(podcast.settled(media(Paused, at = 90_000), chime))
-        assertEquals(Step.Follow, podcast.at(media(Playing, at = 90_000), PAUSE + 1_600))
+        assertEquals(Step.Judge, podcast.at(media(Playing, at = 90_000), PAUSE + 1_600))
+        assertEquals(Step.Follow, podcast.judge(media(Playing, at = 90_100), PAUSE + 1_700, chime))
         // The owner's pause as something chimes only takes longer to tell.
         val paused = playing()
         assertIs<Step.Settle>(paused.settled(media(Paused, at = 90_000), chime))
@@ -109,10 +110,55 @@ class MediaWatchTest {
         assertEquals(Step.Follow, watch.at(media(Loading), PAUSE))
         assertEquals(Step.Follow, watch.at(media(Loading), PAUSE + 60_000), "however long it loads")
         assertEquals(Step.Follow, watch.at(media(Playing), PAUSE + 61_000))
-        // A player that says "paused" while it seeks or stutters goes on in a moment.
+        // A player that says "paused" while it stutters flickers; one that does while it seeks goes on elsewhere.
         assertIs<Step.Settle>(watch.at(media(Paused, at = 61_000), PAUSE + 62_000))
-        assertEquals(Step.Follow, watch.at(media(Playing, at = 61_000), PAUSE + 62_500))
-        assertEquals(Step.PausedByOwner, watch.settled(media(Paused, at = 70_000), kept, from = PAUSE + 71_500))
+        assertEquals(Step.Follow, watch.at(media(Playing, at = 61_000), PAUSE + 62_200))
+        assertIs<Step.Settle>(watch.at(media(Paused, at = 62_000), PAUSE + 63_200))
+        assertEquals(Step.Follow, watch.at(media(Playing, at = 72_000), PAUSE + 63_800))
+        assertEquals(Step.PausedByOwner, watch.settled(media(Paused, at = 80_000), kept, from = PAUSE + 71_800))
+    }
+
+    @Test
+    fun paused_and_played_on_within_a_moment_it_is_the_owners() {
+        // As a media3 player does it: it keeps the focus, so it doesn't ask for it anew.
+        val paused = media(Paused, at = 90_000)
+        val on = media(Playing, at = 90_100)
+        fun replayed(around: Around, from: MediaWatch = playing()): Step {
+            assertIs<Step.Settle>(from.at(paused, PAUSE))
+            assertEquals(Step.Judge, from.at(on, PAUSE + 540))
+            return from.judge(on, PAUSE + 700, around)
+        }
+        assertEquals(Step.Over("played by the owner"), replayed(kept))
+        // Their third tap, while Prism still looks, changes nothing; nor does a second one while it looks into the first.
+        val thrice = playing()
+        thrice.at(paused, PAUSE)
+        assertEquals(Step.Judge, thrice.at(on, PAUSE + 540))
+        assertEquals(Step.Over("played by the owner"), thrice.judge(media(Paused, at = 90_100), PAUSE + 700, kept))
+        val late = playing()
+        late.at(paused, PAUSE)
+        assertEquals(Step.Judge, late.at(paused, PAUSE + MediaWatch.SETTLE_MS))
+        assertEquals(Step.Over("played by the owner"), late.judge(on, PAUSE + 1_000, kept))
+        // Anything else that may have paused it for a moment leaves it the agent's, and so does not knowing.
+        for (why in listOf(kept.copy(focusTakenAt = PAUSE - 50), kept.copy(soundAt = PAUSE - 50), kept.copy(callAt = PAUSE), kept.copy(unpluggedAt = PAUSE), kept.copy(agentAt = PAUSE - 100), Around())) {
+            val watch = playing()
+            assertEquals(Step.Follow, replayed(why, watch), "$why")
+            assertEquals(Step.PausedByOwner, watch.settled(media(Paused, at = 100_000), kept, from = PAUSE + 10_600), "$why")
+        }
+    }
+
+    @Test
+    fun a_skip_within_a_moment_and_what_a_tv_says_stay_the_agents() {
+        val skipped = playing()
+        assertIs<Step.Settle>(skipped.at(media(Paused, at = 90_000), PAUSE))
+        assertEquals(Step.Follow, skipped.at(media(Playing, at = 0, item = "next"), PAUSE + 500))
+        // The new track's name comes a moment after it plays.
+        val late = MediaWatch(nothing).apply { began(media(Playing, at = 0), PAUSE - 1_000, done = true) }
+        assertIs<Step.Settle>(late.at(media(Paused, at = 1_000), PAUSE))
+        assertEquals(Step.Judge, late.at(media(Playing, at = 0), PAUSE + 500))
+        assertEquals(Step.Follow, late.judge(media(Playing, at = 100, item = "next"), PAUSE + 700, kept.copy(focusAsked = "10:05")))
+        val tv = playing(remote = true)
+        assertIs<Step.Settle>(tv.at(media(Paused, at = 90_000, remote = true), PAUSE))
+        assertEquals(Step.Follow, tv.at(media(Playing, at = 90_000, remote = true), PAUSE + 500))
     }
 
     @Test

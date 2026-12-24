@@ -109,8 +109,8 @@ and Mute. On Android 16 and later it is a Live Update: a status bar chip shows
 how long Live has run. Tapping the notification opens Live's chat full screen;
 opening the assistant again returns to its chat. It ends with the
 field's ×, Hang up, or a call that comes in; a call you ask Prism for only
-pauses it ("Phone calls from Live" below), and so does media the assistant
-starts ("Media from Live"). A T3 thread started from the chat
+pauses it ("Phone calls from Live" below), and so does media that the assistant
+or you start ("Media from Live"). A T3 thread started from the chat
 doesn't end it: the chat stays the assistant's
 ([ADR 0007](decisions/0007-chat-stays-the-assistants.md)). On Android 14 and later it
 is also a call in Telecom (`assistant/LiveTelecom.kt`), so headsets treat it
@@ -399,6 +399,7 @@ brings it back too.
 | --- | --- | --- |
 | You, with any control | nothing below fits, for 0.8 s; for 2.5 s when anything chimed as it stopped, since podcasts pause for that and go on | Live is back |
 | Buffering, a seek, the next track | the session says so, or it plays again at once; 3 s after the last move of the seek bar | nothing |
+| You, and you play it again at once | it goes on where it was paused 0.25 s or more before, and nothing below explains the pause (needs the shell; not on another device) | it is yours: Live stays paused |
 | The assistant, asked to in a background turn or another chat | `media_control` paused or stopped it within 10 s, or an app action that may pause runs in the app or did so within 10 s (`MediaPlaybacks.stopping`); your tap on its card is yours | Live stays paused |
 | A call comes in or is made | the call state, within 2 s | waited for, and 20 s longer; when the app goes on by itself, it is still the assistant's; else Live stays paused |
 | Another app's sound for a moment | the audio focus is lent, or was within 2 s (`dumpsys audio`, through Prism's shell) | the same |
@@ -415,6 +416,35 @@ app's requests for audio focus, since only pressing play makes a new one.
 What it can't tell from your pause: headphones that send a pause as you take them
 out of your ears, an app's sleep timer, and an app that pauses as it goes to
 the background with the screen on.
+
+**What you start yourself** (`core/OwnerPlay.kt`): press play while Live
+listens, on what your pause has just brought it back from or on anything else,
+and Live makes way within about a second. It is yours, so Live stays "Paused"
+from the start and no pause brings it back, only "Resume" or the field's mic.
+That goes for play in the app, its notification or Android's media controls. While
+Live listens, Android sends a headset's button and other media keys to Live's
+call, as it does during any call, so they start nothing.
+Updates give the short tone and stay unread. A task that Live had under way goes
+on, and Live says what came of it once it is back. A muted Live comes back
+muted.
+
+Prism itself starts, pauses and resumes nothing here, and doesn't take the audio
+focus in between. A player that Android has queued (a current media3 player, which
+plays without a sound until then) gets the focus as Live's call lets go of it.
+One that Android refused stays paused, as it does during any call. Its session
+never says that it plays, so Live doesn't notice, and goes on.
+
+| What says that it plays | How Prism tells | Then |
+| --- | --- | --- |
+| Something you pressed play on | its app has asked for the audio focus for good since Live took it (`dumpsys audio`, through Prism's shell; read 0.2, 1 and 3 s after it began) | Live makes way and stays paused |
+| What the assistant started | asked for through `MediaPlaybacks.play` | as above: your pause brings Live back |
+| What Live paused as it began or came back, while it fades out | no new request | Live goes on |
+| A muted clip, a short sound, a voice message | no request, or one for a moment | Live goes on |
+| Anything on a TV or another device | the session says so | Live goes on, until it plays on this phone |
+
+Without the shell nobody can read the requests. Then whatever has begun since Live
+listens and still plays after 3 s counts as yours. Prism follows the media
+sessions by Android's callbacks, with no timer, and only while Live listens.
 
 **On another device** (`elsewhere`): asked to play on a TV, say, Live goes on, and
 the entry point returns as soon as the app has answered. If the app then has a
