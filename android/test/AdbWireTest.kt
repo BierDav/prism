@@ -1,5 +1,5 @@
 // The NetBird adb endpoint's parsers on a plain JVM (shell/adb/AdbWire.kt,
-// AdbKeys.kt): packets, the handshake before TLS, service names, shell_v2
+// AdbKeys.kt, AdbAddress.kt): where it listens and for whom, packets, the handshake before TLS, service names, shell_v2
 // and sync framing, the key allowlist; and a seeded fuzz of the handshake
 // and the framing: whatever bytes come, the parser either accepts a valid
 // handshake or throws AdbProtocolException/EOFException, and never reads
@@ -7,6 +7,7 @@
 //
 //   ./kotlin test -m android (AppTest.kt)
 
+import at.quickme.prism.shell.adb.AdbAddress
 import at.quickme.prism.shell.adb.AdbKeys
 import at.quickme.prism.shell.adb.AdbPacket
 import at.quickme.prism.shell.adb.AdbProtocolException
@@ -18,6 +19,7 @@ import at.quickme.prism.shell.adb.SyncWire
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
+import java.net.InetAddress
 import java.security.KeyPairGenerator
 import java.util.Base64
 import kotlin.random.Random
@@ -219,6 +221,20 @@ internal fun adbWireChecks() {
         tbs.copyOfRange(at, at + 4)
     }
     check(serials.all { it[0] == 2.toByte() && it[1] == 9.toByte() && it[2] == 0.toByte() && it[3] < 0 }, "the serial is minimal DER, every time")
+
+    // Where it listens: a NetBird address or the watch's loopback, never a wildcard or another network.
+    check(AdbAddress.listen("100.123.37.9")?.hostAddress == "100.123.37.9", "listens on a NetBird address")
+    check(AdbAddress.listen(AdbAddress.LOOPBACK)?.isLoopbackAddress == true, "listens on the watch's loopback")
+    val nowhere = listOf("", "0.0.0.0", "::", "::1", "localhost", "127.0.0.2", "192.168.1.5", "100.63.255.255", "100.128.0.1", "100.64.0.256", "100.123.37.9 ")
+    check(nowhere.all { AdbAddress.listen(it) == null }, "listens nowhere else: ${nowhere.filter { AdbAddress.listen(it) != null }}")
+    // Who may connect there: each address only from its own side.
+    val loopback = InetAddress.getByName("127.0.0.1")
+    val phone = InetAddress.getByName("100.123.37.9")
+    val host = InetAddress.getByName("100.123.145.13")
+    val wifi = InetAddress.getByName("192.168.1.7")
+    check(AdbAddress.mayConnect(loopback, loopback) && AdbAddress.mayConnect(phone, host), "loopback from loopback, NetBird from NetBird")
+    check(listOf(host, wifi).none { AdbAddress.mayConnect(loopback, it) }, "no other device on the watch's loopback")
+    check(listOf(loopback, wifi).none { AdbAddress.mayConnect(phone, it) }, "neither loopback nor Wi-Fi on NetBird's address")
 
     // The banner.
     val banner = AdbWire.banner("oriole", "Pixel 6", "oriole;features=root")

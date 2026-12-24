@@ -34,6 +34,7 @@ import android.os.Process
 import android.os.RemoteException
 import android.os.SystemClock
 import android.util.Log
+import at.quickme.prism.shell.adb.AdbAddress
 import moe.shizuku.api.BinderContainer
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -420,10 +421,16 @@ object Shell {
         )
     }
 
-    /** The adb endpoint's configuration: the setting adb_keys, and the NetBird address while the tunnel is up. */
+    /**
+     * The adb endpoint's configuration: the setting adb_keys, and the NetBird
+     * address while the tunnel is up; on the watch, which has no NetBird, its
+     * loopback, where the phone's bridge comes in (watch/AdbBridge.kt).
+     */
     private fun adbConfig(c: Context): Pair<String, String> {
+        val keys = at.quickme.prism.Settings.value(c, "adb_keys")
+        if (at.quickme.prism.watch.Watch.on(c)) return keys to AdbAddress.LOOPBACK
         val nb = at.quickme.prism.netbird.Netbird
-        return at.quickme.prism.Settings.value(c, "adb_keys") to (if (nb.tunnelUp()) nb.ip() else "")
+        return keys to (if (nb.tunnelUp()) nb.ip() else "")
     }
 
     private var adbSent: Pair<String, String>? = null // main thread

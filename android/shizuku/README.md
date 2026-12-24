@@ -19,7 +19,7 @@ asks the owner when an app wants the shell.
 | Pairing | `Pairing.kt` | "Pair with the dev hosts": opens Wireless debugging, takes the pairing code in a notification, finds the pairing port and sends both to the dev hosts |
 | Hand-over | `ShellProvider.kt` | provider `at.quickme.prism.shell`, reachable only with `INTERACT_ACROSS_USERS_FULL` and callable only by uid 2000 |
 | Screen | `ShellActivity.kt` | "Shell access", from the Phone tab's Shell row |
-| adb endpoint | `adb/` | adb's device side on NetBird port 15555, for the dev hosts' adb when wireless debugging is off (below) |
+| adb endpoint | `adb/` | adb's device side on NetBird port 15555 (on the watch: loopback, behind the phone's bridge), for the dev hosts' adb when wireless debugging is off (below) |
 
 The server can't start itself, and Android ends it at every reboot. The
 owner's dev hosts start it over adb, through NetBird, whenever Prism reports
@@ -194,7 +194,9 @@ as narrow as adbd's wireless debugging, or narrower:
   every 10 s; a carrier's CGNAT also hands out 100.64.0.0/10). Prism hands the
   server its NetBird address whenever it changes; when NetBird is down the
   endpoint stops listening and ends its connections. Connections must come from
-  100.64.0.0/10.
+  100.64.0.0/10. The watch has no NetBird: there it listens on 127.0.0.1 only, for
+  the phone's bridge ("The watch" below), and takes only loopback connections
+  (`AdbAddress.kt` has both rules).
 - **Who**: the setting `adb_keys` (fleet's `hosts/david-pixel/default.nix`,
   pushed by the workers like the other settings): one or more `adbkey.pub` lines:
   the shared key and each dev host's own (the endpoint names no key it wants,
@@ -260,7 +262,7 @@ Prism forwards each connection to the watch over a Data Layer channel
 
 | The phone's port | On the watch |
 |---|---|
-| 5557 | its wireless-debugging port, as its Signal found it |
+| 5557 | its wireless-debugging port while that is on, else the shell server's adb endpoint (127.0.0.1:15555) |
 | 5558 | its pairing port, while the owner pairs |
 
 The phone listens on these ports on its NetBird address only (never on
@@ -270,10 +272,19 @@ listen while NetBird is down. There is no port for the watch's plain adbd on
 (fleet's device entry `"adbd": 5557, "shizuku": null, "pair": 5558`), a host
 connects on 5557 in place of the reported `adb_port` (serial
 `<phone's NetBird IP>:5557`), pairs on 5558 in place of `pair_port`, and runs
-the starter from `lib/armeabi-v7a/` (the watch's userspace is 32-bit). The
-watch has no NetBird, so no 15555: off Wi-Fi it has no adb. The watch says "down" every 30 minutes, not every 5.
-After a reboot it asks for Wi-Fi (for wireless debugging) for up to 10
-minutes, at its start and while it charges, until the server runs.
+the starter from `lib/armeabi-v7a/` (the watch's userspace is 32-bit). The watch says "down" every 30 minutes, not every 5.
+
+**Without Wi-Fi.** The watch keeps Wi-Fi off while the phone is near, and
+Android turns wireless debugging off with it. The shell server keeps running,
+so 5557 then leads to its adb endpoint, over Bluetooth: a host's connection
+breaks with Wi-Fi and its adb server connects again on the same port. To the
+hosts it stays `adbd` on 5557 (`shizuku` stays `null`). The phone hands the watch
+its `adb_keys` with the relay settings; without them the endpoint doesn't
+listen. Only a new server needs Wi-Fi: after a reboot or an update of Prism
+(which the watch installs while it charges).
+After a reboot or an update of Prism it asks for Wi-Fi (for wireless
+debugging) for up to 10 minutes, at its start and while it charges, until the
+server runs.
 
 ### The TV
 

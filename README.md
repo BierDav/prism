@@ -320,9 +320,11 @@ the assistant.
   own shell server), taken as the phone's Metrics takes them, go to the
   phone, which pushes them (`instance="david-watch"`).
 - **adb:** the cluster reaches the watch through the phone: the phone's
-  NetBird ports 5556-5558 go over a Data Layer channel to the watch's adbd
-  on loopback (`AdbBridge.kt`). The watch needs neither NetBird nor Wi-Fi for
-  this, and nothing runs while nothing is connected.
+  NetBird ports 5557-5558 go over a Data Layer channel to the watch's
+  loopback (`AdbBridge.kt`): to adbd while wireless debugging is on, else to the
+  shell server's own adb endpoint. So the watch needs no NetBird, and Wi-Fi only
+  until the shell server runs (after a reboot or an update of Prism). Nothing
+  runs while nothing is connected.
 
 Enrolling it: `docs/android-enrollment.md`, "Enrolling the watch".
 
