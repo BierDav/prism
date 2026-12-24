@@ -199,6 +199,8 @@ internal object AppActions {
                 .let { of -> of.firstOrNull { it.playing } ?: of.firstOrNull() }
                 ?.let { PlayingNow(it.playing, it.title, cast = it.remote) }
 
+            override fun stopping(pkg: String) = MediaPlaybacks.stopping(pkg)
+
             override fun guard(mark: String, app: String) =
                 guard.allow(c, Tools.APP_ACTION_RUN, mapOf(CallGuard.REQUEST to mark, "app" to app))
         }

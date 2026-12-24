@@ -61,6 +61,9 @@ internal interface AppActionHost {
      */
     suspend fun play(pkg: String, elsewhere: Boolean, ask: suspend () -> AppActionResults.Printed): Played
 
+    /** To be called before [pkg] is asked for something that may pause what it plays here: that is no pause of the owner's. */
+    fun stopping(pkg: String)
+
     /** Lets a playback start ([mark] names this very call, AppActionArgs.mark), or throws what the model must do first. */
     fun guard(mark: String, app: String)
 }
@@ -89,6 +92,8 @@ internal class AppActionRunner(private val host: AppActionHost) {
         val args = AppActionArgs.check(f, given)
         val on = PlaysOn.of(f, said)
         val screen = AppScreens.toOpen(f, open, on.starts)
+        // A pause, a stop, a move to the TV: an app's names don't tell for sure which action does it.
+        if (on != PlaysOn.PHONE) host.stopping(app.pkg)
         if (!on.starts) return ToolOutput(tell(app, f, host.run(f, args, screen), screen, null))
 
         // During a phone call, wherever it plays: "on the TV" is only the model's word.

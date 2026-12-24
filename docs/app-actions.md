@@ -81,6 +81,11 @@ comes back when the owner pauses, or when nothing plays in time
 ([assistant-audio.md](assistant-audio.md), "Media from Live"). For another
 device Live stays, unless the app shows that playback on this phone too.
 
+Any other action may pause what the app plays here (`pausePlayback`, a move to
+the TV). Prism can't tell from its name, so an app that pauses within 10
+seconds of one did it for the assistant: only the owner's own pause brings
+Live back (`MediaPlaybacks.stopping`).
+
 "Known to have started" is said only when the app's media session on this phone
 plays something it didn't before (Prism's notification listener reads it). When
 nothing began in time, the model is told to say so, whatever the app returned. For
