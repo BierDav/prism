@@ -117,10 +117,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .map(|domain| format!("{other}.{domain}.:{rocky_port}"))
         }),
     };
+    let mut background = tokio::task::JoinSet::new();
     let every = std::env::var(prism_worker::rocky_status::EVERY_ENV).ok();
     match prism_worker::rocky_status::interval(every.as_deref()) {
         Some(every) => {
-            tokio::spawn(prism_worker::rocky_status::watch(
+            background.spawn(prism_worker::rocky_status::watch(
                 Arc::clone(&client),
                 PathBuf::from(&data_dir),
                 every,
@@ -143,7 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // The `prism host` mesh: probe every registered host's /health (kept in
     // memory, never written) and add its contact as a peer. A pod reaches
     // NetBird through its node, not an interface of its own.
-    tokio::spawn(prism_worker::host::watch_hosts(
+    background.spawn(prism_worker::host::watch_hosts(
         Arc::clone(&client),
         None,
         prism_worker::host::NetbirdRoute::Node,
@@ -151,7 +152,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     ));
     let edge_listener = TcpListener::bind(edge_bind).await?;
     let edge = prism_worker::admin::internal_router(state.clone());
-    tokio::spawn(async move {
+    background.spawn(async move {
         if let Err(err) = axum::serve(edge_listener, edge).await {
             eprintln!("prism-worker: the edge port stopped: {err}");
         }
@@ -183,9 +184,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     leader.shutdown().await;
-    if let Ok(client) = Arc::try_unwrap(client) {
-        let _ = client.close().await;
-    }
+    background.shutdown().await;
+    provision::close(&client).await;
     attachment.close().await;
     Ok(())
 }
