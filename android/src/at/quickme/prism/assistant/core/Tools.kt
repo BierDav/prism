@@ -148,13 +148,28 @@ object Tools {
             BROWSER_WAIT -> "Waiting for the page"
             BROWSER_SHOW -> "Showing you the page"
             BROWSER_CLOSE -> "Closing the browser"
-            else -> if (isAppAction(tool)) "Using ${tool.removePrefix(DirectActions.PREFIX).replace('_', ' ')}" else tool.replace('_', ' ')
+            else -> LIVE[tool]
+                ?: if (isAppAction(tool)) "Using ${tool.removePrefix(DirectActions.PREFIX).replace('_', ' ')}" else tool.replace('_', ' ')
         }
     }
 
     /** "searchFilms" as "search films". */
     private fun words(name: String): String =
         AppActionText.line(name, 60).replace(Regex("([a-z0-9])([A-Z])"), "$1 $2").replace('_', ' ').lowercase()
+
+    /** gpt-realtime's own tools in Live (ThreadTools), at work on T3 threads and their watches. */
+    private val LIVE = mapOf(
+        "list_threads" to "Looking at T3 threads",
+        "read_thread" to "Reading the T3 thread",
+        "send_message" to "Sending to the T3 thread",
+        "watch_thread" to "Watching the T3 thread",
+        "list_watches" to "Looking at what is watched",
+        "cancel_watch" to "Ending the watch",
+        "check_inbox" to "Checking for news from T3",
+        "set_attention" to "Setting when to speak up",
+        "list_questions" to "Looking for T3's questions",
+        "answer_question" to "Answering T3",
+    )
 
     /** What [tool] is about in a word or two, for a folded turn's summary ("Flashlight, Weather"). */
     fun noun(tool: String): String = when (tool) {
@@ -185,7 +200,7 @@ object Tools {
         APP_ACTIONS -> "Apps"
         WAIT_FOR, LIST_WAITS, CANCEL_WAIT -> "Wait"
         LIST_SUBSCRIPTIONS, TEST_SUBSCRIPTION, CREATE_SUBSCRIPTION, DELETE_SUBSCRIPTION -> "Subscription"
-        else -> if (isAppAction(tool)) "Apps" else tool.replace('_', ' ').replaceFirstChar { it.uppercaseChar() }
+        else -> if (tool in LIVE) "T3" else if (isAppAction(tool)) "Apps" else tool.replace('_', ' ').replaceFirstChar { it.uppercaseChar() }
     }
 
     /** [tool]'s Material Symbols (Rounded) icon, as the transcript's tool lines draw it. */
@@ -217,7 +232,7 @@ object Tools {
         APP_ACTIONS -> "apps"
         WAIT_FOR, LIST_WAITS, CANCEL_WAIT -> "hourglass_top"
         LIST_SUBSCRIPTIONS, TEST_SUBSCRIPTION, CREATE_SUBSCRIPTION, DELETE_SUBSCRIPTION -> "notifications_active"
-        else -> if (isAppAction(tool)) "apps" else "build"
+        else -> if (tool in LIVE) "terminal" else if (isAppAction(tool)) "apps" else "build"
     }
 }
 

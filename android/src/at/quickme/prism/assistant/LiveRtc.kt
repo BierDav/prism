@@ -25,6 +25,7 @@ import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import at.quickme.prism.assistant.core.VoiceSound
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
@@ -53,6 +54,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.webrtc.AudioTrack
+import org.webrtc.AudioTrackSink
 import org.webrtc.Camera2Enumerator
 import org.webrtc.CameraVideoCapturer
 import org.webrtc.DataChannel
@@ -133,6 +135,11 @@ internal class LiveRtc(
     var camera: VideoTrack? = null
         private set
     private val previews = mutableSetOf<VideoSink>()
+    /** Live's voice as it is played: the chat's words go by it. */
+    val sound = VoiceSound()
+    private val listening = AudioTrackSink { data, bits, _, channels, frames, _ ->
+        if (bits == 16) sound.played(rms(data, frames * channels), SystemClock.elapsedRealtime())
+    }
     /** Live's voice level, in 16-bit sample units, as getStats last read it. */
     var voiceLevel = 0f
         private set
@@ -533,6 +540,7 @@ internal class LiveRtc(
         val helper = textures
         textures = null
         video = null
+        val spoken = voice
         voice = null
         val dc = channel
         channel = null
@@ -556,6 +564,7 @@ internal class LiveRtc(
             }
             dc?.unregisterObserver()
             dc?.close()
+            runCatching { spoken?.removeSink(listening) }
             pc?.close()
             dc?.dispose()
             pc?.dispose()
@@ -621,7 +630,10 @@ internal class LiveRtc(
         override fun onDataChannel(channel: DataChannel?) {}
         override fun onRenegotiationNeeded() {}
         override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
-            (receiver?.track() as? AudioTrack)?.let { voice = it }
+            (receiver?.track() as? AudioTrack)?.let {
+                voice = it
+                it.addSink(listening)
+            }
         }
         override fun onConnectionChange(state: PeerConnection.PeerConnectionState?) {
             when (state) {
@@ -783,6 +795,14 @@ internal class LiveRtc(
 
         /** Where WebRTC is made and sessions are torn down, off the main thread; in order. */
         private val closer = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "live-rtc") }
+
+        private fun rms(pcm: ByteBuffer, samples: Int): Float {
+            val from = pcm.order(ByteOrder.nativeOrder()).asShortBuffer()
+            val count = minOf(samples, from.remaining())
+            var energy = 0.0
+            for (i in 0 until count) from.get(i).toDouble().let { energy += it * it }
+            return kotlin.math.sqrt(energy / maxOf(1, count)).toFloat()
+        }
 
         private fun rms(pcm: ByteArray): Float {
             var energy = 0.0

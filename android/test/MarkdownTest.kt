@@ -13,6 +13,7 @@
 import at.quickme.prism.assistant.AssistantLinks
 import at.quickme.prism.assistant.MarkdownBudget
 import at.quickme.prism.assistant.TranscriptAutoFollow
+import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.TranscriptConversationState
 import at.quickme.prism.assistant.TranscriptScrollTarget
 import at.quickme.prism.assistant.TranscriptTail
@@ -932,6 +933,11 @@ private fun autoFollowChecks() {
         TranscriptAutoFollow.shouldResetOnChange(chatA, chatA.copy(lastUserEntryId = "5")),
         "sending a new user message in the same conversation re-engages auto-follow",
     )
+    val typed = Entry.User("1", "hi", sentId = "s1")
+    val spoken = Entry.User("2", "and tomorrow?")
+    check(TranscriptAutoFollow.lastSent(listOf(typed), emptyList()) == "s1", "a message sent counts")
+    check(TranscriptAutoFollow.lastSent(listOf(typed, spoken), emptyList()) == "s1", "what the owner says in Live doesn't scroll what they read")
+    check(TranscriptAutoFollow.lastSent(listOf(typed, spoken), listOf(Entry.User("s2", "x", sentId = "s2"))) == "s2", "one that waits counts at once")
 }
 
 /** `<details>` folds, math fences and reference definitions (assistant/core/MarkdownBlocks.kt), as T3's app splits them. */
