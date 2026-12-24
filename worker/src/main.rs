@@ -5,8 +5,11 @@ use std::{future::IntoFuture, net::SocketAddr, path::PathBuf, sync::Arc, time::D
 use tokio::net::TcpListener;
 
 /// How long open requests get to finish once the worker is told to stop;
-/// the pod's termination grace period (30 s) also covers closing the replica.
+/// the pod's termination grace period (30 s) also covers releasing the
+/// leader lease (up to 6 s) and closing the replica.
 const DRAIN: Duration = Duration::from_secs(10);
+/// How long the replica then gets to close.
+const CLOSE_WAIT: Duration = Duration::from_secs(12);
 
 /// SIGTERM (Kubernetes) or Ctrl-C.
 async fn shutdown_signal() {
@@ -185,7 +188,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     leader.shutdown().await;
     background.shutdown().await;
-    provision::close(&client).await;
+    provision::close(&client, CLOSE_WAIT).await;
     attachment.close().await;
     Ok(())
 }
