@@ -73,10 +73,10 @@ internal fun mapTool(maps: MapCheck): AssistantTool = object : AssistantTool(
     Tools.SHOW_MAP,
     "Show a map in the chat with places marked on it: a trip, several places to choose from, what is near what. " +
         "It opens no app and starts no navigation. Take coordinates from a tool's result, never from memory. " +
-        "markers: [{latitude, longitude, label, detail?, icon? (in the pin: a Material Symbols name for what the place is, such as museum, restaurant, church, park, hotel or train), " +
-        "badge? (instead of the icon: a number or a letter, at most ${MapParts.MAX_BADGE} characters)}]; give each an icon, or number them when the order matters. " +
+        "markers: [{latitude, longitude, label, detail?, icon? (in the marker, and it gives the colour: a Material Symbols name for what the place is, such as museum, restaurant, church, park, hotel or train), " +
+        "badge? (shown in the icon's place: a number or a letter, at most ${MapParts.MAX_BADGE} characters)}]; give each an icon, and number them too when the order matters. " +
         "lines: [{points: [{latitude, longitude}], route? (${MapParts.TRAVEL.joinToString(" or ")})}]: with route the line follows the streets through its points in order " +
-        "(2 to ${MapParts.MAX_STOPS}), and the result says how far it is and how long it takes; without, it joins them straight, dotted. For a walk or a drive use route. " +
+        "(2 to ${MapParts.MAX_STOPS}), and the result says how far it is and how long it takes; without, it joins them straight, dotted. For a walk or a drive use route; its stops are circles with their number, its end a pin with a dot. " +
         "circles (areas): [{latitude, longitude, radius (metres)}].",
     required = listOf(objects("markers", "The places")),
     optional = listOf(objects("lines", "Lines between places"), objects("circles", "Areas")),

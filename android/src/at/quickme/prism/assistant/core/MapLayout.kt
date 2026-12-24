@@ -16,7 +16,6 @@ import at.quickme.prism.assistant.core.MapParts.Line
 import at.quickme.prism.assistant.core.MapParts.Marker
 import at.quickme.prism.assistant.core.MapParts.Point
 import kotlin.math.PI
-import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -35,12 +34,12 @@ object MapLayout {
     /** What sort of place a marker is, which gives it its colour, by the words in its icon's name. */
     enum class Kind(vararg names: String) {
         FOOD(
-            "restaurant", "cafe", "coffee", "dining", "bakery", "food", "meal", "pizza", "icecream", "cake", "liquor", "nightlife", "tapas", "bento", "soup",
+            "restaurant", "cafe", "coffee", "dining", "bakery", "food", "fastfood", "meal", "rice", "grill", "pizza", "icecream", "cake", "liquor", "nightlife", "tapas", "bento", "soup",
             "local_bar", "wine_bar", "sports_bar", "table_bar",
         ),
         OUTDOORS(
             "park", "forest", "nature", "grass", "hiking", "landscape", "mountain", "beach", "pool", "camping", "playground", "attractions", "pets", "florist",
-            "sports", "stadium", "golf", "surfing", "kayaking", "sailing", "skiing", "snowboarding", "sledding",
+            "sports", "stadium", "golf", "surfing", "kayaking", "rowing", "scuba", "sailing", "skiing", "snowboarding", "sledding",
         ),
         SHOP("shop", "shopping", "store", "storefront", "mall", "grocery", "pharmacy", "apparel", "checkroom"),
         OTHER;
@@ -99,12 +98,17 @@ object MapLayout {
 
         // A route's stops, also those without a marker; the end first, then the start, as they matter most.
         val stops = LinkedHashMap<Marker, Look>()
-        for (l in routes) for (i in listOf(l.points.lastIndex) + l.points.indices) {
-            val m = content.markers.firstOrNull { near(it.at, l.points[i]) } ?: Marker(l.points[i], "", "", "", "")
-            if (m !in stops) stops[m] = if (i == l.points.lastIndex) Look.END else Look.STOP
+        for ((n, l) in routes.withIndex()) for (i in listOf(l.points.lastIndex) + l.points.indices) {
+            val p = l.points[i]
+            val m = content.markers.minByOrNull { apart(it.at, p) }?.takeIf { apart(it.at, p) < NEAR } ?: Marker(p, "", "", "", "")
+            // A trip in several legs ends where no later one goes on.
+            val end = i == l.points.lastIndex && routes.drop(n + 1).none { apart(it.points.first(), p) < NEAR }
+            if (m !in stops || end) stops[m] = if (end) Look.END else Look.STOP
         }
         val heads = mutableListOf<Box>()
-        val pins = (stops.toList() + content.markers.filter { it !in stops }.map { it to Look.PLACE }).map { (m, look) ->
+        // From north to south: a marker stands above its place, so a dot south of it doesn't lie on it.
+        val places = content.markers.filter { it !in stops }.sortedByDescending { it.at.latitude }
+        val pins = (stops.toList() + places.map { it to Look.PLACE }).map { (m, look) ->
             val box = look.box.at(m.at)
             // A place that would cover one before it steps back; where a way ends is always shown.
             val fits = look == Look.END || heads.none { it.shrunk(3.0).hits(box) }
@@ -148,10 +152,11 @@ object MapLayout {
         }
     }
 
-    /** Whether [a] and [b] are the same place: some 50 m apart at most, as tools round differently. */
-    private fun near(a: Point, b: Point) =
-        abs(a.latitude - b.latitude) < 0.0005 && abs(a.longitude - b.longitude) * cos(a.latitude * PI / 180) < 0.0005
+    /** How far [a] is from [b], in degrees of latitude. */
+    private fun apart(a: Point, b: Point) = hypot(a.latitude - b.latitude, (a.longitude - b.longitude) * cos(a.latitude * PI / 180))
 
+    /** Two places this close (some 50 m) are the same: tools round differently. */
+    private const val NEAR = 0.0005
     private const val GAP = 4.0
     const val TAIL = 9.0
 }
