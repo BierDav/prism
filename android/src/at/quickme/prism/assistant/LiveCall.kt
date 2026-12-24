@@ -2,10 +2,10 @@
 // overlay, kept in the foreground by a call-style notification (Hang up,
 // Mute) until it is hung up, ended in the field, or the phone needs the
 // microphone for a call. A call the owner asks Prism for only pauses it
-// (handOver), and so does media the assistant starts (makeWay). On Android 16
-// the notification is a Live Update (promoted ongoing): a chip in the status bar
-// with Live's time so far. Tapped, it opens the overlay on Live's chat, full
-// screen.
+// (handOver), and so does media that the assistant (makeWay) or the owner
+// (heedOwner) starts. On Android 16 the notification is a Live Update (promoted
+// ongoing): a chip in the status bar with Live's time so far. Tapped, it opens
+// the overlay on Live's chat, full screen.
 
 package at.quickme.prism.assistant
 
@@ -36,6 +36,7 @@ import at.quickme.prism.PrismAssistantService
 import at.quickme.prism.R
 import at.quickme.prism.assistant.core.LiveSide
 import at.quickme.prism.assistant.core.MediaHandoff
+import at.quickme.prism.assistant.core.OwnerPlay
 import at.quickme.prism.assistant.core.PhoneHandoff
 import at.quickme.prism.assistant.core.PlayOutcome
 import at.quickme.prism.shared.LiveInboxItem
@@ -61,6 +62,8 @@ internal object LiveCall {
     /** Follows the media [current] made way for, in [following]. */
     private var handoff: MediaHandoff? = null
     private var following: Job? = null
+    /** Waits for media that the owner starts by hand, while [current] doesn't make way for anything. */
+    private var heeding: Job? = null
 
     var current by mutableStateOf<LiveConversation?>(null)
         private set
@@ -206,6 +209,7 @@ internal object LiveCall {
                     target.liveChat(id).working(false)
                     LiveKeep.clear(app)
                     watch?.cancel()
+                    heeding?.cancel()
                     // (What followed the media sees that Live is over, and stops.)
                     media = null
                     handoff = null
@@ -286,6 +290,26 @@ internal object LiveCall {
             it.mute(conversation.muted)
             it.start()
         }
+        heedOwner(app, conversation)
+    }
+
+    /**
+     * What the owner starts by hand has Live make way, too: Live's call keeps
+     * the audio focus from it (core/OwnerPlay.kt). It is theirs, so Live then
+     * stays paused.
+     */
+    private fun heedOwner(app: Context, conversation: LiveConversation) {
+        heeding?.cancel()
+        if (current !== conversation || conversation.away != null || !MediaSessions.readable(app)) return
+        heeding = scope.launch {
+            val others = AppMedia(app, null, sessionsOnly = true)
+            try {
+                OwnerPlay.await(others)
+            } finally {
+                others.close()
+            }
+            if (current === conversation && conversation.away == null) follow(app, conversation) { it.makeWayForOwner() }
+        }
     }
 
     /**
@@ -324,15 +348,20 @@ internal object LiveCall {
             val conversation = current?.takeIf { inTheWay } ?: return@withContext null
             val line = AppMedia(c, app)
             if (elsewhere) {
+                // What starts here until that is settled is the assistant's, for [line] to follow.
+                heeding?.cancel()
                 val askedAt = line.now()
                 val before = try {
                     line.read().also { ask() }
                 } catch (e: Throwable) {
                     line.close()
+                    heedOwner(c, conversation)
                     throw e
                 }
                 // Paused already, Live goes on following what plays here.
-                if (current === conversation && conversation.away == null) follow(c, conversation) { it.join(line, before, askedAt) } else line.close()
+                if (current === conversation && conversation.away == null) follow(c, conversation) {
+                    if (!it.join(line, before, askedAt)) heedOwner(c, conversation)
+                } else line.close()
                 return@withContext PlayOutcome.Unseen
             }
             val outcome = CompletableDeferred<PlayOutcome>()
@@ -369,9 +398,12 @@ internal object LiveCall {
     /** [conversation], as it makes way for [away] and comes back. */
     private abstract class Side(private val app: Context, private val conversation: LiveConversation, private val away: Away) : LiveSide {
         override val runs get() = current === conversation
-        override fun pause() = conversation.makeWay(away)
+        override fun pause() {
+            heeding?.cancel()
+            conversation.makeWay(away)
+        }
         override suspend fun leaveTelecom() { telecom?.finish() }
-        override fun began() = conversation.awayBegan()
+        override fun began(byOwner: Boolean) = conversation.awayBegan(byOwner)
         override suspend fun resume(): Boolean {
             // (PhoneHandoff has just seen that the line is free.)
             if (away == Away.Media && withContext(Dispatchers.IO) { AudioContext.now(app) }.busy) return false
