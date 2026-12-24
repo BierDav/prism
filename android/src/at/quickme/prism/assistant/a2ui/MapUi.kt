@@ -104,7 +104,10 @@ internal fun PlacesMap(content: MapParts.Content, modifier: Modifier = Modifier)
     if (!available) return PlacesList(content, modifier)
     var full by remember { mutableStateOf(false) }
     // The routes come from the network, unless show_map has just asked for them; until then their points are joined by dots.
-    val drawn by produceState(MapRoutes.known(content), content) { value = MapRoutes.load(context.applicationContext, content) }
+    val drawn by produceState(MapRoutes.known(content), content) {
+        value = MapRoutes.known(content)
+        value = MapRoutes.load(context.applicationContext, content)
+    }
     Column(modifier.fillMaxWidth()) {
         Box(Modifier.fillMaxWidth().height(220.dp).clip(RoundedCornerShape(16.dp))) {
             MapCanvas(drawn, interactive = false, Modifier.fillMaxSize())
@@ -130,11 +133,11 @@ internal fun PlacesMap(content: MapParts.Content, modifier: Modifier = Modifier)
     }
 }
 
-/** Google wants this shown with every walking route. */
+/** Google wants this shown, in these words, with every walking route. */
 @Composable
 private fun WalkWarning(content: MapParts.Content, modifier: Modifier) {
     if (content.lines.any { it.route == "walk" && it.path != null }) Text(
-        "Walking routes are in beta and may be missing sidewalks or pedestrian paths.",
+        "Walking routes are in beta and might sometimes be missing clear sidewalks or pedestrian paths.",
         modifier, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
 }

@@ -77,7 +77,7 @@ object MapParts {
 
     /** The smallest box around all of [content]; null when it is empty. */
     fun bounds(content: Content): Bounds? {
-        val points = content.markers.map { it.at } + content.lines.flatMap { it.path ?: it.points } + content.circles.flatMap { c ->
+        val points = content.markers.map { it.at } + content.lines.flatMap { it.points + it.path.orEmpty() } + content.circles.flatMap { c ->
             val north = c.radius / METERS_PER_DEGREE
             // A degree of longitude is shorter away from the equator.
             val east = north / cos(c.center.latitude * PI / 180).coerceAtLeast(0.01)

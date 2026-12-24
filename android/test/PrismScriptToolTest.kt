@@ -214,13 +214,35 @@ class PrismScriptToolTest {
         val contacts = object : at.quickme.prism.assistant.AssistantTool(Tools.FIND_CONTACTS, "") {
             override suspend fun run(args: Args) = at.quickme.prism.assistant.ToolOutput("found", card = ContactsCard(emptyList()))
         }
-        val run = at.quickme.prism.assistant.buildPrismRunTool(listOf(contacts, at.quickme.prism.assistant.mapTool()))
+        val run = at.quickme.prism.assistant.buildPrismRunTool(listOf(contacts, at.quickme.prism.assistant.mapTool(maps { error("no route was asked for") })))
         val batch = """[{"call":"contacts.find"},{"call":"map.show","args":{"markers":[{"latitude":48.3,"longitude":14.3,"label":"Linz"}]}}]"""
         val out = run.run(Args(kotlinx.serialization.json.buildJsonObject { put("calls", kotlinx.serialization.json.JsonPrimitive(batch)) }))
         val shown = Transcript().after(Event.ToolFinished("1", Tools.PRISM_RUN, out.text, card = out.card, ui = out.ui)).entries.single()
         assertEquals("Map", (shown as? Entry.Ui)?.surface?.components?.single()?.get("component")?.let { (it as kotlinx.serialization.json.JsonPrimitive).content }, "$shown")
-        assertTrue("badge?" in run.description && "dashed?" in run.description, "the model is told what a map takes: ${run.description}")
+        assertTrue("icon?" in run.description && "route?" in run.description, "the model is told what a map takes: ${run.description}")
     }
+
+    @Test
+    fun theModelIsToldAboutAMapsRouteAndAnUnknownIcon() = runBlocking<Unit> {
+        fun map(icon: String) = """"markers":[{"latitude":48.3,"longitude":14.3,"label":"Linz","icon":"$icon"}],
+            "lines":[{"points":[{"latitude":48.3,"longitude":14.3},{"latitude":48.31,"longitude":14.29}],"route":"walk"}]"""
+        fun args(json: String) = Args(kotlinx.serialization.json.Json.parseToJsonElement(json) as JsonObject)
+        val found = maps { MapParts.Route(it.points, "2 km, 25 min on foot") }
+        val missing = maps { error("the daily limit is used up") }
+
+        assertTrue("2 km, 25 min on foot" in at.quickme.prism.assistant.mapTool(found).run(args("{${map("train")}}")).text)
+        val missed = at.quickme.prism.assistant.mapTool(missing).run(args("{${map("train")}}")).text
+        assertTrue("the daily limit is used up" in missed && "dotted" in missed, missed)
+        assertTrue("trainn" in assertFailsWith<ToolArgumentException> { at.quickme.prism.assistant.mapTool(found).run(args("{${map("trainn")}}")) }.message.orEmpty())
+
+        // show_ui changes a map later: "now by car instead".
+        val ui = at.quickme.prism.assistant.uiTools(found, { null }, { false }, { false }).single()
+        val shown = ui.run(args("""{"messages":[{"createSurface":{"surfaceId":"trip","components":[{"id":"root","component":"Map",${map("train")}}]}}]}""")).text
+        assertTrue("\"trip\"" in shown && "2 km, 25 min on foot" in shown, shown)
+    }
+
+    private fun maps(route: suspend (MapParts.Line) -> MapParts.Route) = at.quickme.prism.assistant.MapCheck({ setOf("train") }, route)
+
     @Test
     fun guessedCallNamesReachTheirToolsAndUnknownOnesNameTheClosest() = runBlocking {
         // "calls.call" once ended a turn with "I can't place calls".
