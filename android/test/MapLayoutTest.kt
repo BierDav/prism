@@ -75,6 +75,8 @@ class MapLayoutTest {
         val (a, b, c) = listOf(spot(180, 60), spot(120, 160), spot(60, 260))
         fun looks(vararg legs: Line) = plan(Content(listOf(place(180, 60, "A"), place(120, 160, "B"), place(60, 260, "C")), legs.toList(), emptyList())).pins.associate { it.marker.label to it.look }
         assertEquals(mapOf("A" to Look.STOP, "B" to Look.STOP, "C" to Look.END), looks(Line(listOf(a, b), "walk"), Line(listOf(b, c), "drive")))
+        val legs = listOf(Line(listOf(a, b), "walk"), Line(listOf(b, c), "drive"))
+        assertEquals(Look.END, plan(Content(emptyList(), legs, emptyList())).pins.first().look, "the end has room before the stops")
         assertEquals(mapOf("A" to Look.END, "B" to Look.STOP, "C" to Look.PLACE), looks(Line(listOf(a, b), "walk"), Line(listOf(b, a), "walk")), "there and back")
         // Two stops a street apart are still two.
         val near = listOf(Marker(b, "B", "", "2", ""), Marker(Point(b.latitude + 0.0003, b.longitude), "C", "", "3", ""))

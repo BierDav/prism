@@ -108,7 +108,7 @@ object MapLayout {
         val heads = mutableListOf<Box>()
         // From north to south: a marker stands above its place, so a dot south of it doesn't lie on it.
         val places = content.markers.filter { it !in stops }.sortedByDescending { it.at.latitude }
-        val pins = (stops.toList() + places.map { it to Look.PLACE }).map { (m, look) ->
+        val pins = (stops.toList().sortedByDescending { it.second == Look.END } + places.map { it to Look.PLACE }).map { (m, look) ->
             val box = look.box.at(m.at)
             // A place that would cover one before it steps back; where a way ends is always shown.
             val fits = look == Look.END || heads.none { it.shrunk(3.0).hits(box) }
