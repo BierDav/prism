@@ -43,6 +43,9 @@ import at.quickme.prism.core.PhoneMetrics
 import at.quickme.prism.core.Procs
 import at.quickme.prism.core.RemoteWrite
 import at.quickme.prism.shell.Shell
+import at.quickme.prism.watch.MetricsResult
+import at.quickme.prism.watch.PhoneTasks
+import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -353,7 +356,12 @@ object Metrics {
             "phone_metrics_collect_duration_seconds" to (SystemClock.elapsedRealtime() - collectStart) / 1000.0,
         )
         // The scans for its own wireless-debugging port, which once took most of its battery.
-        if (watch) self["phone_prism_adbd_port_scans_total"] = at.quickme.prism.shell.AdbdPort.search(c).scans.toDouble()
+        if (watch) {
+            self["phone_prism_adbd_port_scans_total"] = at.quickme.prism.shell.AdbdPort.search(c).scans.toDouble()
+            // Where its costly work ran.
+            self["phone_prism_tasks_by_phone_total"] = PhoneTasks.first.byPhone.toDouble()
+            self["phone_prism_tasks_by_watch_total"] = PhoneTasks.first.byWatch.toDouble()
+        }
         val info = try {
             val pi = c.packageManager.getPackageInfo(c.packageName, 0)
             mapOf("app" to "${pi.versionName} (${pi.longVersionCode})")
@@ -366,7 +374,14 @@ object Metrics {
             PhoneMetrics.Extra(processCpu, threadCpu, info, background, if (watch) null else Hotspot.metrics(c)),
         )
         val body = RemoteWrite.snappy(RemoteWrite.encode(series))
-        val code = if (watch) at.quickme.prism.watch.WatchSide.pushMetrics(c, body) else send(c, body)
+        val sent = runBlocking {
+            try {
+                PhoneTasks.run(c, PhoneTasks.METRICS, body)
+            } catch (e: IOException) {
+                MetricsResult(e.message)
+            }
+        }
+        val code = sent.code
         if (code / 100 == 2) {
             // Readings taken while this push ran stay for the next one.
             synchronized(this) {
@@ -385,7 +400,10 @@ object Metrics {
             return true
         }
         prefs.edit().putLong("failures", prefs.getLong("failures", 0) + 1).apply()
-        if (code < 0) return false
+        if (code < 0) {
+            status = "push failed: ${sent.error}"
+            return false
+        }
         // 4xx other than 429: the request itself is wrong; retrying won't help.
         status = "push refused: HTTP $code"
         return code / 100 == 4 && code != 429
@@ -393,19 +411,11 @@ object Metrics {
 
     /**
      * POSTs a remote-write body (snappy) to the telemetry endpoint with this
-     * phone's credentials: the HTTP status, or -1 when it didn't get there
-     * ([statusText] says why).
+     * phone's credentials, for itself and for the watch (PhoneTasks.METRICS).
      */
-    @JvmStatic
-    fun send(c: Context, body: ByteArray): Int = send(c, body) { status = it }
-
-    /** [send], with why it didn't get there to [failed] instead of this phone's [statusText]. */
-    private fun send(c: Context, body: ByteArray, failed: (String) -> Unit): Int {
+    internal fun post(c: Context, body: ByteArray): MetricsResult {
         val password = Settings.telemetryPassword(c)
-        if (password.isEmpty()) {
-            failed("not configured: enrollment sets telemetry_password")
-            return -1
-        }
+        if (password.isEmpty()) return MetricsResult("not configured: enrollment sets telemetry_password")
         return try {
             val http = URL(Settings.telemetryUrl(c)).openConnection() as HttpURLConnection
             http.connectTimeout = 20_000
@@ -421,26 +431,9 @@ object Metrics {
             http.outputStream.use { it.write(body) }
             val code = http.responseCode
             http.disconnect()
-            code
+            MetricsResult(if (code / 100 == 2) null else "HTTP $code", code)
         } catch (e: IOException) {
-            failed("push failed: ${e.message}")
-            -1
-        }
-    }
-
-    /**
-     * The watch's metrics, pushed for it (watch/PhoneHub.kt): the HTTP status
-     * (-1 when it didn't get there) and, unless the endpoint took them, why
-     * not. This phone's own [statusText] stays as it is.
-     */
-    @JvmStatic
-    fun post(c: Context, body: ByteArray): Pair<Int, String?> {
-        var why: String? = null
-        val code = send(c, body) { why = it }
-        return code to when {
-            code / 100 == 2 -> null
-            code < 0 -> why ?: "push failed"
-            else -> "HTTP $code"
+            MetricsResult(e.message ?: "no connection")
         }
     }
 }

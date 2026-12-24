@@ -1,48 +1,48 @@
-// Prism on the owner's watch (a Pixel Watch, Wear OS): the phone's APK, the
-// same package and signature, so the two talk over Play services' Data Layer
-// (Bluetooth, or Wi-Fi when the watch is on it), which only apps of one
-// package and signature share. On a watch (FEATURE_WATCH) none of the
-// phone's services run (no replica, no relay connection, no NetBird): the
-// phone is the hub (PhoneHub) and the watch shows what it hands over and
-// answers through it (WatchSide):
+// Prism on the owner's watch (a Pixel Watch, Wear OS): the phone's app, the
+// same package and signature. On a watch (FEATURE_WATCH) none of the phone's
+// services run (no replica of Prism's database, no relay connection, no
+// NetBird): the phone is the hub (PhoneHub), and the watch shows what it hands
+// over and answers through it (WatchSide). The two talk over one link
+// (Link.kt), in three ways:
 //
-//  - The inbox: the phone's pending approvals and open T3 questions, one
-//    DataItem (INBOX) the phone rewrites when they change; the watch shows
-//    each as its own notification and screen (WatchInbox, WatchActivity).
-//  - Answers: an approval approved on the watch is signed with the watch's
-//    own key (DeviceKey on a watch: StrongBox, usable only while the watch is
-//    unlocked, which it is only on the wrist), and the phone hands it to the
-//    workers as the watch's device (Settings.watchName, default david-watch),
-//    whose key they check it against (devices.david-watch.key).
-//  - Agents: the server's agents (AGENTS, a DataItem the phone rewrites when
-//    one starts, ends or begins to wait), and for one of them its latest
-//    steps, a reply or a stop (AGENT, AGENT_RESULT), done by the phone as
-//    its own agent screen does them (WatchAgentActivity).
-//  - The assistant: the watch's button (VOICE_ASSIST) opens WatchAssistActivity,
-//    which streams the watch's mic to the phone (VOICE), whose dictation writes
-//    it down as it does the phone's own speech (Claude's, German included;
-//    WatchVoice.kt), and has the phone's assistant answer (ASSIST,
-//    ASSIST_UPDATE); the phone reads the answers aloud on the watch (SPEECH,
-//    WatchSpeech.kt).
-//  - Metrics: the watch's battery readings and batterystats, as the phone's
-//    Metrics takes them, go to the phone (METRICS), which pushes them with
-//    its own credentials, instance david-watch.
-//  - adb: the cluster reaches the watch through the phone (AdbBridge),
-//    without NetBird on the watch: its adbd while wireless debugging is on
-//    (Wi-Fi), else the shell server's own adb endpoint, without Wi-Fi. Pairing
-//    it starts on the watch, and the owner types the code on the phone
-//    (PAIRING, PhonePairing.kt).
+//  - Documents, which the phone writes when they change (PairSync.kt): the
+//    inbox (the phone's pending approvals and open T3 questions, each its own
+//    notification and screen on the watch), the server's agents, and the
+//    settings the watch needs.
+//  - Tasks (PhoneTasks.kt): what the phone does for the watch, whether only it
+//    can or because it costs the watch's battery less. Answers to approvals
+//    and questions, an agent's latest steps, a reply or a stop, metrics, the
+//    shell server's signal, the check for an update. An approval approved on
+//    the watch is signed with the watch's own key (DeviceKey on a watch:
+//    StrongBox, usable only while the watch is unlocked, which it is only on
+//    the wrist), and the phone hands it to the workers as the watch's device
+//    (Settings.watchName, default david-watch), whose key they check it
+//    against (devices.david-watch.key).
+//  - Live, while the owner waits at the watch: the assistant. The watch's
+//    button (VOICE_ASSIST) opens WatchAssistActivity, which streams the
+//    watch's mic to the phone (VOICE), whose dictation writes it down
+//    (VOICE_EVENT, WatchVoice.kt), then sends the text to the phone, whose
+//    assistant runs with all its tools (ASSIST, ASSIST_UPDATE); the phone
+//    reads the answers aloud on the watch (SPEECH, WatchSpeech.kt). And adb:
+//    the cluster reaches the watch through the phone (AdbBridge.kt), without
+//    NetBird on the watch: its adbd while wireless debugging is on (Wi-Fi),
+//    else the shell server's own adb endpoint, without Wi-Fi. Pairing it
+//    starts on the watch, and the owner types the code on the phone (PAIRING,
+//    PhonePairing.kt).
 //
-// Every message is JSON (WireJson) of the classes below.
+// Everything but audio and adb is JSON of the classes below.
 
 package at.quickme.prism.watch
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.util.Log
+import at.quickme.prism.core.Wire
 import at.quickme.prism.shared.Approval
+import at.quickme.prism.shared.PairDocument
 import at.quickme.prism.shared.Question
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
+import kotlinx.serialization.serializer
 
 object Watch {
     /** Whether this is a watch: Prism's watch half runs, its phone half doesn't. */
@@ -52,23 +52,27 @@ object Watch {
     /** The watch's Prism device unless the phone's watch_name says otherwise. */
     const val DEFAULT_NAME = "david-watch"
 
-    /** Phone → watch, a DataItem: [Inbox]. */
-    const val INBOX = "/prism/inbox"
+    // --- Documents (PairSync.kt) ---
 
-    /** Phone → watch, a DataItem: [WatchSettings]. */
-    const val SETTINGS = "/prism/settings"
+    /** The phone writes it: what waits for the owner. */
+    val INBOX = PairDocument("inbox", Inbox.serializer())
 
-    /** Watch → phone: [ApprovalAnswer]; the phone replies [RESULT]. */
-    const val APPROVAL = "/prism/approval"
+    /** The phone writes it: the server's agents. */
+    val AGENTS = PairDocument("agents", AgentList.serializer())
 
-    /** Watch → phone: [QuestionAnswer]; the phone replies [RESULT]. */
-    const val QUESTION = "/prism/question"
+    /** The phone writes it: the settings the watch needs. */
+    val SETTINGS = PairDocument("settings", WatchSettings.serializer())
 
-    /** Phone → watch: [Result] of an answer. */
-    const val RESULT = "/prism/result"
+    // --- Messages ---
 
-    /** Watch → phone: write the inbox again (the watch's app started). */
-    const val SYNC = "/prism/sync"
+    /** Watch → phone: Prism started there or shows the inbox and the agents, so they should be read again. */
+    const val SHOWING = "/prism/showing"
+
+    /** Watch → phone: a task ([PhoneTasks]); the suffix is its name and the request's id. */
+    const val TASK = "/prism/task/"
+
+    /** Phone → watch: a task's answer; the suffix is the request's id and how it went. */
+    const val TASK_DONE = "/prism/task-done/"
 
     /** Watch → phone: [AssistRequest]. */
     const val ASSIST = "/prism/assist"
@@ -76,41 +80,11 @@ object Watch {
     /** Watch → phone: stop the assistant's turn ([AssistRequest.id] as the payload). */
     const val ASSIST_STOP = "/prism/assist/stop"
 
-    /**
-     * A channel watch → phone, one per listening: the watch's mic as 16 kHz
-     * mono 16-bit PCM, until the watch closes it; the suffix is the
-     * listening's id. The phone tells how it goes on [VOICE_EVENT].
-     */
-    const val VOICE = "/prism/voice/"
-
-    /** Phone → watch: [VoiceEvent] of a [VOICE] listening. */
-    const val VOICE_EVENT = "/prism/voice-event"
-
     /** Phone → watch: [AssistUpdate], while the turn runs and once it ended. */
     const val ASSIST_UPDATE = "/prism/assist/update"
 
-    /**
-     * Channels phone → watch, one per answer of an [ASSIST] turn as it comes:
-     * the answer read aloud (core/Speech.kt) as 24 kHz mono 16-bit PCM, which
-     * the watch plays in the order they open (WatchSpeech). The suffix is the
-     * request's id and the answer's number.
-     */
-    const val SPEECH = "/prism/speech/"
-
-    /** Watch → phone: a Prometheus remote-write body (snappy), as Metrics builds it. */
-    const val METRICS = "/prism/metrics"
-
-    /** Phone → watch: [MetricsResult] of a [METRICS] push. */
-    const val METRICS_RESULT = "/prism/metrics/result"
-
-    /** Phone → watch, a DataItem: [AgentList]. */
-    const val AGENTS = "/prism/agents"
-
-    /** Watch → phone: [AgentRequest]; the phone replies [AGENT_RESULT]. */
-    const val AGENT = "/prism/agent"
-
-    /** Phone → watch: [AgentReply] to an [AGENT] request. */
-    const val AGENT_RESULT = "/prism/agent/result"
+    /** Phone → watch: [VoiceEvent] of a [VOICE] listening. */
+    const val VOICE_EVENT = "/prism/voice-event"
 
     /** Watch → phone: [WatchPairing], as pairing the watch's adb goes on (PhonePairing shows it and asks for the code). */
     const val PAIRING = "/prism/pairing"
@@ -121,13 +95,36 @@ object Watch {
     /** Phone → watch: the owner cancelled pairing on the phone. */
     const val PAIRING_CANCEL = "/prism/pairing/cancel"
 
-    /** Channels phone → watch, one per connection to the watch's adb: the suffix is AdbBridge's target. */
+    // --- Pipes ---
+
+    /**
+     * Watch → phone, one per listening: the watch's mic as 16 kHz mono 16-bit
+     * PCM, until the watch closes it; the suffix is the listening's id. The
+     * phone tells how it goes on [VOICE_EVENT].
+     */
+    const val VOICE = "/prism/voice/"
+
+    /**
+     * Phone → watch, one per answer of an [ASSIST] turn as it comes: the
+     * answer read aloud (core/Speech.kt) as 24 kHz mono 16-bit PCM, which the
+     * watch plays in the order they open (WatchSpeech). The suffix is the
+     * request's id and the answer's number.
+     */
+    const val SPEECH = "/prism/speech/"
+
+    /** Phone → watch, one per connection to the watch's adb: the suffix is AdbBridge's target. */
     const val ADB = "/prism/adb/"
 }
 
-val WireJson = Json {
-    ignoreUnknownKeys = true
-    encodeDefaults = true
+/** [T] as a message carries it. */
+internal inline fun <reified T> wire(): Wire<T> = Wire.json(serializer())
+
+/** What a message of the other device says, or null when this version of Prism can't read it. */
+internal inline fun <reified T> ByteArray.unwire(): T? = try {
+    wire<T>().decode(this)
+} catch (e: IllegalArgumentException) {
+    Log.w("PrismLink", "a message doesn't parse: ${e.message}")
+    null
 }
 
 /**
@@ -171,10 +168,6 @@ data class ApprovalAnswer(val id: String, val approve: Boolean, val signature: S
 @Serializable
 data class QuestionAnswer(val id: String, val answers: Map<String, List<String>>)
 
-/** How an answer went: [error] null once it reached the workers (or the item was gone). */
-@Serializable
-data class Result(val id: String, val error: String? = null)
-
 /**
  * How the phone's dictation of listening [id] goes. [kind]: "speech" (speech
  * began), "writing" (the utterance ended: the watch stops sending),
@@ -212,7 +205,7 @@ data class MetricsResult(val error: String? = null, val code: Int = -1)
 
 /**
  * An agent as the watch lists it. Only what changes when it starts, ends or
- * begins to wait, so the DataItem (and the watch's wakeup) changes only then:
+ * begins to wait, so the document (and the watch, woken for it) changes only then:
  * [since] is when it started while it is active, else when it ended.
  */
 @Serializable
@@ -248,14 +241,13 @@ data class AgentStep(
 )
 
 /**
- * The phone's answer to [AgentRequest] [id]: [error] null when it went; the
+ * The phone's answer to an [AgentRequest]: [error] null when it went; the
  * agent as it is now, and its steps. [retry]: with an error, whether it may
  * have gone all the same, so a retry sends the same [id] (the workers do it
  * once); without, the workers said no, and a retry is a new request.
  */
 @Serializable
 data class AgentReply(
-    val id: String,
     val error: String? = null,
     val retry: Boolean = false,
     val agent: WatchAgent? = null,

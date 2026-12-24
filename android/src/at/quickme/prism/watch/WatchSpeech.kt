@@ -1,9 +1,9 @@
 // The watch's assistant reads its answers aloud, as Gemini does on the watch:
 // the phone, which runs the turn (PhoneHub.assist), makes each answer's
 // speech as it comes (Speaker.synthesize: the gateway's Gemini TTS, the key
-// stays on the phone) and sends it on a channel of its own (Watch.SPEECH),
+// stays on the phone) and sends it on a pipe of its own (Watch.SPEECH),
 // piece by piece, so the watch starts on the first sentence while the rest
-// is made. The watch plays the channels one after the other, in the order
+// is made. The watch plays the pipes one after the other, in the order
 // they open, through its speaker (or its headset). Listening again, or the
 // assistant closing, stops it (WatchAssist).
 
@@ -18,8 +18,6 @@ import android.media.AudioTrack
 import android.util.Log
 import at.quickme.prism.Speaker
 import at.quickme.prism.core.Speech
-import com.google.android.gms.wearable.ChannelClient
-import com.google.android.gms.wearable.Wearable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,12 +27,10 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.tasks.await
-import kotlinx.coroutines.withContext
 import java.io.InputStream
 
 /** The phone's end: an [ASSIST][Watch.ASSIST] turn's answers, read aloud on the watch. */
-internal class PhoneSpeech(private val app: Context, private val node: String, private val request: String) {
+internal class PhoneSpeech(private val app: Context, private val request: String) {
     private val answers = Channel<String>(Channel.UNLIMITED)
     private val sent = HashSet<String>()
     private var n = 0
@@ -71,16 +67,15 @@ internal class PhoneSpeech(private val app: Context, private val node: String, p
     private suspend fun send(number: Int, markdown: String) {
         val pieces = Speech.pieces(Speech.spoken(markdown))
         if (pieces.isEmpty()) return
-        val channels = Wearable.getChannelClient(app)
-        var channel: ChannelClient.Channel? = null
+        var pipe: Pipe? = null
         var out: java.io.OutputStream? = null
         try {
-            // The channel opens once the first piece is made, so the watch plays it as it arrives.
+            // The pipe opens once the first piece is made, so the watch plays it as it arrives.
             Speaker.synthesizeInOrder(app, pieces) { i, pcm ->
                 if (i == 0) {
-                    val ch = channels.openChannel(node, Watch.SPEECH + "$request/$number").await()
-                    channel = ch
-                    out = channels.getOutputStream(ch).await()
+                    val p = Link.open(app, Watch.SPEECH + "$request/$number")
+                    pipe = p
+                    out = p.output()
                 }
                 val o = out ?: return@synthesizeInOrder
                 o.write(pcm)
@@ -88,7 +83,7 @@ internal class PhoneSpeech(private val app: Context, private val node: String, p
             }
         } finally {
             runCatching { out?.close() }
-            channel?.let { ch -> withContext(kotlinx.coroutines.NonCancellable) { runCatching { channels.close(ch).await() } } }
+            pipe?.close()
         }
     }
 
@@ -103,27 +98,27 @@ object WatchSpeech {
     private const val TAG = "PrismWatchSpeech"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    /** The channels in the order they opened, each with the [generation] it came in. */
-    private val queue = Channel<Pair<ChannelClient.Channel, Int>>(Channel.UNLIMITED)
+    /** The pipes in the order they opened, each with the [generation] it came in. */
+    private val queue = Channel<Pair<Pipe, Int>>(Channel.UNLIMITED)
     @Volatile private var playing: Job? = null
     @Volatile private var generation = 0
     @Volatile private var appContext: Context? = null
 
     init {
         scope.launch {
-            for ((channel, mine) in queue) {
+            for ((pipe, mine) in queue) {
                 val app = appContext ?: continue
-                val job = launch { play(app, channel, mine) }
+                val job = launch { play(app, pipe, mine) }
                 playing = job
                 job.join()
             }
         }
     }
 
-    /** The phone opened a [Watch.SPEECH] channel (HubService). */
-    fun onChannel(c: Context, channel: ChannelClient.Channel) {
+    /** The phone opened a [Watch.SPEECH] pipe (WatchSide). */
+    fun onPipe(c: Context, pipe: Pipe) {
         appContext = c.applicationContext
-        queue.trySend(channel to generation)
+        queue.trySend(pipe to generation)
     }
 
     /** Silence: what plays stops, and the answers already on their way are dropped. */
@@ -132,10 +127,9 @@ object WatchSpeech {
         playing?.cancel()
     }
 
-    private suspend fun play(app: Context, channel: ChannelClient.Channel, mine: Int) {
-        val channels = Wearable.getChannelClient(app)
+    private suspend fun play(app: Context, pipe: Pipe, mine: Int) {
         if (mine != generation) {
-            runCatching { channels.close(channel).await() }
+            pipe.close()
             return
         }
         val audio = app.getSystemService(AudioManager::class.java)
@@ -157,7 +151,7 @@ object WatchSpeech {
         var focused = false
         var input: InputStream? = null
         try {
-            input = channels.getInputStream(channel).await()
+            input = pipe.input()
             val buf = ByteArray(Speech.SAMPLE_RATE / 20 * 2)
             var frames = 0L
             var odd = -1 // a byte of a sample split between reads
@@ -202,7 +196,7 @@ object WatchSpeech {
             track.release()
             if (focused) audio.abandonAudioFocusRequest(focus)
             runCatching { input?.close() }
-            withContext(kotlinx.coroutines.NonCancellable) { runCatching { channels.close(channel).await() } }
+            pipe.close()
         }
     }
 }

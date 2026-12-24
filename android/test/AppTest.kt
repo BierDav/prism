@@ -31,6 +31,8 @@ class AppTest {
     @Test fun speech() = speechChecks()
     @Test fun apkDelta() = apkDeltaChecks()
     @Test fun watchAgents() = watchAgentsChecks()
+    @Test fun phoneFirst() = phoneFirstChecks()
+    @Test fun tunnel() = tunnelChecks()
     @Test fun chatLabels() = chatLabelsChecks()
     @Test fun transcriptRows() = transcriptRowsChecks()
     @Test fun keyboardDrag() = keyboardDragChecks()

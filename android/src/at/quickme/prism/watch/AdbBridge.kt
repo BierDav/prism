@@ -1,9 +1,9 @@
 // The cluster's adb to the watch, through the phone: the watch has no NetBird
 // of its own (WireGuard's keepalives would wake its radio every 25 s) and
 // keeps Wi-Fi off while the phone is near. So the phone listens on its
-// NetBird address and hands each connection to the watch over a Data Layer
-// channel (Bluetooth, or Wi-Fi when Play services picks it for a busy
-// channel), where WatchAdb connects it to the watch's own adb on loopback:
+// NetBird address and hands each connection to the watch through a pipe of the
+// link (Tunnel.kt; Bluetooth, or Wi-Fi when Play services picks it for a busy
+// one), where WatchAdb connects it to the watch's own adb on loopback:
 //
 //   david-pixel.netbird.cloud:5557  →  the watch's wireless-debugging port (TLS; AdbdPort finds it),
 //                                      else the shell server's adb endpoint (15555, TLS)
@@ -25,7 +25,7 @@
 // the watch's plain adbd on 5555 any more.
 //
 // Nothing runs while nobody connects: the phone's listeners block in accept,
-// and the watch sleeps until a channel opens, which the phone does only once
+// and the watch sleeps until a pipe opens, which the phone does only once
 // the client has sent something (adb's host speaks first), so a bare probe
 // (bootstrap.py's tcp_probe) never wakes the watch. While a connection is
 // open, the watch holds a foreground service (WatchAdbService) so Android
@@ -39,16 +39,9 @@ import at.quickme.prism.Settings
 import at.quickme.prism.shell.AdbdPort
 import at.quickme.prism.shell.Pairing
 import at.quickme.prism.shell.Shell
-import at.quickme.prism.shell.adb.AdbAddress
 import at.quickme.prism.shell.adb.AdbEndpoint
-import com.google.android.gms.wearable.ChannelClient
-import com.google.android.gms.wearable.Wearable
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.tasks.await
-import java.io.Closeable
 import java.io.IOException
-import java.io.InputStream
-import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -96,7 +89,7 @@ object AdbBridge {
             changed.signalAll()
             bound.values.filter { it.first != now }.map { it.second }
         }
-        stale.forEach(::closeQuietly)
+        stale.forEach(Tunnel::closeQuietly)
     }
 
     /** Listens on the NetBird address only, never on every interface; nothing while NetBird is down. */
@@ -126,7 +119,7 @@ object AdbBridge {
                     if (bound[port]?.second === server) bound.remove(port)
                     address != ip
                 }
-                closeQuietly(server)
+                Tunnel.closeQuietly(server)
                 if (!moved) {
                     Log.w(TAG, "listening on $ip:$port: ${e.message}")
                     lock.withLock { changed.await(backoff, TimeUnit.MILLISECONDS) } // or until NetBird changes
@@ -137,43 +130,11 @@ object AdbBridge {
     }
 
     private fun forward(app: Context, s: Socket, target: String) {
-        val channels = Wearable.getChannelClient(app)
-        var channel: ChannelClient.Channel? = null
         try {
-            // The client's first bytes before the watch is woken: a probe that
-            // only connects (or a client that never speaks) costs the watch nothing.
-            val first = ByteArray(16 * 1024)
-            s.soTimeout = 30_000
-            val n = try {
-                s.getInputStream().read(first)
-            } catch (e: java.net.SocketTimeoutException) {
-                -1
-            }
-            if (n <= 0) return
-            s.soTimeout = 0
-            val (input, output) = runBlocking {
-                val node = phoneSideWatch(app) ?: throw IOException("no watch is connected")
-                val ch = channels.openChannel(node, Watch.ADB + target).await()
-                channel = ch
-                channels.getInputStream(ch).await() to channels.getOutputStream(ch).await()
-            }
-            s.tcpNoDelay = true
-            Log.i(TAG, "${s.remoteSocketAddress} → the watch's $target")
-            output.write(first, 0, n)
-            output.flush()
-            splice(s.getInputStream(), s.getOutputStream(), input, output, s, input, output)
+            Tunnel.forward(s, opened = { Log.i(TAG, "${s.remoteSocketAddress} → the watch's $target") }) { Link.open(app, Watch.ADB + target) }
         } catch (e: Exception) {
             Log.w(TAG, "to the watch's $target: ${e.message}")
-        } finally {
-            closeQuietly(s)
-            channel?.let { ch -> runCatching { runBlocking { channels.close(ch).await() } } }
         }
-    }
-
-    /** The paired watch, if connected. */
-    private suspend fun phoneSideWatch(app: Context): String? {
-        val nodes = Wearable.getNodeClient(app).connectedNodes.await()
-        return (nodes.firstOrNull { it.isNearby } ?: nodes.firstOrNull())?.id
     }
 }
 
@@ -222,72 +183,30 @@ object WatchAdb {
         false
     }
 
-    /** The phone opened a channel (HubService): copies it to and from adbd until either side closes. */
-    fun onChannel(c: Context, channel: ChannelClient.Channel) {
+    /** The phone opened a pipe for adb (WatchSide): carried to and from adb until either side closes. */
+    fun onPipe(c: Context, pipe: Pipe) {
         val app = c.applicationContext
-        val target = channel.path.removePrefix(Watch.ADB)
-        Thread({ serve(app, channel, target) }, "prism-watch-adb-$target").apply { isDaemon = true }.start()
+        val target = pipe.path.removePrefix(Watch.ADB)
+        Thread({ serve(app, pipe, target) }, "prism-watch-adb-$target").apply { isDaemon = true }.start()
     }
 
-    private fun serve(app: Context, channel: ChannelClient.Channel, target: String) {
-        val channels = Wearable.getChannelClient(app)
+    private fun serve(app: Context, pipe: Pipe, target: String) {
         var held = false
         try {
-            val port = port(app, target) ?: throw IOException("adb has no $target port now")
-            val (input, output) = runBlocking {
-                channels.getInputStream(channel).await() to channels.getOutputStream(channel).await()
+            val port = port(app, target) ?: run {
+                runBlocking { pipe.close() }
+                throw IOException("adb has no $target port now")
             }
-            Socket().use { s ->
-                s.connect(InetSocketAddress(AdbAddress.LOOPBACK, port), 5_000)
+            Tunnel.connect(pipe, port) {
                 // Taken: kept from freezing while it lasts.
                 WatchAdbService.opened(app)
                 held = true
-                s.tcpNoDelay = true
                 Log.i(TAG, "the phone → " + (if (port == AdbEndpoint.PORT) "the shell server's endpoint" else "adbd's $target") + " ($port)")
-                splice(input, output, s.getInputStream(), s.getOutputStream(), s, input, output)
             }
         } catch (e: Exception) {
             Log.w(TAG, "the phone → $target: ${e.message}")
         } finally {
-            runCatching { runBlocking { channels.close(channel).await() } }
             if (held) WatchAdbService.closed(app)
         }
-    }
-}
-
-/**
- * Copies [aIn] to [bOut] and [bIn] to [aOut] until one side ends, then closes
- * [closing] so the other copy ends too.
- */
-private fun splice(aIn: InputStream, aOut: OutputStream, bIn: InputStream, bOut: OutputStream, vararg closing: Closeable) {
-    val back = Thread({
-        copy(bIn, aOut)
-        closing.forEach(::closeQuietly)
-    }, "prism-adb-splice").apply { isDaemon = true }
-    back.start()
-    copy(aIn, bOut)
-    closing.forEach(::closeQuietly)
-    back.join(5_000)
-}
-
-private fun copy(from: InputStream, to: OutputStream) {
-    val buffer = ByteArray(64 * 1024)
-    try {
-        while (true) {
-            val n = from.read(buffer)
-            if (n < 0) break
-            to.write(buffer, 0, n)
-            to.flush()
-        }
-    } catch (e: IOException) {
-        // The other side closed.
-    }
-}
-
-private fun closeQuietly(c: Closeable) {
-    try {
-        c.close()
-    } catch (e: IOException) {
-        // Already closed.
     }
 }

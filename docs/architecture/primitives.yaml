@@ -327,6 +327,22 @@ primitives:
       - docs/rocky-v74-migration.md
     adrs: []
 
+  - id: phone-watch-link
+    group: sync
+    name: Phone and watch
+    summary: The one link between the owner's phone and watch, the documents it keeps in sync, and the one place that has the phone do the watch's costly work.
+    code:
+      - shared/src/at/quickme/prism/shared/PairDocument.kt
+      - android/src/at/quickme/prism/watch/Link.kt
+      - android/src/at/quickme/prism/watch/Tunnel.kt
+      - android/src/at/quickme/prism/watch/PairSync.kt
+      - android/src/at/quickme/prism/watch/PhoneTasks.kt
+      - android/src/at/quickme/prism/core/PhoneFirst.kt
+    docs:
+      - docs/android-enrollment.md
+    adrs:
+      - docs/decisions/0010-the-phone-does-the-watchs-costly-work.md
+
   - id: rocky-prism-ffi
     group: sync
     name: Rocky Prism FFI bindings

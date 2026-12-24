@@ -1,11 +1,11 @@
 // The watch's half (Watch.kt): what the phone hands over (the inbox, the
-// settings), the watch's notifications for it, and its requests to the phone,
-// each waiting for the phone's reply.
+// agents, the settings; PairSync.kt), the watch's notifications
+// for it, and its answers to the phone (PhoneTasks.kt).
 //
-// Nothing here runs on a timer: Play services wakes Prism (HubService) when
-// the phone writes the inbox or replies, and the only periodic work on the
-// watch is Metrics' job (hourly while it's off the charger with the screen
-// off) and Signal's while the shell server is down.
+// Nothing here runs on a timer: the link wakes Prism (HubService) when the
+// phone writes or replies, and the only periodic work on the watch is
+// Metrics' job (hourly while it's off the charger with the screen off) and
+// Signal's while the shell server is down.
 
 package at.quickme.prism.watch
 
@@ -17,22 +17,17 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.util.Log
 import at.quickme.prism.Approver
 import at.quickme.prism.Metrics
 import at.quickme.prism.R
 import at.quickme.prism.Settings
 import at.quickme.prism.Updater
+import at.quickme.prism.core.PhoneTask
 import at.quickme.prism.shared.Approval
+import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.Question
 import at.quickme.prism.shell.Pairing
-import com.google.android.gms.wearable.DataEvent
-import com.google.android.gms.wearable.DataEventBuffer
-import com.google.android.gms.wearable.MessageEvent
-import com.google.android.gms.wearable.Wearable
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -41,24 +36,16 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.tasks.await
-import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.ConcurrentHashMap
+import java.io.IOException
 
-object WatchSide {
+object WatchSide : LinkEnd {
     private const val TAG = "PrismWatch"
     private const val PREFS = "watch"
-    private const val INBOX_KEY = "inbox"
-    private const val AGENTS_KEY = "agents"
 
     const val CHANNEL_APPROVALS = "watch-approvals"
     const val CHANNEL_QUESTIONS = "watch-questions"
-
-    /** How long an answer waits for the phone's reply: the phone waits up to 20 s for the workers. */
-    private const val ANSWER_TIMEOUT_MS = 45_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -82,15 +69,12 @@ object WatchSide {
     /** The phone's dictation of the watch's speech (WatchVoice, WatchAssistActivity). */
     val voiceEvents: SharedFlow<VoiceEvent> get() = voice
 
-    private val waiting = ConcurrentHashMap<String, CompletableDeferred<Result>>()
-    private val agentReplies = ConcurrentHashMap<String, CompletableDeferred<AgentReply>>()
-    @Volatile private var metricsReply: CompletableDeferred<MetricsResult>? = null
     @Volatile private var started = false
 
     /**
      * Prism's process on the watch started (an activity, a boot, Play
-     * services): the inbox from storage, the jobs, and the phone asked for
-     * the current inbox once.
+     * services): the inbox from storage, the jobs, what the phone wrote
+     * meanwhile, and the phone asked to look again.
      */
     @JvmStatic
     @Synchronized
@@ -104,26 +88,9 @@ object WatchSide {
         Metrics.schedule(app)
         Updater.schedule(app)
         WatchAdb.start(app)
-        scope.launch {
-            storedSettings(app)
-            send(app, Watch.SYNC, ByteArray(0))
-        }
-    }
-
-    /**
-     * The settings as the phone last wrote them. Play services tells only of
-     * changes, so what an older Prism here didn't know (adb_keys) wouldn't
-     * come again after its update.
-     */
-    private suspend fun storedSettings(app: Context) {
-        val node = phone(app) ?: return
-        try {
-            val item = Wearable.getDataClient(app).getDataItem(Uri.parse("wear://$node${Watch.SETTINGS}")).await()
-            item?.data?.let { settings(app, String(it)) }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "can't read the phone's settings: ${e.message}")
+        scope.launch(Dispatchers.IO) {
+            WatchSync.start(app)
+            Link.send(app, Watch.SHOWING)
         }
     }
 
@@ -148,62 +115,35 @@ object WatchSide {
 
     private fun load(c: Context) {
         val prefs = prefs(c)
-        try {
-            prefs.getString(INBOX_KEY, null)?.let { inboxState.value = WireJson.decodeFromString(Inbox.serializer(), it) }
-            prefs.getString(AGENTS_KEY, null)?.let { agentsState.value = WireJson.decodeFromString(AgentList.serializer(), it) }
-        } catch (e: IllegalArgumentException) {
-            Log.w(TAG, "what the phone told before doesn't parse: ${e.message}")
-        }
+        prefs.getString(Watch.INBOX.name, null)?.let(Watch.INBOX::decode)?.let { inboxState.value = it }
+        prefs.getString(Watch.AGENTS.name, null)?.let(Watch.AGENTS::decode)?.let { agentsState.value = it }
     }
 
     // --- From the phone ---
 
-    /** The phone wrote a DataItem (HubService). */
-    fun onData(c: Context, events: DataEventBuffer) {
-        val app = c.applicationContext
-        start(app)
-        for (e in events) {
-            if (e.type != DataEvent.TYPE_CHANGED) continue
-            val item = e.dataItem
-            val data = item.data ?: continue
-            when (item.uri.path) {
-                Watch.INBOX -> received(app, String(data))
-                Watch.SETTINGS -> settings(app, String(data))
-                Watch.AGENTS -> agentsReceived(app, String(data))
-            }
-        }
-    }
-
-    private fun received(app: Context, json: String) {
-        val inbox = try {
-            WireJson.decodeFromString(Inbox.serializer(), json)
-        } catch (e: IllegalArgumentException) {
-            Log.w(TAG, "the phone's inbox doesn't parse: ${e.message}")
-            return
-        }
-        prefs(app).edit().putString(INBOX_KEY, json).apply()
+    /**
+     * The inbox as the phone's document has it (WatchSync): kept for the next
+     * start, and its notifications with it. The document as it was says
+     * nothing new, though it may still have what was answered here ([gone]).
+     */
+    fun received(app: Context, inbox: Inbox) {
+        val text = Watch.INBOX.encode(inbox)
+        if (prefs(app).getString(Watch.INBOX.name, null) == text) return
+        prefs(app).edit().putString(Watch.INBOX.name, text).apply()
         val before = inboxState.value
         inboxState.value = inbox
         notifications(app, before, inbox)
     }
 
-    private fun agentsReceived(app: Context, json: String) {
-        val list = try {
-            WireJson.decodeFromString(AgentList.serializer(), json)
-        } catch (e: IllegalArgumentException) {
-            Log.w(TAG, "the phone's agents don't parse: ${e.message}")
-            return
-        }
-        prefs(app).edit().putString(AGENTS_KEY, json).apply()
+    /** The agents as the phone's document has them. */
+    fun received(app: Context, list: AgentList) {
+        if (list == agentsState.value) return
+        prefs(app).edit().putString(Watch.AGENTS.name, Watch.AGENTS.encode(list)).apply()
         agentsState.value = list
     }
 
-    private fun settings(app: Context, json: String) {
-        val s = try {
-            WireJson.decodeFromString(WatchSettings.serializer(), json)
-        } catch (e: IllegalArgumentException) {
-            return
-        }
+    /** The settings as the phone's document has them. */
+    fun settings(app: Context, s: WatchSettings) {
         val values = linkedMapOf<String, String?>(
             "relay_url" to s.relayUrl.ifEmpty { null },
             "relay_token" to s.relayToken.ifEmpty { null },
@@ -218,62 +158,35 @@ object WatchSide {
         }
     }
 
-    /** A message from the phone (HubService). */
-    fun onMessage(c: Context, m: MessageEvent) {
+    override fun onMessage(c: Context, path: String, data: ByteArray) {
         start(c)
-        val text = String(m.data)
-        try {
-            when (m.path) {
-                Watch.RESULT -> {
-                    val r = WireJson.decodeFromString(Result.serializer(), text)
-                    waiting.remove(r.id)?.complete(r)
-                }
-                Watch.AGENT_RESULT -> {
-                    val r = WireJson.decodeFromString(AgentReply.serializer(), text)
-                    agentReplies.remove(r.id)?.complete(r)
-                }
-                Watch.ASSIST_UPDATE -> assist.tryEmit(WireJson.decodeFromString(AssistUpdate.serializer(), text))
-                Watch.VOICE_EVENT -> voice.tryEmit(WireJson.decodeFromString(VoiceEvent.serializer(), text))
-                Watch.PAIRING_CODE -> Pairing.code(c, text)
-                Watch.PAIRING_CANCEL -> Pairing.cancel(c)
-                Watch.METRICS_RESULT -> metricsReply?.complete(WireJson.decodeFromString(MetricsResult.serializer(), text))
-            }
-        } catch (e: IllegalArgumentException) {
-            Log.w(TAG, "a message from the phone on ${m.path} doesn't parse: ${e.message}")
+        when {
+            path.startsWith(Watch.TASK_DONE) -> PhoneTasks.answered(path, data)
+            path == Watch.ASSIST_UPDATE -> data.unwire<AssistUpdate>()?.let(assist::tryEmit)
+            path == Watch.VOICE_EVENT -> data.unwire<VoiceEvent>()?.let(voice::tryEmit)
+            path == Watch.PAIRING_CODE -> Pairing.code(c, String(data))
+            path == Watch.PAIRING_CANCEL -> Pairing.cancel(c)
         }
+    }
+
+    override fun onPipe(c: Context, pipe: Pipe) {
+        when {
+            pipe.path.startsWith(Watch.ADB) -> WatchAdb.onPipe(c, pipe)
+            pipe.path.startsWith(Watch.SPEECH) -> WatchSpeech.onPipe(c, pipe)
+        }
+    }
+
+    override fun onDocument(c: Context, path: String, data: ByteArray) {
+        start(c)
+        WatchSync.onDocument(c, path, data)
     }
 
     // --- To the phone ---
 
-    /** Asks the phone to write the inbox and the agents again (a screen of them opened). */
-    fun sync(c: Context) {
+    /** A screen of the inbox or the agents opened: the phone looks at them again. */
+    fun showing(c: Context) {
         val app = c.applicationContext
-        scope.launch { send(app, Watch.SYNC, ByteArray(0)) }
-    }
-
-    /** The phone this watch is paired with, when it is connected (Bluetooth, or Wi-Fi through the cloud). */
-    suspend fun phone(c: Context): String? = try {
-        val nodes = Wearable.getNodeClient(c).connectedNodes.await()
-        (nodes.firstOrNull { it.isNearby } ?: nodes.firstOrNull())?.id
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        Log.w(TAG, "no phone: ${e.message}")
-        null
-    }
-
-    /** Sends a message to the phone; false when there is none connected or it didn't go. */
-    suspend fun send(c: Context, path: String, data: ByteArray): Boolean {
-        val node = phone(c) ?: return false
-        return try {
-            Wearable.getMessageClient(c).sendMessage(node, path, data).await()
-            true
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "can't reach the phone on $path: ${e.message}")
-            false
-        }
+        scope.launch { Link.send(app, Watch.SHOWING) }
     }
 
     private val pairingOrder = Mutex()
@@ -285,21 +198,8 @@ object WatchSide {
             pairingOrder.withLock {
                 val s = Pairing.state
                 val p = WatchPairing(s.phase.name, s.text, open = s.port != null)
-                if (!send(c, Watch.PAIRING, WireJson.encodeToString(WatchPairing.serializer(), p).toByteArray())) Pairing.noPhone()
+                if (!Link.send(c, Watch.PAIRING, wire<WatchPairing>().encode(p))) Pairing.noPhone()
             }
-        }
-    }
-
-    /** Sends an answer and waits for the phone's [Result]: what went wrong, or null. */
-    private suspend fun ask(c: Context, id: String, path: String, data: ByteArray): String? {
-        val reply = CompletableDeferred<Result>()
-        waiting[id] = reply
-        try {
-            if (!send(c, path, data)) return "The phone isn't connected."
-            val r = withTimeoutOrNull(ANSWER_TIMEOUT_MS) { reply.await() } ?: return "The phone didn't answer in time."
-            return r.error
-        } finally {
-            waiting.remove(id, reply)
         }
     }
 
@@ -314,38 +214,35 @@ object WatchSide {
         agent: String,
         action: String,
         text: String = "",
-        id: String = java.util.UUID.randomUUID().toString(),
-    ): AgentReply {
-        val reply = CompletableDeferred<AgentReply>()
-        agentReplies[id] = reply
-        try {
-            val r = AgentRequest(id, agent, action, text)
-            if (!send(c, Watch.AGENT, WireJson.encodeToString(AgentRequest.serializer(), r).toByteArray())) {
-                return AgentReply(id, "The phone isn't connected.", retry = true)
-            }
-            return withTimeoutOrNull(ANSWER_TIMEOUT_MS) { reply.await() } ?: AgentReply(id, "The phone didn't answer in time.", retry = true)
-        } finally {
-            agentReplies.remove(id, reply)
-        }
+        id: String = PrismClient.requestId(),
+    ): AgentReply = try {
+        PhoneTasks.run(c, PhoneTasks.AGENT, AgentRequest(id, agent, action, text))
+    } catch (e: IOException) {
+        AgentReply(e.message, retry = true)
+    }
+
+    /** Has the phone answer: what went wrong, or null. */
+    private suspend fun <I> answer(c: Context, task: PhoneTask<Context, I, String?>, answer: I): String? = try {
+        PhoneTasks.run(c, task, answer)
+    } catch (e: IOException) {
+        e.message
     }
 
     /** Approves (with the watch key's [signature]) or denies [approval] through the phone. */
     suspend fun answer(c: Context, approval: Approval, approve: Boolean, signature: String?): String? {
-        val a = ApprovalAnswer(approval.id, approve, signature)
-        val error = ask(c, approval.id, Watch.APPROVAL, WireJson.encodeToString(ApprovalAnswer.serializer(), a).toByteArray())
+        val error = answer(c, PhoneTasks.APPROVAL, ApprovalAnswer(approval.id, approve, signature))
         if (error == null) gone(c, approval = approval.id)
         return error
     }
 
     /** Answers [question] through the phone ([answers]: an item's id to the labels or one text). */
     suspend fun answer(c: Context, question: Question, answers: Map<String, List<String>>): String? {
-        val q = QuestionAnswer(question.id, answers)
-        val error = ask(c, question.id, Watch.QUESTION, WireJson.encodeToString(QuestionAnswer.serializer(), q).toByteArray())
+        val error = answer(c, PhoneTasks.QUESTION, QuestionAnswer(question.id, answers))
         if (error == null) gone(c, question = question.id)
         return error
     }
 
-    /** Answered here: off the inbox and its notification now, before the phone's next write says so. */
+    /** Answered here: off the inbox and its notification now, before the phone's document says so. */
     private fun gone(c: Context, approval: String? = null, question: String? = null) {
         val before = inboxState.value
         val now = before.copy(
@@ -354,25 +251,6 @@ object WatchSide {
         )
         inboxState.value = now
         notifications(c.applicationContext, before, now)
-    }
-
-    /**
-     * The watch's metrics to the phone, which pushes them (Metrics.push on
-     * the watch, on its job's thread): the HTTP status as the phone saw it,
-     * or -1 when there was no phone or no answer.
-     */
-    @JvmStatic
-    fun pushMetrics(c: Context, body: ByteArray): Int = runBlocking {
-        val reply = CompletableDeferred<MetricsResult>()
-        metricsReply = reply
-        try {
-            if (!send(c, Watch.METRICS, body)) return@runBlocking -1
-            val r = withTimeoutOrNull(90_000) { reply.await() } ?: return@runBlocking -1
-            // The endpoint's status, so a 4xx isn't retried for ever (Metrics.push).
-            if (r.error == null) 200 else r.code
-        } finally {
-            metricsReply = null
-        }
     }
 
     // --- Notifications ---
