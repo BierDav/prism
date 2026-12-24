@@ -1,6 +1,7 @@
 // The screens beside the main one: an alert (AlertScreen), the approval
 // screen (ApproveActivity), a ringing subscription (RingActivity), NetBird (NetbirdActivity),
-// shell access (ShellActivity) and an app's request for it (PermissionActivity).
+// shell access (ShellActivity) and an app's request for it (PermissionActivity),
+// and what the assistant may do in other apps (AppActionsActivity).
 
 package at.quickme.prism.previews
 
@@ -9,11 +10,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.tooling.preview.Preview
 import at.quickme.prism.AlertContent
+import at.quickme.prism.AppActionsContent
 import at.quickme.prism.ApproveScreen
 import at.quickme.prism.HotspotContent
 import at.quickme.prism.HotspotState
 import at.quickme.prism.NetbirdContent
 import at.quickme.prism.Sample
+import at.quickme.prism.assistant.core.ActionApp
+import at.quickme.prism.assistant.core.AppFunction
 import at.quickme.prism.shell.Pairing
 import at.quickme.prism.shell.PermissionContent
 import at.quickme.prism.shell.ShellContent
@@ -96,6 +100,32 @@ private fun HotspotPreview() = Themed {
     HotspotContent(
         HotspotState("normal", on = true, info = remember { Sample.hotspot() }, error = null, shell = true),
         busy = null, notice = null, onKeepOn = {}, onTurnOn = {}, onTurnOff = {}, onSave = {}, onShell = {}, onBack = {},
+    )
+}
+
+/** Other apps' actions: through the shell, one app allowed. */
+@ScreenPreviews
+@Composable
+private fun AppActionsPreview() = Themed {
+    fun app(label: String, pkg: String, allowed: Boolean, vararg names: String) =
+        ActionApp(pkg, label, allowed, names.map { AppFunction(pkg, "$pkg.Actions#$it") })
+    AppActionsContent(
+        listOf(
+            app("Lantern", "com.example.lantern", true, "searchFilms", "play", "continueWatching", "listDevices", "pause"),
+            app("Paper Notes", "com.example.notes", false, "addNote", "searchNotes"),
+        ),
+        problem = null, throughShell = true, onThroughShell = {}, onAllow = { _, _ -> }, onAndroid = {}, onBack = {},
+    )
+}
+
+/** … and as it is until the owner switches the way through the shell on. */
+@Preview(name = "off", device = PHONE)
+@Composable
+private fun AppActionsOffPreview() = Themed {
+    AppActionsContent(
+        null,
+        problem = "Android lets only the assistants on its own list use other apps' actions, and Prism isn't on it.",
+        throughShell = false, onThroughShell = {}, onAllow = { _, _ -> }, onAndroid = {}, onBack = {},
     )
 }
 

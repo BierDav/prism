@@ -63,6 +63,10 @@ object Tools {
     const val DELETE_SUBSCRIPTION = "delete_subscription"
     const val INTEGRATION_TOOLS = "integration_tools"
     const val INTEGRATION_CALL = "integration_call"
+    const val APP_ACTIONS = "app_actions"
+    const val APP_ACTION_RUN = "app_action_run"
+    /** Not the model's: the switch on an app's card and settings page (Toggles). */
+    const val APP_ACTIONS_ALLOW = "app_actions_allow"
 
     const val BROWSER_OPEN = "browser_open"
     const val BROWSER_READ = "browser_read"
@@ -77,6 +81,10 @@ object Tools {
 
     /** Whether [tool] drives the browser (assistant/BrowserTools.kt): a turn that does gets more rounds (Harness). */
     fun isBrowser(tool: String): Boolean = tool.startsWith("browser_")
+
+    /** Whether [tool] is an app's own action offered directly (AppActionCatalog.kt: DirectActions). */
+    fun isAppAction(tool: String): Boolean =
+        tool == APP_ACTION_RUN || (tool.startsWith(DirectActions.PREFIX) && tool != APP_ACTIONS && tool != APP_ACTIONS_ALLOW)
 
     /** What the transcript says while [tool] runs with [args]. */
     fun label(tool: String, args: JsonObject = JsonObject(emptyMap())): String {
@@ -120,6 +128,8 @@ object Tools {
             WEB_FETCH -> "Reading the page"
             INTEGRATION_TOOLS -> s("query")?.let { "Looking for tools: $it" } ?: "Looking at connected accounts"
             INTEGRATION_CALL -> s("tool")?.let { "Using ${it.substringBefore("__")}: ${it.substringAfter("__").replace('_', ' ')}" } ?: "Using a connected account"
+            APP_ACTIONS -> s("app")?.let { "Looking at what $it can do" } ?: "Looking at what your apps can do"
+            APP_ACTION_RUN -> s("action")?.let { "Using an app: ${words(it.substringAfterLast('/').substringAfterLast('#'))}" } ?: "Using an app"
             WAIT_FOR -> "Waiting for the T3 agent"
             LIST_WAITS -> "Looking at what I wait for"
             CANCEL_WAIT -> "Stopping a wait"
@@ -138,9 +148,13 @@ object Tools {
             BROWSER_WAIT -> "Waiting for the page"
             BROWSER_SHOW -> "Showing you the page"
             BROWSER_CLOSE -> "Closing the browser"
-            else -> tool.replace('_', ' ')
+            else -> if (isAppAction(tool)) "Using ${tool.removePrefix(DirectActions.PREFIX).replace('_', ' ')}" else tool.replace('_', ' ')
         }
     }
+
+    /** "searchFilms" as "search films". */
+    private fun words(name: String): String =
+        AppActionText.line(name, 60).replace(Regex("([a-z0-9])([A-Z])"), "$1 $2").replace('_', ' ').lowercase()
 
     /** What [tool] is about in a word or two, for a folded turn's summary ("Flashlight, Weather"). */
     fun noun(tool: String): String = when (tool) {
@@ -168,9 +182,10 @@ object Tools {
         SHOW_MAP -> "Map"
         WEB_SEARCH, WEB_FETCH -> "Web"
         INTEGRATION_TOOLS, INTEGRATION_CALL -> "Accounts"
+        APP_ACTIONS -> "Apps"
         WAIT_FOR, LIST_WAITS, CANCEL_WAIT -> "Wait"
         LIST_SUBSCRIPTIONS, TEST_SUBSCRIPTION, CREATE_SUBSCRIPTION, DELETE_SUBSCRIPTION -> "Subscription"
-        else -> tool.replace('_', ' ').replaceFirstChar { it.uppercaseChar() }
+        else -> if (isAppAction(tool)) "Apps" else tool.replace('_', ' ').replaceFirstChar { it.uppercaseChar() }
     }
 
     /** [tool]'s Material Symbols (Rounded) icon, as the transcript's tool lines draw it. */
@@ -199,9 +214,10 @@ object Tools {
         WEB_SEARCH -> "travel_explore"
         WEB_FETCH -> "article"
         INTEGRATION_TOOLS, INTEGRATION_CALL -> "hub"
+        APP_ACTIONS -> "apps"
         WAIT_FOR, LIST_WAITS, CANCEL_WAIT -> "hourglass_top"
         LIST_SUBSCRIPTIONS, TEST_SUBSCRIPTION, CREATE_SUBSCRIPTION, DELETE_SUBSCRIPTION -> "notifications_active"
-        else -> "build"
+        else -> if (isAppAction(tool)) "apps" else "build"
     }
 }
 

@@ -337,6 +337,12 @@ wakes Messages when the bridge says the phone doesn't answer and asks the
 owner to pair again when it was unpaired (`Gmessages.kt`,
 `docs/gmessages-bridge.md`).
 
+**App actions.** The assistant finds and runs what other apps offer through
+Android's AppFunctions (search a media app and play a film on the TV), app by
+app as the owner allows them on the Phone tab. Android doesn't let Prism use
+them itself; the way through Prism's shell is off until the owner switches it
+on (`docs/app-actions.md`).
+
 **Google Home.** The assistant lists the owner's Google Home devices and switches their lights, plugs and switches (home_devices, home_control) through the CLIProxy MCP gateway's `googlehome` server, so Google Home is connected there, not on the phone (ADR 0004, `assistant/core/GatewayHome.kt`). A plain request ("Turn LED off and main light on", "alle Lichter an") runs on the phone without a model (`assistant/core/HomeRequest.kt`), and every answer says device by device what Google Home confirms, never "on" for a light that didn't change. A change runs without asking (ADR 0006) and leaves a compact card in the conversation: a quick-settings tile for each device it touched with its state (a tap switches it, a swipe across dims it, both at once without waiting for Google), and Undo, which puts everything back as it was before (`assistant/core/HomeCard.kt`).
 
 The calls, their objects and the push stream are `shared/`'s

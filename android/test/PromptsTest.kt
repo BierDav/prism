@@ -57,6 +57,7 @@ class PromptsTest {
         battery = "64%, not charging",
         matrix = true,
         screen = "Under the overlay the owner has Chrome open (orf.at).",
+        appActions = true,
     )
 
     private val earlier = "Owner: Turn all the lights on.\nPrism: Done: Dresser, Bedroom Light, Table Led on."

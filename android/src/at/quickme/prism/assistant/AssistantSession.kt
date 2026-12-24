@@ -220,11 +220,12 @@ class AssistantSession(
             failed = true,
         )
         val m = matrix.also { matrixClient = it }
-        val phone = phoneTools(context, ScreenCapture.None, TurnGuard.turn(null)).filterNot { it.name == Tools.SCREENSHOT }
+        val guard = TurnGuard.turn(null)
+        val phone = phoneTools(context, ScreenCapture.None, guard).filterNot { it.name == Tools.SCREENSHOT }
         val delegates = phone + homeTools(app) + matrixTools(m) +
             t3Agents { requestId, start -> coordinator.withLaunchFiles(id, requestId, coordinator.liveFiles(camera), start) } + webTools(app) +
-            waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app) + mapTool()
-        val tools = listOf(prismRunTool(delegates), statusTool()) + liveTools + browserTools(app) { context } +
+            waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app) + mapTool() + appActions(guard)
+        val tools = listOf(prismRunTool(delegates), statusTool()) + appTools(guard) + liveTools + browserTools(app) { context } +
             uiTools({ ref -> transcript.modelSurface(ref) }, { ref -> transcript.surface(ref)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
         val harness = Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
@@ -238,6 +239,7 @@ class AssistantSession(
                         battery = batteryText(app),
                         matrix = m.configured,
                         call = AudioContext.now(app).describe(),
+                        appActions = AppActions.offered(app),
                     ),
                 ) + SystemPrompt.LIVE_DELEGATE
             },
@@ -374,6 +376,16 @@ class AssistantSession(
                 // Not connected, offline: Level 1 finds out when it needs them.
             }
         }
+        // What the allowed apps offer, so the turn has their tools.
+        turnScope.launch(Dispatchers.IO) {
+            try {
+                AppActions.warm(app)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // No way to them now: app_actions says why when it is asked.
+            }
+        }
     }
 
     private val matrix get() = PhoneIndex.matrixClient(app)
@@ -395,8 +407,8 @@ class AssistantSession(
                 coordinator.withLaunchFiles(turn.conversation, requestId, coordinator.handoffFiles(turn), start)
             }
             val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + home + chat + t3Agents(launchFiles) + webTools(app) +
-                waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app) + mapTool()
-            listOf(prismRunTool(delegates), statusTool()) + ThreadTools(app).chatTools() +
+                waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app) + mapTool() + appActions(guard)
+            listOf(prismRunTool(delegates), statusTool()) + appTools(guard) + ThreadTools(app).chatTools() +
                 browserTools(app) { context } +
                 uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
         } else {
@@ -410,7 +422,10 @@ class AssistantSession(
                 // The owner's accounts through CLIProxy MCP: "make me an
                 // appointment and email Papa" is the quick tier's to do,
                 // not something to refuse as read-only.
-                gatewayTools(app) + mapTool()
+                gatewayTools(app) + mapTool() +
+                // What the phone's apps offer: "play the one where the boy is
+                // left home alone" is found on the web, then in the app.
+                appActions(guard)
             // The owner's T3 threads (read, message, watch, their status
             // in the chat) are the quick tier's too: only new work on a
             // computer goes on to T3.
@@ -419,7 +434,7 @@ class AssistantSession(
                 phone.firstOrNull { it.name == Tools.SCREENSHOT && turnCapture != ScreenCapture.None },
                 escalationTool(turn),
                 statusTool(),
-            ) + ThreadTools(app).chatTools()
+            ) + appTools(guard) + ThreadTools(app).chatTools()
         }
         return Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
@@ -433,6 +448,7 @@ class AssistantSession(
                     matrix = m.configured,
                     background = turn.background,
                     call = AudioContext.now(app).describe(),
+                    appActions = AppActions.offered(app),
                     screen = screen,
                 )
                 if (turn.background) SystemPrompt.build(state) else SystemPrompt.quickAnswer(state)
@@ -450,6 +466,14 @@ class AssistantSession(
      */
     private fun t3Agents(launchFiles: LaunchFiles) =
         t3Tools(app, launchFiles).filterNot { it.name == Tools.LIST_T3 || it.name == Tools.SEND_T3 }
+
+    /** Finding and running what other apps offer (AppActionTools.kt), in prism_run; none while Prism has no way to it. */
+    private fun appActions(guard: TurnGuard): List<AssistantTool> =
+        if (AppActions.offered(app)) appActionTools(AppActions.host(app, guard)) else emptyList()
+
+    /** The allowed apps' actions as tools of their own. */
+    private fun appTools(guard: TurnGuard): List<AssistantTool> =
+        if (AppActions.offered(app)) directActionTools(AppActions.host(app, guard)) else emptyList()
 
     private fun prismRunTool(delegates: List<AssistantTool>): AssistantTool =
         buildPrismRunTool(delegates)
@@ -942,7 +966,7 @@ class AssistantSession(
         if (card.on == on) return null
         val (name, args) = Toggles.call(card, on) ?: return "This switch can't be changed from here."
         // The owner's own hand: nothing to confirm.
-        val tool = (phoneTools(context, capture, TurnGuard.BY_HAND) + homeTools(app)).firstOrNull { it.name == name } ?: return "This switch can't be changed from here."
+        val tool = (phoneTools(context, capture, TurnGuard.BY_HAND) + homeTools(app) + AppActions.switchTool(app)).firstOrNull { it.name == name } ?: return "This switch can't be changed from here."
         val mine = conversationId
         return try {
             val output = tool.run(Args(args))
@@ -1500,6 +1524,8 @@ internal val PRISM_RUN_TEXT_ONLY_TOOLS = setOf(
     Tools.CANCEL_WAIT,
     Tools.INTEGRATION_TOOLS,
     Tools.INTEGRATION_CALL,
+    // Not app_action_run: it may show the card that allows an app, or open the app's screen.
+    Tools.APP_ACTIONS,
 )
 
 /**

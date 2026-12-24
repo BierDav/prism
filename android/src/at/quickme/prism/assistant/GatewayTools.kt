@@ -171,7 +171,7 @@ internal object Integrations {
 }
 
 /** The arguments the model gave: an object, or JSON text of one. */
-private fun Args.objectArg(name: String): JsonObject = when (val v = json[name]) {
+internal fun Args.objectArg(name: String): JsonObject = when (val v = json[name]) {
     null -> JsonObject(emptyMap())
     is JsonObject -> v
     is JsonPrimitive -> v.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { text ->

@@ -38,6 +38,9 @@ object PrismSdkAliases {
         // The owner's connected accounts (Gmail, Calendar, Contacts, mail, Moodle, …) and Prism MCP
         "integrations.tools" to Tools.INTEGRATION_TOOLS,
         "integrations.call" to Tools.INTEGRATION_CALL,
+        // What the phone's apps offer (Android's AppFunctions)
+        "apps.actions" to Tools.APP_ACTIONS,
+        "apps.run" to Tools.APP_ACTION_RUN,
         // Messages / Matrix (the owner's account through the MCP gateway)
         "matrix.rooms" to Tools.MATRIX_ROOMS,
         "matrix.read" to Tools.MATRIX_READ,
