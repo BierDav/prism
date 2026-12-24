@@ -93,7 +93,7 @@ internal fun mapTool(maps: MapCheck): AssistantTool = object : AssistantTool(
 }
 
 /** What the model is told about a map it shows, by show_map or show_ui: [icons] are the names a pin can have, [route] finds a line's way. */
-internal class MapCheck(private val icons: () -> Set<String>, private val route: suspend (MapParts.Line) -> MapParts.Route) {
+internal class MapCheck(private val icons: suspend () -> Set<String>, private val route: suspend (MapParts.Line) -> MapParts.Route) {
     constructor(app: Context) : this({ ChatLabeler.iconNames(app).toSet() }, { MapRoutes.of(app, it) })
 
     /** A sentence for each route on [content]; throws when a pin's icon doesn't exist. */
