@@ -210,6 +210,7 @@ private fun Home(
                     alerts, padding, show, onOpen = nav::openAlert, selected = nav.alert,
                     notifications = subscriptions.list,
                     onDismiss = { ids -> scope.launch { subscriptions.dismiss(context, ids, show) } },
+                    onDecide = { approve, dismiss -> scope.launch { subscriptions.decide(context, approve, dismiss, show) } },
                 )
                 Tab.Machines -> {
                     MachinesPoll(machines)

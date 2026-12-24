@@ -419,7 +419,8 @@ final class PrismStore: ObservableObject {
         let gone = Set(ids)
         if let list = subscriptions {
             subscriptions = SubscriptionList(
-                subscriptions: list.subscriptions, events: list.events.filter { !gone.contains($0.id) })
+                subscriptions: list.subscriptions, events: list.events.filter { !gone.contains($0.id) },
+                actions: list.actions)
         }
         UNUserNotificationCenter.current().removeDeliveredNotifications(
             withIdentifiers: ids.map { PushKt.subscriptionNotificationTag(eventId: $0) })
@@ -804,7 +805,7 @@ final class PrismStore: ObservableObject {
                 timezone: "Europe/Vienna", urgency: urgency, enabled: enabled, createdBy: "david-pixel",
                 createdAt: ago(60 * 24 * 9), updatedAt: ago(60 * 24 * 2), lastRunAt: ago(lastRun), lastStatus: status,
                 lastError: error, lastLog: log, nextRunAt: enabled ? now + Int64(next * 60) : 0, runs: runs,
-                failures: failures, fired: fired)
+                failures: failures, fired: fired, config: [:], access: [], accessDigest: "")
         }
         let t3skills = """
             // Theo's t3skills: notify on every new commit on the default branch.
@@ -860,6 +861,6 @@ final class PrismStore: ObservableObject {
                 SubscriptionEvent(
                     id: "e3", subscriptionId: "s3", title: "The 7:42 to Linz is 12 minutes late", body: "Now leaving 7:54 from track 8.",
                     url: "", urgency: Urgency.shared.URGENT, at: ago(60 * 26), source: ""),
-            ])
+            ], actions: [])
     }
 }

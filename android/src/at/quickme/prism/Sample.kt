@@ -13,6 +13,7 @@ import android.content.pm.ApplicationInfo
 import at.quickme.prism.netbird.Netbird
 import at.quickme.prism.shell.Protocol
 import at.quickme.prism.shell.ShellApps
+import at.quickme.prism.shared.ActionDecision
 import at.quickme.prism.shared.ActivityItem
 import at.quickme.prism.shared.Agent
 import at.quickme.prism.shared.AgentActivity
@@ -44,6 +45,8 @@ import at.quickme.prism.shared.QuestionOption
 import at.quickme.prism.shared.RunningThread
 import at.quickme.prism.shared.Reasoning
 import at.quickme.prism.shared.Subscription
+import at.quickme.prism.shared.SubscriptionAccess
+import at.quickme.prism.shared.SubscriptionAction
 import at.quickme.prism.shared.SubscriptionDraft
 import at.quickme.prism.shared.SubscriptionEvent
 import at.quickme.prism.shared.SubscriptionList
@@ -464,9 +467,29 @@ for (const i of r.json().incidents) {
 }
 state.open = open;"""
 
+    private const val WEEK_SCRIPT = """// The coming days from the timetable: buses and when to get up.
+const plan = tools.read(config.timetable);
+fresh(plan.generatedAt, { hours: 36 }, "The timetable");
+for (const day of plan.days) propose({ key: "alarm:" + day.date, title: "Get up", ring: true, at: day.leave - 3600 });"""
+
     private fun initialSubscriptions(): List<Subscription> {
         val now = now()
         return listOf(
+            Subscription(
+                "sub-week", "School week", "Buses and alarms from the timetable", WEEK_SCRIPT, "0 6-21 * * *",
+                "Europe/Vienna", Urgency.NORMAL, true, "david-pixel", now - 3 * 86400, now - 3 * 86400,
+                lastRunAt = now - 25 * 60, lastStatus = "ok", nextRunAt = now + 35 * 60, runs = 48, fired = 2,
+                config = buildJsonObject { put("timetable", "timetable__lessons") },
+                access = listOf(
+                    SubscriptionAccess("ac-read", "read", "timetable__lessons", allowed = true),
+                    SubscriptionAccess("ac-calendar", "apply", "google__manage_event", buildJsonObject {
+                        put("action", "create")
+                        put("calendar_id", "primary")
+                    }),
+                    SubscriptionAccess("ac-ring", "ring"),
+                ),
+                accessDigest = "sample",
+            ),
             Subscription(
                 "sub-t3skills", "Theo's t3skills", "Tell me when Theo updates t3skills", T3SKILLS_SCRIPT, "*/30 * * * *",
                 "Europe/Vienna", Urgency.NORMAL, true, "david-pixel", now - 6 * 86400, now - 6 * 86400,
@@ -507,11 +530,35 @@ state.open = open;"""
         )
     }
 
+    private var actions: List<SubscriptionAction>? = null
+
+    private fun actionsNow(): List<SubscriptionAction> = actions ?: run {
+        val now = now()
+        listOf(
+            SubscriptionAction("act-1", "sub-week", "bus:out", "tool", "Tomorrow 07:04: Bus 12 to school", "Arrives 07:46.", "google__manage_event",
+                buildJsonObject {
+                    put("action", "create")
+                    put("calendar_id", "primary")
+                    put("summary", "Bus 12: Home → School")
+                    put("start_time", "2027-01-11T07:04:00+01:00")
+                }, revision = "r1", state = "pending"),
+            SubscriptionAction("act-2", "sub-week", "alarm", "ring", "Get up: Bus 12 at 07:04", "Mathematics starts at 08:00.",
+                at = now + 13 * 3600, revision = "r1", state = "pending"),
+            SubscriptionAction("act-3", "sub-week", "alarm:2", "ring", "Get up: Bus 12 at 08:34", "IoT starts at 09:50.",
+                at = now + 38 * 3600, revision = "r1", state = "approved", approvedBy = "david-pixel"),
+            SubscriptionAction("act-4", "sub-week", "todo", "tool", "To-do: study for Networks", "The exam is on 22 January.", "tasks__create_task",
+                buildJsonObject {
+                    put("list", "School")
+                    put("title", "Study for Networks")
+                }, revision = "r1", state = "unknown", error = "The tool gateway did not answer in time. Check whether it was done."),
+        ).also { actions = it }
+    }
+
     /** The notifications dismissed in this sample session. */
     private val dismissedEvents = mutableSetOf<String>()
 
     internal fun subscriptionList(): SubscriptionList =
-        SubscriptionList(subscriptionsNow().toList(), initialEvents().filter { it.id !in dismissedEvents })
+        SubscriptionList(subscriptionsNow().toList(), initialEvents().filter { it.id !in dismissedEvents }, actionsNow())
 
     /** A dry run as the leader would answer it: the script's first line logged, and one notification if it calls notify(). */
     private fun subscriptionTest(script: String): SubscriptionTest = SubscriptionTest(
@@ -567,6 +614,22 @@ state.open = open;"""
                     val dismissed = ids.toSet().count { it in shown }
                     dismissedEvents.addAll(ids)
                     buildJsonObject { put("dismissed", dismissed) }
+                }
+                r.method == "POST" && path == "/v1/subscriptions/actions/decide" -> {
+                    val approve = body?.get("approve")?.jsonArray.orEmpty().map { it.jsonObject["id"]!!.jsonPrimitive.content }
+                    val dismiss = body?.get("dismiss")?.jsonArray.orEmpty().map { it.jsonPrimitive.content }
+                    actions = actionsNow().filter { it.id !in dismiss }.map { if (it.id in approve) it.copy(state = "approved", error = "") else it }
+                    buildJsonObject { put("decision", encode(ActionDecision(approve, dismiss))) }
+                }
+                r.method == "PUT" && path.startsWith("/v1/subscriptions/") && path.endsWith("/access") -> {
+                    val id = subscriptionId(path)
+                    val allowed = body?.get("allowed")?.jsonArray.orEmpty().map { it.jsonPrimitive.content }
+                    val list = subscriptionsNow()
+                    val i = list.indexOfFirst { it.id == id }
+                    if (i < 0) null else {
+                        list[i] = list[i].copy(access = list[i].access.map { it.copy(allowed = it.id in allowed) })
+                        buildJsonObject { put("subscription", encode(list[i])) }
+                    }
                 }
                 r.method == "POST" && path == "/v1/subscriptions/test" ->
                     buildJsonObject { put("test", encode(subscriptionTest(field("script")))) }

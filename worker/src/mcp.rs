@@ -36,9 +36,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use rocky_prism::{
-    AGENT_STATUS_MIN_INTERVAL_SECS, AgentStatusRow, MAX_SCRIPT_BYTES, MAX_STATE_BYTES, PrismError,
-    StatusWrite, SubscriptionRow, SubscriptionView, check_subscription, retry_unavailable,
-    sha256_hex,
+    AGENT_STATUS_MIN_INTERVAL_SECS, Access, AgentStatusRow, MAX_SCRIPT_BYTES, MAX_STATE_BYTES,
+    PrismError, StatusWrite, SubscriptionActionRow, SubscriptionRow, SubscriptionView,
+    check_options, check_subscription, retry_unavailable, sha256_hex,
 };
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Maximum JSON-RPC request body accepted on `/mcp`.
 pub(crate) const MAX_MCP_BODY_BYTES: usize = 256 << 10;
 
-const DEFAULT_TIMEZONE: &str = "Europe/Vienna";
+pub(crate) const DEFAULT_TIMEZONE: &str = "Europe/Vienna";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
     "2024-11-05",
     "2025-03-26",
@@ -55,13 +55,24 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
     "2026-07-28",
 ];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
+/// How long `subscriptions_list` still shows an action that is over.
+const ACTION_LIST_SECS: i64 = 7 * 24 * 60 * 60;
 
 const SCRIPT_API_SUMMARY: &str = "Plain synchronous JavaScript (QuickJS, ES2023; no await, promises, timers, or modules). \
 Globals: `state` (persistent JSON object <= 64 KiB, starts as `{}`), \
 `fetch(url, {method, headers, body})` -> `{status, ok, headers, text, json()}` (public http/https only, max 20/run), \
-`notify({title, body, url, urgency})` or `notify(title, body)` (max 5/run), \
+`notify({title, body, url, urgency, key})` or `notify(title, body)` (max 5/run; a key is notified about once), \
 `log(...)`/`console.log(...)`, `now` (unix seconds), `first` (true on first run). \
-Max 30 s per run; throwing fails the run and keeps old state.";
+For automations: `config` (the subscription's config object), \
+`tools.read(tool, args)` (a read-only tool of the owner's gateway the subscription has `read` access to), \
+`write({instructions, about})` -> text by Prism's text model (max 5/run; different each time, so keep it in `state`), \
+`propose({key, title, detail, tool, arguments, at, expires})` (a tool call for the owner to approve; the key names the thing to do, so propose \
+everything that should be done on every run: it is asked and done once, and withdrawn when a run no longer proposes it) or \
+`propose({key, title, detail, ring: true, at})` (rings the phone at `at`), \
+`action(key)` -> `{state, result, arguments}` or null, \
+`time.at(text)`/`time.local(t)` -> `{date, time, weekday, iso}`/`time.before(t, {days, hours, minutes})`/`time.after(...)` in the subscription's time zone, \
+`fresh(t, {hours}, what)` (throws when t is missing or older). \
+Max 30 s per run; throwing fails the run, keeps old state and changes no proposal: throw on missing or stale data.";
 
 const SERVER_INSTRUCTIONS: &str = "Prism MCP server for the owner's personal infrastructure: \
 `subscriptions_*` manage scheduled 'notify me when' QuickJS watchers, \
@@ -436,7 +447,7 @@ fn tool_definitions(caller: &Caller) -> Vec<Value> {
     let mut tools = vec![
         json!({
             "name": "subscriptions_list",
-            "description": "List the owner's active Prism subscriptions ('notify me when' scheduled watchers) with their IDs, schedules, timezones, urgency, scripts, and last run status.",
+            "description": "List the owner's active Prism subscriptions ('notify me when' scheduled watchers and automations) with their IDs, schedules, timezones, urgency, scripts, config, access and last run status, and the actions they proposed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -446,7 +457,7 @@ fn tool_definitions(caller: &Caller) -> Vec<Value> {
         json!({
             "name": "subscriptions_test",
             "description": format!(
-                "Dry-run a subscription QuickJS script once without sending real notifications or saving state. Returns ok, error, logs, notifications it would send, resulting state, and durationMs. Always test before subscriptions_save. {SCRIPT_API_SUMMARY}"
+                "Dry-run a subscription QuickJS script once without sending real notifications, saving state or doing anything it proposes. Returns ok, error, logs, notifications it would send, the actions it proposes with what a real run would do with each (outcome: asks, automatic, or its state), resulting state, and durationMs. Always test before subscriptions_save. Give script, or id to preview a saved subscription as it stands. {SCRIPT_API_SUMMARY}"
             ),
             "inputSchema": {
                 "type": "object",
@@ -455,11 +466,30 @@ fn tool_definitions(caller: &Caller) -> Vec<Value> {
                         "type": "string",
                         "description": "JavaScript source to dry-run in QuickJS."
                     },
+                    "id": {
+                        "type": "string",
+                        "description": "Instead of script: a saved subscription, with its config, access, state and actions."
+                    },
                     "state": {
-                        "description": "Optional starting state JSON object (or JSON object string); defaults to {}."
+                        "description": "Optional starting state JSON object (or JSON object string); defaults to {} (or the saved one's)."
+                    },
+                    "config": {
+                        "type": "object",
+                        "description": "The script's `config` (default {}, or the saved one's)."
+                    },
+                    "timezone": {
+                        "type": "string",
+                        "description": format!("IANA timezone `time` works in (default '{DEFAULT_TIMEZONE}').")
+                    },
+                    "now": {
+                        "type": "integer",
+                        "description": "Run as if at this time (unix seconds)."
+                    },
+                    "fixtures": {
+                        "type": "object",
+                        "description": "Run on these answers only, reaching neither the internet nor any tool: {tools: {name: [{arguments?, result | error}]}, fetch: {url: {status?, body}}, write: [{contains?, text}]}. For a tool, the first case whose arguments the call includes answers; for write(), the first whose contains is in the instructions or in what they go by."
                     }
                 },
-                "required": ["script"],
                 "additionalProperties": false
             }
         }),
@@ -503,6 +533,24 @@ fn tool_definitions(caller: &Caller) -> Vec<Value> {
                     "enabled": {
                         "type": "boolean",
                         "description": "Whether the subscription is enabled (default true for new; preserves existing value on replace)."
+                    },
+                    "config": {
+                        "type": "object",
+                        "description": "What the script reads as `config` (kept on replace when omitted)."
+                    },
+                    "access": {
+                        "type": "array",
+                        "description": "What the script asks to do without the owner's tap (kept on replace when omitted): {kind: 'read', tool} to read with a gateway tool, {kind: 'apply', tool, arguments?} to have proposed calls that include these arguments done, {kind: 'ring'} to ring at the times it proposes. Ask for as little as it needs. Only the owner can allow it, on their phone; changing script, config or access takes that back.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["read", "apply", "ring"] },
+                                "tool": { "type": "string" },
+                                "arguments": { "type": "object" }
+                            },
+                            "required": ["kind"],
+                            "additionalProperties": false
+                        }
                     }
                 },
                 "required": ["title", "script", "schedule"],
@@ -809,18 +857,53 @@ async fn tool_subscriptions_list(state: &AppState) -> ToolResult {
         Ok(s) => s,
         Err(err) => return ToolResult::err(format!("Failed to load subscription states: {err}")),
     };
+    let options = match state.client.subscription_options().await {
+        Ok(o) => o,
+        Err(err) => return ToolResult::err(format!("Failed to load subscription options: {err}")),
+    };
     let now = (state.now_fn)();
+    let actions = match state
+        .client
+        .list_subscription_actions(now - ACTION_LIST_SECS)
+        .await
+    {
+        Ok(a) => a,
+        Err(err) => return ToolResult::err(format!("Failed to load subscription actions: {err}")),
+    };
     let views: Vec<SubscriptionView> = subs
         .iter()
-        .map(|s| SubscriptionView::new(s, states.get(&s.id), now))
+        .map(|s| {
+            SubscriptionView::new(s, states.get(&s.id), now).with_options(s, options.get(&s.id))
+        })
         .collect();
-    ToolResult::ok_json(&json!({ "subscriptions": views }))
+    let actions: Vec<Value> = actions
+        .iter()
+        .filter(|a| subs.iter().any(|s| s.id == a.subscription_id))
+        .map(SubscriptionActionRow::json)
+        .collect();
+    ToolResult::ok_json(&json!({ "subscriptions": views, "actions": actions }))
 }
 
 async fn tool_subscriptions_test(state: &AppState, args: &Map<String, Value>) -> ToolResult {
-    let script = match req_str(args, "script") {
-        Ok(s) => s,
+    let id = match opt_str(args, "id") {
+        Ok(id) => id.map(str::trim).filter(|id| !id.is_empty()),
         Err(e) => return ToolResult::err(e),
+    };
+    let saved = match id {
+        None => None,
+        Some(id) => match state.client.get_subscription(id).await {
+            Ok(Some(sub)) if !sub.deleted => Some(sub),
+            Ok(_) => return ToolResult::err(format!("No subscription with id \"{id}\".")),
+            Err(err) => return ToolResult::err(format!("Failed to load subscription: {err}")),
+        },
+    };
+    let script = match (&saved, opt_str(args, "script")) {
+        (_, Err(e)) => return ToolResult::err(e),
+        (Some(_), Ok(Some(_))) => {
+            return ToolResult::err("Give either \"script\" or \"id\", not both");
+        }
+        (Some(sub), Ok(None)) => sub.script.clone(),
+        (None, Ok(script)) => script.unwrap_or_default().to_string(),
     };
     if script.trim().is_empty() {
         return ToolResult::err("\"script\" must not be empty");
@@ -832,39 +915,144 @@ async fn tool_subscriptions_test(state: &AppState, args: &Map<String, Value>) ->
         ));
     }
     let state_json = match args.get("state") {
-        None | Some(Value::Null) => "{}".to_string(),
-        Some(Value::Object(_)) => args["state"].to_string(),
+        None | Some(Value::Null) => None,
+        Some(Value::Object(_)) => Some(args["state"].to_string()),
         Some(Value::String(s)) => {
             let trimmed = s.trim();
             if trimmed.is_empty() {
-                "{}".to_string()
+                None
             } else {
                 match serde_json::from_str::<Value>(trimmed) {
-                    Ok(Value::Object(_)) => trimmed.to_string(),
+                    Ok(Value::Object(_)) => Some(trimmed.to_string()),
                     _ => return ToolResult::err("\"state\" must be a JSON object"),
                 }
             }
         }
         Some(_) => return ToolResult::err("\"state\" must be a JSON object"),
     };
-    if state_json.len() > MAX_STATE_BYTES {
+    if let Some(s) = &state_json
+        && s.len() > MAX_STATE_BYTES
+    {
         return ToolResult::err(format!(
             "state is {} bytes; maximum is {MAX_STATE_BYTES}",
-            state_json.len()
+            s.len()
         ));
     }
-    let first = state_json == "{}";
-    let now = (state.now_fn)();
+    let config = match args.get("config") {
+        None | Some(Value::Null) => None,
+        Some(c) => match check_options(c, &[]) {
+            Ok(()) => Some(c.clone()),
+            Err(err) => return ToolResult::err(err.to_string()),
+        },
+    };
+    let timezone = match opt_str(args, "timezone") {
+        Ok(tz) => tz
+            .map(str::trim)
+            .filter(|tz| !tz.is_empty())
+            .map(str::to_string),
+        Err(e) => return ToolResult::err(e),
+    };
+    let now = match args.get("now") {
+        None | Some(Value::Null) => (state.now_fn)(),
+        Some(n) => match n.as_i64().filter(|n| *n > 0) {
+            Some(n) => n,
+            None => return ToolResult::err("\"now\" must be seconds since 1970"),
+        },
+    };
     #[cfg(feature = "scripts")]
     {
-        let out = crate::subscriptions::run_script(script, &state_json, first, now).await;
-        ToolResult::ok_json(&out.test_json())
+        let dry = DryRun {
+            script,
+            saved,
+            state_json,
+            config,
+            timezone,
+            now,
+        };
+        match dry_run(state, dry, args.get("fixtures")).await {
+            Ok(result) => ToolResult::ok_json(&result),
+            Err(err) => ToolResult::err(err),
+        }
     }
     #[cfg(not(feature = "scripts"))]
     {
-        let _ = (first, now);
+        let _ = (state_json, config, timezone, now);
         ToolResult::err("Subscription script execution is disabled in this build.")
     }
+}
+
+/// What `subscriptions_test` runs: a script, or a saved subscription as it
+/// stands, with what the caller gave instead.
+#[cfg(feature = "scripts")]
+struct DryRun {
+    script: String,
+    saved: Option<SubscriptionRow>,
+    state_json: Option<String>,
+    config: Option<Value>,
+    timezone: Option<String>,
+    now: i64,
+}
+
+#[cfg(feature = "scripts")]
+async fn dry_run(state: &AppState, dry: DryRun, fixtures: Option<&Value>) -> Result<Value, String> {
+    use crate::subscriptions::{WorkerHost, actions, run_script, runtime};
+    let text = |e: PrismError| e.to_string();
+    let mut existing = std::collections::BTreeMap::new();
+    let mut options = rocky_prism::SubscriptionOptions::default();
+    let mut state_json = dry.state_json;
+    let mut timezone = dry.timezone;
+    if let Some(sub) = &dry.saved {
+        let client = &state.client;
+        existing = client
+            .actions_of_subscription(&sub.id)
+            .await
+            .map_err(text)?;
+        options = client
+            .subscription_options()
+            .await
+            .map_err(text)?
+            .remove(&sub.id)
+            .unwrap_or_default();
+        if state_json.is_none() {
+            state_json = client
+                .subscription_states()
+                .await
+                .map_err(text)?
+                .remove(&sub.id)
+                .map(|s| s.state_json)
+                .filter(|s| !s.is_empty());
+        }
+        timezone = timezone.or_else(|| Some(sub.timezone.clone()));
+    }
+    if let Some(config) = dry.config {
+        options.config = config;
+    }
+    // Only what the owner allowed for exactly this; none for a new script.
+    let allowed = options.allowed_access(&dry.script);
+    let host: std::sync::Arc<dyn runtime::Host> = match fixtures {
+        None | Some(Value::Null) => std::sync::Arc::new(WorkerHost::new(
+            std::sync::Arc::clone(&state.cfg),
+            std::sync::Arc::clone(&state.secrets),
+            &allowed,
+        )),
+        Some(f) => std::sync::Arc::new(
+            serde_json::from_value::<actions::Fixtures>(f.clone())
+                .map_err(|e| format!("fixtures: {e}"))?,
+        ),
+    };
+    let state_json = state_json.unwrap_or_else(|| "{}".into());
+    let input = runtime::RunInput {
+        script: dry.script,
+        first: state_json == "{}",
+        state_json,
+        now: dry.now,
+        config: options.config,
+        timezone: timezone.unwrap_or_else(|| DEFAULT_TIMEZONE.into()),
+        actions: actions::known(&existing),
+        notified: actions::notified(&existing),
+    };
+    let out = run_script(input, host).await;
+    Ok(actions::preview(&out, &existing, &allowed, dry.now))
 }
 
 async fn tool_subscriptions_save(
@@ -905,6 +1093,21 @@ async fn tool_subscriptions_save(
         Ok(s) => s.map(str::trim).unwrap_or("").to_owned(),
         Err(e) => return ToolResult::err(e),
     };
+
+    let config = args.get("config").filter(|v| !v.is_null()).cloned();
+    let access = match args.get("access").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => match serde_json::from_value::<Vec<Access>>(v.clone()) {
+            Ok(access) => Some(access),
+            Err(err) => return ToolResult::err(format!("access: {err}")),
+        },
+    };
+    if let Err(err) = check_options(
+        config.as_ref().unwrap_or(&json!({})),
+        access.as_deref().unwrap_or_default(),
+    ) {
+        return ToolResult::err(err.to_string());
+    }
 
     let now = (state.now_fn)();
     let is_replace = !asked_id.is_empty();
@@ -957,6 +1160,14 @@ async fn tool_subscriptions_save(
         return ToolResult::err(err.to_string());
     }
     let client = &state.client;
+    // The options go first: a new script never runs on the old config.
+    if let Err(err) = retry_unavailable(|| {
+        client.put_subscription_options(&row.id, config.clone(), access.clone(), now)
+    })
+    .await
+    {
+        return ToolResult::err(format!("Failed to save the subscription's options: {err}"));
+    }
     if let Err(err) = retry_unavailable(|| client.put_subscription(&row)).await {
         return ToolResult::err(format!("Failed to save subscription: {err}"));
     }
@@ -966,7 +1177,9 @@ async fn tool_subscriptions_save(
         .await
         .ok()
         .and_then(|mut map| map.remove(&row.id));
-    let view = SubscriptionView::new(&row, existing_state.as_ref(), now);
+    let options = client.subscription_options().await.unwrap_or_default();
+    let view = SubscriptionView::new(&row, existing_state.as_ref(), now)
+        .with_options(&row, options.get(&row.id));
     ToolResult::ok_json(&json!({
         "subscription": view,
         "replaced": is_replace,
@@ -1774,6 +1987,135 @@ mod tests {
         assert_eq!(payload["state"]["count"], 3);
         assert_eq!(payload["notifications"][0]["title"], "Ping");
         assert_eq!(payload["notifications"][0]["body"], "n=3");
+    }
+
+    #[cfg(feature = "scripts")]
+    #[tokio::test]
+    async fn agents_preview_and_propose_automations_but_never_approve() {
+        let h = harness().await;
+        let host = machine_token(KEY, "david-mm").unwrap();
+        let phone = device_upload_token(KEY, "david-pixel").unwrap();
+        let tool = async |token: &str, name: &str, arguments: Value| {
+            let body = json!({"jsonrpc": "2.0", "id": 60, "method": "tools/call",
+                              "params": {"name": name, "arguments": arguments}});
+            tool_json(&post_mcp(&h, Some(token), body, &[]).await.1)
+        };
+        let script = "for (const i of tools.read('list__items', {list: config.list}).items) \
+             propose({key: 'add:' + i, title: 'Add ' + i, tool: 'list__add', arguments: {i}, at: time.after(now, {days: 1})});";
+        let fixtures = json!({"tools": {"list__items": [
+            {"arguments": {"list": "home"}, "result": {"items": [1, 2]}}, {"error": "no such list"}
+        ]}});
+        let (err, dry) = tool(&host, "subscriptions_test", json!({
+            "script": script, "config": {"list": "home"}, "fixtures": fixtures, "now": 1_800_000_000
+        }))
+        .await;
+        assert!(!err && dry["ok"] == true, "{dry}");
+        assert_eq!(dry["actions"].as_array().unwrap().len(), 2);
+        assert_eq!(dry["actions"][0]["outcome"], "asks");
+        assert_eq!(dry["actions"][0]["at"], 1_800_086_400);
+        let (_, dry) = tool(
+            &host,
+            "subscriptions_test",
+            json!({"script": script, "config": {"list": "x"}, "fixtures": fixtures}),
+        )
+        .await;
+        assert!(
+            dry["error"].as_str().unwrap().contains("no such list"),
+            "{dry}"
+        );
+        // Without fixtures a script nobody allowed anything reads nothing.
+        let (_, dry) = tool(&host, "subscriptions_test", json!({"script": script})).await;
+        assert!(
+            dry["error"].as_str().unwrap().contains("hasn't allowed"),
+            "{dry}"
+        );
+        let (err, _) = tool(
+            &host,
+            "subscriptions_test",
+            json!({"script": script, "fixtures": {"live": true}}),
+        )
+        .await;
+        assert!(err);
+
+        // Saved with what it asks for: nothing of it is allowed.
+        let save = json!({
+            "title": "Lists", "script": script, "schedule": "0 8 * * *", "config": {"list": "home"},
+            "access": [{"kind": "read", "tool": "list__items"}, {"kind": "apply", "tool": "list__add"}]
+        });
+        let (err, saved) = tool(&host, "subscriptions_save", save.clone()).await;
+        assert!(!err, "{saved}");
+        let sub = &saved["subscription"];
+        assert_eq!(sub["config"], json!({"list": "home"}));
+        assert_eq!(sub["access"].as_array().unwrap().len(), 2);
+        assert!(
+            sub["access"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a["allowed"] == false)
+        );
+        let mut bad = save.clone();
+        bad["access"][0]["allowed"] = json!(true);
+        assert!(tool(&host, "subscriptions_save", bad).await.0);
+
+        // Neither a dev host nor the phone's assistant has a tool that
+        // approves or allows: that takes the owner's tap (rocky-prism-ffi).
+        for token in [&host, &phone] {
+            let list = json!({"jsonrpc": "2.0", "id": 61, "method": "tools/list", "params": {}});
+            let (_, tools) = post_mcp(&h, Some(token), list, &[]).await;
+            let names: Vec<&str> = tools["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .filter(|n| n.starts_with("subscriptions_"))
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    "subscriptions_list",
+                    "subscriptions_test",
+                    "subscriptions_save",
+                    "subscriptions_delete"
+                ]
+            );
+        }
+
+        // The saved one, previewed by id, with the owner's opt-in.
+        let id = sub["id"].as_str().unwrap().to_string();
+        let access: Vec<String> = sub["access"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap().into())
+            .collect();
+        h.client
+            .allow_subscription_access(&id, &access, sub["accessDigest"].as_str().unwrap(), 1)
+            .await
+            .unwrap();
+        let (_, dry) = tool(
+            &phone,
+            "subscriptions_test",
+            json!({"id": id, "fixtures": fixtures}),
+        )
+        .await;
+        assert_eq!(dry["actions"][1]["outcome"], "automatic", "{dry}");
+        assert!(
+            h.client
+                .actions_of_subscription(&id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let (_, listed) = tool(&host, "subscriptions_list", json!({})).await;
+        assert_eq!(listed["subscriptions"][0]["access"][0]["allowed"], true);
+        assert_eq!(listed["actions"], json!([]));
+        // Changed by an agent: the opt-in is gone.
+        let mut changed = save;
+        (changed["id"], changed["script"]) = (json!(id), json!("notify('x')"));
+        let (_, saved) = tool(&host, "subscriptions_save", changed).await;
+        assert_eq!(saved["subscription"]["access"][0]["allowed"], false);
+        assert_eq!(saved["subscription"]["config"], json!({"list": "home"}));
     }
 
     #[tokio::test]

@@ -42,10 +42,11 @@ url = "2"
 # in QuickJS. Not in the apps' build (rocky-prism-ffi takes no default
 # features).
 rquickjs = { version = "0.15", optional = true }
+chrono-tz = { workspace = true, optional = true }
 
 [features]
 default = ["scripts"]
-scripts = ["dep:rquickjs"]
+scripts = ["dep:rquickjs", "dep:chrono-tz"]
 # Test helpers for other crates (approvals::sshsig_testing).
 testing = []
 

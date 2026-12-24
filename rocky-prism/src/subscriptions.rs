@@ -10,8 +10,11 @@
 //! - `subscription_events`: the notifications they sent (a week), until the
 //!   owner dismisses them.
 //! - `subscription_tests`: dry runs a device asks for (a day).
+//!
+//! What scripts propose to do beyond notifying is `subscription_actions`'.
 
 use crate::client::{PrismClient, storage_err};
+use crate::subscription_actions::{ActionWrite, insert_action, update_action};
 use crate::types::PrismError;
 use chrono::{DateTime, TimeZone, Utc};
 use rocky_sdk::{Row, SqlValue, params};
@@ -130,9 +133,28 @@ pub struct SubscriptionView {
     pub runs: i64,
     pub failures: i64,
     pub fired: i64,
+    /// `config`, `access` and `accessDigest` (`SubscriptionOptions::json`).
+    #[serde(flatten)]
+    pub options: serde_json::Map<String, serde_json::Value>,
 }
 
 impl SubscriptionView {
+    /// With what the owner set for `sub`.
+    pub fn with_options(
+        mut self,
+        sub: &SubscriptionRow,
+        options: Option<&crate::SubscriptionOptions>,
+    ) -> Self {
+        let json = match options {
+            Some(o) => o.json(&sub.script),
+            None => crate::SubscriptionOptions::default().json(&sub.script),
+        };
+        if let serde_json::Value::Object(map) = json {
+            self.options = map;
+        }
+        self
+    }
+
     pub fn new(sub: &SubscriptionRow, state: Option<&SubscriptionStateRow>, now: i64) -> Self {
         let mut view = Self {
             id: sub.id.clone(),
@@ -330,6 +352,24 @@ fn state_from(row: &Row) -> SubscriptionStateRow {
     }
 }
 
+/// The statement that inserts `e` (after its Rocky id) and its values.
+pub(crate) fn insert_event(e: &SubscriptionEventRow) -> (&'static str, Vec<SqlValue>) {
+    (
+        "INSERT INTO subscription_events (id, event_id, subscription_id, title, body, url, urgency, source, at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![
+            e.id.clone(),
+            e.subscription_id.clone(),
+            e.title.clone(),
+            e.body.clone(),
+            e.url.clone(),
+            e.urgency.clone(),
+            e.source.clone(),
+            e.at
+        ],
+    )
+}
+
 const SUBSCRIPTION_COLUMNS: &str = "subscription_id, title, description, script, schedule, timezone, urgency, \
      enabled, created_by, created_at, updated_at, run_requested_at, deleted";
 
@@ -490,9 +530,21 @@ impl PrismClient {
         state: &SubscriptionStateRow,
         events: &[SubscriptionEventRow],
     ) -> Result<(), PrismError> {
+        self.record_subscription_outcome(state, events, &[]).await
+    }
+
+    /// Records a run with what it changed about the subscription's actions
+    /// (`subscription_actions`), all in one write (leader only).
+    pub async fn record_subscription_outcome(
+        &self,
+        state: &SubscriptionStateRow,
+        events: &[SubscriptionEventRow],
+        actions: &[ActionWrite],
+    ) -> Result<(), PrismError> {
         let _guard = self.alerts_lock.lock().await;
         let s = state.clone();
         let events = events.to_vec();
+        let actions = actions.to_vec();
         self.db
             .write(async move |tx| {
                 tx.execute(
@@ -523,14 +575,25 @@ impl PrismClient {
                     ],
                 )
                 .await?;
-                for e in events {
+                for e in &events {
                     let id = tx.next_id("subscription_events").await?;
-                    tx.execute(
-                        "INSERT INTO subscription_events (id, event_id, subscription_id, title, body, url, urgency, source, at) \
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        params![id, e.id, e.subscription_id, e.title, e.body, e.url, e.urgency, e.source, e.at],
-                    )
-                    .await?;
+                    let (sql, mut args) = insert_event(e);
+                    args.insert(0, id.into());
+                    tx.execute(sql, args).await?;
+                }
+                for write in &actions {
+                    let (sql, args) = match write {
+                        ActionWrite::Insert(row) => {
+                            let id = tx.next_id("subscription_actions").await?;
+                            let (sql, mut args) = insert_action(row);
+                            args.insert(0, id.into());
+                            (sql, args)
+                        }
+                        ActionWrite::Update { from_state, from_revision, row } => {
+                            update_action(row, from_state, from_revision)
+                        }
+                    };
+                    tx.execute(&sql, args).await?;
                 }
                 Ok::<_, rocky_sdk::Error>(())
             })
