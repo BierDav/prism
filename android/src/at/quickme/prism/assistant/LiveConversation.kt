@@ -339,7 +339,8 @@ internal class LiveConversation(
     private val lines: LiveLines = LiveLines(object : LiveChat by chat {
         override fun said(text: String, before: String, typed: Boolean) {
             chat.said(text, before, typed)
-            ownerLines++
+            // Written down only after the tool it asked for was called.
+            if (++ownerLines == toolLine) toolAsked = text
             onKeep()
         }
 
@@ -789,7 +790,10 @@ internal class LiveConversation(
     private fun give(send: (LiveDelegate.Done) -> Boolean) {
         val waited = replies.kept()
         replies.give(send)
-        for (result in waited) if (replies.left(result.done) == null) given.add(result)
+        for (result in waited) if (replies.left(result.done) == null) {
+            // Lost with the session, if a later one failed to go out.
+            if (ready) given.add(result) else replies.restore(result)
+        }
     }
 
     /** What tasks came to, and the lost session took but never said, waits again: for the next one, or while muted for Prism itself. */
@@ -1005,6 +1009,8 @@ internal class LiveConversation(
     /** gpt-realtime says what tasks came to that it didn't run: GPT-Live's from before it, or typed while parked. */
     private fun tellRealtime() {
         if (rtc != null || socket == null || !ready || replies.isEmpty) return
+        // The reply under way isn't about them: after it (response.done).
+        if (responseRequested || responseActive) return
         var told = false
         give { left ->
             send(LiveConversationProtocol.realtimeResult(left.text)).also {
@@ -1640,6 +1646,7 @@ internal class LiveConversation(
         // The overlay can still be typed into; the notification says "Mic muted".
         phase = resting()
         startVoice()
+        takeBack()
         replies.resume()
     }
 
@@ -1856,6 +1863,7 @@ internal class LiveConversation(
                     stopCalls()
                     if (!held && playing?.isActive != true) phase = Phase.Listening
                 }
+                tellRealtime()
                 respondWhenReady()
             }
             "error" -> {
@@ -1905,7 +1913,7 @@ internal class LiveConversation(
         val version = turnVersion
         toolTurn = version
         toolAsked = history().lastOrNull { it.first == "user" }?.second
-        // (It may not be written down yet.)
+        // (It may not be written down yet: then [lines] tells.)
         toolLine = ownerLines + lines.owners
         onKeep()
         val ws = socket
@@ -2435,7 +2443,6 @@ internal class LiveConversation(
         waiting?.cancel()
         lastWords?.cancel()
         parking?.cancel()
-        settling?.cancel()
         stopHearing()
         sending?.cancel()
         backlog.clear()
@@ -2468,6 +2475,8 @@ internal class LiveConversation(
         // What a task came to, and nobody said yet, is at least in the chat.
         for (reply in replies.unwritten()) lines.prism(reply.text)
         lines.flush(all = true)
+        // (A reply that ends here starts it.)
+        settling?.cancel()
         onEnd(message)
     }
 
