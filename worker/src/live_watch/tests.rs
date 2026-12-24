@@ -443,6 +443,7 @@ async fn a_failed_workspace_preparation_is_retried_as_t3s_own_button_does() {
     // Without a client session for its machine there is no way to ask T3.
     let (status, out) = r.call("POST", "/v1/threads/t-setup/retry", &phone, Some(retry("r0"))).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{out}");
+    assert_eq!(out["error"], "Prism has no T3 client session for the thread's machine now.");
 
     let t3 = mock_t3::T3::default();
     r.client
@@ -458,8 +459,9 @@ async fn a_failed_workspace_preparation_is_retried_as_t3s_own_button_does() {
 
     // T3 refuses: nothing changes here either.
     t3.refuse.store(true, Ordering::SeqCst);
-    let (status, _) = r.call("POST", "/v1/threads/t-setup/retry", &phone, Some(retry("r1"))).await;
+    let (status, out) = r.call("POST", "/v1/threads/t-setup/retry", &phone, Some(retry("r1"))).await;
     assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(out["error"], "This thread has no failed workspace preparation to retry now.");
     assert_eq!(r.client.get_agent("t-setup").await.unwrap().unwrap(), agent);
     t3.refuse.store(false, Ordering::SeqCst);
     t3.commands.lock().unwrap().clear();
@@ -479,6 +481,28 @@ async fn a_failed_workspace_preparation_is_retried_as_t3s_own_button_does() {
     let now = r.client.get_agent("t-setup").await.unwrap().unwrap();
     assert_eq!((now.state.as_str(), now.reported_run.as_str(), now.next_check), ("active", "", NOW));
 
+    // So is a thread Prism didn't launch, whose failure the phone heard of.
+    let other = rocky_prism::ThreadFinishRow {
+        thread_id: "t-other".into(),
+        client: "david-server".into(),
+        host: "david-server".into(),
+        run_id: "run:1".into(),
+        state: rocky_prism::THREAD_SENT.into(),
+        status: "failed".into(),
+        finished_at: NOW - 60,
+        updated_at: NOW - 60,
+        ..Default::default()
+    };
+    r.client.save_thread_finish(&other).await.unwrap();
+    r.t3.reads.lock().unwrap().insert(
+        "t-other".into(),
+        runs(json!([{"runId": "run:1", "ordinal": 1, "status": "failed", "startedAt": null}])),
+    );
+    let (status, out) = r.call("POST", "/v1/threads/t-other/retry", &phone, Some(retry("r6"))).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let rows = r.client.list_thread_finishes(&[rocky_prism::THREAD_ACTIVE]).await.unwrap();
+    assert!(rows.iter().any(|row| row.thread_id == "t-other"), "{rows:?}");
+
     // Work that failed after it started isn't T3's to prepare again, nor is a
     // preparation the thread has gone on without.
     let (status, _) = r.call("POST", "/v1/threads/thread-a/retry", &phone, Some(retry("r3"))).await;
@@ -489,7 +513,7 @@ async fn a_failed_workspace_preparation_is_retried_as_t3s_own_button_does() {
     let host = machine_token(KEY, "david-server").unwrap();
     let (status, _) = r.call("POST", "/v1/threads/t-setup/retry", &host, Some(retry("r5"))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(t3.commands.lock().unwrap().len(), 1);
+    assert_eq!(t3.commands.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
