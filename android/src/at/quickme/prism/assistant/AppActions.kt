@@ -26,6 +26,7 @@ import at.quickme.prism.shell.Shell
 import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -181,6 +182,22 @@ internal object AppActions {
                     }
                     printed
                 }.await()
+            }
+
+            override suspend fun play(pkg: String, elsewhere: Boolean, ask: suspend () -> AppActionResults.Printed): AppActionResults.Printed {
+                // On its own: play stops waiting once the app plays, and that may be before the app has answered.
+                val answer = running.async(start = CoroutineStart.LAZY) { ask() }
+                var asked = false
+                try {
+                    MediaPlaybacks.play(c, pkg, elsewhere) {
+                        asked = true
+                        answer.await()
+                    }
+                } finally {
+                    if (!asked) answer.cancel()
+                }
+                check(asked) { "${label(c, pkg)} wasn't asked to play: the phone's sound wasn't free, or Live ended first." }
+                return answer.await()
             }
 
             override fun playing(pkg: String): PlayingNow? = MediaSessions.list(c).map { it.info }.filter { it.pkg == pkg }

@@ -60,6 +60,7 @@ import at.quickme.prism.assistant.core.GatewayContacts
 import at.quickme.prism.assistant.core.GooglePeople
 import at.quickme.prism.assistant.core.Lookup
 import at.quickme.prism.assistant.core.MediaPick
+import at.quickme.prism.assistant.core.PlayOutcome
 import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.OwnerTap
 import at.quickme.prism.assistant.core.PhoneNumbers
@@ -521,10 +522,15 @@ internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): L
         },
         object : AssistantTool(
             Tools.MEDIA,
-            "Control what is playing (music, podcasts, videos), in the app that plays now or in the one named; \"status\" says what plays where, " +
-                "cast to another device too. During a call, play, next, previous and toggle need the owner's tap on a confirmation first, as the tool then says.",
+            "Control what is playing (music, podcasts, videos), in the app that plays now or in the one named; with \"play\" and a query, have an app play something by name. " +
+                "\"status\" says what plays where, cast to another device too. " +
+                "During a call, play, next, previous and toggle need the owner's tap on a confirmation first, as the tool then says.",
             required = listOf(choiceParam("action", "What to do", *MEDIA_ACTIONS.toTypedArray())),
-            optional = listOf(stringParam("app", "The app to control, by name (\"Spotify\"); left out: what plays now")),
+            optional = listOf(
+                stringParam("app", "The app to control, by name (\"Spotify\"); left out: what plays now, or played last"),
+                stringParam("query", "With play: what to play, by name (\"Yesterday by The Beatles\", \"jazz\"); left out: what is paused goes on"),
+                choiceParam("kind", "What the query names, when the owner said so", *MediaSearch.kinds),
+            ),
         ) {
             override suspend fun run(args: Args): ToolOutput = media(c, args, guard)
         },
@@ -605,9 +611,10 @@ private val VOLUME_STREAMS = listOf("media", "ring", "notification", "alarm", "c
  * media_control: in the app named, through its media session (which Prism
  * reads with its notification listener: MediaSessions.kt); otherwise with
  * media keys, which Android hands to the app that played last. What starts
- * sound waits until the overlay let go of its audio focus (AssistFocus).
+ * sound waits until the overlay let go of its audio focus (AssistFocus); a
+ * Live that runs makes way for it first (MediaPlaybacks.play).
  */
-private fun media(c: Context, args: Args, guard: TurnGuard): ToolOutput {
+private suspend fun media(c: Context, args: Args, guard: TurnGuard): ToolOutput {
     val action = args.choice("action", MEDIA_ACTIONS)
     val app = args.optString("app")?.takeIf { it.isNotBlank() }
     if (action == "status") {
@@ -616,13 +623,23 @@ private fun media(c: Context, args: Args, guard: TurnGuard): ToolOutput {
         val text = MediaPick.list(if (app == null) sessions else sessions.filter { MediaPick.pick(listOf(it), app) != null })
         return ToolOutput(text)
     }
+    val query = args.optString("query")?.trim()?.takeIf { it.isNotEmpty() }
+    if (query != null && action != "play") throw ToolArgumentException("A query goes with the action play")
     guard.allow(c, Tools.MEDIA, args.json.texts())
+    if (query != null) {
+        val pkg = MediaSearch.app(c, app)
+        val kind = args.optChoice("kind", MediaSearch.kinds.toList())
+        return started(MediaSessions.label(c, pkg), MediaPlaybacks.play(c, pkg) { MediaSearch.ask(c, pkg, query, kind) }, c)
+    }
     val said = mapOf("play" to "Playing", "pause" to "Paused", "toggle" to "Play/pause", "next" to "Next track", "previous" to "Previous track", "stop" to "Stopped")[action]!!
-    if (app != null) {
+    // Live has to let go of the audio before anything can play, and follows what then does: in the app the owner means.
+    val makesWay = action in CallGuard.MEDIA_STARTS && LiveCall.inTheWay
+    if (app != null || makesWay && MediaSessions.list(c).isNotEmpty()) {
         if (!MediaSessions.readable(c)) throw IllegalStateException("Prism can't reach $app's playback: its notification listener isn't allowed yet")
         val sessions = MediaSessions.list(c)
         val info = MediaPick.pick(sessions.map { it.info }, app)
             ?: throw ToolArgumentException("$app has no media session now. " + MediaPick.list(sessions.map { it.info }))
+        MediaSessions.introduce(c, info.pkg)
         val controls = sessions.first { it.info == info }.controller.transportControls
         val act: () -> Unit = when (action) {
             "play" -> controls::play
@@ -633,6 +650,11 @@ private fun media(c: Context, args: Args, guard: TurnGuard): ToolOutput {
             else -> controls::stop
         }
         val starts = action in CallGuard.MEDIA_STARTS && !(action == "toggle" && info.playing)
+        if (starts && makesWay) return started(info.app, MediaPlaybacks.play(c, info.pkg) {
+            act()
+            // Paused, another track alone wouldn't play.
+            if (action == "next" || action == "previous") controls.play()
+        }, c)
         if (starts) AssistFocus.afterRelease(act) else act()
         val done = if (action == "toggle") (if (info.playing) "Paused" else "Playing") else said
         return ToolOutput("$done: ${info.app}.", SettingCard("media", info.app, done, on = done == "Playing"))
@@ -650,8 +672,17 @@ private fun media(c: Context, args: Args, guard: TurnGuard): ToolOutput {
         audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key))
         audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))
     }
+    if (makesWay) return started("Media", MediaPlaybacks.play(c, null) { press() }, c)
     if (action in CallGuard.MEDIA_STARTS) AssistFocus.afterRelease(press) else press()
     return ToolOutput("$said.", SettingCard("media", "Media", said, on = action == "play"))
+}
+
+/** What [app] plays now that it was asked to; throws when nothing does. */
+private fun started(app: String, outcome: PlayOutcome, c: Context): ToolOutput {
+    if (outcome == PlayOutcome.NotPlaying) throw IllegalStateException("${if (app == "Media") "Nothing" else app} didn't start to play")
+    val what = MediaPick.pick(MediaSessions.list(c).map { it.info }, app.takeIf { it != "Media" })?.takeIf { it.playing && outcome == PlayOutcome.Playing }
+    return ToolOutput(if (what != null) "Playing now. ${MediaPick.describe(what)}." else "Asked $app to play; Prism can't see whether it does.",
+        SettingCard("media", what?.app ?: app, "Playing", on = true))
 }
 
 /**

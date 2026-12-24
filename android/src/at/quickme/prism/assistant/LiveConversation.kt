@@ -71,6 +71,9 @@ internal fun interface LiveDelegate {
     class Done(val text: String, val read: List<LiveInboxItem> = emptyList())
 }
 
+/** What Live makes way for: a phone call the owner asked Prism for, or media the assistant started. */
+internal enum class Away { PhoneCall, Media }
+
 /** One foreground voice call. Socket events and call state are consumed on Main. */
 internal class LiveConversation(
     private val context: Context,
@@ -249,17 +252,19 @@ internal class LiveConversation(
     private var ready = false
     private var held = false
     /**
-     * A phone call the owner asked Prism for goes on (LiveCall.handOver): Live
-     * is held and [parked], with no microphone, voice, audio focus or session,
-     * until [resumeAfterCall]. Muting still counts, for after the call.
+     * What Live makes way for now (LiveCall.handOver, makeWay): it is held and
+     * [parked], with no microphone, voice, audio focus or session, until
+     * [comeBack]. Muting still counts, for after it.
      */
-    var onPhoneCall by mutableStateOf(false)
+    var away by mutableStateOf<Away?>(null)
         private set
-    /** How many phone calls Live made way for. */
+    val onPhoneCall get() = away == Away.PhoneCall
+    /** How many phone calls and playbacks Live made way for, and for which last. */
     private var phoneCalls = 0
-    /** A phone call was made since the last session: the next one hears of it, with [duringCall]. */
+    private var lastAway = Away.PhoneCall
+    /** One was made since the last session: the next one hears of it, with [duringCall]. */
     private var afterCall = false
-    /** What tasks came to while the call they placed went on: old news once Live is back. */
+    /** What tasks came to while the call or media they started went on: old news once Live is back. */
     private val duringCall = ArrayList<String>()
     private var needsResponse = false
     private var responseRequested = false
@@ -324,6 +329,8 @@ internal class LiveConversation(
         toolRunning = toolCall?.isActive == true,
         announcing = announcing != null,
         lastActivityMs = lastActivityMs,
+        // (Not yet while the app or the phone is only asked.)
+        away = away != null && afterCall,
     )
 
     /**
@@ -508,7 +515,7 @@ internal class LiveConversation(
         liveReadyAt = SystemClock.elapsedRealtime()
         ready = true
         if (!held) startCommunicationAudio(output = false)
-        if (afterCall && session.send(LiveConversationProtocol.liveAfterCall(duringCall))) {
+        if (afterCall && session.send(whatWasMade(duringCall))) {
             afterCall = false
             duringCall.clear()
         }
@@ -777,13 +784,13 @@ internal class LiveConversation(
             if (phoneCalls == callsBefore) asked.result = done.text
             val now = rtc
             if (phoneCalls != callsBefore) {
-                // It placed a phone call, over by the time Live can speak: "Calling Anna" isn't said after that,
+                // It placed a phone call or started media, over by the time Live can speak: "Calling Anna" isn't said after that,
                 // also not to a session that hands the task on again from the chat.
                 // Reports it read stay unread: nobody heard them.
-                val over = LiveDelegate.Done(LiveConversationProtocol.callOver(done.text))
+                val over = LiveDelegate.Done(if (lastAway == Away.Media) LiveConversationProtocol.mediaOver(done.text) else LiveConversationProtocol.callOver(done.text))
                 asked.done = over
                 if (now != null && ready && now === asked.session) deliver(now, asked.item, over)
-                else if (now != null && ready && !afterCall) now.send(LiveConversationProtocol.liveAfterCall(listOf(done.text)))
+                else if (now != null && ready && !afterCall) now.send(whatWasMade(listOf(done.text)))
                 else duringCall += done.text
             } else if (now == null || !ready || !deliver(now, asked.item.takeIf { now === asked.session }, done)) undelivered += done
             active()
@@ -976,20 +983,20 @@ internal class LiveConversation(
 
     // As a call in Telecom (LiveTelecom), the call's own focus replaces
     // Live's, and nothing else gets focus while it lasts.
-    private fun askFocus() = AssistFocus.take(context, forLiveCall = true) {
+    private fun askFocus(forGood: Boolean = false) = AssistFocus.take(context, forLiveCall = true, forGood = forGood) {
         if (AudioContext.liveTelecomCall) log("audio focus went to Live's call")
         else end("Live stopped when another app took audio focus.")
     }
 
     /**
-     * The owner asked for a phone call: Live lets go of everything it could
-     * hear or say in it, at once and without a sound, and closes its session.
-     * The conversation, its chat and its notification stay.
+     * The owner asked for a phone call, or for media: Live lets go of everything
+     * it could hear or say over it, at once and without a sound, and closes its
+     * session. The conversation, its chat and its notification stay.
      */
-    fun pauseForCall() {
-        if (ended || onPhoneCall) return
-        log("paused for a phone call muted=$muted parked=$parked")
-        onPhoneCall = true
+    fun makeWay(away: Away) {
+        if (ended || this.away != null) return
+        log("paused for $away muted=$muted parked=$parked")
+        this.away = away
         // First: a send that fails below then can't open the microphone again (connectionLost).
         held = true
         stopAnnouncement()
@@ -1018,22 +1025,28 @@ internal class LiveConversation(
         AssistFocus.release()
     }
 
-    /** The phone took the call Live is paused for. */
-    fun phoneCallBegan() {
+    /** The phone took the call Live is paused for, or the media plays. */
+    fun awayBegan() {
+        lastAway = away ?: return
         phoneCalls++
         afterCall = true
     }
 
+    private fun whatWasMade(done: List<String>) =
+        if (lastAway == Away.Media) LiveConversationProtocol.liveAfterMedia(done) else LiveConversationProtocol.liveAfterCall(done)
+
     /**
-     * The phone call is over, or never was: the same Live goes on as the owner
-     * left it, listening, or muted if they muted it before or during the call.
+     * What Live made way for is over, or never was: the same Live goes on as the
+     * owner left it, listening, or muted if they muted it before or meanwhile.
      * False, still paused, while Android keeps the audio focus from it.
      */
-    fun resumeAfterCall(): Boolean {
-        if (ended || !onPhoneCall) return true
-        if (!askFocus()) return false
-        log("back after the phone call muted=$muted")
-        onPhoneCall = false
+    fun comeBack(): Boolean {
+        val from = away
+        if (ended || from == null) return true
+        // The media it takes the focus from stays paused, also once Live is over.
+        if (!askFocus(forGood = from == Away.Media)) return false
+        log("back after $from muted=$muted")
+        away = null
         held = false
         phase = Phase.Listening
         active()
@@ -1108,8 +1121,8 @@ internal class LiveConversation(
         muteChimeOverWords = listens && (speechActive || backlog.speaking())
         muted = on
         log("muted=$on parked=$parked")
-        // For after the phone call (resumeAfterCall): now nothing listens, and a sound would go into the call.
-        if (onPhoneCall) return
+        // For after the phone call or the media (comeBack): now nothing listens, and a sound would go into it.
+        if (away != null) return
         if (on) earcons.liveMute() else earcons.liveUnmute()
         muteChimeAt = SystemClock.elapsedRealtime()
         active()
@@ -2104,8 +2117,8 @@ internal class LiveConversation(
         sending?.cancel()
         backlog.clear()
         // Its start played with the tap (start()): the end plays as the field turns back.
-        // In a phone call, neither: it would sound into that.
-        if (!onPhoneCall) if (message == null) earcons.liveEnd() else earcons.liveError()
+        // In a phone call or over media, neither: it would sound into that.
+        if (away == null) if (message == null) earcons.liveEnd() else earcons.liveError()
         deadline?.cancel()
         renewal?.cancel()
         reconnecting?.cancel()

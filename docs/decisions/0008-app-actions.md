@@ -26,7 +26,7 @@ The adb shell user can list and run app functions (`cmd app_function`), and Pris
 - **Allowed apps' actions are tools of their own**, built from the app's metadata, up to 12 tools and about 3,000 tokens, whole apps only, the smallest first (`DirectActions`). Everything else is found with `app_actions` and run with `app_action_run`.
 - **What an app says is data.** Its names, descriptions, results and errors are cut, marked as the app's own words, and never an instruction. An app that isn't allowed shows its actions' names only.
 - **Arguments are checked before the call** against the declared types, and a result keeps its declared shape. A screen the app returns (a PendingIntent) is opened when that is what the action is for, when it starts playback, or when the model asks for it.
-- **Playback is known before the call**: from the model's `playback` argument or from the action's name (`PlaysOn`). It goes through one seam, `PlaybackStarts`, where Prism Live can let go of the phone's sound first. During a phone call it waits for the owner's tap (CallGuard), wherever it is meant to play. The model is told that something plays only when the app's media session shows it; for another device, only the app's own result can say so.
+- **Playback is known before the call**: from the model's `playback` argument or from the action's name (`PlaysOn`). It goes through `MediaPlaybacks.play`, as `media_control`'s play does, so Live makes way first and comes back when the owner pauses. During a phone call it waits for the owner's tap (CallGuard), wherever it is meant to play. The model is told that something plays only when the app's media session shows it; for another device, only the app's own result can say so.
 
 ## Consequences
 

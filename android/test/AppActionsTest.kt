@@ -2,7 +2,7 @@
 // core/AppActionCalls.kt, AppActionCatalog.kt), on a plain JVM, with a
 // made-up media app, Lantern: search, the checks before a call, consent,
 // results and the screens an app returns, playback and the seam it goes
-// through (PlaybackStarts), and the whole way from a described film to its
+// through (AppActionHost.play), and the whole way from a described film to its
 // playback on a TV through the assistant's harness.
 //
 //   ./kotlin test -m android --include-classes='*AppActionsTest'
@@ -44,7 +44,6 @@ import at.quickme.prism.assistant.core.ToolArgumentException
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.Transcript
 import at.quickme.prism.core.AudioState
-import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -100,7 +99,8 @@ private class FakeHost(
     var session: PlayingNow? = null
     var reads = 0
     var onFresh: () -> Unit = {}
-    override val settleMs = 0L
+    /** What was asked to play, in order with the runs in [order]. */
+    val order = ArrayList<String>()
 
     override suspend fun apps(fresh: Boolean): List<ActionApp> {
         reads++
@@ -111,7 +111,18 @@ private class FakeHost(
     override fun known(): List<ActionApp> = apps.filter { it.allowed }
     override fun playing(pkg: String): PlayingNow? = session
 
+    override suspend fun play(pkg: String, elsewhere: Boolean, ask: suspend () -> Printed): Printed {
+        order += if (elsewhere) "$pkg plays elsewhere" else "way for $pkg"
+        return try {
+            ask()
+        } catch (e: IllegalStateException) {
+            order += "back"
+            throw e
+        }
+    }
+
     override suspend fun run(f: AppFunction, args: JsonObject, screen: AppScreen?): Printed {
+        order += f.name
         ran += f.name to args
         screens += screen
         return answer(f, args)
@@ -129,11 +140,6 @@ private class FakeHost(
 private fun returned(value: String) = json("""{"androidAppfunctionsReturnValue":$value}""")
 
 class AppActionsTest {
-    @AfterTest
-    fun plainSeam() {
-        PlaybackStarts.handler = null
-    }
-
     private fun tool(host: AppActionHost, name: String) = appActionTools(host).first { it.name == name }
     private suspend fun AssistantTool.with(args: String) = run(Args(json(args)))
 
@@ -386,37 +392,27 @@ class AppActionsTest {
 
     @Test
     fun playbackGoesThroughTheOneSeam() = runBlocking {
-        val order = ArrayList<String>()
-        PlaybackStarts.handler = object : PlaybackStarts.Handler {
-            override suspend fun <T> perform(start: PlaybackStart, perform: suspend () -> T): T {
-                order += "way for $start"
-                return try {
-                    perform().also { order += "asked" }
-                } catch (e: IllegalStateException) {
-                    order += "back"
-                    throw e
-                }
-            }
-        }
-        val host = FakeHost(listOf(lantern)) { f, _ ->
-            order += f.name
+        val host = FakeHost(listOf(lantern)) { _, _ ->
             session = PlayingNow(true, "The Snowman")
             Printed.Ran(returned("""[{"status":["ok"]}]"""), true)
         }
         val run = tool(host, Tools.APP_ACTION_RUN)
         run.with("""{"action":"$LANTERN/searchFilms","arguments":{"query":"snow"}}""")
-        assertEquals(listOf("searchFilms"), order, "a search needs no way made")
-        order.clear()
+        assertEquals(listOf("searchFilms"), host.order, "a search needs no way made")
+        host.order.clear()
         host.session = null
         val said = run.with("""{"action":"$LANTERN/play","arguments":{"id":"f1"}}""").text
-        assertEquals(listOf("way for ${PlaybackStart(LANTERN, onOtherDevice = false)}", "play", "asked"), order)
+        assertEquals(listOf("way for $LANTERN", "play"), host.order)
         assertTrue("Known to have started: Lantern plays \"The Snowman\" on this phone." in said, said)
         assertEquals("screen", host.screens.last()?.field)
 
-        order.clear()
+        host.order.clear()
+        run.with("""{"action":"$LANTERN/play","arguments":{"id":"f1","device":"TV"},"playback":"other_device"}""")
+        assertEquals(listOf("$LANTERN plays elsewhere", "play"), host.order)
+
         val failing = FakeHost(listOf(lantern)) { _, _ -> Printed.Failed("no licence") }
         assertFailsWith<IllegalStateException> { tool(failing, Tools.APP_ACTION_RUN).with("""{"action":"$LANTERN/play","arguments":{"id":"f1"}}""") }
-        assertEquals("back", order.last(), "whoever made way hears that nothing plays")
+        assertEquals("back", failing.order.last(), "whoever made way hears that nothing plays")
     }
 
     @Test

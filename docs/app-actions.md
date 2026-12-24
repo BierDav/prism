@@ -55,7 +55,7 @@ it or one failed.
    Android tells a whole number from a decimal one by its decimal point.
 3. If it starts playback: during a phone call it needs the owner's tap
    (`CallGuard`, for exactly this action with these arguments); then it goes
-   through `PlaybackStarts`.
+   through `MediaPlaybacks.play`.
 4. The route runs it, for at most 60 seconds. It goes on if the turn ends
    meanwhile.
 5. The model gets what the app returned in the declared shape (at most 12,000
@@ -72,15 +72,16 @@ Whether an action plays is known before it runs: the model says so
 (`playback`), and an action whose name says so (`play`, `resumePlayback`,
 `continueWatching`) counts even if the model doesn't.
 
-`PlaybackStarts` (`assistant/PlaybackStarts.kt`) is the one place such a call
-goes through. A `Handler` set there gets the app's package, whether the
-playback is meant for another device, and the call to perform; without one the
-call is just performed.
+Such a call goes through `MediaPlaybacks.play` (`assistant/MediaPlaybacks.kt`),
+as `media_control`'s play does: Live makes way before the app is asked, and
+comes back when the owner pauses, or when nothing plays in time
+([assistant-audio.md](assistant-audio.md), "Media from Live"). For another
+device Live stays, unless the app shows that playback on this phone too.
 
 "Known to have started" is said only when the app's media session on this phone
-plays something it didn't before (Prism's notification listener reads it, up
-to 4 seconds after the call). For another device there may be no session, so
-only the app's own result counts, and the model is told so.
+plays something it didn't before (Prism's notification listener reads it). For
+another device there may be no session, so only the app's own result counts, and
+the model is told so.
 
 ## Making an app work well with it
 

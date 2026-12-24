@@ -113,9 +113,11 @@ counts every ConnectionService's calls): while Live's call is up, off hook is
 a phone call only with a managed call in Telecom, or Live would end itself as
 "On a call" as it starts (`AudioContext`; `Calls.kt` likewise doesn't bridge
 it to the Mac). Another call, or a hang up from a car or watch, ends Live. Telecom
-doesn't dial while Live's call is up, so for a call you ask Prism
-for Live's call ends first, and a new one starts after it
-(docs/assistant-audio.md, "Phone calls from Live").
+doesn't dial while Live's call is up, and lets no player have the audio, so for
+a call you ask Prism for, or media, Live's call ends first, and a new one starts
+after it (docs/assistant-audio.md, "Phone calls from Live" and "Media from
+Live"). A tap on the buds while that media plays is then the usual pause, which
+brings Live back.
 Live that ends while its call is still coming up ends the call once it is
 there: core-telecom doesn't when its coroutine is cancelled, and the call left
 dialing kept the phone from placing any other.

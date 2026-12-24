@@ -6,8 +6,9 @@
 // Every way to run one goes through [AppActionRunner]: the owner allowed the
 // app, the arguments fit what the app declares, a playback during a phone
 // call has the owner's tap (core/CallGuard.kt), and what starts playback goes
-// through [PlaybackStarts]. What the phone does for it is an [AppActionHost]
-// (AppActions.kt; a made-up one in android/test/AppActionsTest.kt).
+// through [AppActionHost.play], where Live makes way for it. What the phone
+// does for it is an [AppActionHost] (AppActions.kt; a made-up one in
+// android/test/AppActionsTest.kt).
 
 package at.quickme.prism.assistant
 
@@ -32,7 +33,6 @@ import at.quickme.prism.assistant.core.PlaysOn
 import at.quickme.prism.assistant.core.ToolArgumentException
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.withoutPrisms
-import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonObject
 
 /** What [AppActionRunner] needs of the phone. */
@@ -49,8 +49,13 @@ internal interface AppActionHost {
     /** What [pkg] plays on this phone now. */
     fun playing(pkg: String): PlayingNow?
 
-    /** How long an app may take from answering to playing. */
-    val settleMs: Long get() = 4_000
+    /**
+     * Has [pkg] start playback by [ask], once whoever holds this phone's sound
+     * for the assistant has let go of it. Returns what [ask] did, once the app
+     * plays or didn't in time; what [ask] throws is thrown here, and what was
+     * let go comes back. [elsewhere]: it is to play on another device.
+     */
+    suspend fun play(pkg: String, elsewhere: Boolean, ask: suspend () -> AppActionResults.Printed): AppActionResults.Printed
 
     /** Lets a playback start ([mark] names this very call, AppActionArgs.mark), or throws what the model must do first. */
     fun guard(mark: String, app: String)
@@ -85,23 +90,11 @@ internal class AppActionRunner(private val host: AppActionHost) {
         // During a phone call, wherever it plays: "on the TV" is only the model's word.
         host.guard(AppActionArgs.mark(f, args), app.name)
         val before = host.playing(app.pkg)
-        val printed = PlaybackStarts.perform(PlaybackStart(app.pkg, onOtherDevice = on == PlaysOn.OTHER_DEVICE)) {
+        val printed = host.play(app.pkg, elsewhere = on == PlaysOn.OTHER_DEVICE) {
             host.run(f, args, screen).also { if (it is AppActionResults.Printed.Failed) throw failure(app, f, it) }
         }
-        val after = if (on == PlaysOn.PHONE && printed is AppActionResults.Printed.Ran) settled(app.pkg, before) else null
+        val after = if (on == PlaysOn.PHONE) host.playing(app.pkg) else null
         return ToolOutput(tell(app, f, printed, screen, AppActionResults.playback(app.name, on, before, after)))
-    }
-
-    /** The app's media session once it plays something new, or as it is after [AppActionHost.settleMs]. */
-    private suspend fun settled(pkg: String, before: PlayingNow?): PlayingNow? {
-        var now = host.playing(pkg)
-        var waited = 0L
-        while (waited < host.settleMs && (now?.playing != true || (before?.playing == true && before.title == now.title))) {
-            delay(SETTLE_STEP_MS)
-            waited += SETTLE_STEP_MS
-            now = host.playing(pkg)
-        }
-        return now
     }
 
     private fun tell(app: ActionApp, f: AppFunction, printed: AppActionResults.Printed, screen: AppScreen?, playback: String?): String = when (printed) {
@@ -121,10 +114,6 @@ internal class AppActionRunner(private val host: AppActionHost) {
         AppActionCard.of(app, on = false),
         stopBatch = true,
     )
-
-    private companion object {
-        const val SETTLE_STEP_MS = 250L
-    }
 }
 
 private val PLAYBACK_CHOICE =

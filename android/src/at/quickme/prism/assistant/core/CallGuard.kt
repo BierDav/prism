@@ -72,28 +72,29 @@ object CallGuard {
             else -> return Verdict.Free
         }
         val value = args[key].orEmpty()
-        if (tap != null && confirms(tap, tool, key, value, args["app"])) return Verdict.Confirmed
-        return Verdict.Ask(ask(tool, key, value, args["app"], state))
+        val with = args.filterKeys { it == "app" || tool == Tools.MEDIA && it == "query" }.filterValues { it.isNotBlank() }
+        if (tap != null && confirms(tap, tool, key, value, with)) return Verdict.Confirmed
+        return Verdict.Ask(ask(tool, key, value, with, state))
     }
 
-    /** Whether [tap] is a confirmation of [tool] for [value] (and the app, when one is named). */
-    fun confirms(tap: OwnerTap, tool: String, key: String, value: String, app: String? = null): Boolean =
+    /** Whether [tap] is a confirmation of [tool] for [value], and for the app and what to play when they are named ([with]). */
+    fun confirms(tap: OwnerTap, tool: String, key: String, value: String, with: Map<String, String> = emptyMap()): Boolean =
         tap.name == CONFIRM &&
             tap.context["tool"] == tool &&
             same(tap.context[key], value) &&
-            (app.isNullOrBlank() || same(tap.context["app"], app))
+            with.all { (name, named) -> same(tap.context[name], named) }
 
     private fun same(a: String?, b: String): Boolean =
         a != null && a.trim().replace(Regex("\\s+"), " ").equals(b.trim().replace(Regex("\\s+"), " "), ignoreCase = true)
 
-    private fun ask(tool: String, key: String, value: String, app: String?, state: AudioState): String {
+    private fun ask(tool: String, key: String, value: String, with: Map<String, String>, state: AudioState): String {
         val what = when (tool) {
             Tools.CALL -> "Placing another call would put the owner's call on hold"
             else -> "Starting playback would sound into the owner's call"
         }
         val context = buildString {
             append("{\"tool\": \"$tool\", \"$key\": ${JsonPrimitive(value)}")
-            if (!app.isNullOrBlank()) append(", \"app\": ${JsonPrimitive(app)}")
+            for ((name, named) in with) append(", \"$name\": ${JsonPrimitive(named)}")
             append("}")
         }
         val call = when (state.call) {
@@ -105,7 +106,7 @@ object CallGuard {
             "whose button's action is {\"event\": {\"name\": \"$CONFIRM\", \"context\": $context, \"userMessage\": \"…\"}}, " +
             "saying plainly what will happen. When the owner taps it, " +
             (if (key == REQUEST) "run the same action again with the same arguments."
-            else "call $tool again with the same $key" + (if (!app.isNullOrBlank()) " and app" else "") + ".")
+            else "call $tool again with the same $key" + with.keys.joinToString("") { " and $it" } + ".")
     }
 
     /** Which volume set_volume changes when no stream is named: the call's during a call, the ring's while ringing, else media's. */

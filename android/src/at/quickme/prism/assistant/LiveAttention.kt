@@ -36,6 +36,8 @@ internal object LiveAttention {
         val announcing: Boolean,
         /** When anything last happened in the conversation (ms). */
         val lastActivityMs: Long,
+        /** Media plays or a phone call is on that Live made way for: a tone takes the sentence's place ([toSignal]). */
+        val away: Boolean = false,
     )
 
     /** The owner's attention settings. */
@@ -63,12 +65,22 @@ internal object LiveAttention {
         else -> null
     }
 
+    /**
+     * The updates one tone tells of while Live is away: all that a sentence
+     * would have been said for, so that several together stay one tone.
+     */
+    fun toSignal(items: List<LiveInboxItem>, policy: Policy, lastAnnouncedMs: Long, nowMs: Long): List<LiveInboxItem> =
+        if (policy.focus || policy.dnd || lastAnnouncedMs > 0 && nowMs - lastAnnouncedMs < ANNOUNCE_EVERY_MS) emptyList()
+        else items.filter(::spoken)
+
+    private fun spoken(item: LiveInboxItem) = item.announce && item.kind in SPOKEN
+
     /** Kinds that may be spoken for an announcing watch: never progress. */
     private val SPOKEN = setOf("done", "failed", "blocked", "settled", "expired", "undeliverable", "needs_input")
 
     /** The oldest unread item that may be announced, or null. */
     fun next(items: List<LiveInboxItem>): LiveInboxItem? =
-        items.filter { it.announce && it.kind in SPOKEN }.minByOrNull { it.createdAt }
+        items.filter(::spoken).minByOrNull { it.createdAt }
 
     /**
      * The sentence Live says: Prism's own words with the thread's title,

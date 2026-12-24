@@ -1,0 +1,242 @@
+// Media the agent starts while Live runs: Live makes way for it and comes back
+// when the owner pauses it (docs/assistant-audio.md, "Media from Live"). As
+// for a phone call (core/PhoneHandoff.kt), Live first lets go: its call in
+// Telecom holds the audio focus locked, and a player that asks for it then is
+// refused, or queued until Live is over. Unlike after a call, Live comes back
+// only for the owner's pause (core/MediaWatch.kt). Whatever else ends the
+// playback leaves it paused, for the owner to reopen or end.
+//
+// No Android here (tested on a plain JVM: android/test/MediaHandoffTest.kt).
+
+package at.quickme.prism.assistant.core
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+
+/** What came of asking an app to play. */
+enum class PlayOutcome {
+    Playing,
+    /** Nothing played in time: Live is back. */
+    NotPlaying,
+    /** It was asked, but nothing on this phone tells whether it plays: it does on another device, say. */
+    Unseen,
+}
+
+/** One app's media, as [MediaHandoff] needs it. */
+interface MediaLine {
+    fun now(): Long
+    suspend fun read(): MediaNow
+    /** What else goes on; only asked for once the media stopped, or plays again after an interruption. */
+    suspend fun around(): Around
+    /** Waits for the media to change, at most [ms]. */
+    suspend fun changed(ms: Long)
+    /**
+     * Takes the audio focus in Live's place until the app does, so that
+     * nothing Live had paused plays meanwhile; false while a call has it.
+     */
+    fun holdFocus(): Boolean
+    fun releaseFocus()
+    /** Takes the asking back: it didn't play in time, and mustn't later. */
+    fun callOff()
+    /** No longer needed. */
+    fun close()
+}
+
+class MediaHandoff(private val live: LiveSide) {
+    /** The playback followed now. */
+    private class Following(val line: MediaLine, val watch: MediaWatch)
+
+    private var following: Following? = null
+
+    /**
+     * Pauses Live, asks the app to play ([ask]) and brings Live back once the
+     * owner pauses that, or if it didn't begin. [outcome] says whether it
+     * began, as soon as that is known. Another one asked for meanwhile takes
+     * this one's place (this run cancelled, the next on the same object); did
+     * that not begin, this one goes on being followed.
+     */
+    suspend fun run(line: MediaLine, outcome: CompletableDeferred<PlayOutcome>, ask: suspend () -> Unit) {
+        val before = following
+        var watch: MediaWatch? = null
+        try {
+            if (before == null) {
+                live.pause()
+                live.leaveTelecom()
+            }
+            if ((before != null || freed(line)) && live.runs) watch = begins(line, ask)
+            if (watch != null) following = Following(line, watch)
+            outcome.complete(if (watch != null) PlayOutcome.Playing else PlayOutcome.NotPlaying)
+        } catch (e: CancellationException) {
+            outcome.complete(PlayOutcome.NotPlaying)
+            if (following?.line !== line) line.close()
+            throw e
+        } catch (e: Exception) {
+            // The app refused, say: the one who asked hears why, and Live comes back.
+            outcome.completeExceptionally(e)
+        }
+        line.releaseFocus()
+        if (watch != null) {
+            before?.line?.close()
+            live.began()
+            follow()
+        } else if (before != null) {
+            line.close()
+            follow()
+        } else comeBack(line)
+    }
+
+    /** The owner wants Live back, whatever plays; false while a call has the audio. The run under way is to be cancelled then. */
+    suspend fun reopen(): Boolean {
+        if (!live.resume()) return false
+        drop()
+        return true
+    }
+
+    private fun drop() {
+        following?.line?.close()
+        following = null
+    }
+
+    /**
+     * For playback on another device, already asked for: once the app's
+     * session shows that it plays, Live makes way and follows it as [run]
+     * does. False if none does within [ELSEWHERE_MS]: Live, which couldn't
+     * hear of a pause, stays as it is.
+     */
+    suspend fun join(line: MediaLine, before: MediaNow): Boolean {
+        val watch = MediaWatch(before)
+        val until = line.now() + ELSEWHERE_MS
+        try {
+            while (!watch.began(line.read(), line.now(), done = true)) {
+                if (!live.runs || line.now() >= until) return false
+                line.changed(POLL_MS)
+            }
+            if (!live.runs) return false
+            following = Following(line, watch)
+        } finally {
+            if (following == null) line.close()
+        }
+        live.pause()
+        live.leaveTelecom()
+        live.began()
+        follow()
+        return true
+    }
+
+    private suspend fun follow() {
+        val (line, watch) = following?.let { it.line to it.watch } ?: return
+        var step = watch.at(line.read(), line.now())
+        while (live.runs) {
+            step = when (step) {
+                MediaWatch.Step.Follow -> {
+                    line.changed(FOLLOW_POLL_MS)
+                    watch.at(line.read(), line.now())
+                }
+                is MediaWatch.Step.Settle -> {
+                    line.changed(step.ms)
+                    watch.at(line.read(), line.now())
+                }
+                MediaWatch.Step.Judge -> {
+                    val around = line.around()
+                    // Read after it: it may play again by now.
+                    watch.judge(line.read(), line.now(), around)
+                }
+                MediaWatch.Step.PausedByOwner -> {
+                    following = null
+                    return comeBack(line)
+                }
+                is MediaWatch.Step.Over -> {
+                    drop()
+                    return live.giveUp(step.why)
+                }
+            }
+        }
+        drop()
+    }
+
+    /** Asks the app, and waits until it plays; null if it doesn't. */
+    private suspend fun begins(line: MediaLine, ask: suspend () -> Unit): MediaWatch? = coroutineScope {
+        val watch = MediaWatch(line.read())
+        val answer = CompletableDeferred<Unit>()
+        val asking = launch {
+            try {
+                ask()
+                answer.complete(Unit)
+            } catch (e: CancellationException) {
+                // The app's own timeout, say, is a refusal; it mustn't pass for this run's end.
+                ensureActive()
+                answer.completeExceptionally(IllegalStateException("The app didn't answer.", e))
+            } catch (e: Exception) {
+                answer.completeExceptionally(e)
+            }
+        }
+        val from = line.now()
+        var answered: Long? = null
+        try {
+            while (true) {
+                if (answered == null && answer.isCompleted) {
+                    answer.await()
+                    answered = line.now()
+                }
+                val media = line.read()
+                val now = line.now()
+                if (watch.began(media, now, done = answered != null)) return@coroutineScope watch
+                val left = when {
+                    answered == null -> from + ASK_MS - now
+                    media.state == MediaState.Loading -> answered + LOAD_MS - now
+                    else -> answered + START_MS - now
+                }
+                if (left <= 0) break
+                line.changed(POLL_MS)
+            }
+        } finally {
+            asking.cancel()
+        }
+        line.callOff()
+        null
+    }
+
+    /** Waits until Live's own call has let go of the audio focus. */
+    private suspend fun freed(line: MediaLine): Boolean {
+        val until = line.now() + FREE_MS
+        while (!line.holdFocus()) {
+            if (line.now() >= until) return false
+            line.changed(POLL_MS)
+        }
+        return true
+    }
+
+    private suspend fun comeBack(line: MediaLine) {
+        try {
+            val until = line.now() + BACK_MS
+            while (live.runs) {
+                if (live.resume()) return
+                if (line.now() >= until) return live.giveUp("no audio focus")
+                line.changed(POLL_MS)
+            }
+        } finally {
+            line.close()
+        }
+    }
+
+    companion object {
+        const val POLL_MS = 200L
+        /** The session tells of its changes; one it didn't tell of is seen all the same, if later. */
+        const val FOLLOW_POLL_MS = 15_000L
+        /** How long Telecom may take to let go of the focus: with LE Audio headphones it took 4 s. */
+        const val FREE_MS = 8_000L
+        /** How long the app may take to answer. */
+        const val ASK_MS = 60_000L
+        /** How long it may take from the answer until it plays: a search, and a film's start. */
+        const val START_MS = 12_000L
+        /** The same while it says that it loads. */
+        const val LOAD_MS = 30_000L
+        /** How long a session may take to show what plays on another device. */
+        const val ELSEWHERE_MS = 10_000L
+        /** How long Live tries to come back while something else (a call) has the audio focus. */
+        const val BACK_MS = 10_000L
+    }
+}

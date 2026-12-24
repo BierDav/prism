@@ -52,7 +52,6 @@ primitives:
       - android/src/at/quickme/prism/assistant/AppActionRoutes.kt
       - android/src/at/quickme/prism/assistant/AppActionTools.kt
       - android/src/at/quickme/prism/assistant/AppActions.kt
-      - android/src/at/quickme/prism/assistant/PlaybackStarts.kt
       - android/src/at/quickme/prism/assistant/core/AppActionCalls.kt
       - android/src/at/quickme/prism/assistant/core/AppActionCatalog.kt
       - android/src/at/quickme/prism/assistant/core/AppFunctions.kt
