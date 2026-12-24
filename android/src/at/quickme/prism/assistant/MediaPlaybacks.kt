@@ -5,7 +5,8 @@
 //
 // [AppMedia] is what the handoff follows: one app's media sessions, read
 // through Prism's notification listener (MediaSessions.kt), and what else on
-// the phone may have paused them.
+// the phone may have paused them. While Live listens, it also shows it what the
+// owner starts by hand (core/OwnerPlay.kt).
 
 package at.quickme.prism.assistant
 
@@ -38,6 +39,7 @@ import at.quickme.prism.assistant.core.MediaLine
 import at.quickme.prism.assistant.core.MediaNow
 import at.quickme.prism.assistant.core.MediaState
 import at.quickme.prism.assistant.core.MediaWatch
+import at.quickme.prism.assistant.core.OthersMedia
 import at.quickme.prism.assistant.core.PlayOutcome
 import java.time.LocalDateTime
 import java.util.concurrent.ConcurrentHashMap
@@ -130,8 +132,12 @@ internal object MediaPlaybacks {
     private const val UNREADABLE = "Prism can't see what other apps play, so Live couldn't come back: its notification listener isn't allowed yet"
 }
 
-/** The media of the app with package [pkg], or (null) of the first one that begins to play. Main thread. */
-internal class AppMedia(private val c: Context, private var pkg: String?) : MediaLine {
+/**
+ * The media of the app with package [pkg], or (null) of the first one that
+ * begins to play. [sessionsOnly]: for [OthersMedia] alone, which doesn't ask
+ * what paused them. Main thread.
+ */
+internal class AppMedia(private val c: Context, private var pkg: String?, sessionsOnly: Boolean = false) : MediaLine, OthersMedia<MediaSession.Token> {
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val sessions = c.getSystemService(MediaSessionManager::class.java)
@@ -187,15 +193,17 @@ internal class AppMedia(private val c: Context, private var pkg: String?) : Medi
         val listener = PrismNotificationListener.component(c)
         sessions.addOnActiveSessionsChangedListener(sessionsChanged, listener, main)
         follow(sessions.getActiveSessions(listener))
-        c.registerReceiver(broadcasts, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY).apply { addAction(Intent.ACTION_SCREEN_OFF) },
-            Context.RECEIVER_EXPORTED)
-        audio.registerAudioDeviceCallback(devices, main)
-        scope.launch {
-            var busy = false
-            AudioContext.state.collect {
-                if (busy || it.busy) callAt = now()
-                busy = it.busy
-                changed()
+        if (!sessionsOnly) {
+            c.registerReceiver(broadcasts, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY).apply { addAction(Intent.ACTION_SCREEN_OFF) },
+                Context.RECEIVER_EXPORTED)
+            audio.registerAudioDeviceCallback(devices, main)
+            scope.launch {
+                var busy = false
+                AudioContext.state.collect {
+                    if (busy || it.busy) callAt = now()
+                    busy = it.busy
+                    changed()
+                }
             }
         }
     }
@@ -212,7 +220,7 @@ internal class AppMedia(private val c: Context, private var pkg: String?) : Medi
 
     private fun follow(active: List<MediaController>) {
         for (m in active) {
-            if (m.packageName == c.packageName || pkg != null && m.packageName != pkg || m.sessionToken in followed) continue
+            if (m.packageName == c.packageName || m.packageName == MediaSessions.TELECOM || pkg != null && m.packageName != pkg || m.sessionToken in followed) continue
             followed[m.sessionToken] = Followed(m).also { m.registerCallback(it, main) }
         }
     }
@@ -227,10 +235,22 @@ internal class AppMedia(private val c: Context, private var pkg: String?) : Medi
 
     override fun now() = SystemClock.elapsedRealtime()
 
-    override suspend fun read(): MediaNow {
+    private suspend fun seen(): List<Pair<MediaController, MediaNow>> {
         val controllers = followed.values.map { it.controller }
         // Metadata may come with its artwork: not on the main thread.
-        val seen = withContext(Dispatchers.IO) { controllers.map { it to it.now() } }
+        return withContext(Dispatchers.IO) { controllers.map { it to it.now() } }
+    }
+
+    override suspend fun sessions() = seen().associate { (m, media) -> m.sessionToken to media }
+
+    override suspend fun asked(session: MediaSession.Token): Boolean? {
+        val app = followed[session]?.controller?.packageName ?: return false
+        return withContext(Dispatchers.IO) { AudioContext.focus() }?.askedSince(app, c.packageName)
+            .also { Log.i(TAG, "$app plays while Live listens; asked for the focus since: $it") }
+    }
+
+    override suspend fun read(): MediaNow {
+        val seen = seen()
         if (pkg == null) {
             val before = playedBefore
             if (before == null) {

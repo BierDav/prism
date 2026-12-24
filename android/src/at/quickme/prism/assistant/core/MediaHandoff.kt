@@ -4,7 +4,8 @@
 // Telecom holds the audio focus locked, and a player that asks for it then is
 // refused, or queued until Live is over. Unlike after a call, Live comes back
 // only for the owner's pause (core/MediaWatch.kt). Whatever else ends the
-// playback leaves it paused, for the owner to reopen or end.
+// playback leaves it paused, for the owner to reopen or end. So does media the
+// owner starts by hand.
 //
 // No Android here (tested on a plain JVM: android/test/MediaHandoffTest.kt).
 
@@ -107,13 +108,15 @@ class MediaHandoff(private val live: LiveSide, private val waitsFor: (app: Strin
 
     /**
      * Live is paused as Prism's process, which followed [line], ended and began
-     * again: the owner's pause brings it back as before. No longer playing, or
-     * null, it leaves Live paused: nobody saw what stopped it.
+     * again: the owner's pause brings it back as before. No longer playing, it
+     * leaves Live paused: nobody saw what stopped it. Null: Live stayed paused
+     * already, for what plays is the owner's, say.
      */
     suspend fun goOn(line: MediaLine?) {
-        val watch = line?.let { MediaWatch(MediaNow(MediaState.Gone), askedAt = it.now()) }
-        if (line == null || watch == null || !watch.began(line.read(), line.now(), done = true)) {
-            line?.close()
+        if (line == null) return giveUp("it was before Prism's process ended")
+        val watch = MediaWatch(MediaNow(MediaState.Gone), askedAt = line.now())
+        if (!watch.began(line.read(), line.now(), done = true)) {
+            line.close()
             return giveUp("stopped while Prism was gone")
         }
         follows(line, watch)
@@ -133,6 +136,20 @@ class MediaHandoff(private val live: LiveSide, private val waitsFor: (app: Strin
         stays = false
         drop()
         return true
+    }
+
+    /**
+     * The owner started something by hand (core/OwnerPlay.kt): Live makes way
+     * for that too and stays paused, for no pause of theirs is meant for it.
+     * Prism doesn't take the audio focus in between, as [run] does: a player
+     * queued for it gets it from Live's call, and would lose it again.
+     */
+    suspend fun makeWayForOwner() {
+        live.pause()
+        live.began(byOwner = true)
+        // Before Telecom lets go: something else asked for meanwhile finds that Live stays paused.
+        giveUp("the owner plays something")
+        live.leaveTelecom()
     }
 
     private fun drop() {

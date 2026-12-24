@@ -73,7 +73,7 @@ class PhoneHandoffTest {
             log += "leave Telecom"
             telecomFreeAt = telecomLetsGoAfter?.let { clock + it }
         }
-        override fun began() { log += "began" }
+        override fun began(byOwner: Boolean) { log += "began" }
         override suspend fun resume(): Boolean {
             assertTrue(runs, "an ended Live doesn't come back")
             assertFalse(onCall(), "Live comes back during a call")

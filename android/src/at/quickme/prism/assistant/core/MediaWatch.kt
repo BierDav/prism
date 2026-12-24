@@ -10,7 +10,8 @@
 //
 // The agent's playback stays its own through what goes on by itself: a phone
 // call or a navigation prompt that ends, the next episode. Played again in any
-// other way it is the owner's, and a later pause is no longer Live's business.
+// other way, also a moment after they paused it, it is the owner's, and a later
+// pause is no longer Live's business.
 //
 // No Android here (tested on a plain JVM: android/test/MediaWatchTest.kt).
 
@@ -170,6 +171,8 @@ class MediaWatch(private val before: MediaNow, private val askedAt: Long = Long.
     private var stoppedAt = 0L
     private var settledFrom = 0L
     private var seeking = false
+    /** It was paused for only a moment, and plays on: [judge] tells whether the owner did both. */
+    private var again = false
     private var cause: PauseCause? = null
     /** What went on as it was interrupted, and since when that is over. */
     private var interrupted = Around()
@@ -216,6 +219,16 @@ class MediaWatch(private val before: MediaNow, private val askedAt: Long = Long.
     /** What stopped it, or had it play again, given what went on [around] it by now: [now], seen at [at]. */
     fun judge(now: MediaNow, at: Long, around: Around): Step {
         val waited = cause
+        if (waited == null && (now.on || again)) {
+            // Seen again by now: the next track's name may come after its sound, and a third tap may have paused it.
+            val theirs = if (now.on) replayed(now, at) else now.item == stopped?.item
+            again = false
+            // Whoever paused it by hand plays it by hand, too. (No new request for the focus tells: media3 keeps it while paused.)
+            // Unread, something else may have paused it for a moment, so it stays the agent's.
+            if (theirs && around.focus != FocusFate.Unknown && why(stopped!!, around) == PauseCause.Owner && !chimed(around)) return Step.Over("played by the owner")
+            goOn(now, at)
+            return if (now.on) Step.Follow else at(now, at)
+        }
         if (now.on) {
             if (waited != PauseCause.Call && waited != PauseCause.OtherAppForNow) return goesOn(now, at)
             if (!wentOnByItself(waited, at, around)) return Step.Over("played by the owner")
@@ -228,21 +241,38 @@ class MediaWatch(private val before: MediaNow, private val askedAt: Long = Long.
             val left = (freeFrom ?: return Step.Follow) + NEXT_MS - at
             return if (left > 0) Step.Settle(left) else Step.Over(waited.name)
         }
-        // What the assistant or another app stopped before it asked is played again since.
-        fun Long?.since() = this?.takeIf { it >= askedAt }
-        val found = PauseCause.of(playing.copy(positionMs = lastPosition(stoppedAt)), now, stoppedAt,
-            around.copy(agentAt = around.agentAt.since(), focusTakenAt = around.focusTakenAt.since()))
+        val found = why(now, around)
         if (found == PauseCause.Owner) {
-            // Speech stops even for a chime, and goes on as that is over: looked at in between, nothing shows of it.
-            val chime = around.soundAt.since()?.let { it >= stoppedAt - PauseCause.NEAR_MS } == true && !now.remote
             val left = stoppedAt + CHIME_MS - at
-            return if (chime && left > 0) Step.Settle(left) else Step.PausedByOwner
+            return if (chimed(around) && !now.remote && left > 0) Step.Settle(left) else Step.PausedByOwner
         }
         if (!found.passes) return Step.Over(found.name)
         cause = found
         interrupted = around
         freeFrom = null
         return Step.Follow
+    }
+
+    /** What the assistant or another app stopped before it asked is played again since. */
+    private fun Long?.since() = this?.takeIf { it >= askedAt }
+
+    private fun why(now: MediaNow, around: Around) = PauseCause.of(playing.copy(positionMs = lastPosition(stoppedAt)), now, stoppedAt,
+        around.copy(agentAt = around.agentAt.since(), focusTakenAt = around.focusTakenAt.since()))
+
+    /** Speech stops even for a chime, and goes on as that is over: looked at in between, nothing shows of it. */
+    private fun chimed(around: Around) = around.soundAt.since()?.let { it >= stoppedAt - PauseCause.NEAR_MS } == true
+
+    /**
+     * Whether [now] goes on where it was paused, as after a tap on pause and one
+     * on play. A seek goes on elsewhere, a skip with another track, and a player
+     * that only stutters or loads says so, or flickers for less. What another
+     * device does comes in too late and too rough to tell.
+     */
+    private fun replayed(now: MediaNow, at: Long): Boolean {
+        val was = stopped ?: return false
+        val since = at - stoppedAt
+        return was.state == MediaState.Paused && !seeking && !now.remote && since >= TAP_MS &&
+            was.item == playing.item && now.item == was.item && now.positionMs - was.positionMs in -SEEK_MS..SEEK_MS + since
     }
 
     /**
@@ -260,8 +290,12 @@ class MediaWatch(private val before: MediaNow, private val askedAt: Long = Long.
     /** It plays (again). */
     private fun goesOn(now: MediaNow, at: Long): Step {
         when (cause) {
-            // Within a moment of stopping: it only skipped, sought or stuttered.
-            null, PauseCause.BeforeNext -> Unit
+            // Within a moment of stopping: it only skipped, sought or stuttered, unless the owner paused it and plays on.
+            null -> if (replayed(now, at)) {
+                again = true
+                return Step.Judge
+            }
+            PauseCause.BeforeNext -> Unit
             PauseCause.Ended -> if (now.item == playing.item) return Step.Over("played again")
             else -> return Step.Judge
         }
@@ -286,6 +320,8 @@ class MediaWatch(private val before: MediaNow, private val askedAt: Long = Long.
     companion object {
         /** How long it must have stopped before that counts: a track change, a seek and a second tap take less. */
         const val SETTLE_MS = 800L
+        /** The least time between a tap on pause and one on play. */
+        const val TAP_MS = 250L
         /** The same while the owner drags the seek bar, from the last move on. */
         const val SEEK_SETTLE_MS = 3_000L
         /** The same when something sounded as it stopped. */

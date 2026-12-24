@@ -56,6 +56,12 @@ class FocusDump private constructor(private val stack: List<Entry>, private val 
     /** [pkg]'s last request for focus, by its time; null when it isn't in Android's short log. */
     fun lastAsked(pkg: String): String? = requests.lastOrNull { it.pkg == pkg }?.time
 
+    /**
+     * Whether [pkg] has asked for the focus for good since [own] last took it:
+     * someone pressed play there, whatever Android answered.
+     */
+    fun askedSince(pkg: String, own: String): Boolean = requests.takeLastWhile { it.pkg != own || it.ducks }.any { it.pkg == pkg && it.forGood }
+
     /** The last request of another app that stops what [pkg] plays. Given up again since, [fate] doesn't show it any more. */
     fun lastTaken(pkg: String, own: String): Request? = requests.lastOrNull { it.pkg != pkg && it.pkg != own && !it.ducks }
 
