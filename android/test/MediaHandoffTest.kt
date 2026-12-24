@@ -1,0 +1,398 @@
+// Live makes way for media the agent starts and comes back when the owner
+// pauses it (assistant/core/MediaHandoff.kt), on a plain JVM: a phone whose
+// Telecom keeps the audio focus from players while Live's call is up, an app
+// that plays on it, and a clock that only the waiting moves.
+
+import at.quickme.prism.assistant.core.Around
+import at.quickme.prism.assistant.core.FocusFate
+import at.quickme.prism.assistant.core.LiveSide
+import at.quickme.prism.assistant.core.MediaHandoff
+import at.quickme.prism.assistant.core.MediaLine
+import at.quickme.prism.assistant.core.MediaNow
+import at.quickme.prism.assistant.core.MediaState
+import at.quickme.prism.assistant.core.PlayOutcome
+import java.util.PriorityQueue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class MediaHandoffTest {
+    private class Phone(
+        /** How long Telecom keeps the audio focus once Live has ended its call; null: for good. */
+        val telecomLetsGoAfter: Long? = 300,
+    ) : LiveSide {
+        var clock = 1_000L
+        val log = ArrayList<String>()
+        private val planned = PriorityQueue<Pair<Long, () -> Unit>>(compareBy { it.first })
+
+        // Live.
+        var listening = true
+        var muted = false
+        var ended = false
+        var paused = false
+        private var telecomFreeAt = Long.MAX_VALUE
+        var onCall = false
+            set(value) {
+                field = value
+                callAt = clock
+            }
+        private var callAt: Long? = null
+        val handoff = MediaHandoff(this)
+
+        fun at(ms: Long, act: () -> Unit) { planned += ms to act }
+
+        fun pass(ms: Long) {
+            check(clock < 100_000_000) { "it waits forever: $log" }
+            val next = planned.peek()?.takeIf { it.first <= clock + ms }
+            if (next == null) clock += ms else {
+                planned.poll()
+                clock = maxOf(clock, next.first)
+                next.second()
+            }
+        }
+
+        fun focusLocked() = clock < telecomFreeAt || onCall
+
+        override val runs get() = !ended
+        override fun pause() {
+            if (paused) return
+            log += "pause"
+            listening = false
+            paused = true
+        }
+        override suspend fun leaveTelecom() {
+            log += "leave Telecom"
+            telecomFreeAt = telecomLetsGoAfter?.let { clock + it } ?: Long.MAX_VALUE
+        }
+        override fun began() { log += "began" }
+        override suspend fun resume(): Boolean {
+            assertFalse(ended, "an ended Live doesn't come back")
+            if (onCall) return false
+            log += "resume"
+            paused = false
+            listening = !muted
+            telecomFreeAt = Long.MAX_VALUE
+            return true
+        }
+        override fun giveUp(why: String) { log += "stays paused: $why" }
+
+        /** An app with a media session. */
+        inner class App(val name: String = "app", val length: Long = 3_600_000, val remote: Boolean = false) : MediaLine {
+            var state = MediaState.Gone
+            var item = "film"
+            var closed = false
+            var around = Around(focus = FocusFate.Kept)
+            private var asks = 0
+            private var position = 0L
+            private var since = 0L
+
+            fun position() = position + if (state == MediaState.Playing) clock - since else 0
+
+            fun set(to: MediaState, at: Long = position()) {
+                position = at
+                since = clock
+                state = to
+            }
+
+            /** Someone presses play, or the agent asks: Android gives the focus only when no call has it. */
+            fun play() {
+                if (focusLocked() && !remote) {
+                    log += "$name refused"
+                    return
+                }
+                asks++
+                assertFalse(listening && !remote, "Live listens as the media starts")
+                log += "$name plays"
+                set(MediaState.Playing)
+            }
+
+            override fun now() = clock
+            override suspend fun read() = MediaNow(state, position(), length, item, remote)
+            override suspend fun around() = around.copy(focusAsked = "$asks", callAt = if (onCall) clock else callAt)
+            override suspend fun changed(ms: Long) {
+                yield()
+                if (state == MediaState.Playing && !remote) assertFalse(listening, "Live listens while the media plays")
+                pass(ms)
+            }
+            override fun holdFocus() = !focusLocked()
+            override fun releaseFocus() {}
+            override fun callOff() { log += "$name called off" }
+            override fun close() { closed = true }
+        }
+
+        fun start(app: App, ask: suspend () -> Unit = { app.play() }): CompletableDeferred<PlayOutcome> {
+            val outcome = CompletableDeferred<PlayOutcome>()
+            runBlocking { handoff.run(app, outcome, ask) }
+            assertTrue(outcome.isCompleted, "the one who asked always hears")
+            return outcome
+        }
+    }
+
+    @Test
+    fun live_lets_go_before_the_app_is_asked_and_is_back_when_the_owner_pauses() {
+        val phone = Phone()
+        val film = phone.App()
+        phone.at(600_000) { film.set(MediaState.Paused) }
+        assertEquals(PlayOutcome.Playing, phone.start(film).getCompleted())
+        assertEquals(listOf("pause", "leave Telecom", "app plays", "began", "resume"), phone.log)
+        assertTrue(phone.listening)
+        assertTrue(phone.clock in 600_800..602_000, "back at ${phone.clock}")
+        // It stays paused: nothing but the agent starts it again.
+        assertEquals(MediaState.Paused, film.state)
+        assertTrue(film.closed)
+    }
+
+    @Test
+    fun an_agent_resume_is_the_agent_starting_it_again() {
+        val phone = Phone()
+        val film = phone.App()
+        phone.at(60_000) { film.set(MediaState.Paused) }
+        phone.start(film)
+        phone.at(phone.clock + 60_000) { film.set(MediaState.Paused) }
+        phone.start(film)
+        assertEquals(2, phone.log.count { it == "app plays" })
+        assertEquals(2, phone.log.count { it == "resume" })
+        assertTrue(phone.listening)
+    }
+
+    @Test
+    fun a_pause_after_the_owner_played_it_again_leaves_live_paused() {
+        // The headphones went, then the owner played on by hand and paused again.
+        val phone = Phone()
+        val music = phone.App()
+        phone.at(60_000) {
+            music.around = music.around.copy(unpluggedAt = phone.clock)
+            music.set(MediaState.Paused)
+        }
+        phone.at(120_000) { music.play() }
+        phone.at(180_000) { music.set(MediaState.Paused) }
+        phone.start(music)
+        assertEquals("stays paused: Unplugged", phone.log.last { !it.startsWith("app") })
+        while (phone.clock < 300_000) phone.pass(10_000)
+        assertFalse("resume" in phone.log)
+        assertFalse(phone.listening)
+    }
+
+    @Test
+    fun a_call_during_the_media_neither_brings_live_back_nor_loses_the_agents_playback() {
+        val phone = Phone()
+        val music = phone.App()
+        phone.at(60_000) { phone.onCall = true; music.set(MediaState.Paused) }
+        // Over, and the app goes on by itself, with the focus it had.
+        phone.at(400_000) { phone.onCall = false }
+        phone.at(400_500) { music.set(MediaState.Playing) }
+        phone.at(500_000) { music.set(MediaState.Paused) }
+        phone.start(music)
+        assertEquals(listOf("pause", "leave Telecom", "app plays", "began", "resume"), phone.log)
+        assertTrue(phone.clock > 500_000, "back at ${phone.clock}, not during or after the call")
+    }
+
+    @Test
+    fun played_by_the_owner_after_a_call_it_is_theirs() {
+        val phone = Phone()
+        val music = phone.App()
+        phone.at(60_000) { phone.onCall = true; music.set(MediaState.Paused) }
+        phone.at(400_000) { phone.onCall = false }
+        phone.at(460_000) { music.play() }
+        phone.at(500_000) { music.set(MediaState.Paused) }
+        phone.start(music)
+        assertEquals("stays paused: played by the owner", phone.log.last())
+    }
+
+    @Test
+    fun a_film_that_ends_leaves_live_paused() {
+        val phone = Phone()
+        val film = phone.App(length = 90_000)
+        phone.at(91_500) { film.set(MediaState.Stopped, at = 90_000) }
+        phone.start(film)
+        assertEquals("stays paused: Ended", phone.log.last())
+        assertFalse(phone.listening)
+    }
+
+    @Test
+    fun media_that_never_plays_brings_live_back_and_is_called_off() {
+        val phone = Phone()
+        val silent = phone.App()
+        assertEquals(PlayOutcome.NotPlaying, phone.start(silent) { silent.set(MediaState.Paused) }.getCompleted())
+        assertEquals(listOf("pause", "leave Telecom", "app called off", "resume"), phone.log)
+        assertTrue(phone.listening)
+        assertTrue(phone.clock < 1_000 + MediaHandoff.START_MS + 1_000, "back at ${phone.clock}")
+    }
+
+    @Test
+    fun a_film_that_loads_for_long_is_waited_for() {
+        val phone = Phone()
+        val film = phone.App()
+        phone.at(25_000) { film.play() }
+        phone.at(60_000) { film.set(MediaState.Paused) }
+        assertEquals(PlayOutcome.Playing, phone.start(film) { film.set(MediaState.Loading) }.getCompleted())
+        assertEquals("resume", phone.log.last())
+    }
+
+    @Test
+    fun what_the_app_throws_reaches_the_one_who_asked_and_brings_live_back() {
+        val phone = Phone()
+        val outcome = phone.start(phone.App()) { throw IllegalStateException("no such film") }
+        assertEquals("no such film", assertIs<IllegalStateException>(outcome.getCompletionExceptionOrNull()).message)
+        assertEquals("resume", phone.log.last())
+    }
+
+    @Test
+    fun an_app_that_times_out_brings_live_back_too() {
+        // A timeout is a cancellation, but not of Live's own job.
+        val phone = Phone()
+        val outcome = phone.start(phone.App()) { withTimeout(0) { awaitCancellation() } }
+        assertIs<IllegalStateException>(outcome.getCompletionExceptionOrNull())
+        assertEquals("resume", phone.log.last())
+        assertTrue(phone.listening)
+    }
+
+    @Test
+    fun an_app_that_never_answers_brings_live_back() {
+        val phone = Phone()
+        assertEquals(PlayOutcome.NotPlaying, phone.start(phone.App()) { awaitCancellation() }.getCompleted())
+        assertEquals("resume", phone.log.last())
+    }
+
+    @Test
+    fun it_plays_before_the_app_has_answered() {
+        val phone = Phone()
+        val film = phone.App()
+        phone.at(30_000) { film.set(MediaState.Paused) }
+        assertEquals(PlayOutcome.Playing, phone.start(film) { film.play(); awaitCancellation() }.getCompleted())
+        assertEquals("resume", phone.log.last())
+    }
+
+    @Test
+    fun an_app_is_not_asked_while_a_call_keeps_the_audio() {
+        val phone = Phone(telecomLetsGoAfter = null)
+        val film = phone.App()
+        assertEquals(PlayOutcome.NotPlaying, phone.start(film).getCompleted())
+        assertFalse("app plays" in phone.log || "app refused" in phone.log, "${phone.log}")
+        assertEquals("resume", phone.log.last())
+    }
+
+    @Test
+    fun a_muted_live_comes_back_muted() {
+        val phone = Phone()
+        val film = phone.App()
+        phone.at(30_000) { phone.muted = true }
+        phone.at(60_000) { film.set(MediaState.Paused) }
+        phone.start(film)
+        assertEquals("resume", phone.log.last())
+        assertFalse(phone.listening)
+    }
+
+    @Test
+    fun a_live_the_owner_ends_at_any_moment_stays_ended() {
+        // Phone.resume fails for an ended Live.
+        for (at in 1_000L..12_000L step 50) {
+            val phone = Phone()
+            val film = phone.App()
+            phone.at(at) { phone.ended = true }
+            phone.at(8_000) { film.set(MediaState.Paused) }
+            phone.start(film)
+            assertTrue(film.closed, "ended at $at")
+        }
+    }
+
+    @Test
+    fun a_pause_as_a_call_comes_in_waits_for_the_owner() {
+        // The owner paused, and before Live is back the phone rings: no microphone after that call.
+        val phone = Phone()
+        val film = phone.App()
+        phone.at(60_000) { film.set(MediaState.Paused) }
+        phone.at(60_700) { phone.onCall = true }
+        phone.at(300_000) { phone.onCall = false }
+        phone.at(5_000_000) { phone.ended = true }
+        phone.start(film)
+        assertFalse(phone.listening)
+        assertFalse("resume" in phone.log)
+    }
+
+    /** Runs [first] until [ms], then [second] in its place, as LiveCall does. */
+    private fun Phone.instead(first: Phone.App, ms: Long, second: suspend () -> Unit) = runBlocking {
+        val taken = CompletableDeferred<Unit>()
+        at(ms) { taken.complete(Unit) }
+        val run = launch { handoff.run(first, CompletableDeferred()) { first.play() } }
+        taken.await()
+        run.cancelAndJoin()
+        second()
+    }
+
+    @Test
+    fun another_playback_takes_the_first_ones_place() {
+        val phone = Phone()
+        val (film, music) = phone.App("film") to phone.App("music")
+        phone.instead(film, 60_000) {
+            phone.at(70_000) { film.set(MediaState.Paused) }
+            phone.at(120_000) { music.set(MediaState.Paused) }
+            phone.handoff.run(music, CompletableDeferred()) { music.play() }
+        }
+        assertEquals(listOf("pause", "leave Telecom", "film plays", "began", "music plays", "began", "resume"), phone.log)
+        assertTrue(phone.clock > 120_000, "only the second one's pause counts, at ${phone.clock}")
+        assertTrue(film.closed && music.closed)
+    }
+
+    @Test
+    fun another_playback_that_never_starts_leaves_the_first_one_followed() {
+        val phone = Phone()
+        val (film, music) = phone.App("film") to phone.App("music")
+        val outcome = CompletableDeferred<PlayOutcome>()
+        phone.instead(film, 60_000) {
+            phone.at(120_000) { film.set(MediaState.Paused) }
+            phone.handoff.run(music, outcome) { }
+        }
+        assertEquals(PlayOutcome.NotPlaying, outcome.getCompleted())
+        // Live didn't come back over the film for it, but does as the owner pauses that.
+        assertEquals(1, phone.log.count { it == "resume" })
+        assertTrue(phone.clock > 120_000, "back at ${phone.clock}")
+    }
+
+    @Test
+    fun the_owner_can_reopen_live_over_the_media_but_not_in_a_call() {
+        val phone = Phone()
+        val film = phone.App()
+        phone.instead(film, 60_000) {
+            phone.onCall = true
+            assertFalse(phone.handoff.reopen())
+            assertFalse(film.closed, "still followed")
+            phone.onCall = false
+            film.set(MediaState.Paused)
+            assertTrue(phone.handoff.reopen())
+        }
+        assertTrue(phone.listening)
+        assertTrue(film.closed)
+    }
+
+    @Test
+    fun a_session_that_shows_what_plays_on_the_tv_is_followed() {
+        val phone = Phone()
+        val series = phone.App(remote = true)
+        phone.at(3_000) { series.play() }
+        phone.at(600_000) { series.set(MediaState.Paused) }
+        assertTrue(runBlocking { phone.handoff.join(series, MediaNow(MediaState.Gone)) })
+        assertEquals(listOf("app plays", "pause", "leave Telecom", "began", "resume"), phone.log)
+    }
+
+    @Test
+    fun without_a_session_for_the_tv_live_goes_on() {
+        val phone = Phone()
+        val series = phone.App(remote = true)
+        assertFalse(runBlocking { phone.handoff.join(series, MediaNow(MediaState.Gone)) })
+        assertEquals(emptyList<String>(), phone.log)
+        assertTrue(phone.listening)
+        assertTrue(series.closed)
+    }
+}

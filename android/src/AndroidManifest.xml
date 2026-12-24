@@ -117,6 +117,13 @@
         <intent>
             <action android:name="android.app.appfunctions.AppFunctionService" />
         </intent>
+        <!-- The apps that play something by name (assistant/MediaSearch.kt). -->
+        <intent>
+            <action android:name="android.media.browse.MediaBrowserService" />
+        </intent>
+        <intent>
+            <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+        </intent>
     </queries>
 
     <application

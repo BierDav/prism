@@ -45,11 +45,17 @@ import android.os.SystemClock
 import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
 import android.util.Log
+import at.quickme.prism.assistant.core.CallDump
+import at.quickme.prism.assistant.core.CallTalk
+import at.quickme.prism.assistant.core.Ear
+import at.quickme.prism.assistant.core.FocusDump
 import at.quickme.prism.assistant.core.LineState
 import at.quickme.prism.core.AudioInputs
 import at.quickme.prism.core.AudioOut
 import at.quickme.prism.core.AudioState
 import at.quickme.prism.core.CallNotice
+import at.quickme.prism.shell.Shell
+import java.io.IOException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -62,6 +68,21 @@ object AudioContext {
     val ASSISTANT: AudioAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_ASSISTANT)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+
+    /** A short signal over whatever plays, at the media's volume. */
+    val ASSISTANT_SIGNAL: AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+        .build()
+
+    /**
+     * A signal for the owner alone while a call is on: Android plays it where
+     * the call is heard, at the call's volume, never into its uplink.
+     */
+    val CALL_SIGNAL: AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
         .build()
 
     // Audio service snapshots can still contain released streams. Long.MAX_VALUE means active.
@@ -269,6 +290,30 @@ object AudioContext {
         val blind = a.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED
         return if (blind || telecomInCall(a) || callState(a) != AudioState.CALL_STATE_IDLE) LineState.Calling else LineState.Connecting
     }
+
+    /** Who has the audio focus, and who took it; null without Prism's shell. Blocks; not on the main thread. */
+    internal fun focus(): FocusDump? = dump("audio")?.let(FocusDump::parse)
+
+    /** Whether the owner's calls are talked on. Blocks; not on the main thread. */
+    internal fun callTalk(c: Context): CallTalk = dump("telecom")?.let { CallDump.talk(it, c.packageName) } ?: CallTalk.Unknown
+
+    // Only the shell may read them: on Android 17 an app's own dumpsys gets no output (Metrics.kt).
+    private fun dump(service: String): String? = try {
+        if (Shell.available()) Shell.run(3_000, "dumpsys", "-t", "2", service).takeIf { it.ok() }?.stdout else null
+    } catch (e: IOException) {
+        Log.w(TAG, "dumpsys $service: ${e.message}")
+        null
+    }
+
+    /** Who hears the owner's call now, and who would hear a signal of Prism's own played into it. Blocks. */
+    internal fun callEars(c: Context): Pair<Ear, List<Ear>> {
+        val a = c.applicationContext
+        val audio = a.getSystemService(AudioManager::class.java)
+        val tone = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) audio.getAudioDevicesForAttributes(CALL_SIGNAL).map { ear(a, it) } else emptyList()
+        return (audio.communicationDevice?.let { ear(a, it) } ?: Ear.Unknown) to tone
+    }
+
+    internal fun ear(c: Context, d: AudioDeviceInfo): Ear = Ear.of(d.type, bluetoothClass(c, d))
 
     /** Whether anything records a voice call's microphone now, Live included. Any thread, but it can block. */
     internal fun voiceRecording(c: Context): Boolean =

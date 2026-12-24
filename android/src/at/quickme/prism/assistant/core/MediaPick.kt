@@ -24,12 +24,17 @@ object MediaPick {
      */
     fun pick(sessions: List<MediaSessionInfo>, app: String?, remote: Boolean = false): MediaSessionInfo? {
         val pool = if (remote) sessions.filter { it.remote } else sessions
-        val q = app?.trim()?.lowercase().orEmpty()
-        val named = if (q.isEmpty()) pool else {
-            pool.filter { it.app.lowercase() == q || it.pkg.lowercase() == q }
-                .ifEmpty { pool.filter { q in it.app.lowercase() || q in it.pkg.lowercase() } }
-        }
+        val named = if (app.isNullOrBlank()) pool else named(pool, app) { it.app to it.pkg }
         return named.firstOrNull { it.playing } ?: named.firstOrNull()
+    }
+
+    /** The package of the one of [apps] (name to package) that [name] means; null when none does. */
+    fun named(apps: Map<String, String>, name: String): String? = named(apps.toList(), name) { it }.firstOrNull()?.second
+
+    private fun <T> named(all: List<T>, name: String, of: (T) -> Pair<String, String>): List<T> {
+        val q = name.trim().lowercase()
+        fun matches(one: T, how: (String) -> Boolean) = of(one).let { (app, pkg) -> how(app.lowercase()) || how(pkg.lowercase()) }
+        return all.filter { matches(it) { n -> n == q } }.ifEmpty { all.filter { matches(it) { n -> q in n } } }
     }
 
     /** "Spotify: \"Song\" by Artist, playing, cast to another device". */

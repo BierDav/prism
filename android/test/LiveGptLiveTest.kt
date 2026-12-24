@@ -53,6 +53,16 @@ class LiveGptLiveTest {
     }
 
     @Test
+    fun pausedMediaIsStartedAgainOnlyWhenTheOwnerAsks() {
+        val event = parse(LiveConversationProtocol.liveAfterMedia(listOf("Playing now.")))
+        assertEquals("commentary", event["channel"]!!.jsonPrimitive.content)
+        val text = event["content"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content
+        assertTrue("only when they ask" in text && "Playing now." in text)
+        // A task that comes again with a new session has nothing left to do either.
+        assertTrue("don't start it again" in LiveConversationProtocol.mediaOver("Playing now."))
+    }
+
+    @Test
     fun delegationRepliesComeInCodexSizedAppends() {
         val text = "ä".repeat(400) // 800 bytes
         val events = LiveConversationProtocol.liveDelegationReply("dlg_1", text, commentary = false).map(::parse)

@@ -56,6 +56,10 @@ internal fun callGuardChecks() {
         check(CallGuard.check(Tools.MEDIA, mapOf("action" to a), onCall, null) is Verdict.Ask, "$a during a call asks first")
     }
     check(CallGuard.check(Tools.MEDIA, mapOf("action" to "play"), idle, null) == Verdict.Free, "play with no call goes")
+    val search = mapOf("action" to "play", "app" to "Spotify", "query" to "Song")
+    check((CallGuard.check(Tools.MEDIA, search, onCall, null) as Verdict.Ask).why.contains("\"query\": \"Song\""), "what to play is part of what is confirmed")
+    check(CallGuard.check(Tools.MEDIA, search, onCall, confirm("tool" to Tools.MEDIA, "action" to "play", "app" to "Spotify", "query" to "Song")) == Verdict.Confirmed, "a tap confirms playing it")
+    check(CallGuard.check(Tools.MEDIA, search, onCall, confirm("tool" to Tools.MEDIA, "action" to "play", "app" to "Spotify")) is Verdict.Ask, "a tap for play doesn't confirm playing something else")
     check(CallGuard.check(Tools.MEDIA, mapOf("action" to "play"), onCall, confirm("tool" to Tools.MEDIA, "action" to "play")) == Verdict.Confirmed, "a tap for play confirms play")
     check(CallGuard.check(Tools.MEDIA, mapOf("action" to "next"), onCall, confirm("tool" to Tools.MEDIA, "action" to "play")) is Verdict.Ask, "a tap for play doesn't confirm next")
     check(
@@ -105,6 +109,9 @@ internal fun callGuardChecks() {
     check(MediaPick.pick(sessions, null, remote = true) == cast, "the cast")
     check(MediaPick.pick(sessions, "Spotify", remote = true) == null, "a local app isn't a cast")
     check(MediaPick.pick(sessions, "Deezer") == null && MediaPick.pick(emptyList(), null) == null, "nothing to pick")
+    val byName = linkedMapOf("YouTube Music" to "com.google.music", "YouTube" to "com.google.youtube", "Spotify" to "com.spotify.music")
+    check(MediaPick.named(byName, " youtube") == "com.google.youtube", "a whole name beats a partial one here too")
+    check(MediaPick.named(byName, "spot") == "com.spotify.music" && MediaPick.named(byName, "Deezer") == null, "part of a name; none that fits")
     check(MediaPick.describe(spotify) == "Spotify: \"Song\" by Band, paused", "a session described")
     check(MediaPick.describe(cast) == "YouTube, playing, cast to another device", "a cast described")
     check(MediaPick.list(emptyList()).startsWith("Nothing is playing"), "nothing plays")
