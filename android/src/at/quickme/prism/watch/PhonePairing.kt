@@ -30,7 +30,6 @@ object PhonePairing {
     private const val CHANNEL = "watch-pairing"
     private const val NOTIFICATION = 0x57504149 // "WPAI"
     private const val KEY_CODE = "code"
-    private const val EXTRA_NODE = "node"
     private const val ACTION_CODE = "at.quickme.prism.watch.PAIR_CODE"
     private const val ACTION_CANCEL = "at.quickme.prism.watch.PAIR_CANCEL"
 
@@ -50,12 +49,12 @@ object PhonePairing {
         if (on) main.postDelayed({ failed(app, "The watch didn't say that it paired; the code may have been mistyped. Start again on the watch.") }, BUSY_MS)
     }
 
-    /** How pairing goes on watch [node] (PhoneHub). */
-    fun onState(app: Context, node: String, p: WatchPairing) {
+    /** How pairing goes on the watch (PhoneHub). */
+    fun onState(app: Context, p: WatchPairing) {
         when (Pairing.Phase.entries.firstOrNull { it.name == p.phase } ?: return) {
             Pairing.Phase.IDLE -> clear(app)
-            Pairing.Phase.WAITING -> ask(app, node, p.text, alert = p.open || busy)
-            Pairing.Phase.SENDING, Pairing.Phase.SENT -> busy(app, node, p.text)
+            Pairing.Phase.WAITING -> ask(app, p.text, alert = p.open || busy)
+            Pairing.Phase.SENDING, Pairing.Phase.SENT -> busy(app, p.text)
             Pairing.Phase.PAIRED -> {
                 setBusy(app, false)
                 post(app, builder(app, "Watch paired", p.text).setAutoCancel(true).setTimeoutAfter(60_000))
@@ -75,10 +74,10 @@ object PhonePairing {
     }
 
     /** Asks for the code; [alert]: the watch shows it now. */
-    private fun ask(app: Context, node: String, text: String, alert: Boolean) {
+    private fun ask(app: Context, text: String, alert: Boolean) {
         setBusy(app, false)
         val input = RemoteInput.Builder(KEY_CODE).setLabel("Six-digit pairing code").build()
-        val reply = Notification.Action.Builder(null, "Enter code", intent(app, 1, ACTION_CODE, node, PendingIntent.FLAG_MUTABLE))
+        val reply = Notification.Action.Builder(null, "Enter code", intent(app, 1, ACTION_CODE, PendingIntent.FLAG_MUTABLE))
             .addRemoteInput(input) // fills in the Intent, so it is mutable (and explicit: only Prism gets it)
             .setAllowGeneratedReplies(false)
             .setSemanticAction(Notification.Action.SEMANTIC_ACTION_REPLY)
@@ -87,22 +86,22 @@ object PhonePairing {
             app,
             builder(app, if (alert) "Type the watch's pairing code" else "Pair the watch", text)
                 .addAction(reply)
-                .addAction(cancel(app, node))
+                .addAction(cancel(app))
                 .setOnlyAlertOnce(!alert),
         )
     }
 
     /** The code is on its way: no reply field any more (this also ends the reply's spinner). */
-    private fun busy(app: Context, node: String, text: String) {
+    private fun busy(app: Context, text: String) {
         setBusy(app, true)
-        post(app, builder(app, "Pairing the watch", text).setProgress(0, 0, true).addAction(cancel(app, node)).setOnlyAlertOnce(true))
+        post(app, builder(app, "Pairing the watch", text).setProgress(0, 0, true).addAction(cancel(app)).setOnlyAlertOnce(true))
     }
 
-    private fun cancel(app: Context, node: String) =
-        Notification.Action.Builder(null, "Cancel", intent(app, 2, ACTION_CANCEL, node, PendingIntent.FLAG_IMMUTABLE)).build()
+    private fun cancel(app: Context) =
+        Notification.Action.Builder(null, "Cancel", intent(app, 2, ACTION_CANCEL, PendingIntent.FLAG_IMMUTABLE)).build()
 
-    private fun intent(app: Context, code: Int, action: String, node: String, mutable: Int): PendingIntent = PendingIntent.getBroadcast(
-        app, code, Intent(app, Receiver::class.java).setAction(action).putExtra(EXTRA_NODE, node),
+    private fun intent(app: Context, code: Int, action: String, mutable: Int): PendingIntent = PendingIntent.getBroadcast(
+        app, code, Intent(app, Receiver::class.java).setAction(action),
         mutable or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
@@ -132,22 +131,21 @@ object PhonePairing {
     class Receiver : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val app = context.applicationContext
-            val node = intent.getStringExtra(EXTRA_NODE) ?: return
             val (path, data) = when (intent.action) {
                 ACTION_CODE -> Watch.PAIRING_CODE to (RemoteInput.getResultsFromIntent(intent)?.getCharSequence(KEY_CODE)?.toString() ?: return)
                 ACTION_CANCEL -> Watch.PAIRING_CANCEL to ""
                 else -> return
             }
             if (path == Watch.PAIRING_CODE) {
-                busy(app, node, "Sending the code to the watch…")
+                busy(app, "Sending the code to the watch…")
             } else {
                 clear(app)
             }
             val pending = goAsync()
             CoroutineScope(Dispatchers.Default).launch {
                 try {
-                    val sent = PhoneHub.reply(app, node, path, data.toByteArray())
-                    if (!sent && path == Watch.PAIRING_CODE) ask(app, node, "The watch isn't connected. Type the code again once it is.", alert = true)
+                    val sent = Link.send(app, path, data.toByteArray())
+                    if (!sent && path == Watch.PAIRING_CODE) ask(app, "The watch isn't connected. Type the code again once it is.", alert = true)
                 } finally {
                     pending.finish()
                 }

@@ -1,7 +1,6 @@
-// The watch's services: Play services' callbacks (HubService, on the phone
-// too), the foreground service that keeps an adb connection alive
-// (WatchAdbService), and Wi-Fi for wireless debugging after a reboot or an
-// update of Prism (WatchWifi).
+// The watch's services: the foreground service that keeps an adb connection
+// alive (WatchAdbService), and Wi-Fi for wireless debugging after a reboot or
+// an update of Prism (WatchWifi). The link's own is in Link.kt.
 
 package at.quickme.prism.watch
 
@@ -29,31 +28,7 @@ import android.os.SystemClock
 import android.util.Log
 import at.quickme.prism.R
 import at.quickme.prism.shell.Shell
-import com.google.android.gms.wearable.ChannelClient
-import com.google.android.gms.wearable.DataEventBuffer
-import com.google.android.gms.wearable.MessageEvent
-import com.google.android.gms.wearable.WearableListenerService
 import java.util.concurrent.TimeUnit
-
-/** Play services' callbacks for Prism's paths (/prism/…), on the phone and the watch. */
-class HubService : WearableListenerService() {
-    override fun onDataChanged(events: DataEventBuffer) {
-        if (Watch.on(this)) WatchSide.onData(this, events)
-    }
-
-    override fun onMessageReceived(m: MessageEvent) {
-        if (Watch.on(this)) WatchSide.onMessage(this, m) else PhoneHub.onMessage(this, m)
-    }
-
-    override fun onChannelOpened(channel: ChannelClient.Channel) {
-        if (Watch.on(this)) {
-            if (channel.path.startsWith(Watch.ADB)) WatchAdb.onChannel(this, channel)
-            else if (channel.path.startsWith(Watch.SPEECH)) WatchSpeech.onChannel(this, channel)
-        } else if (channel.path.startsWith(Watch.VOICE)) {
-            PhoneVoice.onChannel(this, channel)
-        }
-    }
-}
 
 /**
  * Runs while the cluster has an adb connection to the watch (WatchAdb): a

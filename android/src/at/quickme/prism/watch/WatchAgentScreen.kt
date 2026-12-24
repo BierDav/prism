@@ -4,7 +4,7 @@
 // into its thread (spoken, written down by the phone's dictation, or typed),
 // answer its question, or stop it.
 //
-// The steps come from the phone (WatchSide.agent, PhoneHub), which reads
+// The steps come from the phone (WatchSide.agent, PhoneTasks.AGENT), which reads
 // them live from the agent's T3: when the screen opens, after a reply or a
 // stop, and every few seconds while the agent works and the screen is on
 // (it goes off as usual: only listening and sending keep it on).

@@ -6,7 +6,7 @@
 // German not at all there.
 //
 // The watch records its mic (16 kHz mono 16-bit PCM) and streams it to the
-// phone on a Data Layer channel (Watch.VOICE + the listening's id). The phone
+// phone on a pipe of the link (Watch.VOICE + the listening's id). The phone
 // endpoints it as it does its own mic, streams it to the gateway as it comes,
 // and tells the watch how it goes (Watch.VOICE_EVENT, VoiceEvent): once the
 // utterance ended ("writing") the watch stops recording; "text" is what was
@@ -32,8 +32,6 @@ import at.quickme.prism.ClaudeVoice
 import at.quickme.prism.Dictation
 import at.quickme.prism.Settings
 import at.quickme.prism.core.ClaudeSpeech
-import com.google.android.gms.wearable.ChannelClient
-import com.google.android.gms.wearable.Wearable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,7 +39,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.tasks.await
 import java.io.IOException
 import java.io.OutputStream
 import java.util.UUID
@@ -52,31 +49,21 @@ object PhoneVoice {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** The watch opened a [Watch.VOICE] channel (HubService). */
-    fun onChannel(c: Context, channel: ChannelClient.Channel) {
+    /** The watch opened a [Watch.VOICE] pipe (PhoneHub). */
+    fun onPipe(c: Context, pipe: Pipe) {
         val app = c.applicationContext
-        val id = channel.path.removePrefix(Watch.VOICE)
-        val node = channel.nodeId
-        val channels = Wearable.getChannelClient(app)
+        val id = pipe.path.removePrefix(Watch.VOICE)
         // The watch hears of it in order: one sender per listening.
         val events = Channel<VoiceEvent>(Channel.UNLIMITED)
         scope.launch {
-            for (e in events) {
-                try {
-                    Wearable.getMessageClient(app).sendMessage(node, Watch.VOICE_EVENT, WireJson.encodeToString(VoiceEvent.serializer(), e).toByteArray()).await()
-                } catch (x: CancellationException) {
-                    throw x
-                } catch (x: Exception) {
-                    Log.w(TAG, "can't tell the watch ${e.kind}: ${x.message}")
-                }
-            }
+            for (e in events) Link.send(app, Watch.VOICE_EVENT, wire<VoiceEvent>().encode(e))
         }
         fun tell(kind: String, text: String = "") {
             events.trySend(VoiceEvent(id, kind, text))
         }
         fun end() {
             events.close()
-            scope.launch { runCatching { channels.close(channel).await() } }
+            scope.launch { pipe.close() }
         }
         scope.launch {
             if (Settings.assistantApiKey(app).isEmpty()) {
@@ -85,7 +72,7 @@ object PhoneVoice {
                 return@launch
             }
             val input = try {
-                channels.getInputStream(channel).await()
+                pipe.input()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -185,26 +172,21 @@ class WatchVoice(private val context: Context, private val listener: Listener) {
             post { listener.failed("Prism needs the microphone.") }
             return
         }
-        val channels = Wearable.getChannelClient(context)
-        var channel: ChannelClient.Channel? = null
+        var pipe: Pipe? = null
         try {
-            val out = runBlocking {
-                val node = WatchSide.phone(context) ?: return@runBlocking null
-                val ch = channels.openChannel(node, Watch.VOICE + id).await()
-                channel = ch
-                channels.getOutputStream(ch).await()
-            }
-            if (out == null) {
-                post { listener.failed("The phone isn't connected.") }
-                return
-            }
-            record(out)
+            record(
+                runBlocking {
+                    val p = Link.open(context, Watch.VOICE + id)
+                    pipe = p
+                    p.output()
+                },
+            )
         } catch (e: Exception) {
             Log.w(TAG, "can't stream to the phone: ${e.message}")
             post { listener.failed("The phone isn't connected.") }
         } finally {
             // The phone closes it once it is done; closing here too only ends what's left.
-            if (cancelled) channel?.let { ch -> runCatching { runBlocking { channels.close(ch).await() } } }
+            if (cancelled) pipe?.let { runBlocking { it.close() } }
         }
     }
 
