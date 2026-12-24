@@ -47,10 +47,67 @@
         outputHashes."rocky-core-0.1.0" = "sha256-A0RKlT4sUyklx3M78Tseg13orzlUo0jNhNCT4uoQ/xw=";
       };
 
+      # What CI built of these sources for the hosts, so that they download
+      # it (host-programs.json, which scripts/host-programs.py writes for
+      # .github/workflows/worker.yaml and mac-programs.yaml): per system the
+      # programs `prism` and `prism-worker`, for the Mac also
+      # PrismShared.framework. Each names the sources it was built from; with
+      # any others (a changed checkout, a commit CI hasn't built yet) Nix
+      # compiles them itself.
+      hostPrograms = builtins.fromJSON (builtins.readFile ./host-programs.json);
+      hostSources =
+        let
+          key = src: builtins.unsafeDiscardStringContext (baseNameOf "${src}");
+        in
+        {
+          programs = key workspaceSrc;
+          framework = "${key workspaceSrc}+${
+            key (
+              nixpkgs.lib.fileset.toSource {
+                root = ./shared;
+                fileset = ./shared;
+              }
+            )
+          }";
+        };
+      fromCI =
+        system: what:
+        let
+          build = hostPrograms.${system}.${what} or { };
+        in
+        if build.source or null == hostSources.${what} then
+          nixpkgs.legacyPackages.${system}.fetchurl { inherit (build) url hash; }
+        else
+          null;
+      programFromCI =
+        pkgs: name: source:
+        let
+          src = fromCI pkgs.stdenv.hostPlatform.system "programs";
+          inherit (pkgs.stdenv.hostPlatform) isLinux;
+        in
+        if src == null then
+          source
+        else
+          pkgs.stdenvNoCC.mkDerivation {
+            pname = name;
+            version = "ci";
+            inherit src;
+            sourceRoot = ".";
+            nativeBuildInputs = nixpkgs.lib.optional isLinux pkgs.autoPatchelfHook;
+            buildInputs = nixpkgs.lib.optional isLinux (nixpkgs.lib.getLib pkgs.stdenv.cc.cc);
+            dontConfigure = true;
+            dontBuild = true;
+            # It would break the Mac programs' signature.
+            dontStrip = true;
+            installPhase = "install -Dm755 ${name} $out/bin/${name}";
+            inherit (source) meta;
+          };
+
       # The `prism` CLI (cli/): machines report check results with it
       # (`prism run`, `prism report`), the owner pairs and lists machines.
       # It needs no Rocky, so no SQLite or bindgen.
-      prism =
+      prism = pkgs: programFromCI pkgs "prism" (prismSource pkgs);
+      prismSource =
         pkgs:
         pkgs.rustPlatform.buildRustPackage {
           pname = "prism";
@@ -82,14 +139,15 @@
       # The Prism worker (worker/) and shared schema crate (rocky-prism/):
       # Prism's server, its state replicated with Rocky (github:BierDav/rocky,
       # pinned by rev in Cargo.toml and Cargo.lock) over rocky-tcp.
-      worker =
+      worker = pkgs: programFromCI pkgs "prism-worker" (workerSource pkgs);
+      workerSource =
         pkgs:
         pkgs.rustPlatform.buildRustPackage {
           pname = "prism-worker";
           version = self.shortRev or self.dirtyShortRev or "dev";
           src = workspaceSrc;
-          # Every host compiles this package in its deploy, where the tests
-          # took hours of all its cores. CI runs them, and `checks` below.
+          # The tests take hours on a dev host. CI runs them, and `checks`
+          # below.
           doCheck = false;
           # The workspace also holds the CLI and the apps' bindings
           # (rocky-prism-ffi, uniffi-bindgen); the worker needs none of them.
@@ -133,6 +191,17 @@
         # The Mac app's sources with PrismShared.framework (shared/) next to
         # them; `install.sh` there builds the app. Apple Silicon only.
         macosApp = "${self.packages.aarch64-darwin.prism-macos-app}";
+        # The sources of this commit's host programs, for CI to publish with
+        # them, and whether it has published all of them: fleet-prism waits
+        # for that, and so for the tests.
+        inherit hostSources;
+        hostProgramsReady =
+          fromCI "aarch64-darwin" "framework" != null
+          && builtins.all (system: fromCI system "programs" != null) [
+            "x86_64-linux"
+            "aarch64-linux"
+            "aarch64-darwin"
+          ];
       };
 
       packages = nixpkgs.lib.genAttrs systems (
@@ -178,11 +247,23 @@
         // nixpkgs.lib.optionalAttrs (system == "aarch64-darwin") {
           macos-media-control = nixpkgs.legacyPackages.${system}.callPackage ./macos/media-control.nix { };
           macos-sentry = nixpkgs.legacyPackages.${system}.callPackage ./macos/sentry.nix { };
-          prism-shared-framework = (shared system).framework;
+          prism-shared-framework =
+            let
+              src = fromCI system "framework";
+            in
+            if src == null then
+              (shared system).framework
+            else
+              nixpkgs.legacyPackages.${system}.runCommand "prism-shared-framework" { } ''
+                mkdir $out
+                tar -C $out -xzf ${src}
+              '';
           prism-macos-app = nixpkgs.legacyPackages.${system}.runCommand "prism-macos-app" { } ''
             cp -r ${./macos} $out
             chmod u+w $out
-            ln -s ${(shared system).framework}/PrismShared.framework $out/PrismShared.framework
+            ln -s ${
+              self.packages.${system}.prism-shared-framework
+            }/PrismShared.framework $out/PrismShared.framework
             ln -s ${self.packages.${system}.macos-sentry}/Sentry.framework $out/Sentry.framework
             ln -s ${self.packages.${system}.macos-media-control} $out/media-control
           '';
@@ -192,10 +273,8 @@
       overlays.default = final: _prev: { prism = prism final; };
 
       checks = forAllSystems (pkgs: {
-        prism = self.packages.${pkgs.stdenv.hostPlatform.system}.prism;
-        prism-worker = self.packages.${pkgs.stdenv.hostPlatform.system}.prism-worker.overrideAttrs {
-          doCheck = true;
-        };
+        prism = prismSource pkgs;
+        prism-worker = (workerSource pkgs).overrideAttrs { doCheck = true; };
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
