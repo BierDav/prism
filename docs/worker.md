@@ -1259,7 +1259,8 @@ they time out. Before sealing worked, a replica's history passed a gigabyte.
 
 Every worker pod and every `prism host` is promoted to a trusted admin
 ("Admin promotion"), so each seals its own history while the cluster or a
-host is away. Prism never asks a host to compact, but Rocky does on every
+host is away, unless the host has `PRISM_HOST_ROUTINE_SEALS=off`. Prism
+never asks a host to compact, but Rocky does on every
 admin, hosts included, after member changes such as a promotion or
 demotion; otherwise the host only watches its replica against the retention
 limit (`PRISM_HOST_COMPACT_PERCENT`, "prism host"). Partition tests

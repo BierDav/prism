@@ -48,18 +48,13 @@ const REJOIN_PREPARING: &str = "preparing";
 const REJOIN_READY: &str = "ready";
 const REJOIN_ROLLBACK: &str = "rollback";
 
-/// How long a stopping worker or host waits for its replica to close: less
-/// than systemd (90 s) and Kubernetes (30 s, with the drain before it) leave.
-/// launchd kills a Mac's host after 5 s unless its agent sets `ExitTimeOut`.
-const CLOSE_WAIT: Duration = Duration::from_secs(15);
-
-/// Closes the replica of a stopping worker or host, even if a request still
-/// holds it, and says so when that fails or takes too long.
-pub async fn close(client: &PrismClient) {
-    match tokio::time::timeout(CLOSE_WAIT, client.close()).await {
+/// Closes the replica of a stopping worker or host within `wait`, even if a
+/// request still holds it, and says so when that fails or takes too long.
+pub async fn close(client: &PrismClient, wait: Duration) {
+    match tokio::time::timeout(wait, client.close()).await {
         Ok(Ok(())) => eprintln!("prism-worker: replica closed"),
         Ok(Err(err)) => eprintln!("prism-worker: closing the replica failed: {err}"),
-        Err(_) => eprintln!("prism-worker: the replica didn't close within {CLOSE_WAIT:?}"),
+        Err(_) => eprintln!("prism-worker: the replica didn't close within {wait:?}"),
     }
 }
 
@@ -1767,7 +1762,7 @@ mod tests {
         ));
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        close(&client).await;
+        close(&client, Duration::from_secs(60)).await;
 
         client.ping().await.expect_err("closed for every holder");
         // The directory's lock is free only after a real close.
