@@ -506,6 +506,13 @@ row raises a warning alert (`SubscriptionFailing`, in the Alerts tab's
 (docs/prism-api.md, "Subscriptions";
 docs/worker.md, "Subscriptions").
 
+A subscription can also do things for you: its script reads with the tools of
+your gateway (calendar, Moodle, …) and proposes what to do, such as a calendar
+entry, a message or an alarm. The phone's Inbox shows each one exactly as it
+would be done, to approve or dismiss, and a subscription's sheet has a switch
+for each kind of thing it may do without asking (docs/automations.md, with a
+school week as the example in `examples/automations/school/`).
+
 ### Machines
 
 Prism is a T3 client of every machine it has a session with, all on the same

@@ -1,7 +1,8 @@
 //! One run of a subscription's script in QuickJS (docs/prism-api.md, "The
 //! script"): plain JavaScript with `state`, `first`, `now`, `fetch`,
-//! `notify` and `log`, all synchronous. The script gets
-//! nothing else: no modules, files, processes or timers. A run has a
+//! `notify` and `log`, and for automations (docs/automations.md) `config`,
+//! `tools.read`, `propose`, `action`, `time` and `fresh`, all synchronous.
+//! The script gets nothing else: no modules, files, processes or timers. A run has a
 //! deadline (the interrupt handler stops the script, the host calls wait at
 //! most until it), a memory limit and a stack limit.
 //!
@@ -9,10 +10,13 @@
 //! and the prelude turns them into the script's API, so the Rust side stays
 //! small.
 
+use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveDateTime, TimeDelta, TimeZone};
+use rocky_prism::{ACTION_RING, ACTION_TOOL, MAX_ACTIONS, ProposedAction};
 use rquickjs::{Context, Ctx, Function, Runtime, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,6 +27,8 @@ const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 const STACK_LIMIT: usize = 1024 * 1024;
 /// The most `fetch` calls one run may make.
 pub const MAX_FETCHES: usize = 20;
+/// The most `tools.read` calls one run may make.
+pub const MAX_TOOL_READS: usize = 40;
 /// The most notifications one run may send.
 pub const MAX_NOTIFICATIONS: usize = 5;
 /// The log lines a run keeps (the last ones), and how long each may be.
@@ -33,6 +39,10 @@ const MAX_LOG_LINE_CHARS: usize = 500;
 /// blocking thread) and must give up by `deadline`.
 pub trait Host: Send + Sync {
     fn fetch(&self, request: FetchRequest, deadline: Instant) -> Result<FetchResponse, String>;
+
+    /// Reads with a tool of the owner's tool gateway; refuses one the
+    /// subscription may not read with.
+    fn read_tool(&self, tool: &str, arguments: Json, deadline: Instant) -> Result<Json, String>;
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -41,7 +51,7 @@ pub struct FetchRequest {
     #[serde(default)]
     pub method: String,
     #[serde(default)]
-    pub headers: std::collections::BTreeMap<String, String>,
+    pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub body: Option<String>,
 }
@@ -50,7 +60,7 @@ pub struct FetchRequest {
 pub struct FetchResponse {
     pub status: u16,
     pub url: String,
-    pub headers: std::collections::BTreeMap<String, String>,
+    pub headers: BTreeMap<String, String>,
     pub text: String,
 }
 
@@ -62,14 +72,41 @@ pub struct Notice {
     pub url: String,
     /// What the script asked for: "" or one of the urgencies.
     pub urgency: String,
+    /// Names what it is about: a key is notified about once. "" always sends.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
 }
 
-pub struct RunInput<'a> {
-    pub script: &'a str,
+#[derive(Clone, Debug)]
+pub struct RunInput {
+    pub script: String,
     /// A JSON object.
-    pub state_json: &'a str,
+    pub state_json: String,
     pub first: bool,
     pub now: i64,
+    /// The script's `config`: a JSON object.
+    pub config: Json,
+    /// The IANA time zone `time` works in.
+    pub timezone: String,
+    /// What `action(key)` answers, by key.
+    pub actions: BTreeMap<String, Json>,
+    /// The keys already notified about: naming one again costs nothing.
+    pub notified: BTreeSet<String>,
+}
+
+impl Default for RunInput {
+    fn default() -> Self {
+        Self {
+            script: String::new(),
+            state_json: "{}".into(),
+            first: true,
+            now: 0,
+            config: json!({}),
+            timezone: "UTC".into(),
+            actions: BTreeMap::new(),
+            notified: BTreeSet::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -79,6 +116,9 @@ pub struct RunOutput {
     pub error: String,
     pub logs: Vec<String>,
     pub notifications: Vec<Notice>,
+    /// What the script wants done as of this run.
+    #[serde(skip)]
+    pub actions: Vec<ProposedAction>,
     /// The state the script left (a JSON object); the input's after a failure.
     #[serde(skip)]
     pub state_json: String,
@@ -97,8 +137,8 @@ impl RunOutput {
 const PRELUDE: &str = r#"
 (() => {
   const g = globalThis;
-  const F = g.__fetch, N = g.__notify, L = g.__log;
-  for (const k of ["__fetch", "__notify", "__log"]) delete g[k];
+  const F = g.__fetch, N = g.__notify, L = g.__log, R = g.__read, P = g.__propose, A = g.__action, T = g.__time;
+  for (const k of ["__fetch", "__notify", "__log", "__read", "__propose", "__action", "__time"]) delete g[k];
   const call = (fn, arg) => {
     const r = JSON.parse(fn(JSON.stringify(arg)));
     if (r.error) throw new Error(r.error);
@@ -130,10 +170,149 @@ const PRELUDE: &str = r#"
     if (typeof n === "string") n = { title: n, body };
     if (!n || typeof n !== "object") throw new Error("notify takes {title, body, url, urgency}");
     const s = (v) => (v == null ? "" : String(v));
-    call(N, { title: s(n.title), body: s(n.body), url: s(n.url), urgency: s(n.urgency) });
+    call(N, { title: s(n.title), body: s(n.body), url: s(n.url), urgency: s(n.urgency), key: s(n.key) });
   };
+  g.tools = Object.freeze({ read: (tool, args) => call(R, { tool: String(tool), arguments: args || {} }) });
+  const unix = (t) => (typeof t === "number" ? Math.floor(t) : call(T, { op: "at", text: String(t) }));
+  const span = (d) => {
+    const known = ["days", "hours", "minutes"];
+    for (const k of Object.keys(d || {})) if (!known.includes(k)) throw new Error("time: " + k + " is not one of " + known.join(", "));
+    return { days: 0, hours: 0, minutes: 0, ...d };
+  };
+  const shift = (t, d, sign) => {
+    const s = span(d);
+    return call(T, { op: "shift", at: unix(t), days: sign * s.days, seconds: sign * (s.hours * 3600 + s.minutes * 60) });
+  };
+  g.time = Object.freeze({
+    at: unix,
+    local: (t) => call(T, { op: "local", at: unix(t) }),
+    after: (t, d) => shift(t, d, 1),
+    before: (t, d) => shift(t, d, -1),
+  });
+  g.fresh = (t, maxAge, what) => {
+    what = what || "The data";
+    if (t === undefined || t === null || t === "") throw new Error(what + " doesn't say how old it is.");
+    const at = unix(t);
+    if (at < shift(g.now, maxAge, -1)) throw new Error(what + " is stale: from " + g.time.local(at).iso + ".");
+    if (at > g.now + 3600) throw new Error(what + " is from the future: " + g.time.local(at).iso + ".");
+    return at;
+  };
+  g.propose = (p) => {
+    if (!p || typeof p !== "object") throw new Error("propose takes {key, title, detail, tool, arguments, ring, at, expires}");
+    const s = (v) => (v == null ? "" : String(v));
+    return call(P, {
+      key: s(p.key), title: s(p.title), detail: s(p.detail), tool: s(p.tool), arguments: p.arguments || {},
+      ring: p.ring === true, at: p.at == null ? 0 : unix(p.at), expires: p.expires == null ? 0 : unix(p.expires),
+    });
+  };
+  g.action = (key) => call(A, { key: String(key) });
 })();
 "#;
+
+#[derive(Deserialize)]
+struct ReadCall {
+    tool: String,
+    arguments: Json,
+}
+
+#[derive(Deserialize)]
+struct ProposeCall {
+    key: String,
+    title: String,
+    detail: String,
+    tool: String,
+    arguments: Json,
+    ring: bool,
+    at: i64,
+    expires: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+enum TimeCall {
+    /// A date and time, with an offset or in the subscription's time zone.
+    At {
+        text: String,
+    },
+    Local {
+        at: i64,
+    },
+    /// Calendar days in the time zone (the same time of day), then seconds.
+    Shift {
+        at: i64,
+        days: i64,
+        seconds: f64,
+    },
+}
+
+/// The moment a local time names in `tz`: the first of two when the clock
+/// is set back, an hour later when it skips that time.
+fn local_moment(tz: chrono_tz::Tz, local: NaiveDateTime) -> Result<i64, String> {
+    tz.from_local_datetime(&local)
+        .earliest()
+        .or_else(|| {
+            tz.from_local_datetime(&(local + TimeDelta::hours(1)))
+                .earliest()
+        })
+        .map(|t| t.timestamp())
+        .ok_or_else(|| format!("{local} is no time in {tz}"))
+}
+
+fn time_call(call: TimeCall, tz: chrono_tz::Tz) -> Result<Json, String> {
+    let moment = |at: i64| {
+        tz.timestamp_opt(at, 0)
+            .single()
+            .ok_or_else(|| format!("{at} is no time"))
+    };
+    match call {
+        TimeCall::At { text } => {
+            let text = text.trim();
+            if let Ok(t) = DateTime::parse_from_rfc3339(text) {
+                return Ok(json!(t.timestamp()));
+            }
+            let local = [
+                "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%dT%H:%M",
+                "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%d %H:%M",
+            ]
+            .iter()
+            .find_map(|f| NaiveDateTime::parse_from_str(text, f).ok())
+            .or_else(|| {
+                NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                    .ok()?
+                    .and_hms_opt(0, 0, 0)
+            })
+            .ok_or_else(|| format!("{text:?} is not a date and time (2027-01-31T08:00)"))?;
+            local_moment(tz, local).map(|t| json!(t))
+        }
+        TimeCall::Local { at } => {
+            let t = moment(at)?;
+            Ok(json!({
+                "date": t.format("%Y-%m-%d").to_string(),
+                "time": t.format("%H:%M").to_string(),
+                // 1 is Monday, 7 Sunday.
+                "weekday": t.weekday().number_from_monday(),
+                "iso": t.format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+            }))
+        }
+        TimeCall::Shift { at, days, seconds } => {
+            let local = moment(at)?.naive_local();
+            let shifted = if days == 0 {
+                at
+            } else {
+                let by = Days::new(days.unsigned_abs());
+                let day = if days > 0 {
+                    local.checked_add_days(by)
+                } else {
+                    local.checked_sub_days(by)
+                };
+                local_moment(tz, day.ok_or("that is too far away")?)?
+            };
+            Ok(json!(shifted + seconds.round() as i64))
+        }
+    }
+}
 
 /// The host functions' answer.
 fn answer(result: Result<Json, String>) -> String {
@@ -172,16 +351,23 @@ fn thrown<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> String {
 }
 
 /// Runs `input` with `host`. Blocks; call it on a blocking thread.
-pub fn run(input: &RunInput<'_>, host: Arc<dyn Host>) -> RunOutput {
+pub fn run(input: &RunInput, host: Arc<dyn Host>) -> RunOutput {
     let started = Instant::now();
     let deadline = started + RUN_TIMEOUT;
     let mut out = RunOutput {
-        state_json: input.state_json.to_string(),
+        state_json: input.state_json.clone(),
         ..Default::default()
     };
     let finish = |mut out: RunOutput| {
         out.duration_ms = started.elapsed().as_millis() as u64;
         out
+    };
+    let tz = match rocky_prism::parse_timezone(&input.timezone) {
+        Ok(tz) => tz,
+        Err(err) => {
+            out.error = err.to_string();
+            return finish(out);
+        }
     };
     let rt = match Runtime::new() {
         Ok(rt) => rt,
@@ -203,6 +389,8 @@ pub fn run(input: &RunInput<'_>, host: Arc<dyn Host>) -> RunOutput {
     let logs: Rc<RefCell<Vec<String>>> = Rc::default();
     let notices: Rc<RefCell<Vec<Notice>>> = Rc::default();
     let fetches = Rc::new(RefCell::new(0usize));
+    let reads = Rc::new(RefCell::new(0usize));
+    let proposed: Rc<RefCell<Vec<ProposedAction>>> = Rc::default();
 
     let result: Result<String, String> = ctx.with(|ctx| {
         let setup = || -> rquickjs::Result<()> {
@@ -224,6 +412,7 @@ pub fn run(input: &RunInput<'_>, host: Arc<dyn Host>) -> RunOutput {
                 })?,
             )?;
             let ns = Rc::clone(&notices);
+            let notified = input.notified.clone();
             g.set(
                 "__notify",
                 Function::new(ctx.clone(), move |n: String| -> String {
@@ -234,6 +423,10 @@ pub fn run(input: &RunInput<'_>, host: Arc<dyn Host>) -> RunOutput {
                         n.body = n.body.trim().to_string();
                         n.url = n.url.trim().to_string();
                         n.urgency = n.urgency.trim().to_ascii_lowercase();
+                        n.key = n.key.trim().to_string();
+                        if n.key.chars().count() > 150 {
+                            return Err("notify: key is at most 150 characters".into());
+                        }
                         if n.title.is_empty() && n.body.is_empty() {
                             return Err("notify: give a title or a body".into());
                         }
@@ -252,7 +445,9 @@ pub fn run(input: &RunInput<'_>, host: Arc<dyn Host>) -> RunOutput {
                             return Err("notify: url must be http(s)".into());
                         }
                         let mut all = ns.borrow_mut();
-                        if all.len() >= MAX_NOTIFICATIONS {
+                        let sends = |n: &Notice| !notified.contains(&n.key);
+                        if sends(&n) && all.iter().filter(|n| sends(n)).count() >= MAX_NOTIFICATIONS
+                        {
                             return Err(format!(
                                 "notify: at most {MAX_NOTIFICATIONS} notifications a run"
                             ));
@@ -260,6 +455,77 @@ pub fn run(input: &RunInput<'_>, host: Arc<dyn Host>) -> RunOutput {
                         all.push(n);
                         Ok(Json::Null)
                     })())
+                })?,
+            )?;
+            let (h, n) = (Arc::clone(&host), Rc::clone(&reads));
+            g.set(
+                "__read",
+                Function::new(ctx.clone(), move |req: String| -> String {
+                    answer((|| {
+                        *n.borrow_mut() += 1;
+                        if *n.borrow() > MAX_TOOL_READS {
+                            return Err(format!(
+                                "tools.read: at most {MAX_TOOL_READS} calls a run"
+                            ));
+                        }
+                        let req: ReadCall =
+                            serde_json::from_str(&req).map_err(|e| format!("tools.read: {e}"))?;
+                        h.read_tool(&req.tool, req.arguments, deadline)
+                            .map_err(|e| format!("tools.read {}: {e}", req.tool))
+                    })())
+                })?,
+            )?;
+            let ps = Rc::clone(&proposed);
+            let known = Rc::new(input.actions.clone());
+            let earlier = Rc::clone(&known);
+            g.set(
+                "__propose",
+                Function::new(ctx.clone(), move |p: String| -> String {
+                    answer((|| {
+                        let p: ProposeCall =
+                            serde_json::from_str(&p).map_err(|e| format!("propose: {e}"))?;
+                        let action = ProposedAction {
+                            key: p.key,
+                            kind: if p.ring { ACTION_RING } else { ACTION_TOOL }.into(),
+                            title: p.title,
+                            detail: p.detail,
+                            tool: p.tool,
+                            arguments: p.arguments,
+                            at: p.at,
+                            expires_at: p.expires,
+                        }
+                        .check()
+                        .map_err(|e| format!("propose: {e}"))?;
+                        let mut all = ps.borrow_mut();
+                        if all.iter().any(|a| a.key == action.key) {
+                            return Err(format!("propose: {} is proposed twice", action.key));
+                        }
+                        if all.len() >= MAX_ACTIONS {
+                            return Err(format!("propose: at most {MAX_ACTIONS} actions a run"));
+                        }
+                        let before = earlier.get(&action.key).cloned().unwrap_or(Json::Null);
+                        all.push(action);
+                        Ok(before)
+                    })())
+                })?,
+            )?;
+            g.set(
+                "__action",
+                Function::new(ctx.clone(), move |q: String| -> String {
+                    let q: Json = serde_json::from_str(&q).unwrap_or(Json::Null);
+                    let key = q["key"].as_str().unwrap_or_default();
+                    answer(Ok(known.get(key).cloned().unwrap_or(Json::Null)))
+                })?,
+            )?;
+            g.set(
+                "__time",
+                Function::new(ctx.clone(), move |q: String| -> String {
+                    answer(
+                        serde_json::from_str::<TimeCall>(&q)
+                            .map_err(|e| e.to_string())
+                            .and_then(|c| time_call(c, tz))
+                            .map_err(|e| format!("time: {e}")),
+                    )
                 })?,
             )?;
             let ls = Rc::clone(&logs);
@@ -277,8 +543,10 @@ pub fn run(input: &RunInput<'_>, host: Arc<dyn Host>) -> RunOutput {
             g.set("first", input.first)?;
             g.set("now", input.now as f64)?;
             ctx.eval::<(), _>(PRELUDE)?;
-            let state = ctx.json_parse(input.state_json)?;
+            let state = ctx.json_parse(input.state_json.as_str())?;
             g.set("state", state)?;
+            let config = ctx.json_parse(input.config.to_string())?;
+            g.set("config", config)?;
             Ok(())
         };
         if let Err(err) = setup() {
@@ -315,6 +583,7 @@ pub fn run(input: &RunInput<'_>, host: Arc<dyn Host>) -> RunOutput {
     });
     out.logs = logs.borrow().clone();
     out.notifications = notices.borrow().clone();
+    out.actions = proposed.borrow().clone();
     match result {
         Ok(state) if state.len() > rocky_prism::MAX_STATE_BYTES => {
             out.error = format!(
@@ -338,9 +607,11 @@ pub fn run(input: &RunInput<'_>, host: Arc<dyn Host>) -> RunOutput {
             };
         }
     }
-    // A failed run sends nothing: it runs again on its schedule.
+    // A failed run sends and proposes nothing, and withdraws nothing: it
+    // runs again on its schedule.
     if !out.ok {
         out.notifications.clear();
+        out.actions.clear();
     }
     finish(out)
 }
@@ -348,6 +619,9 @@ pub fn run(input: &RunInput<'_>, host: Arc<dyn Host>) -> RunOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Friday 15 January 2027, 09:00 in Vienna.
+    const NOW: i64 = 1_800_000_000;
 
     struct Fake;
 
@@ -363,15 +637,29 @@ mod tests {
                 text: json!([{"sha": "abc", "method": req.method, "body": req.body}]).to_string(),
             })
         }
+
+        fn read_tool(&self, tool: &str, arguments: Json, _: Instant) -> Result<Json, String> {
+            match tool {
+                "list__items" => Ok(json!({"items": [1, 2], "asked": arguments})),
+                _ => Err("not allowed".into()),
+            }
+        }
     }
 
     fn go(script: &str, state: &str, first: bool) -> RunOutput {
         run(
             &RunInput {
-                script,
-                state_json: state,
+                script: script.into(),
+                state_json: state.into(),
                 first,
-                now: 1_800_000_000,
+                now: NOW,
+                timezone: "Europe/Vienna".into(),
+                config: json!({"list": "home"}),
+                actions: BTreeMap::from([(
+                    "old".to_string(),
+                    json!({"state": "applied", "result": {"id": "7"}}),
+                )]),
+                notified: BTreeSet::from(["said".to_string()]),
             },
             Arc::new(Fake),
         )
@@ -396,7 +684,8 @@ mod tests {
                 title: "New commit".into(),
                 body: "abc".into(),
                 url: "https://github.com".into(),
-                urgency: "urgent".into()
+                urgency: "urgent".into(),
+                key: String::new(),
             }]
         );
         // The first run only remembers.
@@ -445,12 +734,118 @@ mod tests {
         assert!(out.error.contains("object"), "{}", out.error);
         let out = go("for (let i = 0; i < 6; i++) notify('n' + i)", "{}", false);
         assert!(out.error.contains("at most 5"), "{}", out.error);
+        // What was said before doesn't count.
+        let out = go(
+            "for (let i = 0; i < 9; i++) notify({title: 'n', key: i < 5 ? 'k' + i : 'said'})",
+            "{}",
+            false,
+        );
+        assert!(out.ok, "{}", out.error);
+    }
+
+    #[test]
+    fn a_script_reads_and_proposes() {
+        let out = go(
+            r#"
+            const r = tools.read("list__items", { list: config.list });
+            log(r.items.length, r.asked.list, action("old").result.id, action("new"));
+            const before = propose({ key: "new", title: "Add it", tool: "list__add", arguments: { n: 3 } });
+            log(before, propose({ key: "old", title: "Again", tool: "list__add" }).state);
+            propose({ key: "wake", title: "Get up", ring: true, at: "2027-01-18T06:30" });
+            notify({ title: "Once", key: "k" });
+            "#,
+            "{}",
+            false,
+        );
+        assert!(out.ok, "{}", out.error);
+        assert_eq!(out.logs, vec!["2 home 7 null", "null applied"]);
+        assert_eq!(out.notifications[0].key, "k");
+        assert_eq!(out.actions.len(), 3);
+        assert_eq!(out.actions[0].arguments, json!({"n": 3}));
+        // 06:30 in Vienna is 05:30 UTC in January.
+        assert_eq!(out.actions[2].at, 1_800_250_200);
+        assert_eq!(out.actions[2].kind, ACTION_RING);
+    }
+
+    #[test]
+    fn a_failed_run_proposes_nothing() {
+        for (script, why) in [
+            ("throw new Error('x')", "x"),
+            (
+                "tools.read('list__write')",
+                "tools.read list__write: not allowed",
+            ),
+            (
+                "propose({key: 'a', title: 'again', tool: 't'})",
+                "proposed twice",
+            ),
+            ("propose({key: 'b', title: 'b'})", "name the tool"),
+            (
+                "propose({key: 'b', title: 'b', ring: true})",
+                "when to ring",
+            ),
+            (
+                "fresh(undefined, {hours: 1}, 'The plan')",
+                "The plan doesn't say how old it is",
+            ),
+            (
+                "fresh(now - 7200, {hours: 1}, 'The plan')",
+                "The plan is stale: from 2027-01-15T07:00:00+01:00",
+            ),
+            (
+                "fresh(now + 7200, {hours: 1}, 'The plan')",
+                "from the future",
+            ),
+            ("time.at('soon')", "is not a date and time"),
+            ("time.before(now, {weeks: 1})", "weeks is not one of"),
+        ] {
+            let out = go(
+                &format!("propose({{key: 'a', title: 'a', tool: 't'}}); {script}"),
+                "{}",
+                false,
+            );
+            assert!(
+                !out.ok && out.error.contains(why),
+                "{script}: {}",
+                out.error
+            );
+            assert!(out.actions.is_empty());
+        }
+    }
+
+    #[test]
+    fn time_is_the_subscriptions() {
+        let out = go(
+            r#"
+            const t = time.local(now);
+            log(t.date, t.time, t.weekday, t.iso);
+            log(time.at("2027-01-15T08:00:00Z") === now, time.at("2027-01-15 09:00") === now, fresh(now - 60, { minutes: 5 }) === now - 60);
+            // Three days before a Monday 07:00 across the change to summer time: still 07:00.
+            log(time.local(time.before("2027-03-29T07:00", { days: 3 })).iso);
+            log(time.local(time.before("2027-03-28T04:00", { hours: 4 })).iso);
+            // A time the clock skips is an hour later.
+            log(time.local("2027-03-28T02:30").time, time.local(time.after("2027-01-31", { days: 1 })).date);
+            "#,
+            "{}",
+            false,
+        );
+        assert!(out.ok, "{}", out.error);
+        assert_eq!(
+            out.logs,
+            vec![
+                "2027-01-15 09:00 5 2027-01-15T09:00:00+01:00",
+                "true true true",
+                "2027-03-26T07:00:00+01:00",
+                "2027-03-27T23:00:00+01:00",
+                "03:30 2027-02-01",
+            ]
+        );
     }
 
     #[test]
     fn the_sandbox_has_no_way_out() {
         let out = go(
-            "log(typeof require, typeof process, typeof std, typeof os, typeof setTimeout, typeof __fetch, typeof mail)",
+            "log(typeof require, typeof process, typeof std, typeof os, typeof setTimeout, typeof __fetch, typeof __read)",
             "{}",
             false,
         );

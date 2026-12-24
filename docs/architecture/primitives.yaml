@@ -192,6 +192,26 @@ primitives:
       - docs/decisions/0004-integrations-through-mcp-gateway.md
       - docs/decisions/0005-prism-mcp-replaces-sdk.md
 
+  - id: subscriptions
+    group: runtime
+    name: Subscriptions and automations
+    summary: Scheduled QuickJS scripts that notify, read with the owner's gateway tools and propose keyed actions (tool calls, planned rings), which the owner approves on the phone or allows by scope, and the leader applies once.
+    code:
+      - rocky-prism/src/subscriptions.rs
+      - rocky-prism/src/subscription_actions.rs
+      - worker/src/subscriptions/
+      - android/src/at/quickme/prism/SubscriptionsTab.kt
+      - android/src/at/quickme/prism/ActionsSection.kt
+      - shared/src/at/quickme/prism/shared/Subscriptions.kt
+      - examples/automations/
+    docs:
+      - docs/automations.md
+      - docs/prism-api.md
+      - docs/prism-mcp.md
+    adrs:
+      - docs/decisions/0004-integrations-through-mcp-gateway.md
+      - docs/decisions/0010-automations-propose-and-the-owner-approves.md
+
   - id: live-watches
     group: runtime
     name: Live watches and inbox

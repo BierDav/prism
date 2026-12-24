@@ -38,7 +38,7 @@ object PrismPush {
     private val REFRESH_TABLES = listOf(
         "alerts", "alert_actions", "agents", "agent_activity", "questions", "approvals", "machines", "projects",
         "profiles", "profile_entries", "actions", "policy", "settings", "call_requests",
-        "subscriptions", "subscription_state", "subscription_events", "running_threads",
+        "subscriptions", "subscription_state", "subscription_events", "subscription_options", "subscription_actions", "running_threads",
         // Garden's Spaces and their threads.
         "spaces", "space_threads",
         // What T3 threads publish through Prism MCP: their status.

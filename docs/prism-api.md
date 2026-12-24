@@ -766,14 +766,18 @@ for, it calls `notify()`, and the apps notify with the subscription's
 urgency. Rocky tables: `subscriptions` (what devices write),
 `subscription_state` (what the leader writes after each run),
 `subscription_events` (what they sent) and `subscription_tests` (dry runs).
+Scripts can also read with the owner's tools and propose actions, kept in
+`subscription_options` and `subscription_actions`: [automations.md](automations.md).
 
 | Call | What |
 | --- | --- |
-| `GET /v1/subscriptions` | `{"subscriptions": [Subscription], "events": [SubscriptionEvent]}`: every subscription, newest first, and the latest 100 notifications, newest first. |
-| `POST /v1/subscriptions` | Body `{"id"?, "requestId"?, "title", "description", "script", "schedule", "timezone", "urgency", "enabled"}`: creates one when no `id` is given (its id comes from `requestId`, fresh per create; a retry with the same one saves the same subscription), or replaces the one `id` names; its state stays. The schedule and time zone are checked. Answers `{"subscription"}`. |
+| `GET /v1/subscriptions` | `{"subscriptions": [Subscription], "events": [SubscriptionEvent], "actions": [SubscriptionAction]}`: every subscription, newest first, the latest 100 notifications, newest first, and the actions they proposed: open ones, the next to happen first, then those over in the last week. |
+| `POST /v1/subscriptions` | Body `{"id"?, "requestId"?, "title", "description", "script", "schedule", "timezone", "urgency", "enabled", "config"?, "access"?}` (without `config` or `access` they stay as they are): creates one when no `id` is given (its id comes from `requestId`, fresh per create; a retry with the same one saves the same subscription), or replaces the one `id` names; its state stays. The schedule and time zone are checked. Answers `{"subscription"}`. |
 | `PUT /v1/subscriptions/{id}/enabled` | `{"enabled": bool}`: pauses or resumes it. `{"subscription"}`. |
 | `POST /v1/subscriptions/{id}/run` | Runs it at the leader's next tick, as its schedule would. `{"subscription"}`. |
 | `DELETE /v1/subscriptions/{id}` | Deletes it. Its sent notifications stay until they are a week old. |
+| `PUT /v1/subscriptions/{id}/access` | `{"accessDigest", "allowed": [accessId]}`: the owner's opt-in. Exactly this access goes without asking from now on. `409` when the script, config or access changed since `accessDigest`. `{"subscription"}`. |
+| `POST /v1/subscriptions/actions/decide` | `{"approve": [{"id", "revision"}], "dismiss": [id]}` (at most 200): the owner's decision. Answers `{"decision": {"approved", "dismissed", "changed"}}`, lists of ids; `changed` were no longer what the owner saw, or over, and are left alone. |
 | `POST /v1/subscriptions/events/dismiss` | Body `{"ids": [eventId]}` (at most 200): dismisses those notifications, subscriptions' and machines' alike. They leave the Inbox on every device, and the leader no longer posts one it hasn't yet. Answers `{"dismissed": n}`, the number there were; an id with none is no error. |
 | `POST /v1/subscriptions/test` | Body `{"script", "requestId", "state"?}`: a dry run on the leader, from `state` (default `{}`). Nothing is sent and no state is kept. Answers `{"test": {"done", "ok", "error", "logs", "notifications", "state", "durationMs"}}` once the leader ran it, or `202` with `"done": false` (call again with the same `requestId`). |
 
@@ -789,7 +793,13 @@ A Subscription: `id`, `title`, `description`, `script`, `schedule`,
 `timezone`, `urgency`, `enabled`, `createdBy`, `createdAt`, `updatedAt`, and
 from its runs `lastRunAt`, `lastStatus` (`""`, `ok`, `error`), `lastError`,
 `lastLog`, `nextRunAt` (0 while paused), `runs`, `failures` (in a row) and
-`fired`. A SubscriptionEvent: `id`, `subscriptionId`, `title`, `body`, `url`,
+`fired`; and `config`, `access` (`[{"id", "kind", "tool", "arguments",
+"allowed"}]`) and `accessDigest`. A SubscriptionAction: `id`,
+`subscriptionId`, `key`, `kind` (`tool`, `ring`), `title`, `detail`, `tool`,
+`arguments`, `at`, `expiresAt`, `revision`, `state` (`pending`, `approved`,
+`applying`, `applied`, `failed`, `unknown`, `dismissed`, `expired`),
+`automatic`, `approvedBy`, `result`, `error`, `createdAt`, `updatedAt`. A
+SubscriptionEvent: `id`, `subscriptionId`, `title`, `body`, `url`,
 `urgency`, `at`, `source` (the machine that sent it, or `""`).
 
 **Schedule.** Five cron fields, `minute hour day-of-month month day-of-week`
@@ -813,10 +823,13 @@ system and no process. What it has:
 | --- | --- |
 | `state` | An object kept between runs (JSON, at most 64 KB). Starts as `{}`. Change it in place or assign `state = {...}`. A failed run keeps the state from before it. |
 | `fetch(url, {method, headers, body})` | HTTP(S), returns `{status, ok, headers, text, json()}`. At most 20 a run, 2 MB each, 20 s each; `body` a string or an object (sent as JSON). Only public `http(s)` addresses: no cluster-internal or private ones. |
-| `notify({title, body, url, urgency})` or `notify(title, body)` | Sends a notification. At most 5 a run. |
+| `notify({title, body, url, urgency, key})` or `notify(title, body)` | Sends a notification. At most 5 a run. One with a `key` is sent once. |
 | `log(...)` / `console.log(...)` | Lines shown with the run (the last 50). |
 | `now` | The run's time, seconds since 1970. |
 | `first` | `true` on the subscription's first run, so it can remember what exists without notifying. A dry run is a first run when it starts from no state (`{}`). |
+
+Automations have more: `config`, `tools.read`, `propose`, `action`, `time` and
+`fresh` ([automations.md](automations.md)).
 
 A run may take 30 seconds. Throwing fails the run: its error shows on the
 subscription, and after 3 failures in a row the leader opens a warning
