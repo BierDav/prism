@@ -88,6 +88,25 @@ impl AppState {
         }
     }
 
+    /// The T3 client API session for `machine`'s T3: on `prism host` its own,
+    /// else the one that machine registered with the workers.
+    pub(crate) async fn t3_client_session(
+        &self,
+        machine: &str,
+        now: i64,
+    ) -> Result<Option<rocky_prism::T3ClientSessionRow>, rocky_prism::PrismError> {
+        if let Some((own, t3)) = &self.local_t3
+            && own.eq_ignore_ascii_case(machine)
+            && let Some(session) = t3.client_session(own)
+        {
+            return Ok(Some(session));
+        }
+        let sessions = self.client.list_t3_client_sessions(now).await?;
+        Ok(sessions
+            .into_iter()
+            .find(|s| s.machine.eq_ignore_ascii_case(machine)))
+    }
+
     pub fn with_eligibility(mut self, eligible: watch::Receiver<Eligibility>) -> Self {
         self.eligible = eligible;
         self
@@ -206,6 +225,11 @@ pub fn api_routes(state: AppState) -> Router {
             get(crate::threads::read_conversation)
                 .post(crate::threads::send_conversation_message)
                 .layer(DefaultBodyLimit::max(64 << 10)),
+        )
+        .route(
+            "/v1/threads/{id}/retry",
+            Permission::Mcp,
+            post(crate::threads::retry_preparation).layer(DefaultBodyLimit::max(4 << 10)),
         )
         .route(
             "/v1/threads/{id}/read",

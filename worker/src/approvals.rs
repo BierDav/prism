@@ -207,6 +207,10 @@ impl T3ApprovalProjection {
     }
 }
 
+/// [`T3Rpc::call`]'s error when T3 answered and refused: nothing was done.
+/// After any other error the outcome is unknown.
+pub const T3_REFUSED: &str = "T3 refused the client request";
+
 /// T3 client API (HTTP GET + WebSocket JSON RPC).
 pub struct T3Rpc {
     origin: String,
@@ -353,7 +357,7 @@ impl T3Rpc {
                 }
                 let exit = f.get("exit").cloned().unwrap_or(Value::Null);
                 if exit.get("_tag").and_then(Value::as_str) != Some("Success") {
-                    return Err("T3 refused the client request".into());
+                    return Err(T3_REFUSED.into());
                 }
                 return Ok(exit.get("value").cloned().unwrap_or(Value::Null));
             }
@@ -1086,6 +1090,9 @@ pMZ7xb55wXBX9xiwAX8SsvOGQ5CPFK5e709uzUNI0CAG3vTXsM
             pub decisions: Arc<Mutex<Vec<String>>>,
             pub gone: Arc<AtomicBool>,
             pub reads: Arc<AtomicUsize>,
+            /// `orchestration.dispatchCommand` payloads, as sent.
+            pub commands: Arc<Mutex<Vec<serde_json::Value>>>,
+            pub refuse: Arc<AtomicBool>,
         }
 
         fn authed(h: &HeaderMap) -> bool {
@@ -1121,8 +1128,16 @@ pMZ7xb55wXBX9xiwAX8SsvOGQ5CPFK5e709uzUNI0CAG3vTXsM
                             let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
                             let d = v["payload"]["decision"].as_str().unwrap_or("").to_string();
                             t3.decisions.lock().unwrap().push(d);
+                            if v["tag"] == "orchestration.dispatchCommand" {
+                                t3.commands.lock().unwrap().push(v["payload"].clone());
+                            }
+                            let exit = if t3.refuse.load(Ordering::SeqCst) {
+                                r#"{"_tag":"Failure","cause":[]}"#
+                            } else {
+                                r#"{"_tag":"Success","value":{"sequence":1}}"#
+                            };
                             let _ = socket.send(WsMessage::Text(
-                                r#"{"_tag":"Exit","requestId":"1","exit":{"_tag":"Success","value":{"sequence":1}}}"#.into(),
+                                format!(r#"{{"_tag":"Exit","requestId":"1","exit":{exit}}}"#).into(),
                             )).await;
                         }
                     }) as Response

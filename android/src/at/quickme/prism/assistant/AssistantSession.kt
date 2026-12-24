@@ -1426,7 +1426,7 @@ class AssistantSession(
         private val quickTools = setOf(
             Tools.WEATHER, Tools.FIND_CONTACTS, Tools.CALL_HISTORY, Tools.CALENDAR,
             Tools.MATRIX_ROOMS, Tools.MATRIX_READ,
-            Tools.CALL, Tools.CALL_DEFAULT, Tools.TIMER, Tools.ALARM, Tools.OPEN_APP,
+            Tools.CALL, Tools.CALL_DEFAULT, Tools.TIMER, Tools.ALARM, Tools.OPEN_APP, Tools.NAVIGATE,
             Tools.FLASHLIGHT, Tools.DND, Tools.VOLUME, Tools.MEDIA,
         )
         /** Where the time of a spoken turn goes, in logcat (VoiceInput logs there too). */

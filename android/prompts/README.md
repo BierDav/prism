@@ -47,7 +47,7 @@ the levels again.
    - When a local action can't finish (no contact, no location, a length it
      can't read), the message goes on to Koog.
 2. **Level 2: Koog**, the quick tier: general knowledge, cooking, lookups
-   and managing the phone (calls, timers, alarms, apps, flashlight, volume,
+   and managing the phone (calls, timers, alarms, apps, driving directions, flashlight, volume,
    the smart home, the owner's accounts). [`level2/quick.md`](level2/quick.md)
    is its prompt; it starts a T3 thread for work that needs a computer with
    `escalate_to_t3`, and decides whether the owner needs its live status
@@ -101,5 +101,6 @@ labelled (82 %): it sent "T3 thread", "T3", "Change the wake word in Prism"
 and "Analyse my phone's battery usage" to Koog, and every timer to `other`.
 On 2026-12-24 nine cases for playing something in an app joined them ("Play
 The Snowman on the Apple TV", "Continue watching"): the router until then
-sent six of the nine to `open_app` or `smarthome`. The router here routes 153
-of 153.
+sent six of the nine to `open_app` or `smarthome`. The same day twelve for
+navigation did: "Navigate to … with Google Maps" went to `open_app`. The
+router here routes 164 of 165; the miss is "Turn the Table Led off again".

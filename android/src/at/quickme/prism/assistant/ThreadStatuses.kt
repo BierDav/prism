@@ -38,7 +38,9 @@ import kotlinx.coroutines.delay
  * any other T3 thread, as T3's scans saw it; [missing]: neither knew it
  * after the page asked a while, unlike a launch whose agent row hasn't
  * come yet), or why it can't be read ([error]). [onOpen] opens it in T3 (null until it is known where),
- * [onDismiss] takes its page out of the chat.
+ * [onDismiss] takes its page out of the chat. [onRetry], when T3 couldn't
+ * prepare the thread's workspace: has T3 try again, and returns once the
+ * thread works (or a while later), or fails with why it couldn't.
  */
 class ThreadPage(
     val id: String,
@@ -49,6 +51,7 @@ class ThreadPage(
     val onOpen: (() -> Unit)?,
     val onDismiss: () -> Unit,
     val missing: Boolean = false,
+    val onRetry: (suspend () -> Unit)? = null,
 ) {
     /** Changes whenever the page does: the chat keeps its end in view. */
     val progress: List<Any?>
@@ -96,6 +99,10 @@ private val WORKING = setOf("preparing", "queued", "starting", "running", "waiti
  * waits, without saying so.
  */
 private const val UNKNOWN_READS = 12
+
+/** How many times, [RETRY_READ_MS] apart, a page asks whether a retried thread works again: the replica lags T3. */
+private const val RETRY_READS = 10
+private const val RETRY_READ_MS = 1500L
 
 object ThreadStatuses {
     /**
@@ -197,6 +204,16 @@ object ThreadStatuses {
                 onOpen = intent?.let { { open(it) } },
                 onDismiss = { session?.dismissStatus(t.id) },
                 missing = read?.missing == true,
+                onRetry = read?.activity?.failedSetup?.let {
+                    suspend {
+                        ThreadTools(context).retrySetup(t.id)
+                        for (i in 1..RETRY_READS) {
+                            poke++
+                            delay(RETRY_READ_MS)
+                            if (reads[t.id]?.busy == true) break
+                        }
+                    }
+                },
             )
         }
     }
