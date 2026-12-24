@@ -45,10 +45,11 @@
 //!   it sees it, if what it announces still holds.
 //! - **History**: the host is a Rocky admin like every worker pod (the root
 //!   holder promotes it: `prism-worker make-admins`, [`crate::admin`]), so it
-//!   seals during an outage. Prism never asks Rocky to compact on a host
-//!   (Rocky beta.16's routine seal doesn't compact either), but Rocky itself
-//!   compacts on every admin after member changes, such as a promotion or
-//!   demotion; the host watches its replica against [`HostRetention`].
+//!   seals during an outage, unless `PRISM_HOST_ROUTINE_SEALS=off`. Prism
+//!   never asks Rocky to compact on a host (Rocky beta.16's routine seal
+//!   doesn't compact either), but Rocky itself compacts on every admin after
+//!   member changes, such as a promotion or demotion; the host watches its
+//!   replica against [`HostRetention`].
 //! - **Its check**: the host keeps its replica's trouble in a file in its
 //!   data directory ([`CHECK_FILE`]), never in the replica it may be about.
 //!   `prism-worker host check` (`prism host check`) prints it and fails
@@ -128,6 +129,10 @@ pub const HOST_RUN_RETRIES: u32 = 6;
 pub const NO_NETBIRD: &str = "no NetBird address";
 /// How often `prism host` looks for its NetBird address while it waits.
 const NETBIRD_WAIT: Duration = Duration::from_secs(5);
+/// How long a stopping host's replica gets to close, within systemd's 90 s.
+/// The first clean close of a large one took 13 s. launchd kills a Mac's
+/// host after 5 s unless its agent sets a longer `ExitTimeOut`.
+const CLOSE_WAIT: Duration = Duration::from_secs(60);
 /// NetBird's interface, whose address [`netbird_address`] prefers: `wt0` on
 /// Linux, `utun100` on macOS (NetBird's defaults; Tailscale also hands out
 /// addresses in 100.64.0.0/10, on `tailscale0` or another `utun`).
@@ -2595,6 +2600,10 @@ pub async fn main() -> Result<(), Failure> {
         None
     };
     let network = rocky_sdk::Network::Borrowed(attachment.transport());
+    if env("PRISM_HOST_ROUTINE_SEALS").as_deref() == Some("off") {
+        eprintln!("prism-worker: host: leaves routine seals to the other admins");
+        rocky_prism::seal_routinely(false);
+    }
     let client = Arc::new(open_replica(&settings.data_dir, network, env).await?);
     let status = client.admin_status().await?;
     eprintln!(
@@ -2705,12 +2714,13 @@ pub async fn main() -> Result<(), Failure> {
         crate::health::PROBE_EVERY,
         probe_stop,
     ));
+    let mut background = tokio::task::JoinSet::new();
     if let Some(every) = crate::rocky_status::interval(
         std::env::var(crate::rocky_status::EVERY_ENV)
             .ok()
             .as_deref(),
     ) {
-        tokio::spawn(crate::rocky_status::watch(
+        background.spawn(crate::rocky_status::watch(
             Arc::clone(&client),
             settings.data_dir.clone().into(),
             every,
@@ -2744,9 +2754,8 @@ pub async fn main() -> Result<(), Failure> {
     if let Some(leader) = leader {
         leader.shutdown().await;
     }
-    if let Ok(client) = Arc::try_unwrap(client) {
-        let _ = client.close().await;
-    }
+    background.shutdown().await;
+    crate::provision::close(&client, CLOSE_WAIT).await;
     attachment.close().await;
     stopped
 }
@@ -6085,12 +6094,7 @@ mod tests {
     }
 
     async fn close_arc(client: Arc<PrismClient>) {
-        Arc::try_unwrap(client)
-            .ok()
-            .expect("one holder")
-            .close()
-            .await
-            .expect("close");
+        client.close().await.expect("close");
     }
 
     /// Pod 0 and two hosts, every replica promoted to admin: what the mesh

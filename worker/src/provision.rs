@@ -48,6 +48,16 @@ const REJOIN_PREPARING: &str = "preparing";
 const REJOIN_READY: &str = "ready";
 const REJOIN_ROLLBACK: &str = "rollback";
 
+/// Closes the replica of a stopping worker or host within `wait`, even if a
+/// request still holds it, and says so when that fails or takes too long.
+pub async fn close(client: &PrismClient, wait: Duration) {
+    match tokio::time::timeout(wait, client.close()).await {
+        Ok(Ok(())) => eprintln!("prism-worker: replica closed"),
+        Ok(Err(err)) => eprintln!("prism-worker: closing the replica failed: {err}"),
+        Err(_) => eprintln!("prism-worker: the replica didn't close within {wait:?}"),
+    }
+}
+
 /// Runs the subcommand in `args` (as from `std::env::args`), if there is one.
 pub async fn command(args: &[String]) -> Option<Result<(), Failure>> {
     let args: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
@@ -1732,6 +1742,34 @@ mod tests {
             .await
             .expect("rocky-tcp on loopback");
         Network::Borrowed(attachment.transport())
+    }
+
+    #[tokio::test]
+    async fn a_replica_still_in_use_closes_and_opens_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().display().to_string();
+        let client = std::sync::Arc::new(
+            open_from(data.clone(), loopback().await, env(BTreeMap::new()))
+                .await
+                .expect("open"),
+        );
+        // The status check holds the replica until the process ends.
+        let mut background = tokio::task::JoinSet::new();
+        background.spawn(crate::rocky_status::watch(
+            std::sync::Arc::clone(&client),
+            data.clone().into(),
+            Duration::from_millis(20),
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        close(&client, Duration::from_secs(60)).await;
+
+        client.ping().await.expect_err("closed for every holder");
+        // The directory's lock is free only after a real close.
+        let again = open_from(data, loopback().await, env(BTreeMap::new()))
+            .await
+            .expect("opens again");
+        again.close().await.expect("close");
     }
 
     #[tokio::test]

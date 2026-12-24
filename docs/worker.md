@@ -1224,9 +1224,9 @@ address.
 
 ## Sealing
 
-Prism pins Rocky v0.1.0-beta.16 (the workspace `Cargo.toml`). Sealing is
-Rocky's own work there; there is no coordinator and nothing in Prism to
-configure.
+Sealing is Rocky's own work (the workspace `Cargo.toml` pins its version);
+there is no coordinator. A host can leave routine seals to the other admins
+(`PRISM_HOST_ROUTINE_SEALS=off`).
 
 Rocky prunes synced history only behind a seal. A replica that never seals
 keeps every operation since the database was created. Each Rocky transaction
@@ -1238,6 +1238,11 @@ they time out. Before sealing worked, a replica's history passed a gigabyte.
   only on an admin: it seals the followed tip once 128 replayed transactions
   are unsealed. Every replica, the Mac and the phone included, receives the
   seals by sync.
+- **Who doesn't.** With `PRISM_HOST_ROUTINE_SEALS=off` a host makes no
+  routine seals, for one that seals late: its seal can win over newer ones of
+  the other admins, which then start again from a seal, and a retired
+  identity's changes that still wait on a replica are rejected there for good.
+  At least one admin must keep sealing.
 - **No quorum.** A seal needs no vote or acknowledgment. When several
   devices seal the same tip, every replica picks the same winner by
   precedence: Owner over Trusted over Issuer, then the lowest seal ID.
@@ -1254,7 +1259,8 @@ they time out. Before sealing worked, a replica's history passed a gigabyte.
 
 Every worker pod and every `prism host` is promoted to a trusted admin
 ("Admin promotion"), so each seals its own history while the cluster or a
-host is away. Prism never asks a host to compact, but Rocky does on every
+host is away, unless the host has `PRISM_HOST_ROUTINE_SEALS=off`. Prism
+never asks a host to compact, but Rocky does on every
 admin, hosts included, after member changes such as a promotion or
 demotion; otherwise the host only watches its replica against the retention
 limit (`PRISM_HOST_COMPACT_PERCENT`, "prism host"). Partition tests
@@ -1373,6 +1379,7 @@ settings are environment variables:
 | `PRISM_HOST_T3_TOKEN_EXPIRES_AT` | Optional Unix expiry timestamp for the host's MCP credential, for expiry reminders. |
 | `PRISM_HOST_T3_CLIENT_TOKEN(_FILE)`, `PRISM_HOST_T3_ENVIRONMENT` | A T3 client API session and its environment ID, for scanning and answering approvals. |
 | `PRISM_HOST_T3_CLIENT_TOKEN_EXPIRES_AT` | Optional Unix expiry timestamp for the host's client credential, for expiry reminders. |
+| `PRISM_HOST_ROUTINE_SEALS` | `off`: this host leaves routine seals to the other admins ("Sealing"). |
 | `PRISM_HOST_COMPACT_PERCENT`, `PRISM_HOST_RETENTION_BYTES`, `PRISM_HOST_RETENTION_HANDLES` | When the replica counts as under retention pressure: its files at 75% (default) of 64 MiB (default; 65,536 handles), Rocky's limits. |
 | `PRISM_ROCKY_STATUS_EVERY` | As for a worker ("Rocky's own status"). |
 | `PRISM_HOST_ADB_DEVICES` | adb to the owner's devices (below): the devices, a JSON list. Without it, the host keeps no adb. |
