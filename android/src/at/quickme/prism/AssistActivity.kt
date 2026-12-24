@@ -398,7 +398,7 @@ class AssistActivity : ComponentActivity() {
      */
     internal fun close(slide: Boolean = false) {
         if (isFinishing) return
-        LiveCall.overlayClosed()
+        LiveCall.chatLeft()
         finishAndRemoveTask()
         if (!slide) noWindowAnimation(open = false)
     }
@@ -906,7 +906,7 @@ private fun Assist(
     /** Shows a different conversation without interrupting the one that was open. */
     fun showSession(s: AssistantSession) {
         live?.end()
-        LiveCall.forgetAsked()
+        LiveCall.chatLeft()
         s.attach(context, capture)
         sendError = null
         session = s

@@ -112,7 +112,7 @@ the app), it opens on that chat; a locked phone asks to be unlocked first. So
 that the microphone never goes on unexpectedly, a request is dropped two minutes
 after you made it, and when you close the overlay, go to another chat or stop
 the turn, on the watch too. That holds as well for a turn that asks for Live only
-after you closed the overlay.
+after you left.
 
 "Stop Live" ends it, said in Live too: Live finishes its sentence first. GPT-Live
 hands that on as a task, which waits for the one before it (the field's × doesn't);
