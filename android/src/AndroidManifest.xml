@@ -399,6 +399,8 @@
         <receiver android:name=".shell.ShellApps$DenyReceiver" android:exported="false" />
         <!-- The pairing code typed into the notification, and Cancel (shell/Pairing.kt). -->
         <receiver android:name=".shell.Pairing$Receiver" android:exported="false" />
+        <!-- The same for the watch's pairing code, typed on the phone (watch/PhonePairing.kt). -->
+        <receiver android:name=".watch.PhonePairing$Receiver" android:exported="false" />
 
         <!-- The hotspot's mode (Hotspot.kt), and the Mac's requests from the
              Bluetooth LE scan's PendingIntent. -->

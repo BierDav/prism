@@ -163,8 +163,9 @@ sends its battery metrics to the phone.
    StrongBox key, usable only while the watch is unlocked, i.e. on the
    wrist), and the phone hands them to the workers as `david-watch`.
 4. Pair the cluster's adb key: in Prism on the watch, "Pair with the
-   cluster", then Wireless debugging › Pair new device, and type the code
-   into Prism's notification. The cluster reaches the watch through the
+   cluster", then Wireless debugging › Pair new device, and leave the code
+   on the watch's screen: Prism on the phone asks for it in a notification
+   ("Type the watch's pairing code"). The cluster reaches the watch through the
    phone (`david-pixel` ports 5557-5558 on its NetBird address,
    `AdbBridge.kt`) over wireless debugging and starts the shell server there
    (battery stats per app). While that server runs, adb works without Wi-Fi

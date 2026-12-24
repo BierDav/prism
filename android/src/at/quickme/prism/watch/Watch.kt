@@ -29,7 +29,9 @@
 //    its own credentials, instance david-watch.
 //  - adb: the cluster reaches the watch through the phone (AdbBridge),
 //    without NetBird on the watch: its adbd while wireless debugging is on
-//    (Wi-Fi), else the shell server's own adb endpoint, without Wi-Fi.
+//    (Wi-Fi), else the shell server's own adb endpoint, without Wi-Fi. Pairing
+//    it starts on the watch, and the owner types the code on the phone
+//    (PAIRING, PhonePairing.kt).
 //
 // Every message is JSON (WireJson) of the classes below.
 
@@ -110,6 +112,15 @@ object Watch {
     /** Phone → watch: [AgentReply] to an [AGENT] request. */
     const val AGENT_RESULT = "/prism/agent/result"
 
+    /** Watch → phone: [WatchPairing], as pairing the watch's adb goes on (PhonePairing shows it and asks for the code). */
+    const val PAIRING = "/prism/pairing"
+
+    /** Phone → watch: what the owner typed as the pairing code (the payload; memory only, never logged). */
+    const val PAIRING_CODE = "/prism/pairing/code"
+
+    /** Phone → watch: the owner cancelled pairing on the phone. */
+    const val PAIRING_CANCEL = "/prism/pairing/cancel"
+
     /** Channels phone → watch, one per connection to the watch's adb: the suffix is AdbBridge's target. */
     const val ADB = "/prism/adb/"
 }
@@ -118,6 +129,14 @@ val WireJson = Json {
     ignoreUnknownKeys = true
     encodeDefaults = true
 }
+
+/**
+ * Pairing the watch's adb (shell/Pairing.kt on the watch): its Phase's name,
+ * one line about it, and whether Settings' pairing dialog is [open], so the
+ * watch shows a code now.
+ */
+@Serializable
+data class WatchPairing(val phase: String, val text: String = "", val open: Boolean = false)
 
 /** What waits for the owner on the phone, for the watch. */
 @Serializable
