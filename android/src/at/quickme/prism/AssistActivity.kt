@@ -1271,6 +1271,8 @@ private fun Assist(
                 return@collect
             }
             sendError = null
+            // The keyboard covers the mic, which shows that it listens.
+            if (text.isEmpty()) keyboard?.hide()
             startListening(chimed = r.chimed, from = r.from)
         }
     }
