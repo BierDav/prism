@@ -22,7 +22,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
-rocky-prism = { path = "../rocky-prism" }
+rocky-prism = { path = "../rocky-prism", features = ["history-limit"] }
 rocky-sdk.workspace = true
 rocky-tcp.workspace = true
 # Reads Rocky's retained-history counter (`secure_retained`) read-only

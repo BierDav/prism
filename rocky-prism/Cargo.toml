@@ -23,6 +23,9 @@ tokio = { version = "1", features = ["rt", "sync", "time"] }
 # Rocky's test fixtures (seal and compact on demand, its tip status), for
 # Prism's tests only: Rocky beta.16 offers them to tests alone.
 test-support = ["rocky-sdk/test-support"]
+# `PrismClient::limit_history`: beta.42 offers Rocky's history limit only with
+# its test API, which adds functions and changes no other behavior.
+history-limit = ["rocky-sdk/test-support"]
 
 [dev-dependencies]
 rocky-core = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.42" }
