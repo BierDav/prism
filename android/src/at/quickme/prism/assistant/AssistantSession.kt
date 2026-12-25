@@ -30,6 +30,7 @@ import at.quickme.prism.AudioContext
 import at.quickme.prism.PrismApi
 import at.quickme.prism.PrismAssistantSession
 import at.quickme.prism.PrismPush
+import at.quickme.prism.PushService
 import at.quickme.prism.Settings
 import at.quickme.prism.T3Activity
 import at.quickme.prism.assistant.a2ui.SurfaceHost
@@ -75,6 +76,7 @@ import at.quickme.prism.assistant.core.ScreenContext
 import at.quickme.prism.assistant.core.Toggles
 import at.quickme.prism.assistant.core.AnswerPace
 import at.quickme.prism.assistant.core.Args
+import at.quickme.prism.assistant.core.AwayAnswer
 import at.quickme.prism.assistant.core.Transcript
 import at.quickme.prism.assistant.core.TypedPace
 import ai.koog.prompt.message.Message
@@ -656,10 +658,42 @@ class AssistantSession(
         )
         val sent = turns.post(m, false, tap)
         turnScope.launch {
-            sent.join()
+            // The overlay may go meanwhile, and the screen: the turn goes on.
+            PushService.inForeground(app) { sent.join() }
             read(m.requestId)
+            // The watch shows its own.
+            if (m.source != AssistantRouteSource.WATCH) tell(sent.conversation)
         }
         return sent
+    }
+
+    /** The answer [tell] last notified of, by its entry. */
+    private var told: String? = null
+
+    /**
+     * A turn of [conversation] ended: with nobody looking (the overlay
+     * closed, the screen off), a notification says what it answered.
+     */
+    private fun tell(conversation: String) {
+        if (conversation != conversationId || views > 0) return
+        if (android.os.SystemClock.elapsedRealtime() - launchedAt < AwayAnswer.AFTER_LAUNCH_MS) return
+        val said = AwayAnswer.of(transcript) ?: return
+        // Messages one turn took all end with it.
+        if (said.entryId == told) return
+        told = said.entryId
+        AnswerNotice.answered(app, conversation, Conversations.title(transcript) ?: "Prism", said.text)
+    }
+
+    /** Screens showing this chat now; an [attached] one may be behind another app, or dark. */
+    private var views = 0
+
+    /** A screen with this chat came into view (true) or went out of it. Main thread. */
+    fun inView(on: Boolean) {
+        views = (views + if (on) 1 else -1).coerceAtLeast(0)
+        if (on && told != null) {
+            told = null
+            AnswerNotice.seen(app, conversationId)
+        }
     }
 
     /** When the owner last sent something here (elapsed realtime, ms), 0 before. */
@@ -1387,19 +1421,21 @@ class AssistantSession(
     }
 
     private fun save() {
-        // Only the chat a screen shows is the one to resume: one answering
-        // in the background (another opened from the strip) leaves it.
-        if (attached > 0) memory.save(transcript, history, conversationId, createdAt)
+        // Only the chat a screen shows, or showed last, is the one to resume:
+        // one answering in the background (another opened from the strip)
+        // leaves it. The resume window counts from its last change.
+        if (attached > 0 || memory.kept() == conversationId) memory.save(transcript, history, conversationId, createdAt)
         store()
     }
 
     /**
      * The overlay showing this conversation closes: the resume window counts
      * from now, so reopening within it continues this conversation (also one
-     * opened from the list, which nothing has saved yet).
+     * opened from the list, which nothing has saved yet, and one whose first
+     * message Level 1 still looks at, which the transcript doesn't have yet).
      */
     fun touch() {
-        if (!transcript.isEmpty) memory.save(transcript, history, conversationId, createdAt)
+        if (!transcript.isEmpty || running) memory.save(transcript, history, conversationId, createdAt)
     }
 
     /**
@@ -1510,9 +1546,16 @@ class AssistantSession(
             return live.all()
         }
 
-        /** Resumes the saved conversation, reusing its live session if one exists, or starts a new one. */
-        fun resume(c: Context, capture: ScreenCapture = PhoneScreenCapture.shellOnly(c)): AssistantSession =
-            live.resolve(AssistantMemory(c).conversation()) { AssistantSession(c, capture, resume = true) }
+        /**
+         * Resumes the saved conversation, reusing its live session if one
+         * exists, or starts a new one. One still answering is resumed however
+         * long the overlay was gone.
+         */
+        fun resume(c: Context, capture: ScreenCapture = PhoneScreenCapture.shellOnly(c)): AssistantSession {
+            val memory = AssistantMemory(c)
+            memory.kept()?.let(live::get)?.takeIf { it.running }?.let { return it }
+            return live.resolve(memory.conversation()) { AssistantSession(c, capture, resume = true) }
+        }
 
         /** The overlay's session: the one holding its conversation already (the history screen's), or one resuming it. */
         fun forOverlay(c: Context, capture: ScreenCapture): AssistantSession =
@@ -1564,6 +1607,9 @@ internal class AssistantMemory(context: Context) {
 
     /** The conversation's ID in Rocky, within the resume window. */
     fun conversation(): String? = if (!fresh()) null else prefs.getString(ID, null)
+
+    /** The conversation kept to resume, also past the resume window; null once a new chat was started. */
+    fun kept(): String? = prefs.getString(ID, null)
 
     fun createdAt(): Long = if (!fresh()) 0L else prefs.getLong(CREATED, 0L)
 

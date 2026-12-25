@@ -9,10 +9,12 @@
 // Messages bridge's topic (Gmessages.kt), which this service also starts,
 // and Click'n'Load's listener (ClickNLoad.kt).
 //
-// It is in the foreground, too, while the assistant answers with no screen
-// (the watch's turns, a met wait's: [inForeground]): from Android 17, an app
-// neither visible nor running a foreground service may have its audio calls
-// (a volume, audio focus) ignored without a word.
+// It is in the foreground, too, while the assistant answers ([inForeground]:
+// the watch's turns, a met wait's, and the owner's, who may close the overlay
+// or turn the screen off meanwhile): from Android 17, an app neither visible
+// nor running a foreground service may have its audio calls (a volume, audio
+// focus) ignored without a word. And it keeps the phone awake for them: with
+// the screen off it sleeps between two packets, and a turn stood still.
 
 package at.quickme.prism
 
@@ -29,6 +31,7 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.IBinder
+import android.os.PowerManager
 import at.quickme.prism.netbird.Netbird
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,19 +48,26 @@ class PushService : Service() {
             c.startForegroundService(Intent(c, PushService::class.java))
         }
 
-        /** The assistant's turns running with no screen now. */
+        /** How long one turn may keep the phone awake; it goes on after that, as the phone wakes. */
+        private const val AWAKE_MS = 15 * 60_000L
+
+        /** The assistant's turns running now. */
         private val turns = java.util.concurrent.atomic.AtomicInteger()
 
         @Volatile private var instance: PushService? = null
 
         /**
-         * Runs [block], an assistant turn with no screen (the watch's, a met
-         * wait's), with this service in the foreground until the last such
+         * Runs [block], an assistant turn a screen needn't outlast, with the
+         * phone awake and this service in the foreground until the last such
          * turn ends.
          */
         suspend fun <T> inForeground(c: Context, block: suspend () -> T): T {
             val app = c.applicationContext
             turns.incrementAndGet()
+            val awake = app.getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "prism:turn")
+                .apply { setReferenceCounted(false) }
+            awake.acquire(AWAKE_MS)
             try {
                 app.startForegroundService(Intent(app, PushService::class.java))
             } catch (e: RuntimeException) {
@@ -66,6 +76,7 @@ class PushService : Service() {
             try {
                 return block()
             } finally {
+                awake.release()
                 if (turns.decrementAndGet() == 0) android.os.Handler(android.os.Looper.getMainLooper()).post { instance?.settle() }
             }
         }
@@ -188,7 +199,7 @@ class PushService : Service() {
         if (Netbird.tunnelUp() && turns.get() == 0) stopForeground(STOP_FOREGROUND_REMOVE) else promote()
     }
 
-    /** The last turn with no screen ended: back to what the tunnel asks for. Main thread. */
+    /** The last turn ended: back to what the tunnel asks for. Main thread. */
     private fun settle() {
         if (!running || turns.get() > 0) return
         if (Netbird.tunnelUp()) stopForeground(STOP_FOREGROUND_REMOVE) else promote()
