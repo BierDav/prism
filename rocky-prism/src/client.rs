@@ -988,6 +988,27 @@ impl PrismClient {
         self.db.acknowledge_drop(token).await.map_err(storage_err)
     }
 
+    /// Sets how many bytes of history Rocky keeps here before it refuses
+    /// writes (64 MiB by default), and returns the limit before. Rocky doesn't
+    /// store it: it holds until this client closes.
+    #[cfg(any(feature = "history-limit", feature = "test-support"))]
+    pub async fn limit_history(&self, bytes: usize) -> Result<usize, PrismError> {
+        let before = self.db.retention_limits().await.map_err(storage_err)?;
+        let limits = rocky_sdk::inspection::RetentionLimits {
+            hard_bytes: bytes,
+            ..before
+        };
+        let set = self.db.set_retention_limits(limits).await;
+        set.map_err(storage_err)?;
+        Ok(before.hard_bytes)
+    }
+
+    /// Gives a client opened without a network one: it syncs from here on.
+    #[cfg(any(feature = "history-limit", feature = "test-support"))]
+    pub async fn attach(&self, network: Network) -> Result<(), PrismError> {
+        self.db.attach(network).await.map_err(storage_err)
+    }
+
     /// How close this replica's releasable history is to Rocky's retention
     /// limits ([`RetentionPressure`]), from Rocky's tip status (beta.16:
     /// `test-support` only; a host measures its files instead).

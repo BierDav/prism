@@ -113,15 +113,8 @@ mod tests {
             .await
             .unwrap();
         client.leader_ready().await.unwrap();
-        let limits = client.db.retention_limits().await.unwrap();
-        client
-            .db
-            .set_retention_limits(rocky_sdk::inspection::RetentionLimits {
-                hard_bytes: 1,
-                ..limits
-            })
-            .await
-            .unwrap();
+        let before = client.limit_history(1).await.unwrap();
+        assert_eq!(before, 64 * 1024 * 1024);
         let refused = client.mark_leader("prism-worker-0", 1_796_800_000).await;
         assert!(
             matches!(refused, Err(PrismError::HistoryFull(_))),
@@ -132,6 +125,13 @@ mod tests {
             matches!(probe, Err(PrismError::HistoryFull(_))),
             "{probe:?}"
         );
+        // A higher limit lets it write again without a restart; it leads
+        // again once HISTORY_FULL_HOLD is over.
+        assert_eq!(client.limit_history(1 << 30).await.unwrap(), 1);
+        client
+            .mark_leader("prism-worker-0", 1_796_800_000)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -247,6 +247,9 @@ pub struct HostSettings {
     /// serves to (APKs, say).
     pub cluster_url: String,
     pub t3: HostT3,
+    /// `PRISM_HOST_HISTORY_LIMIT_BYTES`: how much history Rocky keeps before
+    /// it refuses writes; `None` leaves Rocky's 64 MiB.
+    pub history_limit: Option<usize>,
     pub retention: HostRetention,
 }
 
@@ -393,6 +396,10 @@ impl HostSettings {
                 mcp_expires_at: expiry("PRISM_HOST_T3_TOKEN_EXPIRES_AT")?,
                 client_expires_at: expiry("PRISM_HOST_T3_CLIENT_TOKEN_EXPIRES_AT")?,
             },
+            history_limit: get("PRISM_HOST_HISTORY_LIMIT_BYTES")
+                .map(|v| v.trim().parse().ok().filter(|n| *n > 0))
+                .map(|n| n.ok_or("PRISM_HOST_HISTORY_LIMIT_BYTES must be a positive number"))
+                .transpose()?,
             retention: HostRetention::from_env(get)?,
             dns_name: format!("{machine}.netbird.cloud"),
             machine,
@@ -2525,6 +2532,48 @@ pub async fn open_replica(
     .await
 }
 
+/// [`open_replica`], but Rocky keeps up to `bytes` of history before it
+/// refuses writes. A joined replica gets that limit before it syncs: Rocky
+/// seals once its history fills a quarter of the limit, so with its own
+/// 64 MiB, the first passes over a long history would seal again and again.
+async fn open_limited(
+    data_dir: &str,
+    network: rocky_sdk::Network,
+    bytes: usize,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<PrismClient, Failure> {
+    let limit = async |client: &PrismClient| {
+        let before = client.limit_history(bytes).await?;
+        eprintln!("prism-worker: host: Rocky keeps up to {bytes} bytes of history, not {before}");
+        Ok::<(), Failure>(())
+    };
+    let directory = Path::new(data_dir);
+    let joined = match auth::secret_from("PRISM_HOST_INVITATION", &env) {
+        Some(code) => rocky_prism::enroll::matches_invitation(directory, code.trim())?,
+        None => rocky_prism::enroll::joined_by_invitation(directory),
+    };
+    if joined {
+        match PrismClient::open_or_create(data_dir.to_string(), None).await {
+            Ok(client) => {
+                limit(&client).await?;
+                client.attach(network).await?;
+                let peers = auth::secret_from("PRISM_HOST_PEERS", &env).unwrap_or_default();
+                let peers = peers.split_whitespace().map(str::to_owned).collect();
+                crate::provision::add_configured_peers(&client, peers).await;
+                return Ok(client);
+            }
+            // Expired credentials, say: Rocky renews those over the network.
+            Err(err) => eprintln!(
+                "prism-worker: host: couldn't open the replica without a network, so its \
+                 history limit follows the first sync: {err}"
+            ),
+        }
+    }
+    let client = open_replica(data_dir, network, env).await?;
+    limit(&client).await?;
+    Ok(client)
+}
+
 async fn stop_signal() {
     match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
         Ok(mut term) => {
@@ -2595,7 +2644,10 @@ pub async fn main() -> Result<(), Failure> {
         None
     };
     let network = rocky_sdk::Network::Borrowed(attachment.transport());
-    let client = Arc::new(open_replica(&settings.data_dir, network, env).await?);
+    let client = Arc::new(match settings.history_limit {
+        Some(bytes) => open_limited(&settings.data_dir, network, bytes, env).await?,
+        None => open_replica(&settings.data_dir, network, env).await?,
+    });
     let status = client.admin_status().await?;
     eprintln!(
         "prism-worker: host {} on Rocky node {} (advertised as {}, /health at {}), data at {}; {}",
@@ -2940,16 +2992,20 @@ mod tests {
                 ("PRISM_HOST_MACHINE", "david-mb"),
                 ("PRISM_HOST_COMPACT_PERCENT", "50"),
                 ("PRISM_HOST_RETENTION_BYTES", "1000"),
+                ("PRISM_HOST_HISTORY_LIMIT_BYTES", "1073741824"),
             ]),
             NB,
         )
         .expect("settings");
         assert_eq!((s.retention.percent, s.retention.bytes), (50, 1000));
         assert!(s.retention.pressed(500) && !s.retention.pressed(499));
+        assert_eq!(s.history_limit, Some(1 << 30));
         for (k, v) in [
             ("PRISM_HOST_COMPACT_PERCENT", "101"),
             ("PRISM_HOST_COMPACT_PERCENT", "0"),
             ("PRISM_HOST_RETENTION_BYTES", "lots"),
+            ("PRISM_HOST_HISTORY_LIMIT_BYTES", "0"),
+            ("PRISM_HOST_HISTORY_LIMIT_BYTES", "1 GiB"),
         ] {
             assert!(
                 HostSettings::from_env(env(&[("PRISM_HOST_MACHINE", "david-mb"), (k, v)]), NB)
@@ -3346,6 +3402,58 @@ mod tests {
             .await
             .expect("join"),
         )
+    }
+
+    /// A joined host has its history limit before it syncs: with one that is
+    /// used up already, nothing arrives until the limit rises.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_joined_host_gets_its_history_limit_before_it_syncs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (a, b, c) = (loopback().await, loopback().await, loopback().await);
+        let pod0 = PrismClient::open_or_create(
+            dir.path().join("pod0").display().to_string(),
+            rocky_sdk::Network::Borrowed(a.transport()).into(),
+        )
+        .await
+        .expect("create");
+        let remember = async |key: &str| {
+            pod0.upsert_memory(key, "text", &[], None, "test", 1_796_800_000)
+                .await
+                .expect("write");
+        };
+        let host = join_host(dir.path(), &pod0, "david-mb", &b).await;
+        remember("before").await;
+        wait_until("the host syncs", || async {
+            matches!(host.get_memory("before").await, Ok(Some(_)))
+        })
+        .await;
+        Arc::into_inner(host)
+            .expect("one owner")
+            .close()
+            .await
+            .expect("close");
+        b.close().await;
+        remember("while-away").await;
+
+        let peers = pod0.contact().await.expect("contact");
+        let directory = dir.path().join("david-mb").display().to_string();
+        let host = open_limited(
+            &directory,
+            rocky_sdk::Network::Borrowed(c.transport()),
+            1,
+            env(&[("PRISM_HOST_PEERS", peers.as_str())]),
+        )
+        .await
+        .expect("opens although its history is over the limit");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(matches!(host.get_memory("while-away").await, Ok(None)));
+        assert_eq!(host.limit_history(1 << 30).await.expect("limit"), 1);
+        remember("after").await;
+        wait_until("the host gets all it missed", || async {
+            matches!(host.get_memory("while-away").await, Ok(Some(_)))
+                && matches!(host.get_memory("after").await, Ok(Some(_)))
+        })
+        .await;
     }
 
     /// Slice 2's acceptance, on loopback: two hosts and the cluster's pod 0.
