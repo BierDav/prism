@@ -1232,7 +1232,8 @@ private fun Assist(
 
     // Gemini listens as soon as it opens: its mic pulses until speech begins.
     // Not opened by the power button: that shows it, and held again over it,
-    // it listens (relistens, below). Not over a kept draft (the owner was typing; what is heard would go
+    // it listens (relistens, below).
+    // Not over a kept draft (the owner was typing; what is heard would go
     // out on its own, the draft staying) unless "Sarah" asked for it, and
     // only with the microphone already allowed (no prompt on every open).
     // Opened by a hold on Pixel Buds (which chimed for the mic themselves):
