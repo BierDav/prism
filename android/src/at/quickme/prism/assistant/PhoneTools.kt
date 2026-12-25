@@ -149,9 +149,8 @@ internal class TurnGuard private constructor(private var tap: OwnerTap?, val byH
     }
 }
 
-/** When the assistant last opened an app ([launch]; elapsed realtime, ms). */
+/** When the assistant last opened an app ([launch]) or placed a call ([PhoneCalls]); elapsed realtime, ms. */
 @Volatile internal var launchedAt = 0L
-    private set
 
 /** Starts [intent] as its own task, from the overlay (in front, so Android allows it). */
 internal fun Context.launch(intent: Intent) {

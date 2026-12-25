@@ -8,8 +8,8 @@ object AwayAnswer {
     data class Said(val entryId: String, val text: String)
 
     /**
-     * An answer this soon after the assistant opened an app says only that
-     * it did ("Opened Spotify."): the owner is looking at it.
+     * An answer this soon after the assistant opened an app or placed a call
+     * says only that it did ("Opened Spotify."): the owner is looking at it.
      */
     const val AFTER_LAUNCH_MS = 10_000L
 
