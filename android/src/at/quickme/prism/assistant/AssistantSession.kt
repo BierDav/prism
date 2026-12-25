@@ -661,8 +661,8 @@ class AssistantSession(
             // The overlay may go meanwhile, and the screen: the turn goes on.
             PushService.inForeground(app) { sent.join() }
             read(m.requestId)
-            // Not what Level 1 answered at once, nor the watch's, which shows it there.
-            if (sent.takenBy != null && m.source != AssistantRouteSource.WATCH) tell(sent.conversation)
+            // The watch shows its own.
+            if (m.source != AssistantRouteSource.WATCH) tell(sent.conversation)
         }
         return sent
     }
@@ -676,8 +676,6 @@ class AssistantSession(
      */
     private fun tell(conversation: String) {
         if (conversation != conversationId || views > 0) return
-        // The browser is part of the turn; in the overlay, the chat's chip shows it is done.
-        if (Browser.shown || PrismAssistantSession.current?.inFront == true) return
         if (android.os.SystemClock.elapsedRealtime() - launchedAt < AwayAnswer.AFTER_LAUNCH_MS) return
         val said = AwayAnswer.of(transcript) ?: return
         // Messages one turn took all end with it.
@@ -1433,10 +1431,11 @@ class AssistantSession(
     /**
      * The overlay showing this conversation closes: the resume window counts
      * from now, so reopening within it continues this conversation (also one
-     * opened from the list, which nothing has saved yet).
+     * opened from the list, which nothing has saved yet, and one whose first
+     * message Level 1 still looks at, which the transcript doesn't have yet).
      */
     fun touch() {
-        if (!transcript.isEmpty) memory.save(transcript, history, conversationId, createdAt)
+        if (!transcript.isEmpty || running) memory.save(transcript, history, conversationId, createdAt)
     }
 
     /**
