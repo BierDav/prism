@@ -2,7 +2,8 @@
 
 With Prism as the phone's digital assistant, touch and hold on Pixel Buds
 (Touch controls › Digital assistant) opens Prism's overlay, as a long press
-on the power button does, instead of Gemini. No root, no firmware and no
+on the power button does, instead of Gemini, and listens at once (the power
+button's first hold only opens it). No root, no firmware and no
 setting on the buds is needed (`android/src/at/quickme/prism/BudsAssistant.kt`,
 the protocol in `core/Gsound.kt`).
 

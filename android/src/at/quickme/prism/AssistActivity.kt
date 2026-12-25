@@ -261,6 +261,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -337,6 +338,7 @@ class AssistActivity : ComponentActivity() {
                     fromBuds = active?.fromBuds == true,
                     fromWake = active?.fromWake == true,
                     wakeFrom = active?.wakeFrom,
+                    fromPower = active?.fromPower == true,
                     fromLive = active?.fromLive == true,
                     relistens = relistens.receiveAsFlow(),
                     expands = expands.receiveAsFlow(),
@@ -538,6 +540,8 @@ private fun Assist(
     fromWake: Boolean = false,
     /** With [fromWake]: where "Sarah" ended in the wake word's shared recording, for the dictation to start at. */
     wakeFrom: Long? = null,
+    /** The power button was held: it opens without listening, until held again ([relistens]). */
+    fromPower: Boolean = false,
     /** Asks to listen while the overlay is open (AssistActivity.relisten). */
     relistens: Flow<Relisten> = emptyFlow(),
     /** Live's notification tapped (PrismAssistantService.openLive): opens on Live's chat, full screen. */
@@ -567,7 +571,7 @@ private fun Assist(
     // On a call, or while one rings, the overlay doesn't listen as it opens
     // (AudioContext.kt): it opens for typing and says why.
     val callLine = remember { AudioContext.now(context).voiceOff() }
-    var sendError by remember { mutableStateOf(callLine) }
+    var sendError by remember { mutableStateOf(callLine.takeUnless { fromPower }) }
     // Audio focus from the mic opening to the end of the turn the voice
     // started (AssistFocus.kt): let go once neither listens nor runs, and as
     // the overlay goes (unless Live, which holds its own, runs on).
@@ -584,6 +588,11 @@ private fun Assist(
     DisposableEffect(session) {
         val shown = session
         onDispose { shown.detach() }
+    }
+    LifecycleStartEffect(session) {
+        val shown = session
+        shown.inView(true)
+        onStopOrDispose { shown.inView(false) }
     }
     DisposableEffect(Unit) { onDispose { session.touch() } }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -1222,6 +1231,8 @@ private fun Assist(
     }
 
     // Gemini listens as soon as it opens: its mic pulses until speech begins.
+    // Not opened by the power button: that shows it, and held again over it,
+    // it listens (relistens, below).
     // Not over a kept draft (the owner was typing; what is heard would go
     // out on its own, the draft staying) unless "Sarah" asked for it, and
     // only with the microphone already allowed (no prompt on every open).
@@ -1233,11 +1244,13 @@ private fun Assist(
     // said while the overlay opened is heard too (wake/WakeWordService.kt).
     LaunchedEffect(Unit) {
         // Not while Live runs, or is about to: it has the microphone.
-        if (callLine == null && live == null && LiveCall.asked == null && (text.isEmpty() || fromWake) && voice.permitted()) {
+        if (!fromPower && callLine == null && live == null && LiveCall.asked == null && (text.isEmpty() || fromWake) && voice.permitted()) {
             startListening(if (fromBuds) ::close else null, chimed = fromBuds, from = wakeFrom.takeIf { fromWake })
         } else {
             // Not listening: the mic the press opened closes, what it heard unsent (PressMic.kt).
             PressMic.discard()
+            // Listening would have: what is typed goes out at once too.
+            if (fromPower) session.warm()
         }
     }
 
@@ -1258,6 +1271,8 @@ private fun Assist(
                 return@collect
             }
             sendError = null
+            // The keyboard covers the mic, which shows that it listens.
+            if (text.isEmpty()) keyboard?.hide()
             startListening(chimed = r.chimed, from = r.from)
         }
     }

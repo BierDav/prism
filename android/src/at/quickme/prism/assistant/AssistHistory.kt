@@ -122,6 +122,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.offset
+import androidx.lifecycle.compose.LifecycleStartEffect
 import at.quickme.prism.PrismApi
 import at.quickme.prism.Sample
 import at.quickme.prism.Settings
@@ -221,6 +222,11 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
         ConversationStore.changes.drop(1).collect { if (!inChat) reload++ }
     }
     DisposableEffect(Unit) { onDispose { session?.detach() } }
+    LifecycleStartEffect(session) {
+        val shown = session
+        shown?.inView(true)
+        onStopOrDispose { shown?.inView(false) }
+    }
 
     fun show(s: AssistantSession) {
         s.attach(context)

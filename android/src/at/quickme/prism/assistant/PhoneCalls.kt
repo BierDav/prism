@@ -52,6 +52,7 @@ internal object PhoneCalls {
         }
         Log.i(TAG, "a call was asked for, placed=$placed")
         if (!placed) throw IllegalStateException(NOT_PLACED)
+        launchedAt = SystemClock.elapsedRealtime()
     }
 
     /** The phone's calls, read off the main thread (AudioContext). */

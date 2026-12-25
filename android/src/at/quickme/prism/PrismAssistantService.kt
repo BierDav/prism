@@ -43,6 +43,7 @@ internal data class Relisten(val chimed: Boolean, val from: Long?)
 
 // Invocation values sent by SystemUI's AssistManager.
 private const val INVOCATION_TYPE_CORNER_SWIPE = 1
+private const val INVOCATION_TYPE_POWER_BUTTON_LONG_PRESS = 6
 
 class PrismAssistantService : VoiceInteractionService() {
     companion object {
@@ -189,6 +190,10 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
 
     /** The wake word began this invocation: hands-free as with the buds, but Prism sounds the mic itself. */
     var fromWake = false
+        private set
+
+    /** The power button was held: the overlay opens without listening. Held again over it, it listens ([relisten]). */
+    var fromPower = false
         private set
 
     /** With [fromWake]: where "Sarah" ended in the wake word's shared recording, for the dictation to start at. */
@@ -355,11 +360,13 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         fromWake = args?.getBoolean(FROM_WAKE) == true
         wakeFrom = args?.takeIf { fromWake && it.containsKey(WAKE_FROM) }?.getLong(WAKE_FROM)
         fromLive = args?.getBoolean(FROM_LIVE) == true
+        fromPower = invocation == INVOCATION_TYPE_POWER_BUTTON_LONG_PRESS
         // The owner may talk as they press: what they say from now on is kept
         // for the dictation while the overlay opens (PressMic.kt). After
         // "Sarah" the dictation starts where the word ended instead. Not
+        // for the power button, which opens it without listening, nor
         // while Live runs, or starts as the overlay opens: Live has the microphone.
-        if (!fromWake && LiveCall.current == null && LiveCall.asked == null) PressMic.press(context)
+        if (!fromWake && !fromPower && LiveCall.current == null && LiveCall.asked == null) PressMic.press(context)
         // Without a window animation, as Gemini starts its overlay (the Google
         // app's befc.d: NEW_TASK | NO_ANIMATION | NO_USER_ACTION): the window
         // is there at once and the glow fades in on it. With the default
