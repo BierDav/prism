@@ -126,7 +126,8 @@ swipe it away.
 
 With the assistant's overlay open it keeps listening: "Sarah" said again
 has the overlay listen again, as the mic button would (and holding the power
-button or the buds over the open overlay does the same). It ignores the word
+button or the buds over the open overlay does the same; the power button only
+then, since the hold that opens the overlay doesn't listen). It ignores the word
 while the overlay listens and while an answer is read aloud, and for 0.4 s
 after (a word said then ended before); with no overlay open it stops
 recording while an answer is read aloud. After a detection the next counts
@@ -202,9 +203,9 @@ pauses while it listens, and hears only what comes.
 
 ## No gap between the press and the dictation
 
-The owner presses (the power button, the buds, the overlay's mic) and talks
-at once. Before, the dictation started only once the overlay had opened:
-held power button → `onShow` → the overlay's activity starts and composes →
+The owner presses (the buds, a swipe from the corner, the overlay's mic) and
+talks at once. Before, the dictation started only once the overlay had opened:
+held buds → `onShow` → the overlay's activity starts and composes →
 its first `LaunchedEffect` → the dictation's thread opens the mic
 (`AudioRecord` built and started) or taps the ring at *now*. Whatever was
 said meanwhile, typically the activity's start and the mic's (a few hundred
@@ -212,7 +213,9 @@ ms), was never recorded, and on top of that only the last 300 ms before the
 endpointer took the audio for speech went up with the utterance, so a soft
 first word could be cut too.
 
-Now the press itself starts it (`PressMic.kt`, `core/PressAudio.kt`):
+Now the press itself starts it (`PressMic.kt`, `core/PressAudio.kt`). Not a
+hold of the power button: that opens the overlay with the mic closed, and only
+a second hold, over the open overlay, listens.
 
 - With the service recording, `onShow` marks where in the ring the
   dictation starts: `PressAudio.PRE_ROLL_MS` (300 ms) before the press. The

@@ -18,10 +18,8 @@
 
 package at.quickme.prism.assistant
 
-import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -30,7 +28,6 @@ import android.os.PowerManager
 import android.util.Log
 import at.quickme.prism.PrismApi
 import at.quickme.prism.PushService
-import at.quickme.prism.R
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.Wait
 import at.quickme.prism.assistant.core.Waits
@@ -233,29 +230,10 @@ object Waiter {
     }
 
     private fun notify(c: Context, w: Wait, text: String) {
-        val nm = c.getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(
-            NotificationChannel(CHANNEL, "Assistant follow-ups", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                description = "Prism continued a conversation after something it waited for came"
-            },
-        )
-        val tap = PendingIntent.getActivity(
-            c, w.id.hashCode(), AssistHistory.intent(c, w.conversationId),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val title = Waits.what(w).replaceFirstChar { it.uppercase() }
-        nm.notify(
-            "wait:" + w.id, 0,
-            Notification.Builder(c, CHANNEL)
-                .setSmallIcon(R.drawable.ic_prism)
-                .setColor(0xFF4553C4.toInt())
-                .setContentTitle(title)
-                .setContentText(text)
-                .setStyle(Notification.BigTextStyle().bigText(text))
-                .setContentIntent(tap)
-                .setAutoCancel(true)
-                .build(),
-        )
+        val channel = NotificationChannel(CHANNEL, "Assistant follow-ups", NotificationManager.IMPORTANCE_DEFAULT).apply {
+            description = "Prism continued a conversation after something it waited for came"
+        }
+        AnswerNotice.show(c, channel, "wait:" + w.id, w.conversationId, Waits.what(w).replaceFirstChar { it.uppercase() }, text)
         Log.i(TAG, "${w.id}: notified")
     }
 }

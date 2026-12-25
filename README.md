@@ -203,7 +203,8 @@ Prism's composer over the live app: on a Pixel the screen squeezes in under
 the press and springs back (SystemUI's invocation effect, which Prism asks
 for as the Google app does), Gemini's edge glow plays once round the
 display (`EdgeGlow.kt`, its shader unchanged), and a swipe up on the
-overlay or Back takes it away. A touch and hold on Pixel Buds brings it up
+overlay or Back takes it away. It opens without listening; the power button
+held again over it starts the voice input, as its mic does. A touch and hold on Pixel Buds brings it up
 too, in place of Gemini (`BudsAssistant.kt`, `docs/pixel-buds.md`), and so
 does saying "Sarah" with the wake word on (Phone tab › Wake word,
 `wake/`, `docs/wake-word.md`). The mic
@@ -239,7 +240,9 @@ label once the owner said what a chat is about, from every icon name there
 is and the labels already in the strip (`assistant/ChatLabeler.kt`,
 `assistant/core/ChatLabels.kt`; kept on the phone by conversation). A tap
 opens a chat, also while it or another still answers: each runs on in its
-own session, and its chip shimmers meanwhile. The chat shown has a squarer
+own session, and its chip shimmers meanwhile. With the overlay closed or the
+screen off it runs on too (the phone stays awake for it), and a notification
+brings its answer; opened again while it runs, the overlay is on that chat. The chat shown has a squarer
 chip; tapped again it closes, and the field starts a new chat. A chat
 opening rises out of the composer and closing sinks back into it; from one
 chat to another the panel takes the next one's size as they cross-fade. A
