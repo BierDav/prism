@@ -1374,6 +1374,7 @@ settings are environment variables:
 | `PRISM_HOST_T3_CLIENT_TOKEN(_FILE)`, `PRISM_HOST_T3_ENVIRONMENT` | A T3 client API session and its environment ID, for scanning and answering approvals. |
 | `PRISM_HOST_T3_CLIENT_TOKEN_EXPIRES_AT` | Optional Unix expiry timestamp for the host's client credential, for expiry reminders. |
 | `PRISM_HOST_COMPACT_PERCENT`, `PRISM_HOST_RETENTION_BYTES`, `PRISM_HOST_RETENTION_HANDLES` | When the replica counts as under retention pressure: its files at 75% (default) of 64 MiB (default; 65,536 handles), Rocky's limits. |
+| `PRISM_HOST_HISTORY_LIMIT_BYTES` | How much history Rocky keeps before it refuses writes, instead of its 64 MiB. Rocky seals by size at a quarter of it. Set `PRISM_HOST_RETENTION_BYTES` to the same value, or the host still reports pressure at 75% of 64 MiB. |
 | `PRISM_ROCKY_STATUS_EVERY` | As for a worker ("Rocky's own status"). |
 | `PRISM_HOST_ADB_DEVICES` | adb to the owner's devices (below): the devices, a JSON list. Without it, the host keeps no adb. |
 | `PRISM_HOST_ADB`, `PRISM_HOST_ADB_PORT`, `PRISM_HOST_ADB_DIR` | The adb binary (default `adb` on `PATH`), the adb server's loopback port (default 5037, the host's own; 5038 with a key of its own) and the directory for `status.json` (default `<PRISM_HOST_DATA>/../adb`). |
