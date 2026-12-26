@@ -2,7 +2,7 @@
 // what set_volume reports, and which media session media_control means
 // (assistant/core/MediaPick.kt), on a plain JVM.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.assistant.core.CallGuard
 import at.quickme.prism.assistant.core.CallGuard.Verdict

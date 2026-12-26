@@ -4,7 +4,7 @@
 // real one (core/Transcript.kt), as both the overlay and the full screen
 // show it.
 //
-//   ./kotlin test -m android
+//   ./gradlew :android:testAndroidHostTest
 
 import at.quickme.prism.assistant.LiveChat
 import at.quickme.prism.assistant.LiveLines

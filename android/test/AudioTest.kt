@@ -1,7 +1,7 @@
 // What the phone's calls and audio mean for the assistant (core/AudioState.kt),
 // on a plain JVM.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.AudioInputs
 import at.quickme.prism.core.AudioOut

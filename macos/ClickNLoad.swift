@@ -181,7 +181,7 @@ final class ClickNLoad: @unchecked Sendable {
             "Content-Length: \(data.count)",
             "Access-Control-Allow-Origin: *",
             "Access-Control-Allow-Methods: GET, POST, OPTIONS",
-            "Access-Control-Allow-Headers: Content-Type",
+            "Access-Control-Allow-Headers: Content-Type, X-Referer",
             "Access-Control-Allow-Private-Network: true",
             "Cache-Control: no-store",
             "Connection: close",

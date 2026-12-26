@@ -14,8 +14,7 @@ The APKs come from --apk, from a GitHub release CI published them to
 (--release, release.py), from a directory in that release's layout
 (--dist: version.json and the variants' unsigned APKs, as CI writes them),
 or, with none of these, from build.py, which builds the release APK first
-(the Kotlin Toolchain; the version from the commit). CI
-(.github/workflows/android.yaml) publishes every push to main with --dist.
+(Gradle, with the version from the commit).
 Idempotent, so it can run any number of times:
 
  1. Asks the server for the published version (GET /v1/android/release) with

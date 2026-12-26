@@ -3,7 +3,7 @@
 // from scripts/wake-word/export.py), and the streaming features keep what
 // openWakeWord's do, and the mic is left to other apps when they record.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.wake.A11ySetting
 import at.quickme.prism.wake.MicYield

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The package is module.yaml's applicationId (at.quickme.prism). -->
+<!-- The package is apk/build.gradle.kts's applicationId (at.quickme.prism). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- The inbox's swipe: the notification shade's threshold click (Inbox.kt). -->
@@ -168,7 +168,7 @@
              Wear OS app on the phone to run (watch/Watch.kt). -->
         <uses-library android:name="com.google.android.wearable" android:required="false" />
         <!-- The phone's camera extensions (Auto, HDR) for the overlay's camera:
-             camera-extensions' own manifest entry, which this build doesn't merge. -->
+             also declared by camera-extensions. -->
         <uses-library android:name="androidx.camera.extensions.impl" android:required="false" />
         <meta-data android:name="com.google.android.wearable.standalone" android:value="true" />
         <!-- The map in the assistant's chat (assistant/a2ui/MapUi.kt). -->

@@ -2,7 +2,7 @@
 
 What Prism's phone assistant does about the owner's calls, music and
 audio devices. The code is in `android/src/at/quickme/prism/`; the parts
-with no Android in them are tested on a plain JVM (`./kotlin test -m android`).
+with no Android in them are tested on a plain JVM (`./gradlew :android:testAndroidHostTest`).
 
 ## Live
 

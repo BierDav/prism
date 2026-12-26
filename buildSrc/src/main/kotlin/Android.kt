@@ -7,8 +7,7 @@ import kotlin.io.path.exists
 import kotlin.io.path.isDirectory
 
 /**
- * The Android SDK the Kotlin Toolchain uses (ANDROID_HOME, ANDROID_SDK_ROOT, else the platform's default, as its
- * AndroidSdkDetector), and in it NDK [version], which sdkmanager installs when it is missing.
+ * Find the Android SDK and install the requested NDK with sdkmanager if necessary.
  */
 fun androidNdk(version: String): Path {
     val home = System.getProperty("user.home")

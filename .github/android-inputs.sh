@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# The Overdub plugin checks Kotlin, Java and libraries. It cannot see Rust,
+# the APK module, or resources outside the conventional androidMain folder.
+set -euo pipefail
+git ls-files -s -- Cargo.toml Cargo.lock worker rocky-prism rocky-prism-ffi uniffi-bindgen \
+  gradle gradle.properties settings.gradle.kts build.gradle.kts buildSrc libs.versions.toml \
+  android/{apk,assets,res,live/echo,proguard-rules.pro,build.gradle.kts,src/androidMain/AndroidManifest.xml} \
+  android/src/at/quickme/prism/{PrismApplication,Updater}.kt vendor/enriched-markdown |
+  sha256sum

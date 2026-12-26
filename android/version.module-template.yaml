@@ -1,5 +1,0 @@
-# Written by build.py for this build; it puts the original back.
-settings:
-  android:
-    versionCode: 1796574679
-    versionName: "1.0-9640b85"

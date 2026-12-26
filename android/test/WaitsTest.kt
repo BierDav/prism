@@ -1,7 +1,7 @@
 // The assistant's waits (core/Waits.kt) and Exa's web search answers
 // (core/Exa.kt), on a plain JVM.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.Event

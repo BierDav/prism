@@ -1,20 +1,20 @@
-# The app's prebuilt native code, which the Kotlin Toolchain's build
-# (module.yaml) downloads by hash instead of building: Go and the NDK's
+# The app's prebuilt native code, which Gradle's build
+# (build.gradle.kts) downloads by hash instead of building: Go and the NDK's
 # clang for these are Nix's.
 #
 # - `netbird`: NetBird's client library (netbird/): lib/<abi>/libgojni.so
 #   and its Java bindings, java/.
 # - `shellStarter`: the shell starter (shizuku/): lib/<abi>/libprism_starter.so.
 # - `prebuilts`: both in one zip (lib/<abi>/*.so, java/), the archive
-#   module.yaml's android-natives `prebuilts` names. Publish it as a release
+#   used by the Gradle task `:android:natives`. Publish it as a release
 #   asset and put its SHA-256 there when either changes.
 #
 # - `android-publish` and `phone-enroll`: publish.py and enroll.py, with
 #   the APK CI built: the `android-latest` release
 #   (.github/workflows/android.yaml), checked against its published
 #   SHA-256. They take the latest one, not the pinned commit's: publish.py
-#   publishes only a newer version than the server's. CI itself signs and
-#   publishes every push to main (publish.py --dist); fleet uploads the
+#   publishes only a newer version than the server's. CI publishes signed
+#   updates on GitHub (docs/android-updates.md). Fleet uploads the
 #   phone's settings with `android-publish --settings-only --device NAME
 #   --setting… --setting-file…`, which needs no release key and ignores
 #   --release. phone-enroll (david-mb) installs from the release.

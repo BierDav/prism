@@ -3,7 +3,7 @@
 // English and German, and the store's round trip. The LLM once claimed to
 // save a default without any tool that could.
 //
-//   ./kotlin test -m android
+//   ./gradlew :android:testAndroidHostTest
 
 package at.quickme.prism.assistant.core
 

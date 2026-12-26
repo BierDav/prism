@@ -1,67 +1,12 @@
-# Builds Prism for Android and publishes signed updates on GitHub Releases.
-#
-# Four jobs, the first three in parallel:
-#
-# - natives: Rocky's library (rocky-prism-ffi for arm64, fat LTO: minutes),
-#   or, when no Rust it links changed, the one an earlier run built (cache).
-# - build: the unsigned release APK with the Kotlin Toolchain (`./kotlin`,
-#   android/build.py). It holds a stand-in for Rocky's library, so it never
-#   waits for Rocky's cargo build: the bindings come from a host library with
-#   the same FFI (rocky-prism-ffi, uniffi-bindgen), however old its other
-#   Rust is. The Markdown engine's small library (vendor/enriched-markdown)
-#   it builds itself.
-# - publish (needs both): cuts the phone's, the TV's, the watch's and the
-#   universal APK from it with the real library (android/variants.py --lib),
-#   signs each and attaches it to the `android-updates` GitHub release.
-#   The unsigned APKs on `android-latest` remain available for enrollment.
-# - test: `./kotlin test` (shared/ and android/, up to 18 minutes), which
-#   holds back no release. A failed run on main opens a CiWorkflowFailed
-#   alert in Prism (worker/src/ci_watch.rs) until a later run passes.
-#
-# Publishing runs only on main, in the GitHub environment `android-release`
-# (restricted to main), whose secrets are:
-#
-# - ANDROID_KEYSTORE_B64: the release keystore (PKCS#12), base64.
-# - ANDROID_KEYSTORE_PASSWORD: its password (the key's is the same).
-#
-# They are written to files (umask 077) for signing, never echoed or put
-# on a command line. The repository variable ANDROID_PUBLISH_PAUSED=true
-# holds the phone back (a Rocky format migration, docs/rocky-v72-migration.md):
-# runs still build and update `android-latest`, but publish nothing.
-#
-# A newer push cancels an older run's build; publishing never runs twice at
-# once, and the signed release index only moves to a newer version.
-#
-# Time from push to published is the build job's: on GitHub's 4-core
-# runner about 1.5 minutes of Kotlin and 3-4.5 of R8 (minifyReleaseWithR8,
-# CPU-bound on all four cores; the "Gradle task times" step prints each
-# task's), then about 40 seconds of publish. Rust that changed builds in
-# the natives job meanwhile (about 7.5 minutes with nothing cached); only a
-# changed FFI makes the build job build Rust (the host library).
+# A push compiles a cumulative patch against the current signed APK. A
+# schedule, manual run or first install builds that APK and freezes its
+# Overdub manifest. Only the two publish jobs can read signing keys.
 name: Android APK
 on:
   push:
     branches: [main]
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - project.yaml
-      - libs.versions.toml
-      - kotlin
-      - kotlin.module-template.yaml
-      - build-plugins/**
-      - rocky-prism/**
-      - rocky-prism-ffi/**
-      - uniffi-bindgen/**
-      # rocky-prism-ffi links the worker crate (default features off).
-      - worker/**
-      - shared/**
-      - android/**
-      # The assistant's Markdown engine (vendor/enriched-markdown).
-      - vendor/**
-      - .github/gradle/**
-      - .github/maven-retry.sh
-      - .github/workflows/android.yaml
+  schedule:
+    - cron: '17 1 * * *'
   workflow_dispatch:
 permissions:
   contents: read
@@ -71,15 +16,37 @@ env:
   CARGO_INCREMENTAL: 0
   LIBSQLITE3_SYS_USE_PKG_CONFIG: 0
   ANDROID_NDK_VERSION: "29.0.14206865"
-  KOTLIN_CLI_NO_WELCOME_BANNER: "1"
-  # Where the build plugins take Rust libraries from instead of building
-  # them, and put the ones they build (build-plugins/android-natives,
-  # build-plugins/uniffi). The build and test jobs set
-  # PRISM_ANDROID_NATIVES_CACHE to the stand-in.
   PRISM_UNIFFI_CACHE: ${{ github.workspace }}/.rust-outputs/uniffi
-  PRISM_GRADLE_TIMES: ${{ github.workspace }}/gradle-times.txt
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      code: ${{ steps.plan.outputs.code }}
+    steps:
+      - id: plan
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            url="https://github.com/$GITHUB_REPOSITORY/releases/download/android-updates/updates.json"
+            status=$(curl -sSL --retry 3 -o updates.json -w '%{http_code}' "$url")
+            case "$status" in
+              200) code=$(jq -er .versionCode updates.json) ;;
+              404) ;; # No signed release yet.
+              *) echo "Reading updates.json failed with HTTP $status" >&2; exit 1 ;;
+            esac
+            if [[ "$status" == 200 ]] && jq -e '.overdub == true' updates.json >/dev/null; then
+              echo mode=patch >> "$GITHUB_OUTPUT"
+              echo "code=$code" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo mode=host >> "$GITHUB_OUTPUT"
+          echo "code=$(date +%s)" >> "$GITHUB_OUTPUT"
+
   natives:
+    needs: plan
+    if: needs.plan.outputs.mode == 'host'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     concurrency:
@@ -98,7 +65,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.PRISM_ANDROID_NATIVES_CACHE }}
-          key: android-natives-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'build-plugins/android-natives/**', 'build-plugins/support/**') }}
+          key: android-natives-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'buildSrc/**') }}
 
       - uses: actions/setup-java@v4
         if: steps.cache.outputs.cache-hit != 'true'
@@ -133,12 +100,9 @@ jobs:
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${ANDROID_NDK_VERSION}"
 
-
-      # Only the plugin's task (build-plugins/android-natives/plugin.yaml,
-      # `natives`), which puts the library into PRISM_ANDROID_NATIVES_CACHE.
       - name: Build Rocky's library
         if: steps.cache.outputs.cache-hit != 'true'
-        run: ./kotlin 'do' natives -m android
+        run: ./gradlew :android:natives
 
       - uses: actions/upload-artifact@v4
         with:
@@ -148,24 +112,23 @@ jobs:
           retention-days: 3
 
   build:
+    needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    concurrency:
-      group: android-build-${{ github.ref }}
-      cancel-in-progress: true
     outputs:
-      version_code: ${{ steps.apk.outputs.version_code }}
+      version_code: ${{ needs.plan.outputs.code }}
       version_name: ${{ steps.apk.outputs.version_name }}
+      patch: ${{ steps.patch.outputs.ready }}
     env:
       PRISM_ANDROID_NATIVES_CACHE: ${{ github.workspace }}/.natives-standin
+      VERSION_CODE: ${{ needs.plan.outputs.code }}
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "21"
-
+      - uses: gradle/actions/setup-gradle@v5
 
       # The bindings depend only on the FFI: rocky-prism-ffi (the only crate
       # with uniffi), its bindgen and the uniffi versions. A host library
@@ -176,14 +139,14 @@ jobs:
         id: ffi
         run: |
           uniffi=$(grep -A1 -E '^name = "(uniffi|uniffi_[a-z_]+|gobley-[a-z-]+)"$' Cargo.lock | sha256sum | cut -c1-16)
-          echo "key=$uniffi-${{ hashFiles('rocky-prism-ffi/src/**', 'rocky-prism-ffi/uniffi.toml', 'rocky-prism-ffi/Cargo.toml', 'uniffi-bindgen/**', 'build-plugins/uniffi/**', 'build-plugins/support/**') }}" >> "$GITHUB_OUTPUT"
+          echo "key=$uniffi-${{ hashFiles('rocky-prism-ffi/src/**', 'rocky-prism-ffi/uniffi.toml', 'rocky-prism-ffi/Cargo.toml', 'uniffi-bindgen/**', 'buildSrc/**') }}" >> "$GITHUB_OUTPUT"
 
       - name: Host library
         id: uniffi
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.PRISM_UNIFFI_CACHE }}
-          key: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'uniffi-bindgen/**', 'build-plugins/uniffi/**', 'build-plugins/support/**') }}
+          key: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'uniffi-bindgen/**', 'buildSrc/**') }}
           restore-keys: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-
 
       # The Markdown engine's library (vendor/enriched-markdown: C and C++
@@ -213,60 +176,63 @@ jobs:
           cp "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
             "$PRISM_ANDROID_NATIVES_CACHE/arm64-v8a/librocky_prism_ffi.so"
 
-      # Each Gradle task's time, printed after the build.
-      # Maven Central answers GitHub's runners with 429 when they fetch too
-      # much: the Kotlin Toolchain's dependencies (and Gradle's, for the APK)
-      # come from the cache, one for each job (the tests need more), and
-      # .github/maven-retry.sh tries again after a 429.
-      - name: Kotlin dependencies
-        id: deps
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cache/JetBrains/Kotlin/.m2.cache
-            ~/.gradle/caches/modules-2
-          key: kotlin-deps-${{ github.job }}-${{ runner.os }}-${{ hashFiles('libs.versions.toml', 'project.yaml', '**/module.yaml', 'kotlin', 'kotlin.module-template.yaml') }}
-          restore-keys: |
-            kotlin-deps-${{ github.job }}-${{ runner.os }}-
-            kotlin-deps-
-
-      - name: Gradle init script
-        run: mkdir -p ~/.gradle/init.d && cp .github/gradle/android-ci.gradle ~/.gradle/init.d/
-
-      - name: Build release APK
+      - name: Build release APK and keep the matching Overdub release
         id: apk
+        if: needs.plan.outputs.mode == 'host'
         env:
-          # The map in the assistant's chat (android/res/values/maps.xml).
           PRISM_MAPS_API_KEY: ${{ secrets.PRISM_MAPS_API_KEY }}
         run: |
           set -euo pipefail
-          mapfile -t out < <(.github/maven-retry.sh python3 -I android/build.py)
+          .github/maven-retry.sh python3 -I android/build.py --overdub --version-code "$VERSION_CODE" > result.txt
+          mapfile -t out < result.txt
+          # Check the final package, since a library-only manifest can be lost when packaging.
+          "$ANDROID_HOME/build-tools/37.0.0/aapt" dump xmltree "${out[0]}" AndroidManifest.xml > manifest.txt
+          grep -F '"at.quickme.prism.PrismApplication"' manifest.txt
+          grep -F '"at.quickme.prism.MainActivity"' manifest.txt
           mkdir -p apk
           mv "${out[0]}" apk/prism-release-unsigned.apk
-          echo "version_code=${out[1]}" >> "$GITHUB_OUTPUT"
           echo "version_name=${out[2]}" >> "$GITHUB_OUTPUT"
+          release=android/build/overdub/releases/$VERSION_CODE
+          test -s "$release/android.manifest"
+          test -s "$release/android.libraries"
+          .github/android-inputs.sh > "$release/native.sha256"
+          tar -czf "apk/overdub-$VERSION_CODE.tar.gz" -C "$release" .
+
+      - name: Build Overdub update
+        id: patch
+        if: needs.plan.outputs.mode == 'patch' && vars.ANDROID_PUBLISH_PAUSED != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          release=android/build/overdub/releases/$VERSION_CODE
+          mkdir -p "$release"
+          gh release download android-updates -p "overdub-$VERSION_CODE.tar.gz" -O - | tar -xz -C "$release"
+          if ! .github/android-inputs.sh | cmp - "$release/native.sha256"; then
+            echo "::notice::Native inputs changed. The nightly APK will deliver this push."
+            exit 0
+          fi
+          .github/maven-retry.sh ./gradlew :android:overdubUpdate -Poverdub.mode=patch \
+            -Poverdub.release="$VERSION_CODE" -Poverdub.refused=ok
+          patch=android/build/overdub/patch/android
+          if [[ -s "$patch/refused.txt" ]]; then
+            echo "::notice::Overdub requires a native build. The nightly APK will deliver this push."
+            cat "$patch/refused.txt" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          test -s "$patch/update.ovd"
+          mkdir -p apk
+          cp "$patch/update.ovd" apk/
+          echo ready=true >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
+        if: needs.plan.outputs.mode == 'host' || steps.patch.outputs.ready == 'true'
         with:
-          name: android-apk-base
+          name: android-build
           path: apk/
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
-
-      # What this run fetched, for the next: only once it all resolved.
-      - name: Save Kotlin dependencies
-        if: success() && steps.deps.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.cache/JetBrains/Kotlin/.m2.cache
-            ~/.gradle/caches/modules-2
-          key: ${{ steps.deps.outputs.cache-primary-key }}
-
-      - name: Gradle task times
-        if: always()
-        run: sort -rn "$PRISM_GRADLE_TIMES" 2>/dev/null | head -15 || true
 
       # Only a library this job built: one restored by prefix may be older.
       - name: Save host library
@@ -275,6 +241,66 @@ jobs:
         with:
           path: ${{ env.PRISM_UNIFFI_CACHE }}
           key: ${{ steps.uniffi.outputs.cache-primary-key }}
+
+  ota:
+    needs: [plan, build]
+    if: github.ref == 'refs/heads/main' && needs.build.outputs.patch == 'true' && vars.ANDROID_PUBLISH_PAUSED != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: android-release
+    permissions:
+      contents: write
+    concurrency:
+      group: android-ota-${{ needs.plan.outputs.code }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-build
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Fetch Overdub CLI
+        run: |
+          curl -fsSL --retry 3 https://github.com/BierDav/overdub/releases/download/v0.1.0-beta.2/overdub-cli-0.1.0-beta.2.zip -o cli.zip
+          echo '0d26d4259b938d9b251939c5c021829ca29b760cd6f5bfce3aa7792e08d7397e  cli.zip' | sha256sum -c
+          unzip -q cli.zip
+      - name: Sign and publish for this APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OVERDUB_KEY: ${{ secrets.OVERDUB_KEY }}
+          VERSION_CODE: ${{ needs.plan.outputs.code }}
+        run: |
+          set -euo pipefail
+          asset="overdub-$VERSION_CODE.ovd"
+          # Preserve rollback decisions. Re-signing identical code would make
+          # it a new update to a device that has already rejected it.
+          digest=$(sha256sum update.ovd | cut -d' ' -f1)
+          label="$GITHUB_RUN_NUMBER:$digest"
+          release="repos/$GITHUB_REPOSITORY/releases"
+          # A failed upload can leave an empty "starter" asset with the intended label.
+          current=$(gh api "$release/tags/android-updates" |
+            jq -c --arg name "$asset" '.assets[] | select(.name == $name and .state == "uploaded" and .size > 0)')
+          if [[ -n "$current" ]]; then
+            previous=$(jq -er '.label | split(":")[0] | tonumber' <<< "$current")
+            if (( previous >= GITHUB_RUN_NUMBER )); then exit 0; fi
+            if [[ $(jq -r '.label | split(":")[1]' <<< "$current") == "$digest" ]]; then
+              # Advance the run number so a slower, older job cannot overwrite it.
+              id=$(jq -er .id <<< "$current")
+              gh api -X PATCH "$release/assets/$id" -f label="$label" --silent
+              exit 0
+            fi
+          fi
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "${OVERDUB_KEY:?Missing Overdub signing key}" > "$key"
+          unset OVERDUB_KEY
+          overdub-cli-0.1.0-beta.2/bin/overdub publish update.ovd --key "$key" --to site
+          mv site/*/*.ovd "$asset"
+          test "$(stat -c %s "$asset")" -le 8388608
+          gh release upload android-updates "$asset#$label" --clobber -R "$GITHUB_REPOSITORY"
 
   publish:
     needs: [natives, build]
@@ -295,7 +321,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: android-apk-base
+          name: android-build
           path: apk
 
       - uses: actions/download-artifact@v4
@@ -362,12 +388,16 @@ jobs:
           tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           PATH="$tools:$PATH" python3 -I android/signed_release.py dist signed \
             --keystore "$signing_dir/keystore.p12" --keystore-password-file "$signing_dir/password"
-          gh release upload "$tag" signed/*.apk --clobber
+          gh release upload "$tag" signed/*.apk "apk/overdub-$VERSION_CODE.tar.gz" --clobber
           gh release upload "$tag" signed/updates.json --clobber
           gh release edit "$tag" --draft=false
           # The previous version covers a download that started before the index changed.
           while IFS= read -r asset; do
-            if [[ "$asset" =~ ^at\.quickme\.prism(\.(phone|tv|watch))?-([0-9]+)\.apk$ ]]; then
+            if [[ "$asset" =~ ^overdub-([0-9]+)\.(tar\.gz|ovd)$ ]]; then
+              if (( BASH_REMATCH[1] < previous )); then
+                gh release delete-asset "$tag" "$asset" --yes
+              fi
+            elif [[ "$asset" =~ ^at\.quickme\.prism(\.(phone|tv|watch))?-([0-9]+)\.apk$ ]]; then
               if (( BASH_REMATCH[3] < previous )); then
                 gh release delete-asset "$tag" "$asset" --yes
               fi
@@ -417,12 +447,11 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-
       - name: FFI
         id: ffi
         run: |
           uniffi=$(grep -A1 -E '^name = "(uniffi|uniffi_[a-z_]+|gobley-[a-z-]+)"$' Cargo.lock | sha256sum | cut -c1-16)
-          echo "key=$uniffi-${{ hashFiles('rocky-prism-ffi/src/**', 'rocky-prism-ffi/uniffi.toml', 'rocky-prism-ffi/Cargo.toml', 'uniffi-bindgen/**', 'build-plugins/uniffi/**', 'build-plugins/support/**') }}" >> "$GITHUB_OUTPUT"
+          echo "key=$uniffi-${{ hashFiles('rocky-prism-ffi/src/**', 'rocky-prism-ffi/uniffi.toml', 'rocky-prism-ffi/Cargo.toml', 'uniffi-bindgen/**', 'buildSrc/**') }}" >> "$GITHUB_OUTPUT"
 
       # The tests run the host library: only this commit's.
       - name: Host library
@@ -430,7 +459,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.PRISM_UNIFFI_CACHE }}
-          key: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'uniffi-bindgen/**', 'build-plugins/uniffi/**', 'build-plugins/support/**') }}
+          key: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'uniffi-bindgen/**', 'buildSrc/**') }}
 
       # Always: the Markdown engine's Android library and its host build
       # (android/test/MarkdownTest.kt) need it too.
@@ -456,31 +485,6 @@ jobs:
           cp "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
             "$PRISM_ANDROID_NATIVES_CACHE/arm64-v8a/librocky_prism_ffi.so"
 
-      # Maven Central answers GitHub's runners with 429 when they fetch too
-      # much: the Kotlin Toolchain's dependencies (and Gradle's, for the APK)
-      # come from the cache, one for each job (the tests need more), and
-      # .github/maven-retry.sh tries again after a 429.
-      - name: Kotlin dependencies
-        id: deps
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cache/JetBrains/Kotlin/.m2.cache
-            ~/.gradle/caches/modules-2
-          key: kotlin-deps-${{ github.job }}-${{ runner.os }}-${{ hashFiles('libs.versions.toml', 'project.yaml', '**/module.yaml', 'kotlin', 'kotlin.module-template.yaml') }}
-          restore-keys: |
-            kotlin-deps-${{ github.job }}-${{ runner.os }}-
-            kotlin-deps-
-
+      - uses: gradle/actions/setup-gradle@v5
       - name: Test
-        run: .github/maven-retry.sh ./kotlin test
-
-      # What this run fetched, for the next: only once it all resolved.
-      - name: Save Kotlin dependencies
-        if: success() && steps.deps.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.cache/JetBrains/Kotlin/.m2.cache
-            ~/.gradle/caches/modules-2
-          key: ${{ steps.deps.outputs.cache-primary-key }}
+        run: .github/maven-retry.sh ./gradlew :shared:jvmTest :android:testAndroidHostTest -Poverdub.mode=off

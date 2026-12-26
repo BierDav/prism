@@ -1,7 +1,7 @@
 // Foreground holder counting for approval notifications (FrontHolders):
 // a screen showing approvals keeps their notifications from popping up.
 //
-//   ./kotlin test -m android
+//   ./gradlew :android:testAndroidHostTest
 
 package at.quickme.prism
 

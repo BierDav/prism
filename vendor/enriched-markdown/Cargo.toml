@@ -1,7 +1,7 @@
 # libprism_markdown.so (README.md): the vendored enriched-markdown core and
 # its JNI adapter. A workspace of its own, outside the repository's: the
 # fleet's builds of that one (Nix, the worker image) never see it, and only
-# the Android app's build (build-plugins/android-natives, android/module.yaml)
+# the Android app's build (buildSrc/src/main/kotlin/buildNatives.kt, android/build.gradle.kts)
 # and its JVM test (android/test/MarkdownTest.kt) build it.
 [workspace]
 
@@ -18,7 +18,7 @@ publish = false
 
 [lib]
 path = "rust/lib.rs"
-# The library build-plugins/android-natives builds as a cdylib for every ABI
+# The library buildSrc/src/main/kotlin/buildNatives.kt builds as a cdylib for every ABI
 # the APK packages (`cargo rustc --crate-type cdylib`).
 crate-type = ["lib"]
 

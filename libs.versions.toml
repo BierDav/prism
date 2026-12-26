@@ -1,6 +1,4 @@
-# The apps' libraries (the Kotlin Toolchain's project catalog: modules use
-# them as $libs.<key>). The Kotlin Toolchain resolves each module's closure
-# and keeps one version of every library.
+# Dependency catalog used by Gradle for Android and shared code.
 [versions]
 coroutines = "1.11.0"
 serialization = "1.13.0"

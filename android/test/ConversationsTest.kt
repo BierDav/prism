@@ -2,7 +2,7 @@
 // a transcript to rows and back, rows that always fit, titles, and the
 // history's messages fitted.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.assistant.core.Conversations
 import at.quickme.prism.assistant.core.Entry

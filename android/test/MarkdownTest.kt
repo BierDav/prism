@@ -6,7 +6,7 @@
 // instead of exhausting a stack; and the links the transcript lets through
 // and the sites they name (assistant/AssistantMarkdown.kt).
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 //
 // Without cargo on PATH the JNI half is skipped, with a line saying so.
 
