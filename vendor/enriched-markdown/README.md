@@ -43,15 +43,14 @@ carried over, into `jni/`.
 
 `libprism_markdown.so`, upstream's `libenriched_markdown_parser.so` (and the
 React Native package's `libreact_codegen_EnrichedMarkdownTextSpec.so`)
-renamed. The Kotlin Toolchain has no CMake build, so this directory is also a
+renamed. This directory also contains a
 Rust crate (`prism-markdown`, a cargo workspace of its own, so the
 repository's workspace and the fleet's builds of it, Nix and the worker image,
 never see it): `build.rs` compiles `cpp/`
 and `jni/` with the `cc` crate (the NDK's clang, libc++ linked statically)
 and `rust/lib.rs` exports `JNI_OnLoad`, which hands over to the adapter.
-build-plugins/android-natives builds it as a cdylib for every ABI the APK
-packages, as one of the `android` module's `crates` (`android/module.yaml`:
-the Kotlin Toolchain packages only an app module's `jniLibs/`).
+buildSrc/src/main/kotlin/buildNatives.kt builds it as a cdylib for every ABI the APK
+packages, as one of the `android` module's `crates` (`android/build.gradle.kts`).
 
 The adapter registers the natives by their upstream Kotlin names
 (`RegisterNatives`), in plain JNI instead of upstream's fbjni:
@@ -147,4 +146,4 @@ plugin's engine `LICENSE.RaTeX`, `OFL.KaTeX` and `NOTICE.KaTeX` (RaTeX's
 Copy the same directories from a newer commit of `fork/t3-mobile`, apply the
 changes above again, update the commit here (and RaTeX's version in
 `libs.versions.toml` to what `math/build.gradle` asks), and build:
-`./kotlin build -m android`, `./kotlin test -m android`.
+`./gradlew :apk:assembleDebug`, `./gradlew :android:testAndroidHostTest`.

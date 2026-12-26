@@ -20,7 +20,8 @@ link site (browser) ── POST 127.0.0.1:9666/flash/addcrypted2 ──► Prism
 Only on 127.0.0.1, so nothing on the network reaches it. Every answer carries
 `Access-Control-Allow-Origin: *` and `Access-Control-Allow-Private-Network:
 true`, because the sites call from their own origin, through Chrome's local
-network access check.
+network access check. The preflight allows `Content-Type` and `X-Referer`,
+which hide.cx sends on `/flash/add`. Only the form goes to Ferry.
 
 | Request | Answer |
 |---|---|

@@ -5,7 +5,7 @@
 // handshake or throws AdbProtocolException/EOFException, and never reads
 // past the host's STLS or allocates more than its limit.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.shell.adb.AdbAddress
 import at.quickme.prism.shell.adb.AdbKeys

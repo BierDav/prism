@@ -3,7 +3,7 @@
 // inputs, run from its dex on a JVM. The port matched it on 86,000 random
 // schemes as well; these keep it that way.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.watch.EnergyColors
 

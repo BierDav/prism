@@ -3,7 +3,7 @@
 // Google server's answers into Lookup's people, the file kept between reads,
 // and the arguments of a new contact and a change.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.assistant.core.GatewayContacts
 import at.quickme.prism.assistant.core.GooglePeople

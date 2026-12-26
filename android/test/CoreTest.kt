@@ -2,7 +2,7 @@
 // code the owner types for the cluster. (SSHSIG,
 // approvals and host formatting are shared/'s, checked there.)
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.ShellPairing
 import at.quickme.prism.core.Text

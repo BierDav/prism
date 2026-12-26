@@ -2,7 +2,7 @@
 // put on a map, checked by PrismCatalog.validate, and what is drawn of it
 // (MapParts).
 //
-//   ./kotlin test -m android
+//   ./gradlew :android:testAndroidHostTest
 
 package at.quickme.prism
 

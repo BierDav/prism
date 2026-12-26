@@ -3,7 +3,7 @@
 # builds it, without gomobile's own driver: gobind writes the Java bindings
 # and the JNI glue, Go links them with the NDK's clang into libgojni.so
 # (arm64-v8a for the phone, armeabi-v7a for 32-bit TVs; 16 KB pages). The
-# Java bindings compile with the app (../build-plugins/android-natives adds
+# Java bindings compile with the app (../buildSrc/src/main/kotlin/buildNatives.kt adds
 # them). The app's Kotlin glue is in src/at/quickme/prism/netbird/.
 #
 # Output: $out/java (Java package io.netbird.gomobile.android, plus go.Seq,

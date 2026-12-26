@@ -3,7 +3,7 @@
 // samples and the noise gate; and where the speaker button goes
 // (Transcript.spokenAnswers).
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.assistant.core.Event
 import at.quickme.prism.assistant.core.Transcript

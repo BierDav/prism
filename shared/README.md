@@ -1,24 +1,21 @@
 # shared/: the code both apps share
 
-A Kotlin Multiplatform library module of the Kotlin Toolchain
-(`module.yaml`, `kmp/lib` for jvm, android and macosArm64), without Gradle.
-The Android app (`../android`) depends on it; the Mac app links its
-macosArm64 half as `PrismShared.framework`, which Nix builds from the same
-sources (`default.nix`): the toolchain links no framework for a Swift app.
+A Kotlin Multiplatform library built with Gradle (`build.gradle.kts`) for
+JVM, Android and macOS arm64. The Mac app links the framework built by Nix.
 
 | Path | What |
 |---|---|
 | `src/` | Both apps. Package `at.quickme.prism.shared` |
 | `src@jvmAndAndroid/` | Android and the JVM tests: `actual`s, OkHttp |
 | `src@apple/` | The Mac only: `actual`s, Ktor's Darwin engine (NSURLSession) |
-| `test/`, `test@jvm/` | The checks, run on a JVM (`./kotlin test -m shared --platform jvm`) |
+| `test/`, `test@jvm/` | The checks, run on a JVM (`./gradlew :shared:jvmTest`) |
 | `deps/macos-roots.txt` → `deps/macos-lock.json` | The framework's klibs (macos_arm64) for Nix, pinned by hash |
 | `at.quickme.prism.rocky` (generated, not in `src/`) | The Rocky replica's bindings (`../rocky-prism-ffi`), below |
 
 The libraries are the project's catalog (`../libs.versions.toml`, used as
-`$libs.<key>`): kotlinx-coroutines 1.11.0, kotlinx-serialization-json 1.13.0,
+`libs.<key>`): kotlinx-coroutines 1.11.0, kotlinx-serialization-json 1.13.0,
 Ktor 3.6.1 client core, content negotiation and kotlinx JSON, with OkHttp
-(Android, JVM) and Darwin (Mac) as engines. The toolchain resolves every
+(Android, JVM) and Darwin (Mac) as engines. Gradle resolves every
 module's closure and keeps one version of each library.
 
 ## Adding code
@@ -47,8 +44,8 @@ keys already handled). Android calls the client through
 settings, and runs the stream in `PrismPush.kt`; the Mac's is
 `macos/Alerts.swift`'s `PrismStore`.
 
-A new library: add it to `../libs.versions.toml` and `module.yaml`'s
-`dependencies` (`@jvmAndAndroid`, `@apple` for one side), and, for the Mac's
+A new library: add it to `../libs.versions.toml` and `build.gradle.kts`'s
+source set dependencies, and, for the Mac's
 framework, to `deps/macos-roots.txt` at the same version, then
 
 ```sh
@@ -87,7 +84,7 @@ How it is put together:
 | `../uniffi-bindgen/` | gobley's bindgen (`gobley-uniffi-bindgen` 0.3.7) as a workspace binary: it reads the UniFFI metadata out of the built library and writes Kotlin Multiplatform sources and a C header |
 | `../rocky-prism-ffi/uniffi.toml` | Its settings: package `at.quickme.prism.rocky`, JVM and native targets, JNA's cleaner |
 | `../rocky-prism-ffi/default.nix` | `host` (the library and bindgen for this machine), `bindings` (the generated sources), `androidAbi` / `android` (the Android libraries) |
-| `../build-plugins/uniffi` | The Kotlin Toolchain plugin `module.yaml` enables: on every build that needs the bindings it runs cargo (the library for this machine and the bindgen) and the bindgen, and adds commonMain (the `expect`s) to `src/`, jvmMain (JNA) to `src@jvmAndAndroid/`, nativeMain (Kotlin/Native) to `src@apple/`, the library as a JVM resource and the header and static library as a cinterop definition |
+| `../buildSrc/src/main/kotlin/generateBindings.kt` | The Gradle bindings task runs cargo (the library for this machine and the bindgen) and the bindgen, and adds commonMain (the `expect`s) to `src/`, jvmMain (JNA) to `src@jvmAndAndroid/`, nativeMain (Kotlin/Native) to `src@apple/`, the library as a JVM resource and the header and static library as a cinterop definition |
 | `default.nix` (`sources`) | The same for the framework, from Nix's build of the library |
 
 Structured values cross the boundary as JSON in the HTTP API's shapes, so the replica and the server share `Api.kt`'s objects while both
@@ -101,8 +98,7 @@ Per platform:
   temporary directory, sets the default model through the replica's API,
   reads it back, watches a change, gets a refusal, reopens.
 - **Android**: the app gets the JNA bindings (`src@jvmAndAndroid/`) through
-  shared/. The APK carries `lib/<abi>/librocky_prism_ffi.so` for arm64-v8a
-  and armeabi-v7a (`../build-plugins/android-natives`: cross-compiled with the
+  shared/. The APK carries `lib/<abi>/librocky_prism_ffi.so` for arm64-v8a (`../buildSrc/src/main/kotlin/buildNatives.kt`: cross-compiled with the
   NDK's clang, size-optimized with LTO, 16 KB pages) and JNA's
   `libjnidispatch.so` from its AAR (`net.java.dev.jna:jna:5.19.1@aar`); R8
   keeps JNA and `at.quickme.prism.rocky` (`android/proguard-rules.pro`).
@@ -113,16 +109,12 @@ Per platform:
   (`iconv`, CoreFoundation), so `macos/install.sh` links one framework as
   before. `prism self-test` opens a replica from Swift.
 
-Why gobley's bindgen without gobley's Gradle plugins: this project builds
-without Gradle. The plugins only drive cargo and the bindgen and wire the
-outputs into Gradle's source sets and cinterop; `../build-plugins/uniffi`
-does those steps for the Kotlin Toolchain, `default.nix` for the framework. Mozilla's own Kotlin bindings are JVM-only, so the Mac would
-have needed a separate Swift binding beside the framework.
+Gradle connects gobley's generated code to each source set and cinterop.
+The Mac framework uses the same bindgen through `default.nix`.
 
-Rust: the plugins run the cargo on PATH (rustup's, or ~/.cargo/bin), and
-`android-natives` adds the Android targets' standard libraries with `rustup
-target add` when they are missing. The NDK comes from the Android SDK the
-toolchain uses (`ANDROID_HOME`, else the platform's default location;
+The Gradle tasks run cargo on PATH (rustup's, or ~/.cargo/bin), and
+`:android:natives` adds the Android targets' standard libraries with `rustup
+target add` when they are missing. The NDK comes from the Android SDK Gradle uses (`ANDROID_HOME`, else the platform's default location;
 sdkmanager installs NDK 29.0.14206865 when it is missing). Rocky's SQLite is
 the bundled one (`LIBSQLITE3_SYS_USE_PKG_CONFIG=0`), its bindings from
 bindgen. The framework's Nix build uses nixpkgs' Rust.
@@ -137,9 +129,9 @@ goes next to `open_replica` once rocky-prism has it.
 ## Building
 
 ```sh
-./kotlin test -m shared --platform jvm  # src/, src@jvmAndAndroid/ and the tests on a JVM, with the replica
-./kotlin build -m shared                # every platform (macosArm64 on a Mac), cargo included
-./kotlin build -m android               # the app, which depends on shared/
+./gradlew :shared:jvmTest  # src/, src@jvmAndAndroid/ and the tests on a JVM, with the replica
+./gradlew :shared:assemble                # every platform (macosArm64 on a Mac), cargo included
+./gradlew :apk:assembleDebug               # the app, which depends on shared/
 nix build .#prism-shared-framework      # PrismShared.framework (Apple Silicon)
 nix build .#rocky-prism-bindings        # the generated Kotlin and C header
 BUILD_ONLY=1 bash macos/install.sh /tmp/prism   # the Mac app; self-test runs shared/'s checks
@@ -188,8 +180,7 @@ let probe = try await PrismShared.shared.fetchProbe(url: url)
 for try await tick in stream(WatchKt.countdown(count: 3, intervalMillis: 100)) { … }
 ```
 
-SKIE, which generates this kind of bridge, is a Gradle plugin, so it's out
-here.
+The Nix build of the Mac framework does not use SKIE.
 
 ## Kotlin's types in Swift
 

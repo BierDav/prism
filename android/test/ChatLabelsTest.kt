@@ -3,7 +3,7 @@
 // strip shows it, an icon name the model made up mapped to a real one, the
 // model's answer read, and the chats of the last 15 minutes.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.assistant.RecentChats
 import at.quickme.prism.assistant.core.ChatLabel

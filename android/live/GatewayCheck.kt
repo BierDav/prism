@@ -1,7 +1,7 @@
 // The assistant harness (assistant/Harness.kt) against the real gateway on a
 // plain JVM: Koog's tool loop end to end, with the real weather tool (Open-
 // Meteo) and contacts and Matrix tools that only record what they were asked.
-// Not part of `./kotlin test` (it needs the network and a key, and Koog's
+// Not part of `./gradlew :shared:jvmTest :android:testAndroidHostTest` (it needs the network and a key, and Koog's
 // -jvm artifacts, where the app has the -android ones); run it by hand:
 //
 //   ASSISTANT_API_KEY=… kotlinc … && java … GatewayCheckKt

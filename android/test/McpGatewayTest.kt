@@ -1,7 +1,7 @@
 // The MCP gateway's requests and answers (assistant/core/McpGateway.kt), on a
 // plain JVM:
 //
-//   ./kotlin test -m android
+//   ./gradlew :android:testAndroidHostTest
 
 import at.quickme.prism.assistant.Http
 import at.quickme.prism.assistant.core.McpGateway
@@ -250,15 +250,17 @@ class McpGatewayTest {
 
         val healthyThread = thread(isDaemon = true) {
             runCatching {
-                healthyServer.accept().use { sock ->
-                    drainHttpRequest(sock.getInputStream())
-                    val out = sock.getOutputStream()
-                    val payload = healthyBody.toByteArray()
-                    out.write(
-                        ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n").toByteArray(),
-                    )
-                    out.write(payload)
-                    out.flush()
+                repeat(2) {
+                    healthyServer.accept().use { sock ->
+                        drainHttpRequest(sock.getInputStream())
+                        val out = sock.getOutputStream()
+                        val payload = healthyBody.toByteArray()
+                        out.write(
+                            ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n").toByteArray(),
+                        )
+                        out.write(payload)
+                        out.flush()
+                    }
                 }
             }
         }
@@ -285,6 +287,9 @@ class McpGatewayTest {
             val cache = McpGateway.EndpointCache(discoveryTimeoutMs = deadlineMs)
             val healthyUrl = "http://127.0.0.1:${healthyServer.localPort}/mcp"
             val trickleUrl = "http://127.0.0.1:${trickleServer.localPort}/mcp"
+            // The first Ktor request initializes the engine and TLS providers.
+            // Measure the discovery deadline with a ready client.
+            assertEquals(healthyBody, Http.get(healthyUrl))
             val startMs = System.currentTimeMillis()
             val tools = cache.discover(
                 listOf(

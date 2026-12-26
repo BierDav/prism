@@ -4,7 +4,7 @@
 // requests and endpointing. The prompt itself is checked against the real
 // gateway by hand (live/CleanupCheck.kt).
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.ClaudeSpeech
 import at.quickme.prism.core.Cleanup

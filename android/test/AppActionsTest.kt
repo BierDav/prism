@@ -5,7 +5,7 @@
 // through (AppActionHost.play), and the whole way from a described film to its
 // playback on a TV through the assistant's harness.
 //
-//   ./kotlin test -m android --include-classes='*AppActionsTest'
+//   ./gradlew :android:testAndroidHostTest --tests '*AppActionsTest'
 
 package at.quickme.prism.assistant
 

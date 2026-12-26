@@ -414,7 +414,7 @@ its default branch and can still be dispatched manually.
 ### Watched CI workflows
 
 Nobody would notice when some workflows fail: `android.yaml` publishes the
-APK before it runs the tests, and the hosts just stay on an older Prism until
+APK and Overdub updates independently of the tests, and the hosts just stay on an older Prism until
 `worker.yaml` and `mac-programs.yaml` have built a newer one. The leader
 checks each one that `ci_watch` (or `PRISM_CI_WATCH`, comma-separated
 `owner/repo/workflow-file`) lists every 5 minutes; fleet's `prism-host`
@@ -546,7 +546,7 @@ It records:
   `nix flake check`, `go`, `swift`, `xcodebuild`, `npm`/`pnpm`/`yarn`/`bun`
   scripts, `make`, `pytest` and the like). The key keeps the program, the
   subcommand and the target selectors (`cargo test -p prism-worker`,
-  `./kotlin test -m android`, `nix build .#x`, a test filter) and drops
+  `./gradlew :android:testAndroidHostTest`, `nix build .#x`, a test filter) and drops
   environment assignments, wrappers (`time`, `timeout`, `nix develop -c`,
   `bash -c`), redirections, output filters after a pipe and output-only
   flags; worktree paths become relative (a `cd worker &&` stays), and temp

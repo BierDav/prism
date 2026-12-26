@@ -2,7 +2,7 @@
 //! repair, the code fence language names and LaTeX speech) and the JNI
 //! adapter (jni/) into one static library that rust/lib.rs links.
 //!
-//! - Android (build-plugins/android-natives): the NDK's clang, from
+//! - Android (buildSrc/src/main/kotlin/buildNatives.kt): the NDK's clang, from
 //!   CC_<target> (its clang++ next to it unless CXX_<target> says otherwise),
 //!   with libc++ linked statically, so the APK needs no libc++_shared.so.
 //! - The host, only with PRISM_MARKDOWN_HOST_JNI=1: the system's compiler and

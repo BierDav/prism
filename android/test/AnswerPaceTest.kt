@@ -2,7 +2,7 @@
 // with the voice that says them, evenly without one, and never held back for
 // long when the voice, or its times, don't come.
 //
-//   ./kotlin test -m android
+//   ./gradlew :android:testAndroidHostTest
 
 import at.quickme.prism.assistant.core.AnswerPace
 import at.quickme.prism.assistant.core.AnswerReveal

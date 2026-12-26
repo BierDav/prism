@@ -24,9 +24,11 @@ primitives:
     summary: Native Android client with a Rocky replica, live voice and dictation, approvals, questions, notifications, Click'n'Load for Ferry, and integrations through MCP.
     code:
       - android/
+      - buildSrc/
     docs:
       - android/prompts/README.md
       - docs/android-enrollment.md
+      - docs/android-updates.md
       - docs/app-actions.md
       - docs/assistant-audio.md
       - docs/calls.md

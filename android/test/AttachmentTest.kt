@@ -2,7 +2,7 @@
 // far a picture is scaled, which files are too big, MIME types, and the raw
 // frame `screencap` writes.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.AttachmentRules
 import at.quickme.prism.core.AttachmentRules.Size

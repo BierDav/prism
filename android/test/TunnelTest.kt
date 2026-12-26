@@ -1,7 +1,7 @@
 // TCP connections through a pipe between two devices (watch/Tunnel.kt) on a
 // plain JVM: a client, both ends, and a server behind them that echoes.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.watch.Pipe
 import at.quickme.prism.watch.Tunnel

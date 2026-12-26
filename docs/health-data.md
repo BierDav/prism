@@ -177,7 +177,7 @@ Every test uses made-up records.
 
 ```sh
 cargo test -p prism-worker health_data
-./kotlin test -m android --include-classes='*HealthDataTest'
+./gradlew :android:testAndroidHostTest --tests '*HealthDataTest'
 # From the phone's batch through the route into a throwaway ClickHouse, and out through the tools:
 python3 scripts/health_clickhouse.py -- cargo test -p prism-worker health_data
 ```

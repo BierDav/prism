@@ -4,9 +4,10 @@ __pycache__/
 .DS_Store
 worker/target/
 /target/
-# The Kotlin Toolchain (./kotlin): its build directory, the native
-# libraries build-plugins/android-natives writes.
-/build/
+# Gradle and the Rust libraries packaged in the Android app.
+.gradle/
+build/
+local.properties
 /android/jniLibs/
 /android/live/echo/target/
 .kotlin/

@@ -1,6 +1,6 @@
 // The setting remote_buttons (RemoteButtonMap) on a plain JVM.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.RemoteButtonMap
 

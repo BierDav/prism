@@ -2,7 +2,7 @@
 // loads, its user agent, the refs the model passes back, the page as the
 // model reads it, and the scripts' answers, on a plain JVM.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.assistant.core.BrowserAgent
 import at.quickme.prism.assistant.core.BrowserPage

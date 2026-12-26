@@ -1,6 +1,6 @@
 // Where the chat's maps put markers, names and times (core/MapLayout.kt).
 //
-//   ./kotlin test -m android
+//   ./gradlew :android:testAndroidHostTest
 
 package at.quickme.prism
 
