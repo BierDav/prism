@@ -8,10 +8,6 @@ import at.quickme.prism.build.support.output
 import at.quickme.prism.build.support.run
 import at.quickme.prism.build.support.syncTree
 import at.quickme.prism.build.support.writeIfChanged
-import org.jetbrains.amper.plugins.ExecutionAvoidance
-import org.jetbrains.amper.plugins.Input
-import org.jetbrains.amper.plugins.Output
-import org.jetbrains.amper.plugins.TaskAction
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -41,19 +37,18 @@ private val isMac = System.getProperty("os.name").startsWith("Mac")
  * builds are put there too. Whoever sets it keys the directory by everything they are built from
  * (.github/workflows/android.yaml).
  */
-@TaskAction(executionAvoidance = ExecutionAvoidance.Disabled)
 fun generateBindings(
     workspace: String,
     crate: String,
     library: String,
     bindgen: String,
-    @Input config: Path,
+    config: Path,
     linkerOptions: List<String>,
-    @Output commonSources: Path,
-    @Output jvmSources: Path,
-    @Output nativeSources: Path,
-    @Output jvmResources: Path,
-    @Output defFile: Path,
+    commonSources: Path,
+    jvmSources: Path,
+    nativeSources: Path,
+    jvmResources: Path,
+    defFile: Path,
 ) {
     val root = Path(workspace)
     val dylibName = if (isMac) "lib$library.dylib" else "lib$library.so"

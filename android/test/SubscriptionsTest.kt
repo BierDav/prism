@@ -1,6 +1,6 @@
 // The Subscriptions tab's schedules in words (core/Schedule.kt).
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.Schedule
 import at.quickme.prism.shared.Rule

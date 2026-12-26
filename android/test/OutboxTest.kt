@@ -3,7 +3,7 @@
 // often the conversation is saved meanwhile and across the app being killed;
 // its answer rebases the next version; a refusal marks that save only.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.assistant.core.Outbox
 import kotlinx.serialization.Serializable

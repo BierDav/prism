@@ -28,7 +28,7 @@
 // its EXIF orientation, and kept in AttachmentStore: a camera shot is
 // saved nowhere else, and shows in the + menu's Recent row.
 //
-// CameraX (module.yaml): a Preview shown by camera-compose's viewfinder
+// CameraX (build.gradle.kts): a Preview shown by camera-compose's viewfinder
 // and an ImageCapture, bound to the overlay's lifecycle (unbound when the
 // camera closes; CameraX closes the device when the overlay stops). The
 // build merges no library manifests, so CameraX's Camera2 backend is set in

@@ -1,6 +1,6 @@
 // The keyboard dragged down over the chat (assistant/core/KeyboardDrag.kt).
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.assistant.core.KeyboardDrag
 

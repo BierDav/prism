@@ -2,7 +2,7 @@
 // plain JVM. The vector (key 00..1f, window 1000) is printed so Prism for
 // macOS can check its own against it.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.HotspotToken
 import java.util.UUID

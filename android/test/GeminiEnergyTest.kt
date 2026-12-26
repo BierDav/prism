@@ -3,7 +3,7 @@
 // from its dex on a JVM. The port matched it on 20,000 random schemes in all
 // four role groups as well; these keep it that way.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.GeminiEnergy
 

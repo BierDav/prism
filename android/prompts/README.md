@@ -8,7 +8,7 @@ this README and `eval/` are written by hand.
 After changing a prompt in the code, write the folder again and commit both:
 
 ```sh
-PRISM_WRITE_PROMPTS=1 ./kotlin test -m android --include-classes='*PromptsTest'
+PRISM_WRITE_PROMPTS=1 ./gradlew :android:testAndroidHostTest --tests '*PromptsTest'
 ```
 
 ## How a message is routed

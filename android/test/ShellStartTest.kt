@@ -1,7 +1,7 @@
 // How a shell server starts after an update of Prism (core/ShellStart.kt), run
 // by a real `sh` with stand-ins for Android's `pm`, `unzip`, `pidof`, `stat` and `log`.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.ShellStart
 import java.io.File

@@ -11,36 +11,7 @@ app="$project/app"
 sources="$root/android/src/at/quickme/prism/assistant"
 mkdir -p "$app/src" "$app/assets"
 cp "$demo/AndroidManifest.xml" "$demo/RtcDemo.kt" "$demo/Stubs.kt" "$demo/WakeStub.kt" "$app/src/"
-cp "$sources/LiveRtc.kt" "$sources/LiveBacklog.kt" "$sources/LiveConversationProtocol.kt" "$app/src/"
-cp "$root/libs.versions.toml" "$project/"
-
-cat > "$project/project.yaml" <<'YAML'
-modules:
-  - app
-YAML
-cat > "$app/module.yaml" <<'YAML'
-product: android/app
-dependencies:
-  - $libs.coroutines.android
-  - $libs.serialization.json
-  - $libs.okhttp
-  - $libs.compose.runtime
-  - io.getstream:stream-webrtc-android:1.3.8
-settings:
-  kotlin:
-    serialization: enabled
-  compose: enabled
-  android:
-    applicationId: at.quickme.prism.liverecdemo
-    namespace: at.quickme.prism.assistant
-    compileSdk:
-      apiLevel: 37
-      minorApiLevel: 1
-    targetSdk: 36
-    minSdk: 31
-YAML
-
-# What is said as Live starts, at the backlog's rate.
+cp "$sources/core/AnswerPace.kt" "$sources/LiveRtc.kt" "$sources/LiveBacklog.kt" "$sources/LiveConversationProtocol.kt" "$app/src/"
 sample() {
     say -v Samantha -o "$project/$1.aiff" "$2"
     afconvert -f WAVE -d LEI16@24000 -c 1 "$project/$1.aiff" "$project/$1.wav"
@@ -56,8 +27,8 @@ PY
 sample four 'What is two plus two?'
 sample france 'What is the capital of France?'
 
-cd "$project"
-"$root/kotlin" build -m app >&2
-set -- "$project/build/tasks/_app_buildAndroidDebug/"*.apk
+cd "$root"
+./gradlew :rtc-demo:assembleDebug >&2
+set -- "$demo/build/outputs/apk/debug/"*.apk
 test "$#" -eq 1 && test -f "$1"
 printf '%s\n' "$1"

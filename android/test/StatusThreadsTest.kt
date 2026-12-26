@@ -3,7 +3,7 @@
 // restarts; and a chat that older versions stored as a T3 thread's chat loads as an
 // ordinary assistant chat.
 //
-//   ./kotlin test -m android
+//   ./gradlew :android:testAndroidHostTest
 
 package at.quickme.prism
 

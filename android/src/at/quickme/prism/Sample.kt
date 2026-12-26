@@ -1,4 +1,4 @@
-// Sample data, only in a debuggable build (`./kotlin build -m android`, the
+// Sample data, only in a debuggable build (`./gradlew :apk:assembleDebug`, the
 // debug variant, signed with a debug key, so never on the enrolled phone),
 // which has no managed configuration and so reaches neither the relay nor Prism: the
 // Prism API answers from here (Sample.client, typed objects sent as the
@@ -190,7 +190,7 @@ object Sample {
         )
         val items = listOf(
             ActivityItem("r0", 0, "run0", "user_message", "completed", "", RENDER_COMMAND),
-            ActivityItem("r1", 1, "run0", "command_execution", "completed", "", "$ ./kotlin build -m android"),
+            ActivityItem("r1", 1, "run0", "command_execution", "completed", "", "$ ./gradlew :apk:assembleDebug"),
             ActivityItem(
                 "r2", 2, "run0", "dynamic_tool", "completed", "Render HTML",
                 "{\n  \"toolName\": \"mcp__t3-code__html_render\", …", truncated = true,

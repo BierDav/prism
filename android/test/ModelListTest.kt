@@ -1,7 +1,7 @@
 // The gateway's model list for the Phone tab's model fields (assistant/core/ModelList.kt),
 // on a plain JVM:
 //
-//   ./kotlin test -m android
+//   ./gradlew :android:testAndroidHostTest
 
 import at.quickme.prism.assistant.core.ModelList
 import kotlin.test.Test

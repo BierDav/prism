@@ -2,7 +2,7 @@
 """Enrolls the owner's phone over USB, or a TV over adb on the LAN
 (--serial <ip>:5555): installs Prism, makes it the Device Owner and writes
 its settings (fleet wraps this as prism-phone-enroll). Without --apk it
-builds the release APK first (build.py, the Kotlin Toolchain).
+builds the release APK first (build.py, Gradle).
 
 Each kind of device gets its own APK (variants.py): the phone's, a TV's
 (found by its leanback feature) or, with --watch, the watch's; --variant

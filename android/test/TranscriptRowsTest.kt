@@ -3,7 +3,7 @@
 // shows them (Transcript.kt, show_ui's ToolResult), and the tool lines'
 // icons as the bundled font has them.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.assistant.core.Event
 import at.quickme.prism.assistant.core.Entry

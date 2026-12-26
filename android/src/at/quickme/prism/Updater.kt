@@ -24,6 +24,8 @@ import android.content.pm.Signature
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import at.quickme.overdub.Updates
+import at.quickme.overdub.app.OverdubApp
 import at.quickme.prism.watch.PhoneTasks
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
@@ -38,7 +40,9 @@ import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.text.DateFormat
 import java.util.Date
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 object Updater {
     private const val TAG = "PrismUpdate"
@@ -118,23 +122,21 @@ object Updater {
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private val listeners = ArrayList<Runnable>()
+    // The main thread can register listeners while check() waits for the network.
+    private val listeners = CopyOnWriteArrayList<Runnable>()
 
     @JvmStatic
-    @Synchronized
     fun listen(r: Runnable) {
         listeners.add(r)
     }
 
     @JvmStatic
-    @Synchronized
     fun unlisten(r: Runnable) {
         listeners.remove(r)
     }
 
     private fun changed() {
-        val copy = synchronized(this) { ArrayList(listeners) }
-        for (r in copy) main.post(r)
+        for (r in listeners) main.post(r)
     }
 
     /** One line: the last check's outcome and when. */
@@ -165,7 +167,7 @@ object Updater {
             }
             val name = release.versionName
             if (release.versionCode <= ownVersion(app)) {
-                note(app, "up to date")
+                note(app, if (fetchPatch(app)) "update ready for next start" else "up to date")
                 return true
             }
             note(app, "downloading $name")
@@ -245,17 +247,41 @@ object Updater {
         return http
     }
 
-    /** The release's metadata, or null when none is published. */
-    private fun getJson(url: String): JSONObject? {
+    // The push service can keep this process alive between several releases.
+    // Only Overdub decides whether the signature, host and sequence are valid.
+    // A cold start and an update job can ask for the same patch.
+    private val fetchingPatch = AtomicBoolean()
+
+    internal fun fetchPatch(c: Context): Boolean {
+        if (OverdubApp.hostId.isEmpty() || !fetchingPatch.compareAndSet(false, true)) return false
+        return try {
+            val url = "$RELEASE_URL/overdub-${ownVersion(c)}.ovd"
+            val patch = get(url, "application/octet-stream", 8 shl 20) ?: return false
+            Updates.accept(patch).also {
+                Updates.problem?.let { issue -> Log.w(TAG, issue) }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Overdub update unavailable", e)
+            false
+        } finally {
+            fetchingPatch.set(false)
+        }
+    }
+
+    private fun getJson(url: String): JSONObject? =
+        get(url, "application/json", 64 shl 10)?.let { JSONObject(String(it, Charsets.UTF_8)) }
+
+    /** A release asset, or null when none is published. */
+    private fun get(url: String, accept: String, limit: Int): ByteArray? {
         val http = open(url)
-        http.setRequestProperty("Accept", "application/json")
+        http.setRequestProperty("Accept", accept)
         try {
             val status = http.responseCode
             if (status == 404) return null
             if (status != 200) throw IOException("the release server answered HTTP $status")
             return http.inputStream.use { input ->
                 // InputStream.readNBytes(Int) requires API 33; Android TV can run API 31.
-                val bytes = ByteArray(64 shl 10)
+                val bytes = ByteArray(http.contentLengthLong.takeIf { it in 1..limit }?.toInt() ?: limit)
                 var size = 0
                 while (size < bytes.size) {
                     val count = input.read(bytes, size, bytes.size - size)
@@ -263,9 +289,9 @@ object Updater {
                     size += count
                 }
                 if (size == bytes.size && input.read() != -1) {
-                    throw IOException("the release metadata exceeds 64 KiB")
+                    throw IOException("the release asset exceeds ${bytes.size} bytes")
                 }
-                JSONObject(String(bytes, 0, size, Charsets.UTF_8))
+                if (size == bytes.size) bytes else bytes.copyOf(size)
             }
         } finally {
             http.disconnect()

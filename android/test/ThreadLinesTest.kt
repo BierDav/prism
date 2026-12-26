@@ -2,7 +2,7 @@
 // (assistant/core/ThreadLines.kt): the thread's surface, checked, or the
 // fallback (state, title and latest line).
 //
-//   ./kotlin test -m android
+//   ./gradlew :android:testAndroidHostTest
 
 package at.quickme.prism
 

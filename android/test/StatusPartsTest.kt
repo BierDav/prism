@@ -3,7 +3,7 @@
 // validate_surface define it, checked by PrismCatalog.validate and let
 // through the overlay's status check; and what they show (StatusParts).
 //
-//   ./kotlin test -m android
+//   ./gradlew :android:testAndroidHostTest
 
 package at.quickme.prism
 

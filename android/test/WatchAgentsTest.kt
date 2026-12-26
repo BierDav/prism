@@ -2,7 +2,7 @@
 // steps, how a state reads, and that the largest reply fits a Data Layer
 // message.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.shared.ActivityItem
 import at.quickme.prism.shared.Agent

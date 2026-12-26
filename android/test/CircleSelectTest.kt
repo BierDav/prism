@@ -1,7 +1,7 @@
 // Circle to attach's geometry, gesture classifier, 9-zone resize + flip,
 // bracket morph math, and haptic composition plans (core/CircleSelect.kt) on a plain JVM.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.CircleSelect
 import at.quickme.prism.core.CircleSelect.Box

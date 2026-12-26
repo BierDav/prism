@@ -1,7 +1,7 @@
 // The Pixel Buds' assistant protocol (core/Gsound.kt) against what the Google
 // app and Pixel Buds Pro 2 sent each other on 2026-11-29 (docs/pixel-buds.md).
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.Gsound
 import java.io.ByteArrayInputStream

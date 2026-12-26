@@ -11,9 +11,6 @@ import at.quickme.prism.build.support.run
 import at.quickme.prism.build.support.sha256
 import at.quickme.prism.build.support.syncTree
 import at.quickme.prism.build.support.deleteTree
-import org.jetbrains.amper.plugins.ExecutionAvoidance
-import org.jetbrains.amper.plugins.Output
-import org.jetbrains.amper.plugins.TaskAction
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
@@ -48,7 +45,6 @@ import kotlin.io.path.readBytes
  * builds (minutes each); otherwise the libraries cargo builds are put there too. Whoever sets it keys the directory
  * by everything the libraries are built from (.github/workflows/android.yaml).
  */
-@TaskAction(executionAvoidance = ExecutionAvoidance.Disabled)
 fun buildNatives(
     workspace: String,
     crate: String,
@@ -59,9 +55,9 @@ fun buildNatives(
     minSdk: Int,
     ndkVersion: String,
     prebuilts: List<String>,
-    @Output downloads: Path,
-    @Output jniLibs: Path,
-    @Output javaSources: Path,
+    downloads: Path,
+    jniLibs: Path,
+    javaSources: Path,
 ) {
     val root = Path(workspace)
     val staging = downloads.resolveSibling("staging")

@@ -3,7 +3,7 @@
 // the recorder's pausing, where "Sarah" ended, and the word taken off what
 // was said after it.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.ClaudeSpeech
 import at.quickme.prism.core.Lead

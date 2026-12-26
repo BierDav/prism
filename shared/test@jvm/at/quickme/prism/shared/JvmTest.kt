@@ -16,7 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
-// The JVM's runner for test/ (`./kotlin test -m shared --platform jvm`): the
+// The JVM's runner for test/ (`./gradlew :shared:jvmTest`): the
 // JDK's HTTP server on loopback for the Ktor call, and ssh-keygen (on PATH)
 // to verify SSHSIG signatures. JNA loads the host's librocky_prism_ffi for
 // the replica from the resources the uniffi plugin adds.
@@ -59,7 +59,7 @@ private fun runChecks(sshKeygen: String) {
             approvalTests()
             hostFormatTests()
             apiTests("http://127.0.0.1:${server.address.port}")
-            // librocky_prism_ffi from the resources (build-plugins/uniffi).
+            // librocky_prism_ffi from the resources (buildSrc/src/main/kotlin/generateBindings.kt).
             replicaTests(Files.createTempDirectory("replica-test").resolve("prism").toString())
         }
     } finally {

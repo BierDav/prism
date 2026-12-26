@@ -39,6 +39,7 @@ def main():
 
     (args.output / "updates.json").write_text(json.dumps({
         "versionCode": index["versionCode"],
+        "overdub": True,
         "channels": channels,
     }) + "\n")
 

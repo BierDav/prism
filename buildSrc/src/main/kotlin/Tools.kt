@@ -42,7 +42,7 @@ fun findTool(name: String): String? {
 }
 
 /** Writes [bytes] to [file] unless it already has them, so an unchanged output keeps its timestamp
- *  (the Kotlin Toolchain compares timestamps, and a touched source recompiles its module). */
+ *  to avoid touching unchanged generated sources. */
 fun writeIfChanged(file: Path, bytes: ByteArray) {
     if (file.isRegularFile() && file.readBytes().contentEquals(bytes)) return
     file.parent.createDirectories()
