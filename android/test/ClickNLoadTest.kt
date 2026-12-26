@@ -1,7 +1,7 @@
 // Click'n'Load's answers and Ferry's outcomes (core/ClickNLoadHttp.kt,
 // docs/click-n-load.md) on a plain JVM: the same answers as Prism for macOS.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.ClickNLoadHttp
 import at.quickme.prism.core.ClickNLoadHttp.Parse
@@ -42,11 +42,19 @@ internal fun clickNLoadChecks() {
     check(answer("GET /crossdomain.xml HTTP/1.1\r\n\r\n").response.body.contains("allow-access-from domain=\"*\""), "crossdomain.xml allows every domain")
     check(answer("GET /flash/ HTTP/1.1\r\n\r\n").response.body == "JDownloader\r\n", "/flash/ (trailing slash) is JDownloader")
     check(answer("GET / HTTP/1.1\r\n\r\n").response.body == "JDownloader\r\n", "/ is JDownloader")
-    check(answer("OPTIONS /flash/add HTTP/1.1\r\n\r\n").response.status.startsWith("204"), "preflight: 204")
+    val preflight = answer(
+        "OPTIONS /flash/add HTTP/1.1\r\nOrigin: https://hide.cx\r\n" +
+            "Access-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: x-referer\r\n\r\n",
+    )
+    check(preflight.response.status.startsWith("204") && preflight.then is Then.Nothing, "preflight: 204, nothing forwarded")
+    check(
+        preflight.response.bytes().toString(Charsets.UTF_8).contains("\r\nAccess-Control-Allow-Headers: Content-Type, X-Referer\r\n", ignoreCase = true),
+        "hide.cx can send X-Referer with its form",
+    )
     check(answer("GET /nope HTTP/1.1\r\n\r\n").response.status.startsWith("404"), "anything else: 404")
 
     val form = "urls=https%3A%2F%2Fa.b%2F"
-    val add = answer("POST /flash/add HTTP/1.1\r\nContent-Length: ${form.length}\r\n\r\n$form")
+    val add = answer("POST /flash/add HTTP/1.1\r\nX-Referer: https://hide.cx/\r\nContent-Length: ${form.length}\r\n\r\n$form")
     check(add.response.body == "success\r\n", "/flash/add: success at once")
     check((add.then as? Then.Forward)?.form?.toString(Charsets.UTF_8) == form, "the form goes to Ferry unchanged")
     val get = answer("GET /flash/addcrypted2?crypted=x&jk=y HTTP/1.1\r\n\r\n")

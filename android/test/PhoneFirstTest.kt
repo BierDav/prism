@@ -1,7 +1,7 @@
 // Where the watch's costly work runs (core/PhoneFirst.kt) on a plain JVM:
 // a watch and a phone that share the tasks, and a link between them.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.PhoneAway
 import at.quickme.prism.core.PhoneFirst

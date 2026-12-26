@@ -3,7 +3,7 @@
 // answers read into rooms, members and messages, the arguments sent, and a
 // MatrixClient over a made-up gateway that finds, reads, sends and edits.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.assistant.MatrixClient
 import at.quickme.prism.assistant.MatrixGateway

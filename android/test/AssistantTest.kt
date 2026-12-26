@@ -4,7 +4,7 @@
 // its progress, a card's switch flipped by hand and what the model hears of
 // it, and the Markdown the transcript shows.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.assistant.core.Args
 import at.quickme.prism.assistant.core.Card

@@ -1,10 +1,9 @@
-"""The APKs Prism ships, each cut from the one release APK the Kotlin
-Toolchain builds (build.py), each with its own update channel on the Prism
-server (GET /v1/android/release?package=<channel>):
+"""The APKs Prism ships, each cut from the one release APK Gradle builds
+(build.py). Each has its own update channel on GitHub Releases.
 
 - phone: arm64-v8a only. The only one with Rocky's library
   (librocky_prism_ffi, the replica), which is built for arm64 alone
-  (module.yaml, android-natives' rustAbis).
+  (build.gradle.kts, the natives task).
 - tv: armeabi-v7a, for 32-bit TVs (a 64-bit SoC with a 32-bit userspace).
   NetBird, no replica.
 - watch: armeabi-v7a (the Pixel Watch's userspace is 32-bit), without

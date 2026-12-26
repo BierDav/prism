@@ -3,7 +3,7 @@
 // test fails when the code and the folder differ: after changing a prompt,
 // write the folder again with
 //
-//   PRISM_WRITE_PROMPTS=1 ./kotlin test -m android --include-classes='*PromptsTest'
+//   PRISM_WRITE_PROMPTS=1 ./gradlew :android:testAndroidHostTest --tests '*PromptsTest'
 //
 // and commit both. android/prompts/eval/eval-router.py sends the router
 // request written here to System One.
@@ -191,7 +191,7 @@ class PromptsTest {
         }
         assertEquals(
             emptyList(), stale,
-            "android/prompts/ differs from the code; write it again: PRISM_WRITE_PROMPTS=1 ./kotlin test -m android --include-classes='*PromptsTest'",
+            "android/prompts/ differs from the code; write it again: PRISM_WRITE_PROMPTS=1 ./gradlew :android:testAndroidHostTest --tests '*PromptsTest'",
         )
     }
 }

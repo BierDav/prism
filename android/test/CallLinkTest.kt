@@ -2,7 +2,7 @@
 // (core/CallLink.kt, docs/calls.md v2) on a plain JVM. The vector (hotspot key 00..1f, nm 16 x a1, np 16 x b2) is
 // printed so Prism for macOS can check its own against it.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.CallLink
 import java.io.ByteArrayInputStream

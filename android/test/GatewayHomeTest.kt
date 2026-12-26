@@ -5,7 +5,7 @@
 // room's lights, and the fast local router's answer when Google Home isn't
 // connected there.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.assistant.core.GatewayHome
 import at.quickme.prism.assistant.core.HomeClient

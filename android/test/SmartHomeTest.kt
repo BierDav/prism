@@ -2,7 +2,7 @@
 // room the owner means, the device kinds as groups, colors, how a state
 // reads, and the switch on a device's card (core/Toggles.kt), on a plain JVM.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.assistant.core.SettingCard
 import at.quickme.prism.assistant.core.SmartHome

@@ -3,7 +3,7 @@
 // Android 17 gave it (test/app-functions.json, `cmd app_function
 // list-app-functions` cut to a few of Google's functions) and made-up ones.
 //
-//   ./kotlin test -m android --include-classes='*AppFunctionsTest'
+//   ./gradlew :android:testAndroidHostTest --tests '*AppFunctionsTest'
 
 package at.quickme.prism.assistant.core
 

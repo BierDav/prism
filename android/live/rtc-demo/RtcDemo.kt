@@ -66,6 +66,7 @@ class RtcDemo : Activity() {
         val heard = CompletableDeferred<String>()
         val answered = CompletableDeferred<String>()
         val rtc = LiveRtc(this, scope,
+            onArrived = { _, _ -> },
             onEvent = { event ->
                 if ((event["type"] as? JsonPrimitive)?.content == "turn.done") {
                     val turn = event["turn"] as? JsonObject

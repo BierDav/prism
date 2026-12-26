@@ -1,4 +1,4 @@
-// The app's checks on the JVM (`./kotlin test -m android`): the
+// The app's checks on the JVM (`./gradlew :android:testAndroidHostTest`): the
 // platform-independent core and the screens' pure logic. Each file's checks
 // print a line per check and fail at the end if one did.
 

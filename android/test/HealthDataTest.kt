@@ -310,7 +310,7 @@ class HealthDataTest {
 
     @Test
     fun asksOnlyToReadWhatCanBePickedAndNeverGrantsItself() {
-        val manifest = repoFile("android/src/AndroidManifest.xml").readText()
+        val manifest = repoFile("android/src/androidMain/AndroidManifest.xml").readText()
         val declared = Regex("""uses-permission android:name="(android\.permission\.health\.[A-Z0-9_]+)"""").findAll(manifest).map { it.groupValues[1] }.toSet()
         val extras = setOf("android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND", "android.permission.health.READ_HEALTH_DATA_HISTORY")
         assertEquals(HealthKind.entries.map { it.permission }.toSet() + extras, declared)

@@ -3,7 +3,7 @@
 // that test/remote_write_decode.py decodes with the reference snappy and a
 // protobuf reader.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.Checkin
 import at.quickme.prism.core.PhoneMetrics

@@ -183,7 +183,7 @@
         };
 
       # The Android app's prebuilt native code (android/default.nix); the app
-      # itself builds with the Kotlin Toolchain (android/module.yaml).
+      # itself builds with Gradle (android/build.gradle.kts).
       android = system: import ./android { pkgs = androidPkgs system; };
       # The code both apps share, Kotlin Multiplatform (shared/).
       shared = system: import ./shared { pkgs = nixpkgs.legacyPackages.${system}; };

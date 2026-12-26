@@ -1,7 +1,7 @@
 // The cleanup's prompt (core/Cleanup.kt) against the real gateway on a plain
 // JVM: hesitations go, self-corrections and spoken punctuation are carried
 // out, names are spelled as the contacts are, and what is asked of the
-// assistant is written down, not done. Not part of `./kotlin test` (it needs
+// assistant is written down, not done. Not part of `./gradlew :shared:jvmTest :android:testAndroidHostTest` (it needs
 // the network and a key); run it by hand:
 //
 //   kotlinc -cp <kotlinx-serialization-{core,json}-jvm jars> \

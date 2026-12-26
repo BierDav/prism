@@ -8,7 +8,7 @@
 #
 #   python3 -I shared/deps/resolve.py --native macos_arm64 macos-roots.txt macos-lock.json
 #
-# (The Kotlin Toolchain resolves the apps' own libraries itself.)
+# (Gradle resolves the apps' own libraries itself.)
 #
 # Only this script touches the network; the build never does.
 

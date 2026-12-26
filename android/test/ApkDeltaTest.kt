@@ -4,7 +4,7 @@
 // ranges also come over HTTP, from a server that answers them as the
 // workers do (worker/src/android.rs) and from one that doesn't.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 //
 // With PRISM_DELTA_OLD and PRISM_DELTA_NEW naming two real APKs (an
 // installed version and the next), it also updates the one to the other

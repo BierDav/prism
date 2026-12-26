@@ -3,7 +3,7 @@
 // that are no name), a contact's own Matrix chats (by a bridged user's number
 // or by name), rooms and T3 agents, what the model reads, and the room cache.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.assistant.core.Lookup
 import at.quickme.prism.assistant.core.Lookup.Number

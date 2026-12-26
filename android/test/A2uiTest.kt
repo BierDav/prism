@@ -5,7 +5,7 @@
 // translation for the v0.9 renderer, and where an action goes (the phone and
 // a note, or the next turn).
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.assistant.core.A2ui
 import at.quickme.prism.assistant.core.AgentEntry

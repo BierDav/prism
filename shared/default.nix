@@ -1,13 +1,11 @@
 # PrismShared.framework, the Mac app's half of shared/ (README.md in this
-# directory). Everything else in shared/ builds with the Kotlin Toolchain
-# (module.yaml: `./kotlin test -m shared`, and the Android app); the
-# toolchain links no framework for a Swift app, so this does, from the same
-# sources:
+# directory). Everything else in shared/ builds with Gradle
+# (`./gradlew :shared:jvmTest` and the Android app). Nix uses the same sources
+# for the framework linked into the Swift app.
 #
 # - src/ (both platforms) and src@apple/ (the Mac) as kotlinc's fragments
 #   `common` and `apple`, with the bindings gobley's bindgen generates for
-#   rocky-prism-ffi added to them (as build-plugins/uniffi adds them for the
-#   toolchain).
+#   rocky-prism-ffi added to them (as buildSrc/src/main/kotlin/generateBindings.kt does for Gradle).
 # - Kotlin/Native (nixpkgs' kotlin-native) in the Nix store, against the
 #   klibs of deps/macos-lock.json. Its toolchain is Nix's too, not Xcode: the
 #   dependencies Kotlin/Native would download into ~/.konan (LLVM, libffi)

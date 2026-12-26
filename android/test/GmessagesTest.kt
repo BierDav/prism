@@ -4,7 +4,7 @@
 // and the reactions to the bridge's `state`. The hash vectors are printed so
 // the bridge can check its own against them.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.GmBridgeState
 import at.quickme.prism.core.GmHealth

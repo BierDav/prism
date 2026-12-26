@@ -1,7 +1,7 @@
 // When the watch may scan for its wireless-debugging port (core/PortSearch.kt)
 // on a plain JVM: however many ask, and however often.
 //
-//   ./kotlin test -m android (AppTest.kt)
+//   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.PortSearch
 import java.util.concurrent.CountDownLatch
