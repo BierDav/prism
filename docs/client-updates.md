@@ -34,7 +34,7 @@ libraries alone does not replace either installation.
 
 On each push, [Client updates](../.github/workflows/client-updates.yaml)
 checks the pinned archives and builds a patch per host. The
-[signing job](../.github/workflows/sign-update.yaml) uses the main-only
+[signing script](../.github/sign-update.sh) uses the main-only
 `android-release` environment and `OVERDUB_KEY`. Only the public key goes in
 [OverdubKey.kt](../shared/src/at/quickme/prism/shared/OverdubKey.kt).
 Mac and ARM clients get `mac-<host>.ovd` and `arm-<host>.ovd` from the
