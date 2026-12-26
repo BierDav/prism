@@ -15,7 +15,7 @@ native libraries and assets differ.
 - Each push to `main` builds a cumulative patch against the current signed
   APK. Devices can skip intermediate patches. Returning to the original
   Kotlin code publishes an empty signed patch to clear the previous one.
-- Overdub can change Kotlin functions in `:android`. Changes to native code,
+- Overdub can change Kotlin functions in `:android` and `:shared`. Changes to native code,
   dependencies, resources, other modules, the updater itself and changes the
   plugin refuses wait for the next APK. The workflow records the reason.
   Run **Android APK** manually on `main` to ship a native change sooner.
@@ -40,8 +40,8 @@ Check logcat under `PrismUpdate` for download and rollback messages.
 
 The `android-release` environment is restricted to `main`. It holds the APK
 keystore and password and a separate `OVERDUB_KEY` from `overdub keygen`.
-Only the public key belongs in `PrismApplication.kt`. Rotating it requires a
-new APK. The repository variable `ANDROID_PUBLISH_PAUSED=true` pauses both
+The public key in `shared/` also verifies updates on the [other clients](client-updates.md).
+Rotating it requires new native builds. The repository variable `ANDROID_PUBLISH_PAUSED=true` pauses both
 signed channels while allowing unsigned native builds.
 
 ## Check a change locally

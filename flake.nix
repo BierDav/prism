@@ -66,11 +66,31 @@
           framework = "${key workspaceSrc}+${
             key (
               nixpkgs.lib.fileset.toSource {
-                root = ./shared;
-                fileset = ./shared;
+                root = ./.;
+                fileset = nixpkgs.lib.fileset.unions [
+                  ./shared
+                  ./macos/build.gradle.kts
+                  ./macos/src
+                  ./gradle
+                  ./gradle.properties
+                  ./build.gradle.kts
+                  ./settings.gradle.kts
+                  ./libs.versions.toml
+                  ./buildSrc
+                ];
               }
             )
           }";
+          embedded = key (
+            nixpkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = nixpkgs.lib.fileset.unions [
+                ./embedded
+                ./shared/src/at/quickme/prism/shared/Display.kt
+                ./shared/src/at/quickme/prism/shared/OverdubKey.kt
+              ];
+            }
+          );
         };
       fromCI =
         system: what:
@@ -81,6 +101,27 @@
           nixpkgs.legacyPackages.${system}.fetchurl { inherit (build) url hash; }
         else
           null;
+      # Both 32-bit libraries come from the same DotKt host. Nix only
+      # installs them with the launchers that know their C interface.
+      embeddedFor =
+        pkgs:
+        let
+          build = hostPrograms.armv7l-linux.embedded or { };
+        in
+        pkgs.runCommand "prism-embedded" { } (
+          if build.source or null != hostSources.embedded then
+            ''
+              echo "Waiting for the matching Tizen and Kindle libraries build" >&2
+              exit 1
+            ''
+          else
+            ''
+              mkdir $out
+              tar -C $out -xzf ${
+                pkgs.fetchurl { inherit (build) url hash; }
+              } tizen/libprismdevice.so kindle/libprismdevice.so
+            ''
+        );
       programFromCI =
         pkgs: name: source:
         let
@@ -198,7 +239,8 @@
         # for that, and so for the tests.
         inherit hostSources;
         hostProgramsReady =
-          fromCI "aarch64-darwin" "framework" != null
+          (hostPrograms.armv7l-linux.embedded.source or null) == hostSources.embedded
+          && fromCI "aarch64-darwin" "framework" != null
           && builtins.all (system: fromCI system "programs" != null) [
             "x86_64-linux"
             "aarch64-linux"
@@ -236,13 +278,19 @@
         # fleet's enrollment copies over SSH. Built where Rust's prebuilt
         # toolchain runs (rocky-prism-ffi/default.nix).
         // nixpkgs.lib.optionalAttrs (system != "aarch64-linux") {
-          prism-ereader = import ./ereader { pkgs = nixpkgs.legacyPackages.${system}; };
+          prism-ereader = import ./ereader {
+            pkgs = nixpkgs.legacyPackages.${system};
+            embedded = embeddedFor nixpkgs.legacyPackages.${system};
+          };
         }
         # Prism for the owner's Samsung Tizen TV (tizen/, docs/tizen-tv.md):
         # the unsigned package, which tizen/enroll.py signs with the owner's
         # Samsung certificates and installs over sdb.
         // {
-          prism-tizen = import ./tizen { pkgs = nixpkgs.legacyPackages.${system}; };
+          prism-tizen = import ./tizen {
+            pkgs = nixpkgs.legacyPackages.${system};
+            embedded = embeddedFor nixpkgs.legacyPackages.${system};
+          };
         }
         # PrismShared.framework (shared/), which macos/install.sh links into
         # Prism.app.

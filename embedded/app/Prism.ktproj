@@ -1,0 +1,15 @@
+<Project Sdk="DotKt.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <OverdubMode Condition="'$(OverdubMode)' == ''">host</OverdubMode>
+    <OverdubDirectory>../build/release</OverdubDirectory>
+  </PropertyGroup>
+  <ItemGroup>
+    <KotlinCompile Include="../../shared/src/at/quickme/prism/shared/Display.kt" />
+    <KotlinCompile Include="../../shared/src/at/quickme/prism/shared/OverdubKey.kt" />
+    <DotKtCompilerPluginOption Include="at.quickme.overdub:refused" Condition="'$(OverdubMode)' == 'patch'"
+        Value="$(MSBuildProjectDirectory)/../build/release/refused.txt" />
+    <PackageReference Include="Overdub.DotKt" Version="0.1.0-dev.1" />
+  </ItemGroup>
+</Project>

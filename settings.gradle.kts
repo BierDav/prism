@@ -13,7 +13,7 @@ dependencyResolutionManagement {
     versionCatalogs { create("libs") { from(files("libs.versions.toml")) } }
 }
 rootProject.name = "prism"
-include(":shared", ":android", ":apk", ":enriched-markdown")
+include(":macos", ":shared", ":shared:bindings", ":android", ":apk", ":enriched-markdown")
 project(":apk").projectDir = file("android/apk")
 project(":enriched-markdown").projectDir = file("vendor/enriched-markdown")
 for (demo in listOf("audio-demo", "rtc-demo")) {

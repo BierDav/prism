@@ -74,6 +74,12 @@ The replica itself still holds the whole database, as every device's does
 
 ## The plugin
 
+On armhf firmware with glibc 2.34 or newer, LuaJIT loads the Kotlin library
+next to the plugin. It shares alert order and percentage formatting with
+Android and macOS. Overdub keeps [verified updates](client-updates.md) under
+`/var/local/prism`. If the library cannot load, KOReader uses its local
+formatting and logs the loader error. Restart KOReader to activate a patch.
+
 KOReader → Tools → **Prism**: counts of questions, alerts, agents and
 approvals, and from there:
 

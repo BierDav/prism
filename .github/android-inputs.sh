@@ -4,6 +4,7 @@
 set -euo pipefail
 git ls-files -s -- Cargo.toml Cargo.lock worker rocky-prism rocky-prism-ffi uniffi-bindgen \
   gradle gradle.properties settings.gradle.kts build.gradle.kts buildSrc libs.versions.toml \
+  shared/{bindings,build.gradle.kts} shared/src/at/quickme/prism/shared/{OverdubKey,SshSig}.kt \
   android/{apk,assets,res,live/echo,proguard-rules.pro,build.gradle.kts,src/androidMain/AndroidManifest.xml} \
   android/src/at/quickme/prism/{PrismApplication,Updater}.kt vendor/enriched-markdown |
   sha256sum

@@ -75,12 +75,18 @@ BUILT="$BUILD_DIR/Prism.app"
 mkdir -p "$BUILT/Contents/MacOS"
 
 SDK="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
+# The Gradle release exports MacUpdates. Nix can also build a local
+# framework from source without the Overdub compiler plugin.
+flags=(-liconv -framework CoreFoundation)
+if grep -q '@interface PrismSharedMacUpdates ' "$SHARED_FRAMEWORK/Headers/PrismShared.h"; then
+  flags+=(-D PRISM_OVERDUB)
+fi
 export CLANG_MODULE_CACHE_PATH="$BUILD_DIR/module-cache"
 /usr/bin/xcrun --sdk macosx swiftc \
   -O -swift-version 5 \
   -sdk "$SDK" -target "$(uname -m)-apple-macos26.0" \
   -module-cache-path "$BUILD_DIR/module-cache" \
-  -module-name Prism \
+  -module-name Prism "${flags[@]}" \
   -F "$(dirname "$SHARED_FRAMEWORK")" -framework PrismShared \
   -F "$(dirname "$SENTRY_FRAMEWORK")" -framework Sentry -lc++ \
   -Xlinker -dead_strip \

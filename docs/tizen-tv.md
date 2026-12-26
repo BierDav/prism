@@ -141,4 +141,8 @@ and the status port to the Developers through TV.
   `nc 100.123.228.233 7415` answers, check the host IP on the TV first.
 - **Standby.** NetBird runs as long as the TV keeps its processes; a TV in
   deep standby is off the fleet, as it is off the LAN.
-- **No updates of its own** yet: an update is `enroll.py` from a dev host.
+- **Updates.** The TV runs the .NET 6 launcher and loads the Kotlin library
+  from the TPK. Quay's Tizen NativeAOT build supplies the 32-bit ARM
+  soft-float runtime. The service and foreground app keep separate launch
+  histories for [Overdub updates](client-updates.md). A new launcher, NetBird
+  client or native library still needs a signed TPK through `enroll.py`.

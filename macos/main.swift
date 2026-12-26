@@ -166,6 +166,9 @@ case nil, "--config":
     } catch {
         fail("cannot read the configuration: \(error.localizedDescription)")
     }
+    #if PRISM_OVERDUB
+    AppUpdates.start()
+    #endif
     SentrySupport.start()
     MainActor.assumeIsolated {
         AppDelegate.approver = Approver(config: config)

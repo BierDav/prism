@@ -215,7 +215,7 @@ object Netbird {
 
     @JvmStatic
     fun statusText(): String {
-        if (connected) return if (peers == 1) "Connected, 1 peer" else "Connected, $peers peers"
+        if (connected) return "Connected, ${at.quickme.prism.shared.peerCount(peers)}"
         return status
     }
 
