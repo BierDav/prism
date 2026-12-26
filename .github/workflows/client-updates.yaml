@@ -51,12 +51,39 @@ jobs:
   publish-mac:
     needs: mac
     if: needs.mac.outputs.asset
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: android-release
     permissions:
       contents: write
-    uses: ./.github/workflows/sign-update.yaml
-    with:
-      artifact: mac-patch
-      asset: ${{ needs.mac.outputs.asset }}
+    concurrency:
+      group: ota-${{ needs.mac.outputs.asset }}
+      cancel-in-progress: false
+    env:
+      ASSET: ${{ needs.mac.outputs.asset }}
+      ARTIFACT: mac-patch
+    steps: &sign
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Fetch Overdub CLI
+        run: |
+          curl -fsSL --retry 3 https://github.com/BierDav/overdub/releases/download/v0.1.0-beta.2/overdub-cli-0.1.0-beta.2.zip -o cli.zip
+          echo '0d26d4259b938d9b251939c5c021829ca29b760cd6f5bfce3aa7792e08d7397e  cli.zip' | sha256sum -c
+          unzip -q cli.zip
+      - name: Sign and publish the update
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OVERDUB_KEY: ${{ secrets.OVERDUB_KEY }}
+        run: .github/sign-update.sh
   publish-arm:
     needs: arm
     if: needs.arm.outputs.assets
@@ -64,9 +91,15 @@ jobs:
       fail-fast: false
       matrix:
         asset: ${{ fromJSON(needs.arm.outputs.assets) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: android-release
     permissions:
       contents: write
-    uses: ./.github/workflows/sign-update.yaml
-    with:
-      artifact: arm-patch
-      asset: ${{ matrix.asset }}
+    concurrency:
+      group: ota-${{ matrix.asset }}
+      cancel-in-progress: false
+    env:
+      ASSET: ${{ matrix.asset }}
+      ARTIFACT: arm-patch
+    steps: *sign
