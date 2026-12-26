@@ -9,6 +9,7 @@ import android.os.Looper
 import android.util.Log
 import at.quickme.overdub.Updates
 import at.quickme.overdub.app.OverdubApp
+import at.quickme.prism.shared.OVERDUB_KEY
 import io.sentry.android.core.SentryAndroid
 import kotlin.concurrent.thread
 
@@ -54,9 +55,6 @@ class PrismApplication : Application() {
     }
 
     companion object {
-        private const val OVERDUB_KEY =
-            "BC96dF9XKezhdsiLGY7rLpUokaqA+W/hkzFKodz+ButGJDaIowfC9MQH5GQ50lNugFDd3yh84MNmWAzxAeA5jig="
-
         private const val SENTRY_DSN =
             "https://45409a46b2176c69dc0160a0d259e60a@sentry.quickme.at/2"
     }

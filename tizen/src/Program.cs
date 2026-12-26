@@ -64,6 +64,7 @@ static class Program
         paths = Paths.Detect();
         var app = System.Environment.GetEnvironmentVariable("AUL_APPID") ?? "?";
         Log($"{app} starting (root {paths.Root}, data {paths.Data})");
+        Device.Start(paths, app == "at.quickme.prism.netbird");
         var netbird = new Netbird(paths, Log);
         new Thread(ServeStatus) { IsBackground = true, Name = "status" }.Start();
 
@@ -75,7 +76,10 @@ static class Program
                 // exclusive open is an flock on Linux, which holds across the
                 // TV's separate launches).
                 using (new FileStream(Path.Combine(paths.Data, "tick.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+                {
                     Tick(netbird);
+                    Device.Worked();
+                }
             }
             catch (IOException e) when (e.HResult == 11 || e.Message.Contains("being used by another process"))
             {
@@ -129,12 +133,7 @@ static class Program
         }
 
         var current = netbird.Status();
-        if (config.Hostname == null)
-        {
-            status = "not enrolled (no " + Enrollment + "); " + current;
-            return;
-        }
-        if (setupKeyFile != null || (current.Error == null && !current.Management))
+        if (Device.Reconnect(config.Hostname != null, setupKeyFile != null, current))
         {
             try
             {
@@ -147,7 +146,7 @@ static class Program
             }
             current = netbird.Status();
         }
-        status = current.ToString();
+        status = config.Hostname == null ? "not enrolled (no " + Enrollment + "); " + current : current.ToString();
     }
 
     /// <summary>

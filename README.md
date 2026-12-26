@@ -17,9 +17,10 @@ workers behind them and the `prism` CLI machines report with.
 | `docs/placement.md` | Placement profiles moved to T3: what Prism still passes through, and the tables left for the schema 15 cleanup |
 | `docs/gmessages-bridge.md` | The contract between the phone and the Google Messages bridge (the owner's fork of mautrix-gmessages): the SIMs, SMS/MMS metadata and Messages' health on the relay, and what Prism does when the bridge loses the phone |
 | `ereader/` | **Prism for the e-reader** (a jailbroken Kindle): `prism-ereader`, the device's Rocky replica serving the owner's inbox on loopback, and the KOReader plugin that shows it (Tools → Prism); `packages.<system>.prism-ereader`, which fleet's `prism-eb-enroll` copies over SSH; `docs/ereader.md` |
+| `embedded/` | [Signed Kotlin updates](docs/client-updates.md) for the Samsung TV and Kindle through DotKt and NativeAOT |
 | `tizen/` | **Prism for the Samsung TV** (Tizen 9): a .NET app that runs NetBird's static client in userspace, so the TV is a fleet peer and its sdb answers the dev hosts over NetBird; `packages.<system>.prism-tizen` (the unsigned package) and `tizen/enroll.py`, which signs it with the owner's Samsung certificates and installs it over sdb; `docs/tizen-tv.md` |
 | `macos/` | **Prism for macOS**: a menu-bar popout with the server's alerts and agents, the hosts' performance and the subscriptions, the approval dialog, Touch ID and the Secure Enclave key; `install.sh` builds it |
-| `shared/` | The code both apps share: Kotlin Multiplatform, a Gradle module the Android app depends on, linked into the Mac app as `PrismShared.framework` (Kotlin/Native, built by Nix); `shared/README.md` |
+| `shared/` | The code both apps share: Kotlin Multiplatform, a Gradle module the Android app depends on, linked into the Mac app as `PrismShared.framework` (Kotlin/Native, built by Gradle); `shared/README.md` |
 | `android/` | **Prism for Android**: the same, a StrongBox key behind a fingerprint; Kotlin and Jetpack Compose (Material 3 Expressive), built with Gradle (`android/build.gradle.kts`) |
 | `settings.gradle.kts`, `gradlew`, `libs.versions.toml`, `buildSrc/` | Gradle modules, wrapper, dependency catalog and Rust build tasks for Android and the shared Kotlin code |
 | `android/shizuku/` | Shell access (uid 2000) on Android: Prism's own shell server, started by the dev hosts' prism host over adb, which also serves apps built on Shizuku's API (v13) as Shizuku would, with Prism asking the owner per app; the native starter and the contract with the cluster; derived from Shizuku (Apache-2.0) and Shizuku-API (MIT), notices in `android/shizuku/NOTICE`; `android/shizuku/README.md` |
@@ -61,6 +62,9 @@ and built it, as the hosts download that build (`host-programs.json`,
 `scripts/host-programs.py`).
 
 ## The apps
+
+[Client updates](docs/client-updates.md) covers the Overdub builds for Android,
+macOS, Samsung Tizen and Kindle and how each device gets its native release.
 
 ### Prism for macOS
 

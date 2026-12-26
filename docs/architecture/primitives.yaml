@@ -136,9 +136,20 @@ primitives:
       - macos/
     docs:
       - docs/click-n-load.md
+      - docs/client-updates.md
       - docs/direct-fix.md
     adrs:
       - docs/decisions/0002-inbox-and-garden.md
+
+  - id: embedded-kotlin
+    group: clients
+    name: Kotlin for Tizen and Kindle
+    summary: DotKt and NativeAOT libraries with signed Overdub updates for both ARM calling conventions.
+    code:
+      - embedded/
+    docs:
+      - docs/client-updates.md
+    adrs: []
 
   - id: shared-kmp
     group: clients
@@ -146,7 +157,8 @@ primitives:
     summary: Shared client models and logic used across Android and macOS.
     code:
       - shared/
-    docs: []
+    docs:
+      - docs/client-updates.md
     adrs:
       - docs/decisions/0002-inbox-and-garden.md
 

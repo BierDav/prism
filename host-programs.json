@@ -18,6 +18,13 @@
       "url": "https://github.com/BierDav/prism/releases/download/host-programs/programs-aarch64-linux-b4695aeff7a2476b.tar.gz"
     }
   },
+  "armv7l-linux": {
+    "embedded": {
+      "hash": "sha256-TAlkqcv37hYrP5mSUTK5qChMnhvneH5kdBRfB6RLT8Y=",
+      "source": "sdg8pqsp7cg8gcgj9n4rp5spc4p8192z-source",
+      "url": "https://github.com/BierDav/prism/releases/download/host-programs/embedded-armv7l-linux-4c0964a9cbf7ee16.tar.gz"
+    }
+  },
   "x86_64-linux": {
     "programs": {
       "hash": "sha256-iRZ08cR7GIZcYn+9jYYTGKSYiHG6ptblxinAd2Rl0Y8=",

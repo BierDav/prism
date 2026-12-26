@@ -31,7 +31,15 @@ local Prism = WidgetContainer:extend{
     is_doc_only = false,
 }
 
-local SEVERITY_ORDER = { critical = 1, warning = 2, info = 3 }
+local device = require("prismdevice")
+
+local function severity(text)
+    if device then
+        local rank = device.prism_severity(text)
+        if rank >= 0 then return rank end
+    end
+    return text == "critical" and 0 or text == "info" and 2 or 1
+end
 
 local function when(t)
     t = value(t)
@@ -42,6 +50,10 @@ end
 local function percent(share)
     share = value(share)
     if type(share) ~= "number" then return "–" end
+    if device then
+        local n = device.prism_percent(share)
+        if n >= 0 then return tostring(n) .. "%" end
+    end
     return string.format("%d%%", math.floor(share * 100 + 0.5))
 end
 
@@ -61,6 +73,9 @@ end
 function Prism:init()
     self.client = PrismClient:new{}
     self.ui.menu:registerToMainMenu(self)
+    if device then
+        UIManager:scheduleIn(5, function() device.prism_worked() end)
+    end
 end
 
 function Prism:addToMainMenu(menu_items)
@@ -379,8 +394,8 @@ function Prism:showAlerts()
         end
         local alerts = value(data.alerts) or {}
         table.sort(alerts, function(a, b)
-            local sa = SEVERITY_ORDER[str(a.severity)] or 2
-            local sb = SEVERITY_ORDER[str(b.severity)] or 2
+            local sa = severity(str(a.severity))
+            local sb = severity(str(b.severity))
             if sa ~= sb then return sa < sb end
             return (value(a.startsAt) or 0) > (value(b.startsAt) or 0)
         end)

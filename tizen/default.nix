@@ -8,7 +8,7 @@
 #   publishes, at the fleet's version (fleet's e-reader runs the same file).
 # - shared/res/prism.png: the launcher icon, from ../android/icon.py's
 #   geometry.
-{ pkgs }:
+{ pkgs, embedded }:
 let
   inherit (pkgs) lib;
 
@@ -29,7 +29,7 @@ let
   # RID-specific build, which is all buildDotnetModule makes.
   app = pkgs.stdenvNoCC.mkDerivation {
     pname = "prism-tizen-app";
-    version = "0.1.0";
+    version = "0.2.0";
     src = lib.fileset.toSource {
       root = ./.;
       fileset = lib.fileset.unions [
@@ -72,5 +72,5 @@ pkgs.runCommand "prism-tizen-${app.version}"
   ''
     mkdir -p $out nb
     tar xzf ${netbird} -C nb netbird
-    python3 -I ${./package.py} ${app} nb/netbird ${icon}/prism.png $out/Prism.tpk ${./tizen-manifest.xml}
+    python3 -I ${./package.py} ${app} nb/netbird ${icon}/prism.png ${embedded}/tizen/libprismdevice.so $out/Prism.tpk ${./tizen-manifest.xml}
   ''

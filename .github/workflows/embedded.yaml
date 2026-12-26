@@ -1,0 +1,100 @@
+name: Tizen and Kindle libraries
+on:
+  push:
+    branches: [main]
+    paths:
+      - embedded/**
+      - tizen/**
+      - ereader/**
+      - .github/package-clients.sh
+      - shared/src/at/quickme/prism/shared/Display.kt
+      - shared/src/at/quickme/prism/shared/OverdubKey.kt
+      - .github/workflows/embedded.yaml
+  schedule:
+    - cron: '17 1 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: embedded-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      baseline: ${{ steps.reuse.outputs.baseline }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Install cross compilation tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang lld llvm libarchive-tools qemu-user
+      # A rerun checks out the original commit. The previous run may
+      # already have shipped a new host while this workflow was queued.
+      - name: Reuse the latest pinned DotKt runtime and all shipped manifests
+        id: reuse
+        run: |
+          git fetch origin main
+          git show origin/main:host-programs.json > host-programs.json
+          hash=$(jq -r '.["armv7l-linux"].embedded.hash // "none"' host-programs.json)
+          echo "baseline=$hash" >> "$GITHUB_OUTPUT"
+          .github/patch-client.sh arm reuse
+      - name: Compile and run both ARM variants
+        run: embedded/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: embedded
+          path: embedded/build/embedded.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+  packages:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - uses: actions/download-artifact@v4
+        with:
+          name: embedded
+          path: ${{ runner.temp }}
+      - run: .github/package-clients.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-clients
+          path: |
+            ${{ runner.temp }}/clients/Prism.tpk
+            ${{ runner.temp }}/clients/prism-ereader.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: [build, packages]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - uses: actions/download-artifact@v4
+        with:
+          name: embedded
+          path: ${{ runner.temp }}
+      - name: Pin both libraries and the matching patch manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EMBEDDED_BASELINE: ${{ needs.build.outputs.baseline }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python3 scripts/host-programs.py "armv7l-linux:embedded:$RUNNER_TEMP/embedded.tar.gz"
