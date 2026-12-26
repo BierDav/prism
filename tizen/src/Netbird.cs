@@ -247,8 +247,5 @@ sealed class Status
     public int PeersConnected;
     public int PeersTotal;
 
-    public override string ToString() =>
-        Error != null
-            ? "NetBird: " + Error
-            : $"NetBird: {(Management ? "connected" : "not connected")} as {Fqdn ?? "?"} ({Ip ?? "no address"}), signal {(Signal ? "up" : "down")}, peers {PeersConnected}/{PeersTotal}";
+    public override string ToString() => Device.Describe(this);
 }

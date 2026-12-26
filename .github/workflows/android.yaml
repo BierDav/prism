@@ -195,6 +195,7 @@ jobs:
           release=android/build/overdub/releases/$VERSION_CODE
           test -s "$release/android.manifest"
           test -s "$release/android.libraries"
+          test -s "$release/shared/android.manifest"
           .github/android-inputs.sh > "$release/native.sha256"
           tar -czf "apk/overdub-$VERSION_CODE.tar.gz" -C "$release" .
 
@@ -245,62 +246,12 @@ jobs:
   ota:
     needs: [plan, build]
     if: github.ref == 'refs/heads/main' && needs.build.outputs.patch == 'true' && vars.ANDROID_PUBLISH_PAUSED != 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    environment: android-release
     permissions:
       contents: write
-    concurrency:
-      group: android-ota-${{ needs.plan.outputs.code }}
-      cancel-in-progress: false
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: android-build
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-      - name: Fetch Overdub CLI
-        run: |
-          curl -fsSL --retry 3 https://github.com/BierDav/overdub/releases/download/v0.1.0-beta.2/overdub-cli-0.1.0-beta.2.zip -o cli.zip
-          echo '0d26d4259b938d9b251939c5c021829ca29b760cd6f5bfce3aa7792e08d7397e  cli.zip' | sha256sum -c
-          unzip -q cli.zip
-      - name: Sign and publish for this APK
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          OVERDUB_KEY: ${{ secrets.OVERDUB_KEY }}
-          VERSION_CODE: ${{ needs.plan.outputs.code }}
-        run: |
-          set -euo pipefail
-          asset="overdub-$VERSION_CODE.ovd"
-          # Preserve rollback decisions. Re-signing identical code would make
-          # it a new update to a device that has already rejected it.
-          digest=$(sha256sum update.ovd | cut -d' ' -f1)
-          label="$GITHUB_RUN_NUMBER:$digest"
-          release="repos/$GITHUB_REPOSITORY/releases"
-          # A failed upload can leave an empty "starter" asset with the intended label.
-          current=$(gh api "$release/tags/android-updates" |
-            jq -c --arg name "$asset" '.assets[] | select(.name == $name and .state == "uploaded" and .size > 0)')
-          if [[ -n "$current" ]]; then
-            previous=$(jq -er '.label | split(":")[0] | tonumber' <<< "$current")
-            if (( previous >= GITHUB_RUN_NUMBER )); then exit 0; fi
-            if [[ $(jq -r '.label | split(":")[1]' <<< "$current") == "$digest" ]]; then
-              # Advance the run number so a slower, older job cannot overwrite it.
-              id=$(jq -er .id <<< "$current")
-              gh api -X PATCH "$release/assets/$id" -f label="$label" --silent
-              exit 0
-            fi
-          fi
-          umask 077
-          key=$(mktemp)
-          trap 'rm -f "$key"' EXIT
-          printf '%s' "${OVERDUB_KEY:?Missing Overdub signing key}" > "$key"
-          unset OVERDUB_KEY
-          overdub-cli-0.1.0-beta.2/bin/overdub publish update.ovd --key "$key" --to site
-          mv site/*/*.ovd "$asset"
-          test "$(stat -c %s "$asset")" -le 8388608
-          gh release upload android-updates "$asset#$label" --clobber -R "$GITHUB_REPOSITORY"
+    uses: ./.github/workflows/sign-update.yaml
+    with:
+      artifact: android-build
+      asset: overdub-${{ needs.plan.outputs.code }}.ovd
 
   publish:
     needs: [natives, build]

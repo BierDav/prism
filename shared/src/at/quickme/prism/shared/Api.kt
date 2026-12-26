@@ -15,11 +15,7 @@ enum class Severity {
     CRITICAL, WARNING, INFO;
 
     companion object {
-        fun of(text: String): Severity = when (text) {
-            "critical" -> CRITICAL
-            "info" -> INFO
-            else -> WARNING
-        }
+        fun of(text: String): Severity = entries[severityRank(text)]
     }
 }
 

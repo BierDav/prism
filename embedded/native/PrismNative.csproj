@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj/**</DefaultItemExcludes>
+    <AssemblyName>prismdevice</AssemblyName>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LinkerFlavor>lld</LinkerFlavor>
+    <CompressSymbols>false</CompressSymbols>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="../app/bin/Release/net10.0/*.dll" Private="true" />
+  </ItemGroup>
+  <Import Project="$(TizenSdk)/eng/NativeAotVersion.targets" />
+  <Import Project="$(TizenSdk)/samples/kotlin-hello/HelloAot/NativeAotArmel.targets" Condition="'$(Armel)' == 'true'" />
+</Project>
