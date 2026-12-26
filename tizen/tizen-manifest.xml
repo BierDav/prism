@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Prism on a Samsung Tizen TV (docs/tizen-tv.md). Partner privileges need
      the owner's Samsung Partner distributor certificate. -->
-<manifest xmlns="http://tizen.org/ns/packages" api-version="8.0" package="at.quickme.prism" version="0.1.0">
+<manifest xmlns="http://tizen.org/ns/packages" api-version="8.0" package="at.quickme.prism" version="0.2.0">
   <profile name="tv" />
   <ui-application appid="at.quickme.prism" exec="PrismTv.dll" type="dotnet" multiple="false" taskmanage="true" nodisplay="false" api-version="8.0">
     <label>Prism</label>

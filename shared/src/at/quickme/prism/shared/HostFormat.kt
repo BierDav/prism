@@ -33,7 +33,7 @@ object HostFormat {
     fun rate(bytesPerSecond: Double): String = bytes(bytesPerSecond) + "/s"
 
     /** A share 0–1 as a whole percentage: "42%". */
-    fun percent(share: Double): String = "${(share.coerceIn(0.0, 1.0) * 100).roundToLong()}%"
+    fun percent(share: Double): String = "${percentValue(share)}%"
 
     /** A duration in its two largest units: "5 d 3 h", "3 h 12 min", "12 min". */
     fun duration(seconds: Long): String {

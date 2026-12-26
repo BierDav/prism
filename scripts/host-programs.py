@@ -68,6 +68,11 @@ def pin(entries):
             return json.loads(INDEX.read_text())
         index = json.loads(INDEX.read_text())
         for system, what, entry in entries:
+            if what == "embedded":
+                # Never discard a sideloaded device's manifest on a push retry.
+                previous = index.get(system, {}).get(what, {}).get("hash", "none")
+                if previous not in (os.environ["EMBEDDED_BASELINE"], entry["hash"]):
+                    sys.exit("The ARM baseline changed during this build. Rerun to include its manifests.")
             index.setdefault(system, {})[what] = entry
         INDEX.write_text(json.dumps(index, indent=2, sort_keys=True) + "\n")
         run("git", "add", str(INDEX))

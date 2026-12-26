@@ -1,0 +1,72 @@
+name: Client updates
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 45
+    outputs:
+      asset: ${{ steps.patch.outputs.asset }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+      - run: rustup default 1.99
+      - id: patch
+        run: .github/patch-client.sh mac
+      - uses: actions/upload-artifact@v4
+        if: steps.patch.outputs.asset
+        with:
+          name: mac-patch
+          path: update.ovd
+          if-no-files-found: error
+  arm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      assets: ${{ steps.patch.outputs.assets }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "10.0.x"
+      - id: patch
+        run: .github/patch-client.sh arm
+      - uses: actions/upload-artifact@v4
+        if: steps.patch.outputs.assets
+        with:
+          name: arm-patch
+          path: embedded/build/updates/*.ovd
+          if-no-files-found: error
+  publish-mac:
+    needs: mac
+    if: needs.mac.outputs.asset
+    permissions:
+      contents: write
+    uses: ./.github/workflows/sign-update.yaml
+    with:
+      artifact: mac-patch
+      asset: ${{ needs.mac.outputs.asset }}
+  publish-arm:
+    needs: arm
+    if: needs.arm.outputs.assets
+    strategy:
+      fail-fast: false
+      matrix:
+        asset: ${{ fromJSON(needs.arm.outputs.assets) }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/sign-update.yaml
+    with:
+      artifact: arm-patch
+      asset: ${{ matrix.asset }}

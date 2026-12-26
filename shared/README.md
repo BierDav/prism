@@ -1,7 +1,11 @@
 # shared/: the code both apps share
 
 A Kotlin Multiplatform library built with Gradle (`build.gradle.kts`) for
-JVM, Android and macOS arm64. The Mac app links the framework built by Nix.
+JVM, Android and macOS arm64. The Mac app links the Gradle `:macos` framework.
+The [client update workflow](../docs/client-updates.md) uses Overdub for both apps.
+The generated bindings live in `:shared:bindings` so their native cleanup
+callbacks stay outside the update compiler. Nix can build a local framework
+without Overdub when the CI archive is unavailable.
 
 | Path | What |
 |---|---|
@@ -122,7 +126,7 @@ bindgen. The framework's Nix build uses nixpkgs' Rust.
 A new rocky-prism call: add it to `Replica` in `rocky-prism-ffi/src/lib.rs`
 (async, run through `on_runtime`), then wrap it in `PrismReplica.kt`; the
 bindings regenerate in the build. To read the generated Kotlin:
-`build/tasks/_shared_bindings@uniffi/` after a build, or
+`shared/bindings/build/generated/rocky/` after a build, or
 `nix build .#rocky-prism-bindings`. Opening from fleet's provisioning bundle
 goes next to `open_replica` once rocky-prism has it.
 

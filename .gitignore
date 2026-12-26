@@ -20,3 +20,6 @@ local.properties
 
 # agent-device screen recordings drop these next to the working directory.
 recording-*.gesture-telemetry.json
+
+/embedded/*/obj/
+/embedded/*/bin/
