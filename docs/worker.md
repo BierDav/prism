@@ -939,7 +939,8 @@ with a fresh file. For Rocky beta.25 (format v73), that is
 [rocky-v73-migration.md](rocky-v73-migration.md). Rocky beta.42 (format v74)
 also changed the wire formats, so Prism started a new database on
 demo-server's host (`prism host create`):
-[rocky-v74-migration.md](rocky-v74-migration.md).
+[rocky-v74-migration.md](rocky-v74-migration.md). Rocky beta.43 (format v78)
+did the same: [rocky-v78-migration.md](rocky-v78-migration.md).
 
 ### Commands
 
