@@ -359,6 +359,7 @@ primitives:
       - docs/rocky-v72-migration.md
       - docs/rocky-v73-migration.md
       - docs/rocky-v74-migration.md
+      - docs/rocky-v78-migration.md
     adrs: []
 
   - id: phone-watch-link
