@@ -939,7 +939,8 @@ with a fresh file. For Rocky beta.25 (format v73), that is
 [rocky-v73-migration.md](rocky-v73-migration.md). Rocky beta.42 (format v74)
 also changed the wire formats, so Prism started a new database on
 david-server's host (`prism host create`):
-[rocky-v74-migration.md](rocky-v74-migration.md).
+[rocky-v74-migration.md](rocky-v74-migration.md). Rocky beta.43 (format v78)
+did the same: [rocky-v78-migration.md](rocky-v78-migration.md).
 
 ### Commands
 
@@ -1224,9 +1225,9 @@ address.
 
 ## Sealing
 
-Prism pins Rocky v0.1.0-beta.16 (the workspace `Cargo.toml`). Sealing is
-Rocky's own work there; there is no coordinator and nothing in Prism to
-configure.
+Sealing is Rocky's own work (the workspace `Cargo.toml` pins its version);
+there is no coordinator. A host can leave routine seals to the other admins
+(`PRISM_HOST_ROUTINE_SEALS=off`).
 
 Rocky prunes synced history only behind a seal. A replica that never seals
 keeps every operation since the database was created. Each Rocky transaction
@@ -1238,6 +1239,11 @@ they time out. Before sealing worked, a replica's history passed a gigabyte.
   only on an admin: it seals the followed tip once 128 replayed transactions
   are unsealed. Every replica, the Mac and the phone included, receives the
   seals by sync.
+- **Who doesn't.** With `PRISM_HOST_ROUTINE_SEALS=off` a host makes no
+  routine seals, for one that seals late: its seal can win over newer ones of
+  the other admins, which then start again from a seal, and a retired
+  identity's changes that still wait on a replica are rejected there for good.
+  At least one admin must keep sealing.
 - **No quorum.** A seal needs no vote or acknowledgment. When several
   devices seal the same tip, every replica picks the same winner by
   precedence: Owner over Trusted over Issuer, then the lowest seal ID.
@@ -1254,7 +1260,8 @@ they time out. Before sealing worked, a replica's history passed a gigabyte.
 
 Every worker pod and every `prism host` is promoted to a trusted admin
 ("Admin promotion"), so each seals its own history while the cluster or a
-host is away. Prism never asks a host to compact, but Rocky does on every
+host is away, unless the host has `PRISM_HOST_ROUTINE_SEALS=off`. Prism
+never asks a host to compact, but Rocky does on every
 admin, hosts included, after member changes such as a promotion or
 demotion; otherwise the host only watches its replica against the retention
 limit (`PRISM_HOST_COMPACT_PERCENT`, "prism host"). Partition tests
@@ -1373,6 +1380,7 @@ settings are environment variables:
 | `PRISM_HOST_T3_TOKEN_EXPIRES_AT` | Optional Unix expiry timestamp for the host's MCP credential, for expiry reminders. |
 | `PRISM_HOST_T3_CLIENT_TOKEN(_FILE)`, `PRISM_HOST_T3_ENVIRONMENT` | A T3 client API session and its environment ID, for scanning and answering approvals. |
 | `PRISM_HOST_T3_CLIENT_TOKEN_EXPIRES_AT` | Optional Unix expiry timestamp for the host's client credential, for expiry reminders. |
+| `PRISM_HOST_ROUTINE_SEALS` | `off`: this host leaves routine seals to the other admins ("Sealing"). |
 | `PRISM_HOST_COMPACT_PERCENT`, `PRISM_HOST_RETENTION_BYTES`, `PRISM_HOST_RETENTION_HANDLES` | When the replica counts as under retention pressure: its files at 75% (default) of 64 MiB (default; 65,536 handles), Rocky's limits. |
 | `PRISM_HOST_HISTORY_LIMIT_BYTES` | How much history Rocky keeps before it refuses writes, instead of its 64 MiB. Rocky seals by size at a quarter of it. Set `PRISM_HOST_RETENTION_BYTES` to the same value, or the host still reports pressure at 75% of 64 MiB. |
 | `PRISM_ROCKY_STATUS_EVERY` | As for a worker ("Rocky's own status"). |
