@@ -28,7 +28,7 @@ test-support = ["rocky-sdk/test-support"]
 history-limit = ["rocky-sdk/test-support"]
 
 [dev-dependencies]
-rocky-core = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.42" }
+rocky-core = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-nightly.20261225" }
 rocky-tcp.workspace = true
 # Reads a replica's retained history (`secure_retained`) in the tests.
 rusqlite = { version = "=0.43.0", default-features = false }
