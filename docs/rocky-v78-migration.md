@@ -55,13 +55,24 @@ replicas (owner decision of 2026-12-27).
 As in [v74, "Before"](rocky-v74-migration.md#before): suspend `fleet-prism`,
 save `pin_before`, and set `ANDROID_PUBLISH_PAUSED`.
 
+## 1. Merge
+
+After the merge, `worker.yaml` and `mac-programs.yaml` each push a commit
+"Pin host programs" to `main`. Save the commit that has both as `pin`: with an
+older one, every host compiles Prism itself.
+
 ## 2. Back up
 
-Save the memories. Then stop the host and the app on every device, and copy
-each data directory as in
-[v74, step 2](rocky-v74-migration.md#2-backups-then-the-bump), to
-`replica-v74` and `rocky-v74`. **Never start a copy with a network**: it has
-the original's device identity.
+Save the memories. Then, on every device:
+
+1. Stop the host (`systemctl stop prism-host`; on a Mac `launchctl bootout`
+   for `prism-host` and for the app, `prism`). Some are stopped already.
+2. Check that no `prism-worker host` and no Prism app runs any more.
+3. Copy the host's `replica` to `replica-v74`, and on a Mac the app's `rocky`
+   to `rocky-v74`.
+4. Leave it stopped until its deploy in step 4 or 5.
+
+**Never start a copy with a network**: it has the original's device identity.
 
 demo-mm-east's `at.quickme.prism-leader-backup` keeps eight files. Copy the
 newest one out of `~/prism-backup-6h` first, or the new database's backups
@@ -70,7 +81,7 @@ replace all of the old one's within two days.
 ## 3. Create the database on demo-server
 
 ```sh
-new=$(nix build --no-link --print-out-paths "github:BierDav/prism/$merged#prism-worker")
+new=$(nix build --no-link --print-out-paths "github:BierDav/prism/$pin#prism-worker")
 mv /var/lib/prism-host/replica /var/lib/prism-host/replica-v74-live
 export PRISM_HOST_DATA=/var/lib/prism-host/replica
 "$new/bin/prism-worker" host create
@@ -93,11 +104,21 @@ Besides the pin and both phrases, this PR has:
 - `ExitTimeOut` for the Macs' `prism-host` agent, which needs up to 60 s to
   close its database.
 - No `hosts/demo-mb/services/prism-host.nix`, which kept that host off.
+- An empty list in `traits/prism/rocky-peers.nix`. A contact of the v74
+  database is refused as another database's, and the host doesn't start.
 
 On demo-server, move the drop-in `50-routine-seals.conf` out of
 `/etc/systemd/system.control/prism-host.service.d` and
 `/run/systemd/system/prism-host.service.d` and run `systemctl daemon-reload`
 before the deploy. Otherwise the old build starts on the new replica.
+
+A new database waits for the Kubernetes Lease to name its leader, and there
+are no workers to take it. Name demo-server, with the admin token on its
+loopback:
+
+```sh
+PUT http://127.0.0.1:7412/v1/rocky/mesh-leader {"leader": "demo-server", "force": true}
+```
 
 Verify as in v74, and that the log says
 `leaves routine seals to the other admins` and `Rocky keeps up to 1073741824`.
@@ -112,7 +133,8 @@ without the e-reader. Turn the stopped hosts on before their deploy:
   (to `/dev/null`), then `systemctl daemon-reload`.
 - demo-mb: `launchctl enable gui/501/org.nix-community.home.prism-host`.
 
-Promote the hosts. Then write the memories back, without the two about the
+Promote the hosts. demo-mm-east led before, so hand the lead to it (the same
+route, without `force`) once it is an admin and has synced. Then write the memories back, without the two about the
 beta.42 trial.
 
 ## 6 and 7. Phone, resume, verify
@@ -128,8 +150,11 @@ A device that reports `lost compaction` or `seal rebootstrap` hits a known
 limit of beta.43, which a later beta fixes without a new format. Save its logs
 and report it to Rocky; don't reset the device.
 
-**Rollback** after step 4 and before step 6: as in v74, with the
-`replica-v74` copies and Fleet's `$pin_before`.
+**Rollback** after step 4 and before step 6: stop the host and the app on every
+device, and move their v78 directories aside. Copy `replica-v74` back to
+`replica` everywhere, and `rocky-v74` to `rocky` on the Macs (the old
+invitations are spent, so an app can't join again). Then restore Fleet's
+`$pin_before`, phrases, invitations and `rocky-peers.nix`, and deploy.
 
 ## After a few weeks
 

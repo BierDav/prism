@@ -1158,9 +1158,7 @@ impl PrismClient {
     }
 
     /// Closes the replica for everyone who holds it, once its pending writes
-    /// are done; later calls fail. Rocky refreshes SQLite's statistics only
-    /// here: a replica that is never closed keeps the ones it was created
-    /// with, and its queries get slow as it grows.
+    /// are done; later calls fail.
     pub async fn close(&self) -> Result<(), PrismError> {
         self.db.close().await.map_err(storage_err)
     }
