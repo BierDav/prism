@@ -92,7 +92,9 @@ Move the phrases as in
 to `prism-root-v78.key`. Keep the v74 phrases beside the old ones.
 
 **Rollback** until step 4 deploys: move the new `replica` aside, move
-`replica-v74-live` back, start `prism-host`.
+`replica-v74-live` back, and start `prism-host`. Start the hosts and Mac apps
+that ran before step 2 too, and check that david-mm-linz leads again: the v74
+database names it as the leader.
 
 ## 4. Fleet PR A: david-server
 
@@ -116,7 +118,7 @@ A new database waits for the Kubernetes Lease to name its leader, and there
 are no workers to take it. Name david-server, with the admin token on its
 loopback:
 
-```sh
+```text
 PUT http://127.0.0.1:7412/v1/rocky/mesh-leader {"leader": "david-server", "force": true}
 ```
 
@@ -134,8 +136,8 @@ without the e-reader. Turn the stopped hosts on before their deploy:
 - david-mb: `launchctl enable gui/501/org.nix-community.home.prism-host`.
 
 Promote the hosts. david-mm-linz led before, so hand the lead to it (the same
-route, without `force`) once it is an admin and has synced. Then write the memories back, without the two about the
-beta.42 trial.
+route, without `force`) once it is an admin and has synced. Then write the
+memories back, without the two about the beta.42 trial.
 
 ## 6 and 7. Phone, resume, verify
 
