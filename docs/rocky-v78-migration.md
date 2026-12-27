@@ -28,17 +28,14 @@ replicas and stay there.
 
 ## What is carried over
 
-| Data | How |
-| --- | --- |
-| Memories (3) | `GET /v1/memories` before, `PUT /v1/memories/{key}` after |
-| The phone's conversations (44) | `scripts/export-conversations.py`, then `prism-worker host import-conversations` |
-| The phone's and the TV's settings | Fleet publishes them again |
-| T3 sessions, host registrations | The hosts write them again |
-| Spaces, subscriptions, automations, saved tools | There are none |
+Fleet publishes the phone's and the TV's settings again, and the hosts write
+their registrations and T3 sessions again. The shared memories that still
+apply are written back by hand (`GET /v1/memories` before,
+`PUT /v1/memories/{key}` after). There are no Spaces, subscriptions,
+automations or saved tools.
 
-Alerts, requests, questions and thread history stay only in the old replicas.
-Count again right before step 3. A conversation that only the phone has is not
-in the export: check that the phone has synced, or ask the owner.
+Everything else, the phone's conversations included, stays only in the old
+replicas (owner decision of 2026-12-27).
 
 ## Order at a glance
 
@@ -46,8 +43,8 @@ in the export: check that the phone has synced, or ask the owner.
 | --- | --- | --- |
 | Before | Hold `fleet-prism` and Android publishing; record the Fleet pin | v74 |
 | 1 | Merge the bump; wait for CI's host programs | v74 |
-| 2 | Export the data; stop and back up every replica | down |
-| 3 | demo-server: `prism host create`, import the conversations | down |
+| 2 | Save the memories; stop and back up every replica | down |
+| 3 | demo-server: `prism host create` | down |
 | 4 | Fleet PR A: pin, settings, phrases; deploy demo-server | v78, demo-server only |
 | 5 | Fleet PR B: invitations and seed contact; deploy and promote the hosts | v78 |
 | 6 | Phone: publish the APK, then its settings | v78 |
@@ -58,18 +55,11 @@ in the export: check that the phone has synced, or ask the owner.
 As in [v74, "Before"](rocky-v74-migration.md#before): suspend `fleet-prism`,
 save `pin_before`, and set `ANDROID_PUBLISH_PAUSED`.
 
-## 2. Export and back up
+## 2. Back up
 
-Export while the hosts still run (the script only reads), from every replica
-that is up:
-
-```sh
-umask 077
-python3 -I scripts/export-conversations.py <rocky.sqlite>... > conversations.json
-```
-
-Then stop the host and the app on every device, and copy each data directory
-as in [v74, step 2](rocky-v74-migration.md#2-backups-then-the-bump), to
+Save the memories. Then stop the host and the app on every device, and copy
+each data directory as in
+[v74, step 2](rocky-v74-migration.md#2-backups-then-the-bump), to
 `replica-v74` and `rocky-v74`. **Never start a copy with a network**: it has
 the original's device identity.
 
@@ -84,7 +74,6 @@ new=$(nix build --no-link --print-out-paths "github:BierDav/prism/$merged#prism-
 mv /var/lib/prism-host/replica /var/lib/prism-host/replica-v74-live
 export PRISM_HOST_DATA=/var/lib/prism-host/replica
 "$new/bin/prism-worker" host create
-"$new/bin/prism-worker" host import-conversations conversations.json
 ```
 
 Move the phrases as in
@@ -145,5 +134,4 @@ and report it to Rocky; don't reset the device.
 ## After a few weeks
 
 Once the v78 database has run cleanly, ask the owner before deleting the
-`replica-v74*` and `rocky-v74` directories and the v74 phrases. Then
-`import-conversations` and its export script can go too.
+`replica-v74*` and `rocky-v74` directories and the v74 phrases.

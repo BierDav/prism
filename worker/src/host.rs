@@ -63,9 +63,9 @@ use crate::leader::{CLAIM_TIMEOUT_SECS, Clock};
 use crate::push::Pusher;
 use crate::t3::{Secrets, T3Hub};
 use rocky_prism::{
-    AssistantConversation, HOST_HEALTH_PORT, HOST_PROBE_EVERY_SECS, HOST_STALE_SECS, HOST_TABLES,
-    HOST_WAIT_ALERT_SECS, HostEntry, HostEventReport, HostLoad, HostState, PrismClient, PrismError,
-    Probe, RequestTable, T3ClientSessionRow, host_claim,
+    HOST_HEALTH_PORT, HOST_PROBE_EVERY_SECS, HOST_STALE_SECS, HOST_TABLES, HOST_WAIT_ALERT_SECS,
+    HostEntry, HostEventReport, HostLoad, HostState, PrismClient, Probe, RequestTable,
+    T3ClientSessionRow, host_claim,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -632,35 +632,6 @@ pub async fn create_command(data_dir: &Path) -> Result<(), Failure> {
         data_dir.display(),
         data_dir.join("prism-root.key").display()
     );
-    Ok(())
-}
-
-/// `prism host import-conversations <file>`: writes the phone's conversations
-/// that `scripts/export-conversations.py` read from an old replica into the
-/// one in `data_dir`, after a new database started without them
-/// (docs/rocky-v78-migration.md). A conversation this database already has is
-/// left as it is, so running it again is safe. Never run while `prism host`
-/// runs on `data_dir`.
-pub async fn import_conversations_command(data_dir: &Path, file: &Path) -> Result<(), Failure> {
-    let conversations: Vec<AssistantConversation> = serde_json::from_slice(&std::fs::read(file)?)?;
-    if is_empty_or_absent(data_dir)? {
-        return Err(format!("{} holds no replica", data_dir.display()).into());
-    }
-    let client = PrismClient::open_or_create(data_dir.display().to_string(), None).await?;
-    let (mut written, mut kept) = (0, 0);
-    for old in conversations {
-        let id = old.conversation.conversation_id.clone();
-        let save = client
-            .save_assistant_conversation(old.conversation, 0, "", old.entries, old.history)
-            .await;
-        match save {
-            Ok(_) => written += 1,
-            Err(PrismError::Conflict(_)) => kept += 1,
-            Err(err) => return Err(format!("conversation {id}: {err}").into()),
-        }
-    }
-    client.close().await?;
-    println!("wrote {written} conversations; {kept} were there already");
     Ok(())
 }
 
@@ -3394,48 +3365,6 @@ mod tests {
         assert!(err.to_string().contains("not empty"), "{err}");
     }
 
-    /// Conversations from an old database arrive whole, and a second import
-    /// changes nothing.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn conversations_of_an_old_database_are_imported_once() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let replica = dir.path().join("replica");
-        let file = dir.path().join("conversations.json");
-        let old = AssistantConversation {
-            conversation: rocky_prism::AssistantConversationRow {
-                conversation_id: "c1".into(),
-                device: "demo-pixel".into(),
-                title: "Trains".into(),
-                created_at: 100,
-                updated_at: 200,
-                revision: 7,
-            },
-            entries: vec![rocky_prism::AssistantEntry {
-                entry_id: "e1".into(),
-                body: r#"{"text":"hi"}"#.into(),
-            }],
-            history: vec![r#"{"role":"user"}"#.into()],
-        };
-        std::fs::write(&file, serde_json::to_vec(&[&old]).unwrap()).unwrap();
-        import_conversations_command(&replica, &file)
-            .await
-            .expect_err("never creates a database");
-
-        create_command(&replica).await.expect("create");
-        for _ in 0..2 {
-            import_conversations_command(&replica, &file)
-                .await
-                .expect("import");
-            let client = PrismClient::open_or_create(replica.display().to_string(), None)
-                .await
-                .expect("open");
-            let mut expected = old.clone();
-            expected.conversation.revision = 1;
-            assert_eq!(client.assistant_conversation("c1").await.unwrap(), expected);
-            client.close().await.expect("close");
-        }
-    }
-
     async fn loopback() -> rocky_tcp::Attachment {
         rocky_tcp::Options::new(([127, 0, 0, 1], 0).into())
             .start()
@@ -3876,14 +3805,7 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         let dir = tempfile::tempdir().expect("tempdir");
         let client = replica_with_host(dir.path(), &health.url, now).await;
-        probe_hosts(
-            &client,
-            &reqwest::Client::new(),
-            "",
-            NetbirdRoute::Node,
-            now,
-        )
-        .await;
+        probe_hosts(&client, &reqwest::Client::new(), "", NetbirdRoute::Node, now).await;
         let work = Arc::new(HostWork::new(
             Arc::clone(&client),
             "demo-tp",
@@ -3899,16 +3821,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let written = std::time::Instant::now();
         client
-            .request_agent(
-                "x1",
-                "do",
-                "demo-tp",
-                "build it",
-                "",
-                "",
-                "demo-pixel",
-                now,
-            )
+            .request_agent("x1", "do", "demo-tp", "build it", "", "", "demo-pixel", now)
             .await
             .expect("request");
         let outcome = loop {
@@ -3926,10 +3839,7 @@ mod tests {
         running.abort();
         let _ = running.await;
         assert_eq!(outcome.claimed_by.as_deref(), Some("host:demo-tp"));
-        assert!(
-            outcome.done_at.is_some() && outcome.error.is_empty(),
-            "{outcome:?}"
-        );
+        assert!(outcome.done_at.is_some() && outcome.error.is_empty(), "{outcome:?}");
         assert_eq!(host_t3.launch_calls(), 1);
         assert!(
             took < TICK / 2,
