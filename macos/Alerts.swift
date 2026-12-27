@@ -754,8 +754,12 @@ final class PrismStore: ObservableObject {
         ]
         store.doTarget = "demo-tp"
         func wave(_ base: Double, _ swing: Double, _ phase: Double) -> [KotlinDouble] {
-            (0...60).map { i in
-                KotlinDouble(value: min(1, max(0, base + swing * sin(Double(i) / 6 + phase) + swing / 2 * sin(Double(i) / 1.7))))
+            // In steps: as one expression, Swift takes too long to type-check it.
+            (0...60).map { (i: Int) -> KotlinDouble in
+                let x = Double(i)
+                let slow: Double = swing * sin(x / 6 + phase)
+                let fast: Double = swing / 2 * sin(x / 1.7)
+                return KotlinDouble(value: min(1, max(0, base + slow + fast)))
             }
         }
         let gb = 1024.0 * 1024 * 1024
