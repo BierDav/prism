@@ -72,7 +72,10 @@ class App(private val config: Config) : NSObject(), NSApplicationDelegateProtoco
         downloads.start()
         TrackpadGestures().start()
         becomePhoneHandler()
-        MacUpdates.shown { !menuBar.popout.isVisible && calls.call == null && !store.ringer.isRinging && idleSeconds() > 300 }
+        MacUpdates.shown {
+            !menuBar.popout.isVisible && calls.call == null && !store.ringer.isRinging &&
+                !downloads.isDownloading && idleSeconds() > 300
+        }
     }
 
     // --- Phone links ---

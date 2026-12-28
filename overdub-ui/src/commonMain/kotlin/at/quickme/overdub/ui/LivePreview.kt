@@ -37,10 +37,14 @@ fun OverdubLive(state: OverdubState, content: @Composable () -> Unit) {
         // The source before this one takes its code away only after this one was composed.
         var isReady by remember { mutableStateOf(Overdub.active == null && module == null) }
         DisposableEffect(Unit) {
+            val original = Overdub.active
             if (module != null) Overdub.install(module, live = true, force = true)
             isReady = true
             onDispose {
-                if (module != null && Overdub.active === module) Overdub.uninstall(force = true)
+                if (module != null && Overdub.active === module) {
+                    Overdub.uninstall(force = true)
+                    original?.let { Overdub.install(it) }
+                }
             }
         }
         key(isReady) {

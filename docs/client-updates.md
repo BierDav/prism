@@ -20,8 +20,8 @@ ARM builds also run when their inputs change. Rocky, the generated
 UniFFI bindings, [Overdub's own page](../overdub-ui/README.md), the Tizen launcher and the Rust and Lua parts of the reader
 need native delivery. The watch checks while charging. The Mac app runs for
 weeks, so it shows a bar when an update is ready. By default Prism restarts
-after five minutes without input, with the popout closed, no call or ringing
-alert, and no live preview. Turn off **Restart for updates** under **Updates**
+after five minutes without input, with the popout closed and no call, ringing
+alert, Ferry download or live preview. Turn off **Restart for updates** under **Updates**
 to restart manually instead.
 
 [Mac programs](../.github/workflows/mac-programs.yaml) and

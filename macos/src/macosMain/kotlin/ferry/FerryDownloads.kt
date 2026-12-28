@@ -107,6 +107,9 @@ class FerryDownloads(config: FerryConfig?) {
     private var known = emptyList<String>()
     private val jobs = mutableMapOf<String, BrowserDownload>()
 
+    /** A restart would discard the file even while it is being sent to Ferry. */
+    val isDownloading: Boolean get() = jobs.values.any { it.isDownloading }
+
     /** Given up here, and Ferry has not heard it yet. */
     private val cancelling = mutableSetOf<String>()
 

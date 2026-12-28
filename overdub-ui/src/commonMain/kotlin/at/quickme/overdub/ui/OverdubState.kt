@@ -112,7 +112,9 @@ class OverdubState(
         if (!takesUpdates || !checking.tryLock()) return isReady
         try {
             check = Check.Running
-            withContext(Dispatchers.Default) { fetch()?.let { take(it) } }?.let { ready = it }
+            // Returning from withContext can be cancelled if the page closes during a blocking
+            // download. Publish what we accepted before that handoff, while we still hold the lock.
+            withContext(Dispatchers.Default) { fetch()?.let { take(it) }?.let { ready = it } }
             check = Check.Done(now())
         } catch (e: CancellationException) {
             check = Check.None

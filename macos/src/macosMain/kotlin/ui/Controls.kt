@@ -73,6 +73,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.password
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -364,7 +365,10 @@ fun PlainTextField(
 ) {
     BasicTextField(
         value, onChange,
-        modifier.then(if (focus != null) Modifier.focusRequester(focus) else Modifier).onPreviewKeyEvent {
+        modifier.semantics {
+            contentDescription = placeholder
+            if (isSecret) password()
+        }.then(if (focus != null) Modifier.focusRequester(focus) else Modifier).onPreviewKeyEvent {
             if (onCancel == null || it.key != Key.Escape || it.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
             onCancel()
             true
