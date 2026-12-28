@@ -26,7 +26,7 @@ object LiveMode {
 
     // What the model gets of set_microphone_mute.
     const val MUTE_NOT_ON = "Live isn't on, so there is no microphone to mute or unmute. " +
-        "To start Live muted, call live_mode with on true first, then this again."
+        "To start Live muted, call live_mode with on true and muted true."
     const val UNMUTE_TOO_LATE = "The microphone stays muted: the owner left the chat meanwhile, or it took too long. They can ask again."
     /** Asked for before the microphone was last muted or unmuted, as when a new session takes up a request of the chat. */
     const val MUTE_OUTDATED = "The microphone stays as the owner last set it, and nothing is left to do. Answer only: \"Okay.\""

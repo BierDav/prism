@@ -54,8 +54,8 @@ the levels again.
    is its prompt; it starts a T3 thread for work that needs a computer with
    `escalate_to_t3`, and decides whether the owner needs its live status
    (`status`, `show_thread_status`). `live_mode` turns Live on or off, for
-   requests that Level 1 left to it, and `set_microphone_mute` mutes or
-   unmutes its microphone, also as Live starts ("Start Live muted").
+   requests that Level 1 left to it, with its microphone muted from the start
+   if asked ("Start Live muted"), and `set_microphone_mute` mutes or unmutes it.
    [`level2/background.md`](level2/background.md) is the prompt of a turn
    run in the background when a wait it set is met.
 3. **Level 3: a new T3 thread** on one of the owner's machines, with its

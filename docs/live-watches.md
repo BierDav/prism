@@ -251,7 +251,7 @@ Live reads it, and it follows the rules above, with Focus, Do Not Disturb, the
 quiet floor and the tone. One sentence tells of up to three threads, those that
 wait for you first. A thread has one piece of news at most, its latest, which
 goes when the thread runs again. A thread with a watch you asked to hear speaks
-through that, so its end isn't told twice. Unheard news is gone when Live ends.
+through that, so its end isn't told twice; what comes after the watch closed is. Unheard news is gone when Live ends.
 In a phone call without Live there is no tone for it.
 
 ## API
