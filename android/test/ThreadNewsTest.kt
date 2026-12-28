@@ -14,9 +14,9 @@ class ThreadNewsTest {
     private val news = ThreadNews()
     private var now = 1_000L
 
-    private fun see(vararg threads: Standing, watched: Set<String> = emptySet(), reported: Set<String> = emptySet()) {
+    private fun see(vararg threads: Standing, open: Map<String, Set<String>> = emptyMap(), reported: Set<String> = emptySet()) {
         now += 15
-        news.update(threads.toList(), watched, reported, now)
+        news.update(threads.toList(), open, reported, now)
     }
 
     private fun works(id: String) = Standing(id, "Thread $id", Phase.Working)
@@ -72,20 +72,21 @@ class ThreadNewsTest {
 
     @Test
     fun a_thread_with_its_own_watch_is_not_told_twice() {
-        see(works("a"), watched = setOf("a"))
+        see(works("a"), open = mapOf("a" to setOf("w")))
         // Its report closed the watch, and then its turn ends.
-        see(ended("a"), reported = setOf("a"))
+        see(ended("a"), reported = setOf("w"))
         assertEquals(emptyList(), kinds())
         // Its next turn has no watch any more.
-        see(works("a"), reported = setOf("a"))
-        see(ended("a"), reported = setOf("a"))
+        see(works("a"), reported = setOf("w"))
+        see(ended("a"), reported = setOf("w"))
         assertEquals(listOf("a ended"), kinds())
     }
 
     @Test
     fun a_closed_watch_hides_no_question_and_a_cancelled_one_nothing() {
-        see(works("a"), works("b"), watched = setOf("a", "b"))
-        see(asks("a", "q"), ended("b"), reported = setOf("a"))
+        see(works("a"), works("b"), open = mapOf("a" to setOf("w1"), "b" to setOf("w2")))
+        // An earlier watch of b did report.
+        see(asks("a", "q"), ended("b"), reported = setOf("w1", "w0"))
         assertEquals(listOf("a needs_input", "b ended"), kinds())
     }
 

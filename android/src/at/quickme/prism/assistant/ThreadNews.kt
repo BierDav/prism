@@ -20,8 +20,10 @@ internal class ThreadNews {
 
     private val known = HashMap<String, Standing>()
     private val news = LinkedHashMap<String, LiveInboxItem>()
-    /** Until when a watch's final report speaks for the end of the turn it was about, too (s since the epoch). */
-    private val coveredUntil = HashMap<String, Long>()
+    /** A thread's own watches that were open last, and until when the final report of one speaks for the turn's end too (s since the epoch). */
+    private class Cover(val watches: Set<String>, val until: Long)
+
+    private val covers = HashMap<String, Cover>()
     /** When it began (s since the epoch); 0: not yet. */
     private var since = 0L
 
@@ -31,7 +33,7 @@ internal class ThreadNews {
     fun clear() {
         known.clear()
         news.clear()
-        coveredUntil.clear()
+        covers.clear()
         since = 0
     }
 
@@ -40,12 +42,12 @@ internal class ThreadNews {
     }
 
     /**
-     * The threads stand so [now] (s since the epoch). Those of [watched] have
-     * an open watch the owner asked to hear: it speaks for them. A thread of
-     * [reported] had one that closed with its final report: the turn that
+     * The threads stand so [now] (s since the epoch). [open] are the
+     * open watches the owner asked to hear, by thread: they speak for it. Once
+     * one closed with its final report ([reported], watch IDs), the turn that
      * then ends isn't told as well, but whatever comes after is.
      */
-    fun update(threads: List<Standing>, watched: Set<String>, reported: Set<String>, now: Long) {
+    fun update(threads: List<Standing>, open: Map<String, Set<String>>, reported: Set<String>, now: Long) {
         val first = since == 0L
         if (first) since = now
         for (thread in threads) {
@@ -53,18 +55,19 @@ internal class ThreadNews {
             val next = settle(before, thread)
             known[thread.id] = next
             val ends = next.phase != Phase.Working && next.phase != Phase.Asks
-            if (thread.id in watched && !ends) coveredUntil[thread.id] = now + REPORTED_SECS
+            val watches = open[thread.id]
+            if (watches != null && !ends) covers[thread.id] = Cover(watches, now + REPORTED_SECS)
             if (first || before?.phase == next.phase && before.token == next.token) continue
             // The last news of it is out of date, whatever comes now.
             val unheard = news.remove(thread.id) != null
-            val covered = ends && now < (coveredUntil.remove(thread.id) ?: 0) && thread.id in reported
+            val covered = ends && covers.remove(thread.id)?.let { now < it.until && it.watches.any(reported::contains) } == true
             val kind = when (next.phase) {
                 Phase.Asks -> "needs_input"
                 Phase.Ended -> "ended"
                 Phase.Failed -> "failed"
                 Phase.Working, Phase.Stopped -> continue
             }
-            if (thread.id in watched || covered || next.token == ANSWERED) continue
+            if (watches != null || covered || next.token == ANSWERED) continue
             // The same request, first seen in the thread's status, now with its question: told once.
             if (!unheard && before?.phase == Phase.Asks && before.token == WAITS && next.phase == Phase.Asks) continue
             // An end from before, only now replicated.
