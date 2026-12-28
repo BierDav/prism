@@ -1393,15 +1393,17 @@ internal class LiveConversation(
         }
     }
 
+    /** The set_microphone_mute of the task that runs ([byTask]: asked for when that was), or of gpt-realtime itself. */
+    fun muteAsked(on: Boolean, byTask: Boolean): String = muteAsked(on, doing?.askedAt.takeIf { byTask } ?: spokeAt)
+
     /**
      * The owner asked for it in words (set_microphone_mute), at [askedAt]
-     * (elapsed realtime, ms): of the task that runs, or gpt-realtime's own
-     * call, what was said last. Nothing changes when they muted or unmuted since:
+     * (elapsed realtime, ms). Nothing changes when they muted or unmuted since:
      * a new session may hand on the chat's last task, which is then the "mute
      * the microphone" from before the unmute that opened it. Returns what to
      * tell the model.
      */
-    fun muteAsked(on: Boolean, askedAt: Long = doing?.askedAt?.takeIf { toolCall?.isActive != true } ?: spokeAt): String {
+    fun muteAsked(on: Boolean, askedAt: Long): String {
         if (ended) return LiveMode.NOT_ON
         if (on == muted) {
             // An earlier "unmute" that still waits its turn is out of date.

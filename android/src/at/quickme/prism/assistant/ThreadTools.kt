@@ -53,8 +53,8 @@ internal class ThreadTools(private val context: Context) {
     /** Ends the Live these tools are for, at the owner's word (LiveConversation.endAsked); false: it stays on. */
     var endLive: (suspend () -> Boolean)? = null
 
-    /** Mutes (true) or unmutes the microphone of the Live these tools are for (LiveConversation.muteAsked); what to tell the model. */
-    var muteLive: (suspend (Boolean) -> String)? = null
+    /** Mutes (true) or unmutes the microphone of the Live these tools are for, for its task (true) or its own session (LiveConversation.muteAsked); what to tell the model. */
+    var muteLive: (suspend (Boolean, Boolean) -> String)? = null
 
     /** What each check_inbox call handed the model, acked once its output was sent. */
     private val pendingDelivery = HashMap<String, List<LiveInboxItem>>()
@@ -145,7 +145,7 @@ internal class ThreadTools(private val context: Context) {
         ) {
             override suspend fun run(args: Args): ToolOutput {
                 val callId = "assistant-" + PrismClient.requestId()
-                val result = this@ThreadTools.run(Call(callId, spec.name, args.json), current, seen())
+                val result = this@ThreadTools.run(Call(callId, spec.name, args.json), current, seen(), byTask = true)
                 delivered(callId)?.let { markRead(it) }
                 return ToolOutput(result)
             }
@@ -188,7 +188,7 @@ internal class ThreadTools(private val context: Context) {
     }
 
     /** Runs [call]; check_inbox leaves out what [seen] has (a delegate's task holds reports until Live has its result). */
-    suspend fun run(call: Call, current: () -> Boolean, seen: List<LiveInboxItem> = emptyList()): String {
+    suspend fun run(call: Call, current: () -> Boolean, seen: List<LiveInboxItem> = emptyList(), byTask: Boolean = false): String {
         val args = call.args ?: return "Invalid arguments."
         val id = args.string("id").trim()
         if (!current()) return "The owner interrupted this request."
@@ -236,7 +236,7 @@ internal class ThreadTools(private val context: Context) {
                 Tools.LIVE_MODE -> if (args.bool("on") == false && endLive?.invoke() == true) LiveMode.ENDS_NOW else LiveMode.STAYS_ON
                 Tools.MIC_MUTE -> {
                     val muted = args.bool("muted") ?: return "muted is true or false."
-                    muteLive?.invoke(muted) ?: LiveMode.NOT_ON
+                    muteLive?.invoke(muted, byTask) ?: LiveMode.NOT_ON
                 }
                 "list_questions" -> listQuestions()
                 "answer_question" -> {
