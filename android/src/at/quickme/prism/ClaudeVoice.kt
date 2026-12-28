@@ -41,6 +41,7 @@ import at.quickme.prism.core.Cleanup
 import at.quickme.prism.core.Lead
 import at.quickme.prism.core.MicShare
 import at.quickme.prism.core.PressAudio
+import at.quickme.prism.recordings.RawTake
 import at.quickme.prism.recordings.Recordings
 import at.quickme.prism.wake.WakeWord
 import java.io.ByteArrayOutputStream
@@ -237,6 +238,8 @@ internal class ClaudeVoice(
                 emptyList()
             }
         }
+        // 48 kHz, only for the recording, and the phone's own: the watch sends 16 kHz.
+        val raw = if (archive && audio == null && Recordings.on(context)) RawTake(context) else null
         try {
             post { events.ready() }
             val endpointer = ClaudeSpeech.Endpointer(floor = rec.floor)
@@ -282,7 +285,7 @@ internal class ClaudeVoice(
                         post { events.speech() }
                     }
                     ClaudeSpeech.Endpointer.Event.End, ClaudeSpeech.Endpointer.Event.TooLong -> {
-                        end(live, utterance.toByteArray(), language, keyterms, archive)
+                        end(live, utterance.toByteArray(), language, keyterms, archive, raw)
                         live = null
                         utterance.reset()
                         recording = false
@@ -292,9 +295,10 @@ internal class ClaudeVoice(
                 }
             }
             // Stopped mid-utterance: what was said still counts.
-            if (!cancelled && endpointer.speaking && utterance.size() > frame * 3) end(live, utterance.toByteArray(), language, keyterms, archive)
+            if (!cancelled && endpointer.speaking && utterance.size() > frame * 3) end(live, utterance.toByteArray(), language, keyterms, archive, raw)
             else live?.abandon()
         } finally {
+            raw?.close()
             rec.close()
             micEnded()
         }
@@ -319,8 +323,10 @@ internal class ClaudeVoice(
      * transcript, or the whole of it in one request if the session broke.
      * After the ones before it.
      */
-    private fun end(live: Live?, whole: ByteArray, language: String, keyterms: () -> List<String>, archive: Boolean) {
+    private fun end(live: Live?, whole: ByteArray, language: String, keyterms: () -> List<String>, archive: Boolean, raw: RawTake?) {
         val endedMs = System.currentTimeMillis()
+        // Now, as the utterance ends: the two are laid over each other from their ends.
+        val rawPcm = raw?.take() ?: ShortArray(0)
         post {
             pending++
             events.writing()
@@ -336,7 +342,7 @@ internal class ClaudeVoice(
             }
             // Also what couldn't be written down: that is the speech worth having.
             if (archive && !cancelled) {
-                Recordings.dictation(context, whole, language, result.getOrDefault(""), if (audio == null) "phone" else "watch", endedMs)
+                Recordings.dictation(context, whole, rawPcm, raw, language, result.getOrDefault(""), if (audio == null) "phone" else "watch", endedMs)
             }
             post {
                 pending--

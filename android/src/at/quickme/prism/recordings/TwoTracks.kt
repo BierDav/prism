@@ -23,9 +23,12 @@ internal class TwoTracks(private val rate: Int) {
     /** How long the recording is so far, in ms. */
     val lengthMs: Long get() = maxOf(base, tracks.maxOf { it.end }) * 1_000 / rate
 
-    /** [count] samples of [pcm] for track [index] ([OWNER], [PRISM]), the last of them heard at [now] (ms). */
-    fun add(index: Int, pcm: ShortArray, count: Int, now: Long) {
-        if (count <= 0) return
+    /**
+     * [count] samples of [pcm] for track [index] ([OWNER], [PRISM]), the last
+     * of them heard at [now] (ms). Where in the recording they begin, in ms.
+     */
+    fun add(index: Int, pcm: ShortArray, count: Int, now: Long): Long {
+        if (count <= 0) return lengthMs
         if (startedAt < 0) startedAt = now - count * 1_000L / rate
         val track = tracks[index]
         var end = maxOf(track.end, base)
@@ -40,6 +43,7 @@ internal class TwoTracks(private val rate: Int) {
         track.samples.fill(0, (maxOf(track.end, base) - base).toInt(), (end - base).toInt())
         pcm.copyInto(track.samples, (end - base).toInt(), from, count)
         track.end = end + count - from
+        return end * 1_000 / rate
     }
 
     /**
@@ -66,23 +70,5 @@ internal class TwoTracks(private val rate: Int) {
         const val PRISM = 1
         private const val LAG_MS = 1_500L
         private const val AHEAD_MS = 1_000L
-
-        /** [pcm] (mono, [from] Hz) at [to] Hz: averaged down by whole steps, else the nearest sample. */
-        fun resample(pcm: ShortArray, from: Int, to: Int): ShortArray {
-            if (from == to) return pcm
-            val out = ShortArray((pcm.size.toLong() * to / from).toInt())
-            val step = from / to
-            for (i in out.indices) {
-                val at = (i.toLong() * from / to).toInt()
-                if (from % to != 0) {
-                    out[i] = pcm[at]
-                    continue
-                }
-                var sum = 0
-                for (k in 0 until step) sum += pcm[at + k]
-                out[i] = (sum / step).toShort()
-            }
-            return out
-        }
     }
 }
