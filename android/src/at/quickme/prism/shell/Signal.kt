@@ -108,7 +108,6 @@ internal object Signal {
         "100.123.98.20",   // ccs-oracle-3
         "100.123.183.14",  // ccs-oracle-4
         "100.123.134.145", // ccs-kematen-1
-        "100.123.214.158", // ccs-contabo-1
     )
 
     /** discard: nothing listens, the node drops it. */
