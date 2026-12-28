@@ -146,7 +146,7 @@ internal class LiveTape private constructor(private val context: Context, privat
     private fun add(track: Int, pcm: ShortArray, now: Long): Long? {
         if (now - heardAt > PAUSE_MS || (part?.tracks?.lengthMs ?: 0) > PART_MS || (part?.flac?.bytes ?: 0) > PART_BYTES) finish()
         heardAt = now
-        val open = part ?: begin(now) ?: return null
+        val open = part ?: begin(now - pcm.size * 1_000L / RATE) ?: return null
         val from = open.tracks.add(track, pcm, pcm.size, now)
         open.tracks.take().let { if (it.isNotEmpty()) open.flac.write(it) }
         return from
@@ -227,7 +227,7 @@ internal class LiveTape private constructor(private val context: Context, privat
         /** Noise compresses badly, and a server from before FLAC takes 32 MiB. */
         private const val PART_BYTES = 24L shl 20
         /** Silent for this long, the raw microphone is gone. */
-        private const val RAW_GONE_MS = 500L
+        private const val RAW_GONE_MS = 200L
         private const val PAUSE_MS = 10_000L
     }
 }

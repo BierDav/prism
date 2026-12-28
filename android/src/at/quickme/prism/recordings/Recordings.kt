@@ -13,6 +13,7 @@ import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
+import android.net.ConnectivityManager
 import android.util.Log
 import androidx.core.content.edit
 import at.quickme.prism.Settings
@@ -158,7 +159,10 @@ internal object Recordings {
         val base = Settings.prismUrl(c).trimEnd('/') + "/v1/recordings"
         var problem = ""
         var later = false
+        val network = c.getSystemService(ConnectivityManager::class.java)
         for (described in waiting(c)) {
+            // The job's network needn't be the one in use now.
+            if (network.isActiveNetworkMetered) break
             try {
                 uploadRecording(described) { path, data, type ->
                     Http.requestBytes("PUT", "$base/$path", data, mapOf(auth, "Content-Type" to type), readMs = 75_000)
