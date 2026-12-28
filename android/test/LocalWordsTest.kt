@@ -50,6 +50,18 @@ class LocalWordsTest {
     }
 
     @Test
+    fun hearingOfTheThreadsThereAreIsLeftToTheRouter() {
+        for (said in listOf(
+            "Let me know out loud when one of my T3 threads is done", "Tell me when any T3 thread needs a decision",
+            "Keep me up to date on T3 threads", "Watch all T3 threads", "Watch all T three threads", "Stop telling me about all T3 threads", "Sag mir, wenn einer meiner T3-Threads fertig ist",
+        )) assertNull(JevProtocol.preRoute(said), said)
+        // A new thread that is to report is still a new thread.
+        for (said in listOf("Start a T3 thread that fixes the build and tell me when it's done", "Hand it to T3 and let me know")) {
+            assertEquals(RouteDecision.Fallback(JevProtocol.EXPLICIT_T3, needsAgent = true), JevProtocol.preRoute(said), said)
+        }
+    }
+
+    @Test
     fun aTimersLengthIsReadFromTheWords() {
         val cases = mapOf(
             "Timer 1 Stunde." to 3600,

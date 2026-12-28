@@ -30,6 +30,19 @@ object ExplicitThread {
         RegexOption.IGNORE_CASE,
     )
 
+    /** "Tell me", "let me know", "keep me posted", "watch", "sag mir", "gib Bescheid". */
+    private val TELL = Regex(
+        """(?<![\p{L}\p{N}])(?:tell(?:ing)?\s+me|let(?:ting)?\s+me\s+know|notify(?:ing)?\s+me|keep(?:ing)?\s+me|watch(?:ing)?|""" +
+            """sag\p{L}*\s+mir|bescheid|auf\s+dem\s+laufenden|informier\p{L}*\s+mich)(?![\p{L}\p{N}])""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** Threads there are already: "T3 threads", "any T3 thread", "einer meiner T3-Threads". */
+    private val EXISTING = Regex(
+        """(?<![\p{L}\p{N}])(?:(?:any|every|each|jeder|jeden|irgendein)\s+t[\s-]?(?:3|three|drei)[\s-]*thread|t[\s-]?(?:3|three|drei)[\s-]*threads)(?![\p{L}\p{N}])""",
+        RegexOption.IGNORE_CASE,
+    )
+
     fun asks(utterance: String): Boolean = T3.containsMatchIn(utterance) || HAND_OFF.containsMatchIn(utterance)
 
     /**
@@ -41,6 +54,12 @@ object ExplicitThread {
      */
     fun managesStatus(utterance: String): Boolean =
         STATUS.containsMatchIn(utterance) && SHOW_HIDE.containsMatchIn(utterance)
+
+    /**
+     * Wants to hear of the threads there are ("Let me know when one of my T3
+     * threads is done"): no shortcut to a new one, the router decides.
+     */
+    fun followsThreads(utterance: String): Boolean = TELL.containsMatchIn(utterance) && EXISTING.containsMatchIn(utterance)
 }
 
 /**
