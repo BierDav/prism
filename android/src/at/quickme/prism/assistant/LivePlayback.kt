@@ -104,7 +104,11 @@ internal class LivePlayback {
  * different delay (165 to 185 ms on a Pixel speaker), and a canceller
  * adapted to the old one passes the new reply's echo while it readapts.
  */
-internal class LiveOutput(initialRoute: AudioDeviceInfo?) {
+internal class LiveOutput(
+    initialRoute: AudioDeviceInfo?,
+    /** Gets what is played of the replies: a buffer, from where, how many bytes. */
+    private val onPlayed: (ByteArray, Int, Int) -> Unit = { _, _, _ -> },
+) {
     private class Playing(val reply: LivePlayback, val levelOf: (ByteArray, Int, Int) -> Float, val onLevel: (Float) -> Unit) {
         val done = CompletableDeferred<Unit>()
     }
@@ -226,6 +230,7 @@ internal class LiveOutput(initialRoute: AudioDeviceInfo?) {
                     if (accepted < 0) return "track_write_error_$accepted"
                     if (accepted > 0) {
                         reference.write(pcm, pendingOffset, accepted)
+                        onPlayed(pcm, pendingOffset, accepted)
                         val replyStart = pendingStart + pendingOffset
                         val last = segments.lastOrNull()
                         if (last != null && last.reply === reply.reply && last.trackStart + last.length == trackWritten &&

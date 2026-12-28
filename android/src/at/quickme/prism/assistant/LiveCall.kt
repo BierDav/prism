@@ -42,6 +42,8 @@ import at.quickme.prism.assistant.core.MediaHandoff
 import at.quickme.prism.assistant.core.OwnerPlay
 import at.quickme.prism.assistant.core.PhoneHandoff
 import at.quickme.prism.assistant.core.PlayOutcome
+import at.quickme.prism.recordings.LiveTape
+import at.quickme.prism.recordings.TapedChat
 import at.quickme.prism.shared.LiveInboxItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -277,8 +279,11 @@ internal object LiveCall {
         // The delegate's memory across this call's tasks (they run one after another).
         var memory: List<ai.koog.prompt.message.Message>? = null
         val tools = ThreadTools(app)
+        val tape = LiveTape.open(app, id)
+        val chat = target.liveChat(id)
         conversation = LiveConversation(app, scope, tools,
-            chat = target.liveChat(id),
+            chat = if (tape == null) chat else TapedChat(chat, tape),
+            tape = tape,
             onKeep = { keep(app, target, id, conversation, saved) },
             startedAt = saved?.startedAt ?: System.currentTimeMillis(),
             // GPT-Live's tasks: the assistant model, with Live's thread tools while this call runs.
@@ -323,6 +328,7 @@ internal object LiveCall {
             app.startForegroundService(Intent(app, LiveCallService::class.java))
         } catch (e: IllegalStateException) {
             Log.w("PrismLive", "Could not start Live's call service", e)
+            tape?.close()
             current = null
             conversationId = null
             endedWith = "Live couldn't start. Try again."

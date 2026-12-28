@@ -34,6 +34,7 @@ import at.quickme.prism.assistant.core.PlayedPace
 import at.quickme.prism.assistant.core.TimedPace
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.VoiceClock
+import at.quickme.prism.recordings.LiveTape
 import at.quickme.prism.shared.LiveInboxItem
 import at.quickme.prism.wake.WakeWord
 import java.util.concurrent.TimeUnit
@@ -90,6 +91,8 @@ internal class LiveConversation(
     val startedAt: Long = System.currentTimeMillis(),
     /** Who does GPT-Live's tasks: the assistant model, with all of Prism's tools. */
     private val delegate: LiveDelegate,
+    /** Records what the owner and Prism say; closed with the call. */
+    private val tape: LiveTape? = null,
 ) {
     enum class Phase { Connecting, Reconnecting, Listening, Thinking, Speaking, OnHold }
 
@@ -137,7 +140,7 @@ internal class LiveConversation(
      * also when muted again since. And what Live got, until it has surely
      * heard it: a network that is gone is noticed only seconds later.
      */
-    private val backlog = LiveBacklog()
+    private val backlog = LiveBacklog().also { it.onAdd = tape?.let { tape -> tape::owner } }
     /** Whether an earlier unmute left words in the [backlog]. */
     private var spoken = false
     /** gpt-realtime gets the [backlog], and what is said meanwhile behind it. */
@@ -615,13 +618,15 @@ internal class LiveConversation(
         // The microphone records from now on; the session hears it once it is up.
         if (listens) hear()
         val session = try {
-            LiveRtc(context, scope, onEvent = { receiveLive(it) }, onLost = { liveLost(it) }, onArrived = ::liveArrived, onCameraLost = ::cameraLost)
+            LiveRtc(context, scope, onEvent = { receiveLive(it) }, onLost = { liveLost(it) }, onArrived = ::liveArrived, onCameraLost = ::cameraLost,
+                onVoice = { pcm, rate -> tape?.prism(pcm, rate) })
         } catch (e: RuntimeException) {
             log("gpt-live couldn't start WebRTC $e", warning = true)
             useRealtime("GPT-Live couldn't start on this phone: Live uses gpt-realtime, without video.")
             return
         }
         rtc = session
+        tape?.model(LiveConversationProtocol.LIVE_MODEL)
         liveHeard = ""
         voiceClock = VoiceClock()
         // The camera that was on (a session that dropped) or is turned on
@@ -1057,6 +1062,7 @@ internal class LiveConversation(
     }
 
     private fun connect() {
+        tape?.model(LiveConversationProtocol.MODEL)
         val connectingAt = SystemClock.elapsedRealtime()
         connectionAttempt++
         sent = 0
@@ -2038,7 +2044,9 @@ internal class LiveConversation(
     /** Starts the call's speaker; it plays silence until a reply comes. */
     private fun startOutput() {
         if (outputJob?.isActive == true) return
-        val speaker = LiveOutput(communicationDevice)
+        val speaker = LiveOutput(communicationDevice) { pcm, from, count ->
+            tape?.prism(pcmShorts(pcm.copyOfRange(from, from + count), count), LiveConversationProtocol.SAMPLE_RATE)
+        }
         output = speaker
         renderReference = speaker.reference
         outputJob = scope.launch {
@@ -2480,6 +2488,12 @@ internal class LiveConversation(
         return true
     }
 
+    /** The Phone switch closes this call's recording immediately. */
+    fun stopRecording() {
+        backlog.onAdd = null
+        tape?.close()
+    }
+
     fun end(message: String? = null) {
         if (ended) return
         ended = true
@@ -2522,6 +2536,7 @@ internal class LiveConversation(
         lines.flush(all = true)
         // (A reply that ends here starts it.)
         settling?.cancel()
+        stopRecording()
         onEnd(message)
     }
 
