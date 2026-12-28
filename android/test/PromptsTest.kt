@@ -122,6 +122,7 @@ class PromptsTest {
                 "escalate_to_t3 (tool description)" to SystemPrompt.ESCALATE_T3,
                 "status (the start tools' parameter)" to SystemPrompt.STATUS_PARAM,
                 "live_mode (tool description)" to SystemPrompt.LIVE_MODE,
+                "muted (live_mode's parameter)" to SystemPrompt.LIVE_MODE_MUTED,
                 "set_microphone_mute (tool description)" to SystemPrompt.MIC_MUTE,
             ),
             "level2/background.md" to md(

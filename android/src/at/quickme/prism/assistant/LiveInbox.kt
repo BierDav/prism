@@ -147,12 +147,13 @@ internal class LiveInbox(
     private suspend fun refreshThreads() = loadingThreads.withLock {
         try {
             if (allThreadsOn(context)) {
-                val (threads, watched) = PrismApi.call(context) {
+                val (threads, watches) = PrismApi.call(context) {
                     ThreadNews.standings(questions(), threads(), agents("recent"), recentThreads()) to
-                        liveWatches().filter { it.announce }.mapTo(HashSet()) { it.threadId }
+                        liveWatches(closed = true).filter { it.announce }
                 }
+                fun of(vararg states: String) = watches.filter { it.state in states }.mapTo(HashSet()) { it.threadId }
                 // Turned off meanwhile: the next round clears it.
-                threadNews.update(threads, watched, System.currentTimeMillis() / 1000)
+                threadNews.update(threads, of("pending", "active"), of("done", "failed"), System.currentTimeMillis() / 1000)
             } else threadNews.clear()
             count()
         } catch (e: CancellationException) {

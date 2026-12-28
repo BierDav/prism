@@ -607,10 +607,11 @@ class AssistantSession(
         Tools.LIVE_MODE,
         SystemPrompt.LIVE_MODE,
         required = listOf(boolParam("on", "true to turn Live on, false to turn it off")),
+        optional = listOf(boolParam("muted", SystemPrompt.LIVE_MODE_MUTED)),
     ) {
         override suspend fun run(args: Args): ToolOutput = withContext(Dispatchers.Main) {
             if (!args.boolean("on")) return@withContext ToolOutput(LiveCall.turnOff(app))
-            val said = LiveCall.ask(app, turn.conversation)
+            val said = LiveCall.ask(app, turn.conversation, muted = args.optBoolean("muted") == true)
             ToolOutput(if (said == LiveMode.STARTING) LiveMode.STARTS_AFTER else said)
         }
     }

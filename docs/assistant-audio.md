@@ -128,10 +128,11 @@ You can mute and unmute the microphone in words too: "Mute the microphone",
 `set_microphone_mute` (`LiveCall.askMute`), as do Live's tasks and
 gpt-realtime (`LiveConversation.muteAsked`). It does what the button does, so
 Live goes on speaking ("Muting" below). "Start Live and mute it" starts Live
-muted: no session and no microphone until you unmute. A muted Live can't hear
+muted, in one call (`live_mode` with `muted`), so that a turn that fails halfway
+opens no microphone: no session and no microphone until you unmute. A muted Live can't hear
 "Unmute": type it, or use the button, the notification or the buds. As with
-starting Live, a request to unmute is dropped two minutes after you made it and
-when you close the overlay. A mute or unmute that you asked for before you last
+starting Live, a request to unmute made to the assistant, not to Live itself, is
+dropped two minutes after you made it and when you close the overlay. A mute or unmute that you asked for before you last
 changed the microphone does nothing, because a new session may take it up again
 from the chat.
 

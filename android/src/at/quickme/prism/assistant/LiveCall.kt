@@ -193,22 +193,24 @@ internal object LiveCall {
      * Level 1, or live_mode in a turn). The overlay starts it, as from its
      * button (the unlock, the microphone's permission), once no turn runs in
      * the chat; not open (asked on the watch, in the app), it opens for it.
-     * Returns what to tell the owner. Main thread.
+     * With [muted] its microphone is muted before anything opens it. Returns
+     * what to tell the owner. Main thread.
      */
-    fun ask(context: Context, conversation: String): String {
+    fun ask(context: Context, conversation: String, muted: Boolean = false): String {
         val paused = current?.away == Away.Media
-        if (!paused && (current != null || resuming != null)) return LiveMode.ON_ALREADY
+        if (!paused && (current != null || resuming != null)) return if (muted) askMute(context, conversation, true) else LiveMode.ON_ALREADY
         LiveConversation.setupProblem(context)?.let { return it }
         AudioContext.now(context).voiceOff()?.let { return "$it." }
-        val asking = LiveMode.Asked(conversation, AssistantSession.live(conversation)?.saidAt ?: 0)
+        val asking = LiveMode.Asked(conversation, AssistantSession.live(conversation)?.saidAt ?: 0, muted)
         // The turn went on after the owner left: Live doesn't open over what they do now.
         if (!asking.holds(SystemClock.elapsedRealtime(), leftAt)) return LiveMode.TOO_LATE
         if (paused) {
+            if (muted) current?.muteAsked(true, asking.saidAt)
             reopen()
             return LiveMode.BACK
         }
         // Asked for twice in one turn, it keeps the mute asked for between (askMute).
-        wanted = wanted?.takeIf { it.copy(muted = false) == asking } ?: asking
+        wanted = wanted?.takeIf { it == asking.copy(muted = true) } ?: asking
         if (PrismAssistantService.openForLive()) return LiveMode.STARTING
         forgetAsked()
         return LiveMode.NOT_ASSISTANT
@@ -230,7 +232,7 @@ internal object LiveCall {
             muteResuming(context, on)
             return LiveMode.muteDone(on)
         }
-        if (asked == null) return LiveMode.MUTE_NOT_ON
+        if (asked != conversation) return LiveMode.MUTE_NOT_ON
         wanted = wanted?.copy(muted = on)
         return LiveMode.muteAtStart(on)
     }

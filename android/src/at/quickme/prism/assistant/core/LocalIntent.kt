@@ -360,11 +360,11 @@ object JevProtocol {
     /**
      * What Level 1 does without asking the router: a message that names T3
      * goes to a new thread ([ExplicitThread]), unless it shows or hides a
-     * thread's status, which is Koog's (show_thread_status); null for the
-     * router to decide.
+     * thread's status, which is Koog's (show_thread_status), or asks to hear
+     * of the threads there are; null for the router to decide.
      */
     fun preRoute(utterance: String): RouteDecision? = when {
-        !ExplicitThread.asks(utterance) -> null
+        !ExplicitThread.asks(utterance) || ExplicitThread.followsThreads(utterance) -> null
         ExplicitThread.managesStatus(utterance) -> RouteDecision.Fallback(THREAD_STATUS)
         else -> RouteDecision.Fallback(EXPLICIT_T3, needsAgent = true)
     }
