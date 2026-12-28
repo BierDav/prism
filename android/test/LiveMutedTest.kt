@@ -28,8 +28,11 @@ class LiveMutedTest {
         val replies = LiveReplies(this)
 
         override val free get() = muted && parked && !announcing && playing == null
-        override fun say(text: String, done: (Boolean) -> Unit) {
+        /** What was to be made ready with each text. */
+        val next = ArrayList<List<String>>()
+        override fun say(text: String, next: List<String>, done: (Boolean) -> Unit) {
             assertTrue(free, "two voices at once, or Prism's own beside Live's")
+            this.next += next
             if (!works) return done(false)
             said += text
             playing = done
@@ -85,6 +88,7 @@ class LiveMutedTest {
         phone.played()
         assertFalse(phone.speaks)
         assertEquals(listOf(first, second, third), phone.said)
+        assertEquals(listOf(listOf(second, third), listOf(third), emptyList()), phone.next, "the rest is made while it speaks")
         assertEquals(listOf(report), phone.heard.single().read)
         // Unmuted later, Live has nothing of it left to say.
         phone.unmute()

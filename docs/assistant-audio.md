@@ -158,8 +158,10 @@ muted isn't replaced, unless something you said before the mute has yet to be
 heard or answered. A long mute costs no voice minutes or tokens. The call
 stays (notification, audio route).
 
-Without a session, Prism speaks itself, in Android's own voice and with the
-microphone off (`assistant/LiveMuted.kt`):
+Without a session, Prism speaks itself, with the microphone off
+(`assistant/LiveMuted.kt`). It uses the voice that reads the assistant's answers
+aloud, Gemini's TTS on the gateway (`core/Speech.kt`, `assistant/LiveVoice.kt`).
+What the gateway can't say within 15 s, Android's own voice says:
 
 - **What tasks come to.** A task GPT-Live handed on goes on without the session.
   Its result shows in the chat and is said a sentence or two at a time.
@@ -175,7 +177,7 @@ Unmuting stops that voice at once, so the microphone hears only you, and opens
 a new session with the chat as context. Live then says what was left, from the
 piece that was cut off on. A result that comes while the session opens is
 Live's to say, too, and Live is told of a task still under way, so that it
-doesn't answer the same thing itself. If the phone has no voice, the result is
+doesn't answer the same thing itself. If neither voice works, the result is
 in the chat, and Live says it after the unmute.
 
 The session takes seconds to open, longer on a bad network. Live listens from
