@@ -2,7 +2,7 @@
 
 Link sites with a Click'n'Load button hand their links to JDownloader on the
 computer the browser runs on, on `http://127.0.0.1:9666`. On the owner's Macs
-(`macos/ClickNLoad.swift`) and phone (`android/src/at/quickme/prism/ClickNLoad.kt`,
+(`macos/src/macosMain/kotlin/ferry/ClickNLoad.kt`) and phone (`android/src/at/quickme/prism/ClickNLoad.kt`,
 its answers in `core/ClickNLoadHttp.kt`) Prism answers there instead and
 gives the links to Ferry, the owner's downloader (https://ferry.quickme.at,
 david-cluster-1/ferry, README "Click'n'Load"), which adds them as a package
@@ -87,7 +87,7 @@ curl -X POST http://127.0.0.1:19666/flash/add --data-urlencode 'urls=https://…
 Ferry signs in to hoster accounts itself (Ferry's README, "Accounts"), and
 some sign-in forms carry a captcha, such as ddownload's Cloudflare
 Turnstile. As in JDownloader, a person solves it, here in Prism
-(`macos/FerryCaptcha.swift`):
+(`macos/src/macosMain/kotlin/ferry/FerryCaptchas.kt`):
 
 ```
 Ferry ── captchas table ◄── GET /api/captchas?wait=50&known=… (long poll) ── Prism
@@ -114,7 +114,7 @@ oauth2-proxy the same way.
 
 Some file servers ask for a browser check (Cloudflare's) and give the file only
 to the browser that passed it. Ferry doesn't get around that: it queues the
-file, and Prism downloads it (`macos/FerryDownload.swift`; Ferry's README,
+file, and Prism downloads it (`macos/src/macosMain/kotlin/ferry/FerryDownloads.kt`; Ferry's README,
 "Browser downloads"):
 
 ```

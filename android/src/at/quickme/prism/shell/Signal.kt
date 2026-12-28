@@ -363,7 +363,7 @@ internal object Signal {
      * on the screen and turns it off again, so every keepalive would ask anew.
      */
     private fun ensureWirelessDebugging() {
-        if (at.quickme.prism.DeviceKey.tv(app)) return
+        if (at.quickme.prism.Tv.on(app)) return
         if (!hasWifi() || !maySetSecureSettings()) return
         try {
             if (wirelessDebugging(app) != true) {

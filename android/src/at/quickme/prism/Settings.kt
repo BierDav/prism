@@ -152,7 +152,7 @@ object Settings {
     /**
      * This device's name: the Prism device and the metrics' instance label;
      * on the owner's watch (watch/Watch.kt) the watch's, which the phone also
-     * answers its approvals and questions as.
+     * answers its questions as.
      */
     @JvmStatic
     fun deviceName(c: Context): String = get(c, "device_name").ifEmpty {
@@ -161,9 +161,7 @@ object Settings {
 
     /**
      * The paired watch's Prism device (watch/PhoneHub.kt): what the phone
-     * answers the watch's approvals and questions as, and the instance of the
-     * watch's metrics; the workers check its approvals against
-     * devices.<name>.key.
+     * answers the watch's questions as, and the instance of the watch's metrics.
      */
     @JvmStatic
     fun watchName(c: Context): String = get(c, "watch_name").ifEmpty { at.quickme.prism.watch.Watch.DEFAULT_NAME }

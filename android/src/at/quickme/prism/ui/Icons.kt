@@ -107,11 +107,6 @@ object PrismIcons {
         stroke(1.6f) { moveTo(10.3f, 11f); lineTo(10.3f, 9.6f); curveTo(10.3f, 8.6f, 11.1f, 7.9f, 12f, 7.9f); curveTo(12.9f, 7.9f, 13.7f, 8.6f, 13.7f, 9.6f); lineTo(13.7f, 11f) }
     }
 
-    val Copy = icon("Copy") {
-        stroke { roundRect(8.5f, 8.5f, 20f, 20f, 2.5f) }
-        stroke { moveTo(4.5f, 15.5f); lineTo(4.5f, 6.5f); curveTo(4.5f, 5.4f, 5.4f, 4.5f, 6.5f, 4.5f); lineTo(15.5f, 4.5f) }
-    }
-
     val OpenInNew = icon("OpenInNew") {
         stroke {
             moveTo(14f, 4f); lineTo(20f, 4f); lineTo(20f, 10f)
@@ -197,11 +192,6 @@ object PrismIcons {
         stroke { circle(12f, 12f, 9f) }
         stroke { moveTo(12f, 11f); lineTo(12f, 16.5f) }
         fill { circle(12f, 7.7f, 1.25f) }
-    }
-
-    val Key = icon("Key") {
-        stroke { circle(8f, 15.5f, 4.5f) }
-        stroke { moveTo(11.3f, 12.2f); lineTo(20f, 3.5f); moveTo(16.8f, 6.7f); lineTo(19f, 8.9f); moveTo(14.6f, 8.9f); lineTo(16.3f, 10.6f) }
     }
 
     val Battery = icon("Battery") {

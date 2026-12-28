@@ -1,8 +1,8 @@
 // Prism's look on Android: Material 3 Expressive (its motion scheme, shapes
 // and emphasized type), the wallpaper's colours where the owner wants them and
 // Prism's own night-indigo scheme otherwise, plus the colours that mean the
-// same in every app of Prism: one per host (as on the Mac, macos/
-// ApprovalPanel.swift HostColor) and one per severity.
+// same in every app of Prism: one per host (as on the Mac) and
+// one per severity.
 
 package at.quickme.prism.ui
 

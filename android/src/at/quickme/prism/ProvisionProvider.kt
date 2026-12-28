@@ -111,12 +111,7 @@ class ProvisionProvider : ContentProvider() {
                 val last = c.getSharedPreferences("provision", Context.MODE_PRIVATE)
                 s.put("lastWrite", JSONObject().put("at", last.getLong("at", 0)).put("error", last.getString("error", "")))
                 s.put("lastT3Write", JSONObject().put("at", last.getLong("t3-at", 0)).put("error", last.getString("t3-error", "")))
-                try {
-                    s.put("publicKey", DeviceKey.loadOrCreate(c).publicKeyLine())
-                    s.put("tv", DeviceKey.tv(c))
-                } catch (e: Exception) {
-                    s.put("publicKeyError", e.message.toString())
-                }
+                s.put("tv", Tv.on(c))
                 s.put(
                     "netbird",
                     JSONObject().put("enrolled", Netbird.enrolled(c)).put("status", Netbird.statusText())

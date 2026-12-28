@@ -132,10 +132,7 @@ pub fn netbird_address(address: &str) -> bool {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct DeviceConfig {
-    #[serde(default)]
-    pub key: String,
-}
+pub struct DeviceConfig {}
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MachineConfig {

@@ -1,7 +1,6 @@
 # Builds what the Macs install from this repository (flake.nix,
 # `hostPrograms`), so that they needn't compile it: `prism` and `prism-worker`
-# with cargo, and PrismShared.framework (shared/), which goes into the Mac app,
-# with Gradle. worker.yaml does it for Linux, and tests the code: the hosts get
+# with cargo, and the Mac app's executable (macos/) with Gradle. worker.yaml does it for Linux, and tests the code: the hosts get
 # neither before both are done (fleet-prism in selfhosted-platform). It is a
 # workflow of its own because GitHub's Mac runners can take long to start, and
 # the cluster doesn't wait for them.
@@ -22,6 +21,7 @@ on:
       - worker/**
       - shared/**
       - macos/**
+      - overdub-ui/**
       - gradle/**
       - gradle.properties
       - build.gradle.kts
@@ -68,7 +68,7 @@ jobs:
           path: programs.tar.gz
           compression-level: 0
           retention-days: 3
-  framework:
+  app:
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -79,30 +79,25 @@ jobs:
           java-version: "21"
       - uses: gradle/actions/setup-gradle@v4
       - uses: cachix/install-nix-action@v31
-      - name: Link the framework and keep its Overdub manifests
+      - name: Link the app and keep its Overdub manifests
         run: |
           rustup default "$RUST_TOOLCHAIN"
-          ./gradlew -Pprism.target=macosArm64 :macos:overdubReleaseMacosArm64 :macos:linkReleaseFrameworkMacosArm64
-          cp -R macos/build/bin/macosArm64/releaseFramework/PrismShared.framework .
-          cp -R macos/build/overdub/releases/mac overdub
+          ./gradlew -Pprism.target=macosArm64 :macos:overdubReleaseMacosArm64 :macos:linkReleaseExecutableMacosArm64
+          cp macos/build/bin/macosArm64/releaseExecutable/Prism.kexe Prism
+          cp -R macos/overdub/mac overdub
           test -s overdub/macosArm64.manifest
           test -s overdub/shared/macosArm64.manifest
-          tar -czf framework.tar.gz PrismShared.framework overdub
-      - name: Compile and self-test the Swift app
-        run: |
-          media=$(nix build --no-link --print-out-paths .#macos-media-control)
-          sentry=$(nix build --no-link --print-out-paths .#macos-sentry)
-          ln -s "$media" macos/media-control
-          PRISM_SENTRY_FRAMEWORK="$sentry/Sentry.framework" PRISM_SHARED_FRAMEWORK="$PWD/PrismShared.framework" \
-            BUILD_ONLY=1 bash macos/install.sh "$RUNNER_TEMP/Prism"
+          tar -czf app.tar.gz Prism overdub
+      - name: Self-test and bundle the app
+        run: PROGRAM="$PWD/Prism" BUILD_ONLY=1 bash macos/install.sh "$RUNNER_TEMP/Prism"
       - uses: actions/upload-artifact@v4
         with:
-          name: framework
-          path: framework.tar.gz
+          name: app
+          path: app.tar.gz
           compression-level: 0
           retention-days: 3
   publish:
-    needs: [programs, framework]
+    needs: [programs, app]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -123,4 +118,4 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           python3 scripts/host-programs.py \
             "aarch64-darwin:programs:$RUNNER_TEMP/programs.tar.gz" \
-            "aarch64-darwin:framework:$RUNNER_TEMP/framework.tar.gz"
+            "aarch64-darwin:app:$RUNNER_TEMP/app.tar.gz"

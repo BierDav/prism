@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Build against exactly the framework or ARM libraries pinned for the fleet.
+# Build against exactly the Mac app or the ARM libraries pinned for the fleet.
 set -euo pipefail
 case $1 in
-  mac) platform=aarch64-darwin; package=framework; base=macos/build/overdub/releases/mac; manifest=$base/macosArm64.manifest ;;
+  mac) platform=aarch64-darwin; package=app; base=macos/overdub/mac; manifest=$base/macosArm64.manifest ;;
   arm) platform=armv7l-linux; package=embedded; base=embedded/build ;;
   *) exit 2 ;;
 esac
@@ -27,12 +27,6 @@ if [[ $1 == arm ]]; then
     exit 0
 fi
 if [[ $1 == mac ]]; then
-    # Framework archives before the first Overdub build have no manifest.
-    tar -tzf "$archive" > "$RUNNER_TEMP/entries"
-    if ! grep -q '^overdub/macosArm64.manifest$' "$RUNNER_TEMP/entries"; then
-        echo 'Waiting for the first Gradle framework.'
-        exit 0
-    fi
     tar -xzf "$archive" -C "$base" --strip-components=1 overdub
     ./gradlew :macos:overdubUpdateMacosArm64 -Pprism.target=macosArm64 -Poverdub.mode=patch -Poverdub.refused=ok
     patch=macos/build/overdub/patch/macosArm64

@@ -1,5 +1,5 @@
 //! `prism host` (`prism-worker host`): a dev host's resident part of the
-//! Prism mesh, so threads, approvals and requests keep flowing while the
+//! Prism mesh, so threads, questions and requests keep flowing while the
 //! cluster (prism.quickme.at and the worker pods) is down.
 //!
 //! - **Replica**: a Rocky replica of Prism's database, joined once with an
@@ -38,7 +38,7 @@
 //!   ([`crate::direct`]). A request it acknowledged and didn't finish
 //!   (it crashed, or the run failed) it runs again once the claim timeout
 //!   has passed, as it does its own claims of answers.
-//! - **Scans**: every 30 seconds the host scans its local T3 for approvals,
+//! - **Scans**: every 30 seconds the host scans its local T3 for
 //!   questions, agents, finished threads and projects ([`HostWork::scan`]).
 //! - **Pushes**: only the leader posts. The host's pusher leaves each push as
 //!   a pending-push row ([`Pusher::deferred`]), which the leader posts once
@@ -154,9 +154,9 @@ pub struct HostT3 {
     pub origin: String,
     /// A full-access MCP session: launches, follow-ups, stops, questions.
     pub mcp_token: Option<String>,
-    /// A client API session: approvals.
+    /// A client API session: favicons, retrying a run's preparation.
     pub client_token: Option<String>,
-    /// The environment ID the client session's approvals carry.
+    /// The client session's environment ID.
     pub environment_id: String,
     /// Optional Unix expiry times supplied with the local credentials.
     pub mcp_expires_at: Option<i64>,
@@ -969,8 +969,7 @@ impl HostWork {
     /// hour), it finishes the request as failed with the last error, so the
     /// owner sees why, it stops being retried and written every claim
     /// timeout, and the leader's [`REQUESTS_CHECK`] stops counting it.
-    /// Returns how many it ran. Approvals use the client API session. Other
-    /// requests require the local MCP session.
+    /// Returns how many it ran. They require the local MCP session.
     pub async fn run_held(&self) -> Result<usize, String> {
         let claim = self.claim();
         let draining = self.drain(&claim).await?;
@@ -994,27 +993,16 @@ impl HostWork {
             requests.clear();
             fixes.clear();
         }
-        let approvals = self
-            .client
-            .held_requests(RequestTable::ApprovalAnswers, &claim)
-            .await
-            .map_err(|e| e.to_string())?;
         let questions = self
             .client
             .held_requests(RequestTable::QuestionAnswers, &claim)
             .await
             .map_err(|e| e.to_string())?;
-        if requests.is_empty()
-            && messages.is_empty()
-            && fixes.is_empty()
-            && approvals.is_empty()
-            && questions.is_empty()
-        {
+        if requests.is_empty() && messages.is_empty() && fixes.is_empty() && questions.is_empty() {
             return Ok(0);
         }
         let r = self.requests_runner().await?;
-        let mut ran = self.answer_approvals(&r, (self.now)()).await?;
-        ran += self.answer_questions(&r, (self.now)()).await?;
+        let mut ran = self.answer_questions(&r, (self.now)()).await?;
         if self.t3.mcp_token.is_none() {
             return Ok(ran);
         }
@@ -1350,15 +1338,11 @@ impl HostWork {
             .map_err(|e| e.to_string())
     }
 
-    /// What this host scans itself: its T3 with an MCP session, its approvals
-    /// with a client session. Every `prism host` owns its own local T3 scans.
+    /// What this host scans itself: its T3 with an MCP session. Every `prism host` owns its own local T3 scans.
     fn scans(&self) -> Vec<String> {
         let mut scans = Vec::new();
         if self.t3.mcp_token.is_some() {
             scans.push(rocky_prism::SCAN_T3.to_string());
-        }
-        if self.t3.client_token.is_some() {
-            scans.push(rocky_prism::SCAN_APPROVALS.to_string());
         }
         scans
     }
@@ -1396,12 +1380,6 @@ impl HostWork {
         }
         if scans.is_empty() {
             return;
-        }
-        if let Some(session) = self.client_session()
-            && let Err(err) =
-                crate::approvals::scan_session(&self.client, &r.pusher, &session, now).await
-        {
-            eprintln!("prism-worker: host approval scan failed: {err}");
         }
         if self.t3.mcp_token.is_some() {
             let listing = crate::threads::list_active_on(&r.hub, &self.machine).await;
@@ -1458,52 +1436,8 @@ impl HostWork {
         self.t3.client_session(&self.machine)
     }
 
-    /// Applies the approval answers assigned to this host.
-    pub async fn answer_approvals_now(&self) -> Result<usize, String> {
-        let r = self.runner().await?;
-        self.answer_approvals(&r, (self.now)()).await
-    }
-
-    async fn answer_approvals(&self, r: &Runner, now: i64) -> Result<usize, String> {
-        let Some(session) = self.client_session() else {
-            return Ok(0);
-        };
-        let claim = self.claim();
-        let mut ran = 0;
-        let rows = self
-            .client
-            .claimable_approval_answers_for(now - CLAIM_TIMEOUT_SECS, &claim)
-            .await
-            .map_err(|e| e.to_string())?;
-        for req in rows {
-            if !self
-                .acknowledge(RequestTable::ApprovalAnswers, &req.request_id, &claim, now)
-                .await?
-            {
-                continue;
-            }
-            let error = crate::approvals::process_approval_answer(
-                &self.client,
-                &r.cfg,
-                &r.pusher,
-                &req,
-                std::slice::from_ref(&session),
-                now,
-            )
-            .await
-            .err()
-            .unwrap_or_default();
-            self.client
-                .finish_approval_answer(&req.request_id, &claim, (self.now)(), &error)
-                .await
-                .map_err(|e| e.to_string())?;
-            ran += 1;
-        }
-        Ok(ran)
-    }
-
-    /// [`HostWork::answer_approvals_now`] for the agents' questions on this
-    /// host's T3, through its MCP session.
+    /// Applies the answers to the agents' questions on this host's T3,
+    /// through its MCP session.
     pub async fn answer_questions_now(&self) -> Result<usize, String> {
         let r = self.runner().await?;
         self.answer_questions(&r, (self.now)()).await
@@ -1816,14 +1750,6 @@ pub async fn lead_hosts(client: &PrismClient, now: i64) {
     let mut alerting = BTreeSet::new();
     for wait in &waits {
         let host = hosts.iter().find(|h| h.machine == wait.machine);
-        // A host without an MCP session still answers approvals with its
-        // client session: only what needs MCP is taken back for that.
-        const NEEDS_MCP: [RequestTable; 4] = [
-            RequestTable::AlertActions,
-            RequestTable::AgentRequests,
-            RequestTable::AgentMessages,
-            RequestTable::QuestionAnswers,
-        ];
         // What it holds that it can't run: a host rolled back to an older
         // binary says nothing in `runs` (it runs agents and follow-ups
         // only). Its started launches come too: the leader looks for their
@@ -1835,7 +1761,6 @@ pub async fn lead_hosts(client: &PrismClient, now: i64) {
             [
                 (RequestTable::AlertActions, rocky_prism::RUNS_FIXES),
                 (RequestTable::QuestionAnswers, rocky_prism::RUNS_QUESTIONS),
-                (RequestTable::ApprovalAnswers, rocky_prism::RUNS_APPROVALS),
             ]
             .into_iter()
             .filter(|(_, run)| !client.host_scans(&h.machine, run))
@@ -1853,9 +1778,11 @@ pub async fn lead_hosts(client: &PrismClient, now: i64) {
             Some(h) if down.contains_key(&h.machine) => {
                 Some((down[&h.machine].clone(), HOST_TABLES.to_vec(), false))
             }
-            Some(h) if !h.runs_requests => {
-                Some(("it runs no requests".to_string(), NEEDS_MCP.to_vec(), true))
-            }
+            Some(h) if !h.runs_requests => Some((
+                "it runs no requests".to_string(),
+                HOST_TABLES.to_vec(),
+                true,
+            )),
             Some(h) => {
                 let tables = cannot_run(h);
                 (!tables.is_empty()).then(|| {
@@ -2026,8 +1953,8 @@ pub async fn keep_mesh(client: &PrismClient, known: &mut BTreeSet<String>) -> us
 }
 
 /// What a host's `/health` answers: its machine name, and what this binary
-/// scans and answers itself ([`rocky_prism::SCAN_T3`],
-/// [`rocky_prism::SCAN_APPROVALS`]; empty, and left out, on a binary from
+/// scans and answers itself ([`rocky_prism::SCAN_T3`];
+/// empty, and left out, on a binary from
 /// before P10 step 6 or while the leader's published config doesn't take
 /// it yet, see [`HostWork::scan`]). Its Rocky node key and the rest are in
 /// its registration, for the replica's members only. Probers keep `scans`
@@ -2042,8 +1969,7 @@ pub struct HealthAnswer {
     pub scans: Vec<String>,
     /// What this binary can run of what it holds, beside agents and
     /// follow-ups: `launches` (it reads launch records before it launches,
-    /// always), `fixes` and `questions` with an MCP session, `approvals`
-    /// with a client session. Whatever the published config says, so a
+    /// always), `fixes` and `questions` with an MCP session. Whatever the published config says, so a
     /// leader can take back what a host rolled back to an older binary
     /// (which says nothing) can't run ([`lead_hosts`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2069,9 +1995,6 @@ impl HealthAnswer {
         let mut runs = vec!["launches".to_string()];
         if t3.mcp_token.is_some() {
             runs.extend(["fixes", "fixes-anywhere", "questions"].map(String::from));
-        }
-        if t3.client_token.is_some() {
-            runs.push("approvals".to_string());
         }
         Self {
             machine: machine.to_string(),
@@ -3805,7 +3728,14 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         let dir = tempfile::tempdir().expect("tempdir");
         let client = replica_with_host(dir.path(), &health.url, now).await;
-        probe_hosts(&client, &reqwest::Client::new(), "", NetbirdRoute::Node, now).await;
+        probe_hosts(
+            &client,
+            &reqwest::Client::new(),
+            "",
+            NetbirdRoute::Node,
+            now,
+        )
+        .await;
         let work = Arc::new(HostWork::new(
             Arc::clone(&client),
             "david-tp",
@@ -3821,7 +3751,16 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let written = std::time::Instant::now();
         client
-            .request_agent("x1", "do", "david-tp", "build it", "", "", "david-pixel", now)
+            .request_agent(
+                "x1",
+                "do",
+                "david-tp",
+                "build it",
+                "",
+                "",
+                "david-pixel",
+                now,
+            )
             .await
             .expect("request");
         let outcome = loop {
@@ -3839,7 +3778,10 @@ mod tests {
         running.abort();
         let _ = running.await;
         assert_eq!(outcome.claimed_by.as_deref(), Some("host:david-tp"));
-        assert!(outcome.done_at.is_some() && outcome.error.is_empty(), "{outcome:?}");
+        assert!(
+            outcome.done_at.is_some() && outcome.error.is_empty(),
+            "{outcome:?}"
+        );
         assert_eq!(host_t3.launch_calls(), 1);
         assert!(
             took < TICK / 2,
@@ -4150,10 +4092,8 @@ mod tests {
     fn all_capabilities() -> Vec<String> {
         [
             rocky_prism::SCAN_T3,
-            rocky_prism::SCAN_APPROVALS,
             rocky_prism::RUNS_FIXES,
             rocky_prism::RUNS_QUESTIONS,
-            rocky_prism::RUNS_APPROVALS,
             rocky_prism::RUNS_LAUNCHES,
         ]
         .map(String::from)
@@ -4451,7 +4391,7 @@ mod tests {
         use crate::leader::LeaderWork;
         use crate::testutil::{FakeHealth, FakeT3, serve};
         let health = FakeHealth::start("david-tp").await;
-        health.set_scans(&[rocky_prism::SCAN_T3, rocky_prism::SCAN_APPROVALS]);
+        health.set_scans(&[rocky_prism::SCAN_T3]);
         let now = chrono::Utc::now().timestamp();
         let dir = tempfile::tempdir().expect("tempdir");
         let client = replica_with_host(dir.path(), &health.url, now).await;
@@ -5574,16 +5514,10 @@ mod tests {
         assert_eq!(other.claimed_by, None);
         assert_eq!(work.answer_questions_now().await.expect("again"), 0);
         assert_eq!(t3.responds.lock().expect("responds").len(), 2);
-        // Without a client session it answers no approvals.
-        assert_eq!(work.answer_approvals_now().await.expect("approvals"), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn hosts_scan_and_run_their_own_t3_while_the_worker_leads() {
-        use crate::approvals::{
-            APPROVAL_NAMESPACE,
-            tests::{app_signature, mock_t3},
-        };
         use crate::leader::LeaderWork;
         use crate::testutil::{FakeNtfy, FakeT3, serve};
         use rocky_prism::{ACTION_FIX, AgentRow, AlertActionRequest, AlertFilter};
@@ -5596,12 +5530,11 @@ mod tests {
         let worker = Arc::new(worker);
         let a_t3 = FakeT3::default();
         let b_t3 = FakeT3::default();
-        let b_client_api = mock_t3::T3::default();
         let worker_t3 = FakeT3::default();
         let old_b_session = FakeT3::default();
         let ntfy = FakeNtfy::default();
         let a_origin = serve(a_t3.router()).await;
-        let b_origin = serve(b_t3.router().merge(mock_t3::router(b_client_api.clone()))).await;
+        let b_origin = serve(b_t3.router()).await;
         let old_b_origin = serve(old_b_session.router()).await;
         let legacy_origin = serve(worker_t3.router()).await;
         let ntfy_origin = serve(ntfy.router()).await;
@@ -5660,8 +5593,6 @@ mod tests {
         )
         .await;
 
-        let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
-        let (public_key, _) = app_signature(&key, APPROVAL_NAMESPACE, b"");
         let cfg = Arc::new(
             Config::parse(
                 &json!({
@@ -5673,7 +5604,7 @@ mod tests {
                         "david-legacy": {"t3_url": legacy_origin, "t3_token": "T3_ACCESS_TOKEN"},
                         "no-t3": {"t3": false}
                     },
-                    "devices": {"david-pixel": {"key": public_key}},
+                    "devices": {"david-pixel": {}},
                     "push": {"url": ntfy_origin, "topic": "prism-test"}
                 })
                 .to_string(),
@@ -5753,7 +5684,7 @@ mod tests {
         let http = reqwest::Client::new();
         probe_hosts(&worker, &http, "", NetbirdRoute::Node, start).await;
         probe_hosts(&a.client, &http, "david-mb", NetbirdRoute::Node, start).await;
-        assert!(worker.host_scans("david-tp", rocky_prism::SCAN_APPROVALS));
+        assert!(worker.host_scans("david-tp", rocky_prism::SCAN_T3));
         leader.tick_scans().await;
         assert!(
             worker
@@ -5770,39 +5701,14 @@ mod tests {
                 .is_none()
         );
         let writer = &a.client;
-        wait_until("approval and question on the writer replica", || async {
-            !writer
-                .list_open_approvals(Some(&b.machine))
+        wait_until("question on the writer replica", || async {
+            writer
+                .get_open_question("question-b")
                 .await
                 .unwrap()
-                .is_empty()
-                && writer
-                    .get_open_question("question-b")
-                    .await
-                    .unwrap()
-                    .is_some()
+                .is_some()
         })
         .await;
-        let approval = writer
-            .list_open_approvals(Some(&b.machine))
-            .await
-            .unwrap()
-            .remove(0);
-        let mut payload: serde_json::Value = serde_json::from_str(&approval.payload).unwrap();
-        payload["decision"] = "accept".into();
-        let message = serde_json::to_vec(&payload).unwrap();
-        let (_, sig) = app_signature(&key, APPROVAL_NAMESPACE, &message);
-        writer
-            .request_approval_answer(
-                "answer-b",
-                &approval.approval_id,
-                &data_encoding::BASE64.encode(&message),
-                &sig,
-                "david-pixel",
-                start,
-            )
-            .await
-            .unwrap();
         writer
             .request_question_answer(
                 "reply-b",
@@ -5814,10 +5720,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut requests = vec![
-            (RequestTable::ApprovalAnswers, "answer-b"),
-            (RequestTable::QuestionAnswers, "reply-b"),
-        ];
+        let mut requests = vec![(RequestTable::QuestionAnswers, "reply-b")];
         for (request, machine) in [
             ("fix-cluster", ""),
             ("fix-alias", "tp"),
@@ -5886,11 +5789,9 @@ mod tests {
         }
         leader.tick().await.unwrap();
         assert_eq!(a.run_held().await.unwrap(), 0);
-        assert!(b_client_api.decisions.lock().unwrap().is_empty());
         assert!(b_t3.responds.lock().unwrap().is_empty());
         assert_eq!(b.run_held().await.unwrap(), requests.len());
         assert_eq!(b.run_held().await.unwrap(), 0);
-        assert_eq!(*b_client_api.decisions.lock().unwrap(), ["accept"]);
         assert_eq!(b_t3.responds.lock().unwrap().len(), 1);
         // Raw launch calls: one per fix, none anywhere else.
         assert_eq!(b_t3.launch_calls(), 3);
@@ -5898,7 +5799,6 @@ mod tests {
         assert_eq!(old_b_session.launch_calls(), 0);
         assert_eq!(worker_t3.launch_calls(), 0);
         assert_eq!(a_t3.launch_calls(), 0);
-        b_client_api.gone.store(true, Ordering::SeqCst);
 
         for (table, id) in requests {
             wait_until("outcome reaches the writer", || async {

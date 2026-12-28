@@ -150,7 +150,6 @@ class RelayStream(
 ) {
     private val _status = MutableStateFlow(RelayStatus(false, "not started"))
     val status: StateFlow<RelayStatus> = _status.asStateFlow()
-    fun watchStatus(): Watchable<RelayStatus> = Watchable(status)
 
     private var since = since.ifEmpty { "1h" }
     private var current: Job? = null
@@ -271,9 +270,6 @@ class RelayStream(
             backoff = minOf(backoff * 2, 120_000)
         }
     }
-
-    /** [messages] for Swift. */
-    fun watch(): Watchable<PushMessage> = Watchable(messages)
 
     companion object {
         const val TOPIC = "prism-events"

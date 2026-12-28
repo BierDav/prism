@@ -24,8 +24,6 @@ import android.content.pm.Signature
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
-import at.quickme.overdub.Updates
-import at.quickme.overdub.app.OverdubApp
 import at.quickme.prism.watch.PhoneTasks
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
@@ -42,7 +40,6 @@ import java.text.DateFormat
 import java.util.Date
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
 object Updater {
     private const val TAG = "PrismUpdate"
@@ -167,7 +164,7 @@ object Updater {
             }
             val name = release.versionName
             if (release.versionCode <= ownVersion(app)) {
-                note(app, if (fetchPatch(app)) "update ready for next start" else "up to date")
+                note(app, if (runBlocking { app.overdub.check() }) "update ready for next start" else "up to date")
                 return true
             }
             note(app, "downloading $name")
@@ -230,7 +227,7 @@ object Updater {
     fun channel(c: Context): String = when {
         c.packageName != RELEASE_PACKAGE -> c.packageName
         at.quickme.prism.watch.Watch.on(c) -> "$RELEASE_PACKAGE.watch"
-        DeviceKey.tv(c) -> "$RELEASE_PACKAGE.tv"
+        Tv.on(c) -> "$RELEASE_PACKAGE.tv"
         else -> "$RELEASE_PACKAGE.phone"
     }
 
@@ -247,26 +244,13 @@ object Updater {
         return http
     }
 
-    // The push service can keep this process alive between several releases.
-    // Only Overdub decides whether the signature, host and sequence are valid.
-    // A cold start and an update job can ask for the same patch.
-    private val fetchingPatch = AtomicBoolean()
+    /** The newest Overdub update for this APK, null if there is none. */
+    internal fun overdubFile(c: Context): ByteArray? =
+        get("$RELEASE_URL/overdub-${ownVersion(c)}.ovd", "application/octet-stream", 8 shl 20)
 
-    internal fun fetchPatch(c: Context): Boolean {
-        if (OverdubApp.hostId.isEmpty() || !fetchingPatch.compareAndSet(false, true)) return false
-        return try {
-            val url = "$RELEASE_URL/overdub-${ownVersion(c)}.ovd"
-            val patch = get(url, "application/octet-stream", 8 shl 20) ?: return false
-            Updates.accept(patch).also {
-                Updates.problem?.let { issue -> Log.w(TAG, issue) }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Overdub update unavailable", e)
-            false
-        } finally {
-            fetchingPatch.set(false)
-        }
-    }
+    /** Name and number, as in "2026.12 (412)". */
+    fun versionText(c: Context): String =
+        c.packageManager.getPackageInfo(c.packageName, 0).let { "${it.versionName} (${it.longVersionCode})" }
 
     private fun getJson(url: String): JSONObject? =
         get(url, "application/json", 64 shl 10)?.let { JSONObject(String(it, Charsets.UTF_8)) }

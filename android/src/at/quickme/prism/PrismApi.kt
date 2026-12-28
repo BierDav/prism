@@ -19,8 +19,7 @@
 // data it reconnected every half minute) and took most of the battery.
 //
 // No token and no sign-in: the replica's provisioning is this phone's
-// identity, and the workers check approval signatures against the device
-// key in their config (devices.david-pixel.key).
+// identity.
 //
 // In sample mode (Sample.on) the same client answers from Sample instead.
 

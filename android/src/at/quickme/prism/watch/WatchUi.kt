@@ -1,8 +1,7 @@
 // The watch's screens (Wear Compose, Material 3): the inbox, the agents and
-// status (WatchActivity, Prism's launcher entry on the watch), one approval
-// (WatchApproveActivity) and one question (WatchQuestionActivity), each
-// opened from its notification (WatchSide) or the inbox, and one agent
-// (WatchAgentActivity, WatchAgentScreen.kt).
+// status (WatchActivity, Prism's launcher entry on the watch), one question
+// (WatchQuestionActivity), opened from its notification (WatchSide) or the
+// inbox, and one agent (WatchAgentActivity, WatchAgentScreen.kt).
 
 package at.quickme.prism.watch
 
@@ -10,7 +9,6 @@ import android.app.RemoteInput
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
-import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -35,7 +33,6 @@ import androidx.wear.compose.foundation.lazy.ScalingLazyListScope
 import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
 import androidx.wear.compose.material3.AppScaffold
 import androidx.wear.compose.material3.Button
-import androidx.wear.compose.material3.ButtonDefaults
 import androidx.wear.compose.material3.CircularProgressIndicator
 import androidx.wear.compose.material3.FilledTonalButton
 import androidx.wear.compose.material3.ListHeader
@@ -44,10 +41,7 @@ import androidx.wear.compose.material3.OutlinedButton
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
 import androidx.wear.input.RemoteInputIntentHelper
-import at.quickme.prism.DeviceKey
 import at.quickme.prism.Metrics
-import at.quickme.prism.shared.Approval
-import at.quickme.prism.shared.Approvals
 import at.quickme.prism.shared.QuestionItem
 import at.quickme.prism.shell.Shell
 import kotlinx.coroutines.Dispatchers
@@ -98,16 +92,8 @@ class WatchActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                if (inbox.approvals.isEmpty() && inbox.questions.isEmpty()) {
+                if (inbox.questions.isEmpty()) {
                     item { Line("Nothing waits for you.", small = true) }
-                }
-                for (a in inbox.approvals) item(key = "a:" + a.id) {
-                    FilledTonalButton(
-                        onClick = { startActivity(WatchApproveActivity.intent(this@WatchActivity, a.id)) },
-                        label = { Text(a.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                        secondaryLabel = { Text("Approval · " + a.source, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                 }
                 for (q in inbox.questions) item(key = "q:" + q.id) {
                     FilledTonalButton(
@@ -143,7 +129,6 @@ class WatchActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                item { Line("Key: " + status.key, small = true) }
             }
         }
     }
@@ -159,7 +144,6 @@ class WatchActivity : ComponentActivity() {
         val shell: String = "…",
         val adbTcp: Boolean = false,
         val metrics: String = "…",
-        val key: String = "…",
     ) {
         companion object {
             suspend fun read(c: Context): Status = withContext(Dispatchers.IO) {
@@ -168,107 +152,9 @@ class WatchActivity : ComponentActivity() {
                     shell = Shell.statusText(),
                     adbTcp = WatchAdb.tcpListening(),
                     metrics = Metrics.statusText(),
-                    key = try {
-                        DeviceKey.loadOrCreate(c).publicKeyLine()
-                    } catch (e: Exception) {
-                        "not usable: ${e.message}"
-                    },
                 )
             }
         }
-    }
-}
-
-/** One approval, full screen: what is asked, Approve (signed with the watch's key) or Deny. */
-class WatchApproveActivity : ComponentActivity() {
-    companion object {
-        private const val EXTRA_ID = "approval"
-
-        fun intent(c: Context, id: String): Intent = Intent(c, WatchApproveActivity::class.java)
-            .putExtra(EXTRA_ID, id)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-    }
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        WatchSide.start(this)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val id = intent.getStringExtra(EXTRA_ID).orEmpty()
-        setContent {
-            val inbox by WatchSide.inbox.collectAsState()
-            val approval = inbox.approvals.firstOrNull { it.id == id }
-            var busy by remember { mutableStateOf(false) }
-            var notice by remember { mutableStateOf<String?>(null) }
-            WatchScreen(if (approval == null) "Approval" else "Approve?") {
-                if (approval == null) {
-                    item { Line("This approval is no longer pending.") }
-                    return@WatchScreen
-                }
-                item { Line(at.quickme.prism.core.Text.visible(approval.title)) }
-                if (approval.source.isNotBlank()) item { Line(at.quickme.prism.core.Text.visible(approval.source), small = true) }
-                if (approval.summary.isNotBlank()) item { Line(at.quickme.prism.core.Text.visible(approval.summary), small = true) }
-                for (d in approval.details) {
-                    item { Line(d.label + ": " + at.quickme.prism.core.Text.visible(d.value, lines = d.lines), small = true) }
-                }
-                notice?.let { item { Line(it, small = true) } }
-                item {
-                    if (busy) {
-                        CircularProgressIndicator()
-                    } else {
-                        Button(
-                            onClick = {
-                                busy = true
-                                notice = null
-                                lifecycleScope.launch {
-                                    val error = approve(approval)
-                                    busy = false
-                                    if (error == null) finish() else notice = error
-                                }
-                            },
-                            label = { Text(approval.options.firstOrNull { it.decision == approval.decision }?.label ?: "Approve") },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                }
-                if (!busy && approval.options.any { it.decision == "decline" || it.decision == "cancel" }) item {
-                    OutlinedButton(
-                        onClick = {
-                            busy = true
-                            lifecycleScope.launch {
-                                val error = WatchSide.answer(this@WatchApproveActivity, approval, approve = false, signature = null)
-                                busy = false
-                                if (error == null) finish() else notice = error
-                            }
-                        },
-                        label = { Text("Deny") },
-                        colors = ButtonDefaults.outlinedButtonColors(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            }
-        }
-    }
-
-    /** Signs [approval] with the watch's key (only while it is unlocked) and sends it. */
-    private suspend fun approve(approval: Approval): String? {
-        val signature = withContext(Dispatchers.Default) {
-            try {
-                val key = DeviceKey.loadOrCreate(this@WatchApproveActivity)
-                val s = key.signature()
-                s.update(Approvals.signedData(approval))
-                kotlin.Result.success(Approvals.signature(key.point, s.sign()))
-            } catch (e: Exception) {
-                kotlin.Result.failure(e)
-            }
-        }
-        val armored = signature.getOrElse { e ->
-            return if (e is android.security.keystore.UserNotAuthenticatedException || e is java.security.InvalidKeyException) {
-                "Unlock the watch first."
-            } else {
-                "Signing failed: ${e.message}"
-            }
-        }
-        return WatchSide.answer(this, approval, approve = true, signature = armored)
     }
 }
 

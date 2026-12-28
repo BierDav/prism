@@ -53,16 +53,11 @@ Only the owner's inbox (`ereader/src/routes.rs`); everything else answers
 | `GET /v1/agents`, `POST /v1/agents`, `GET /v1/agents/{id}`, `GET …/activity`, `POST …/messages`, `POST …/stop` | Agents: list, start, follow, steer, stop |
 | `GET /v1/agent-options`, `GET /v1/projects` | |
 | `GET /v1/questions`, `POST /v1/questions/{id}/answer` | Agents' questions |
-| `GET /v1/approvals` | Read only |
 | `GET /v1/subscriptions` | Read only |
 | `GET /v1/machines`, `GET /v1/machines/metrics` | |
 
 Left out on purpose:
 
-- **Answering approvals.** The workers check an approval's signature against
-  the device's hardware key (`devices.<name>.key`), which the phone and the
-  Macs keep behind a fingerprint or Touch ID. A Kindle has neither, so it has
-  no key in the workers' config and shows approvals without acting on them.
 - **The phone's settings** (`/v1/android/settings`, which carry its tokens),
   the assistant's conversations, calls and presence: the phone's own.
 - **Writes** to subscriptions and the model settings.
@@ -80,8 +75,8 @@ Android and macOS. Overdub keeps [verified updates](client-updates.md) under
 `/var/local/prism`. If the library cannot load, KOReader uses its local
 formatting and logs the loader error. Restart KOReader to activate a patch.
 
-KOReader → Tools → **Prism**: counts of questions, alerts, agents and
-approvals, and from there:
+KOReader → Tools → **Prism**: counts of questions, alerts and
+agents, and from there:
 
 - **Questions**: each question of a request in turn (options as buttons,
   "Other…" for free text, multi-select as a checklist), then the answers.
@@ -91,8 +86,7 @@ approvals, and from there:
   (a follow-up), **Stop**, and its question if it asks one.
 - **New agent…**: on a reachable machine with T3, or wherever Prism picks
   (`target: "auto"`).
-- **Approvals** (read only) and **Machines** (reachability, CPU, memory,
-  disks).
+- **Machines** (reachability, CPU, memory, disks).
 
 Each action sends a fresh `requestId`; a `202` (no worker reachable) says the
 request is queued. Every text from the API is shown as plain text. A refresh

@@ -10,8 +10,6 @@ publish.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 chrono.workspace = true
 data-encoding = "2"
-ed25519-dalek = "2"
-p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 futures-util = "0.3"
 getrandom = "0.2"
 hex = "0.4"
@@ -47,15 +45,11 @@ chrono-tz = { workspace = true, optional = true }
 [features]
 default = ["scripts"]
 scripts = ["dep:rquickjs", "dep:chrono-tz"]
-# Test helpers for other crates (approvals::sshsig_testing).
-testing = []
 
 [dev-dependencies]
 rocky-prism = { path = "../rocky-prism", features = ["test-support"] }
 rocky-core = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.43" }
 axum = { version = "0.8", features = ["ws"] }
 http-body-util = "0.1"
-p256 = { version = "0.13", features = ["ecdsa"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

@@ -308,11 +308,11 @@ fn asks_owner(n: &Notification) -> bool {
 
 /// Whether a pending push still announces something true at `now`: at most
 /// [`PENDING_PUSH_MAX_AGE_SECS`] old (a question: whatever its age), and for
-/// a condition, the condition still holds: an approval or a question still
-/// open, an agent still running, a finished thread's turn neither taken back
+/// a condition, the condition still holds: a question still open, an agent
+/// still running, a finished thread's turn neither taken back
 /// (`thread.cleared`) nor superseded. A push of an event that ended something
-/// (an agent finished, an approval closed) is current for
-/// [`PENDING_EVENT_MAX_AGE_SECS`] only.
+/// (an agent finished) is current for [`PENDING_EVENT_MAX_AGE_SECS`] only.
+/// An approval, which only an older host still announces, never is.
 pub async fn still_current(
     client: &PrismClient,
     n: &Notification,
@@ -323,7 +323,7 @@ pub async fn still_current(
     }
     let id = n.key.split_once(':').map(|(_, id)| id).unwrap_or_default();
     Ok(match n.kind.as_str() {
-        "approval.pending" => client.get_open_approval(id).await?.is_some(),
+        "approval.pending" | "approval.closed" => false,
         "agent.question" => client.get_open_question(&n.question_id).await?.is_some(),
         "agent.started" => client
             .get_agent(&n.agent_id)

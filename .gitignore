@@ -11,6 +11,9 @@ local.properties
 /android/jniLibs/
 /android/live/echo/target/
 .kotlin/
+# The manifests of released builds are release assets.
+/android/overdub/
+/macos/overdub/
 
 /vendor/enriched-markdown/target/
 

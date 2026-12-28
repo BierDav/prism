@@ -1,0 +1,4 @@
+language = Objective-C
+package = sentry
+modules = Sentry Sentry.Swift
+compilerOpts = -fmodules

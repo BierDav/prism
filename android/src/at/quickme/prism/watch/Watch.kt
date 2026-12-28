@@ -6,18 +6,15 @@
 // (Link.kt), in three ways:
 //
 //  - Documents, which the phone writes when they change (PairSync.kt): the
-//    inbox (the phone's pending approvals and open T3 questions, each its own
-//    notification and screen on the watch), the server's agents, and the
+//    inbox (the open T3 questions, each its own notification and screen on
+//    the watch), the server's agents, and the
 //    settings the watch needs.
 //  - Tasks (PhoneTasks.kt): what the phone does for the watch, whether only it
-//    can or because it costs the watch's battery less. Answers to approvals
-//    and questions, an agent's latest steps, a reply or a stop, metrics, the
-//    shell server's signal, the check for an update. An approval approved on
-//    the watch is signed with the watch's own key (DeviceKey on a watch:
-//    StrongBox, usable only while the watch is unlocked, which it is only on
-//    the wrist), and the phone hands it to the workers as the watch's device
-//    (Settings.watchName, default david-watch), whose key they check it
-//    against (devices.david-watch.key).
+//    can or because it costs the watch's battery less. Answers to questions,
+//    which the phone hands to the workers as the watch's device
+//    (Settings.watchName, default david-watch), an agent's latest steps, a
+//    reply or a stop, metrics, the shell server's signal, the check for an
+//    update.
 //  - Live, while the owner waits at the watch: the assistant. The watch's
 //    button (VOICE_ASSIST) opens WatchAssistActivity, which streams the
 //    watch's mic to the phone (VOICE), whose dictation writes it down
@@ -38,7 +35,6 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.util.Log
 import at.quickme.prism.core.Wire
-import at.quickme.prism.shared.Approval
 import at.quickme.prism.shared.PairDocument
 import at.quickme.prism.shared.Question
 import kotlinx.serialization.Serializable
@@ -137,10 +133,7 @@ data class WatchPairing(val phase: String, val text: String = "", val open: Bool
 
 /** What waits for the owner on the phone, for the watch. */
 @Serializable
-data class Inbox(
-    val approvals: List<Approval> = emptyList(),
-    val questions: List<Question> = emptyList(),
-)
+data class Inbox(val questions: List<Question> = emptyList())
 
 /**
  * The phone's settings the watch needs itself: the relay, for the shell
@@ -155,14 +148,6 @@ data class WatchSettings(
     val deviceName: String = "",
     val adbKeys: String = "",
 )
-
-/**
- * An approval decided on the watch. [approve]: with [signature], the watch
- * key's SSHSIG over the approval as the inbox had it (Approvals.signedData);
- * else denied.
- */
-@Serializable
-data class ApprovalAnswer(val id: String, val approve: Boolean, val signature: String? = null)
 
 /** A question answered on the watch: an item's id to the chosen labels or one text. */
 @Serializable

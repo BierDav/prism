@@ -2,8 +2,7 @@
 // debug variant, signed with a debug key, so never on the enrolled phone),
 // which has no managed configuration and so reaches neither the relay nor Prism: the
 // Prism API answers from here (Sample.client, typed objects sent as the
-// server's JSON), and a sample approval can be raised (its
-// answer goes to the log). The real app never sees any of it. The previews
+// server's JSON). The real app never sees any of it. The previews
 // (android/previews) show the same data.
 
 package at.quickme.prism
@@ -21,8 +20,6 @@ import at.quickme.prism.shared.AgentOptions
 import at.quickme.prism.shared.ClusterInfo
 import at.quickme.prism.shared.AgentThread
 import at.quickme.prism.shared.Alert
-import at.quickme.prism.shared.Approval
-import at.quickme.prism.shared.ApprovalDetail
 import at.quickme.prism.shared.HostMetrics
 import at.quickme.prism.shared.HtmlEmbed
 import at.quickme.prism.shared.HostMetricsList
@@ -53,7 +50,6 @@ import at.quickme.prism.shared.SubscriptionList
 import at.quickme.prism.shared.SubscriptionNotice
 import at.quickme.prism.shared.SubscriptionTest
 import at.quickme.prism.shared.Urgency
-import at.quickme.prism.shared.ThreadLink
 import at.quickme.prism.ui.Health
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonElement
@@ -703,36 +699,6 @@ for (const day of plan.days) propose({ key: "alarm:" + day.date, title: "Get up"
             PrismResponse(404, buildJsonObject { put("error", "Sample data has no answer for ${r.method} $path.") }.toString())
         } else {
             PrismResponse(200, result.toString())
-        }
-    }
-
-    /** A sample approval from david-server, asked now: a deploy, or [long] a rebuild with a long command. */
-    internal fun approval(long: Boolean = false): Approval {
-        val now = now()
-        val id = java.util.UUID.randomUUID().toString().replace("-", "").take(16)
-        val thread = ThreadLink("9dd291d8-eb05", "thread:fix-412", "Fix #412 KubeNodeNotReady")
-        return if (long) {
-            Approval(
-                id, "Rebuild david-server", "david-server", now, now + 300,
-                summary = "Switches the host to the new configuration; the kubelet restarts with it.",
-                details = listOf(
-                    ApprovalDetail("Command", "nixos-rebuild switch --flake /home/owner/AgentWorkspaces/" +
-                        "selfhosted-platform#david-server --option substituters 'https://cache.nixos.org " +
-                        "https://nix-community.cachix.org' --show-trace", code = true),
-                    ApprovalDetail("Directory", "/home/owner/AgentWorkspaces/selfhosted-platform"),
-                ),
-                thread = thread,
-            )
-        } else {
-            Approval(
-                id, "Deploy main to the cluster", "david-server", now, now + 300,
-                summary = "The kubelet on this node lost its cgroup driver after the switch; the fix ships with main.",
-                details = listOf(
-                    ApprovalDetail("Change", "selfhosted-platform main, 3 commits ahead of production"),
-                    ApprovalDetail("Command", "argodeploy sync platform", code = true),
-                ),
-                thread = thread,
-            )
         }
     }
 

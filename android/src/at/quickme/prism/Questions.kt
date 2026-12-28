@@ -5,7 +5,6 @@
 // "Open in T3" the thread itself; it is answered with an option or in your
 // own words (POST /v1/questions/{id}/answer). A chat that started the
 // thread stays the assistant's and doesn't show it (ADR 0007).
-// Approvals are sticky notifications too (Approver), likewise.
 
 package at.quickme.prism
 

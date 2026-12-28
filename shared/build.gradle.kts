@@ -8,8 +8,8 @@ plugins {
 }
 
 overdub {
-    // Signature handling and the update trust anchor ship with the host.
-    keep = """SshSig\.kt|OverdubKey\.kt"""
+    // The update trust anchor ships with the host.
+    keep = """OverdubKey\.kt"""
 }
 
 kotlin {
@@ -39,8 +39,6 @@ kotlin {
                 api(libs.coroutines.core)
                 api(libs.serialization.json)
                 api(libs.ktor.client.core)
-                implementation(libs.ktor.client.contentNegotiation)
-                implementation(libs.ktor.serialization.json)
                 implementation(libs.atomicfu)
             }
         }

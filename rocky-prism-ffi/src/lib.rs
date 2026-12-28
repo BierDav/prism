@@ -3,7 +3,7 @@
 //! gobley's bindgen (`uniffi-bindgen/`) turns this into Kotlin Multiplatform
 //! sources for `shared/` (package `at.quickme.prism.rocky`): JNA on the JVM
 //! and Android, cinterop on Kotlin/Native. Every function here is a Kotlin
-//! `suspend fun` (an `async` function in Swift through PrismShared.framework).
+//! `suspend fun`.
 //!
 //! The futures run on this library's own tokio runtime, which Rocky and
 //! rocky-tcp need; Kotlin only polls a handle to them. Cancelling the
