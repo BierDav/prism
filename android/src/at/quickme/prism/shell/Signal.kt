@@ -108,7 +108,6 @@ internal object Signal {
         "100.64.1.29",   // cloud-node-3
         "100.64.1.46",  // cloud-node-4
         "100.64.1.210", // edge-node-1
-        "100.64.1.171", // ccs-contabo-1
     )
 
     /** discard: nothing listens, the node drops it. */
