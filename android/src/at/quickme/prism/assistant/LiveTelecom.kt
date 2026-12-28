@@ -9,8 +9,11 @@
 // mute in Live"). Without a call the tap is a media play/pause (LE Audio's
 // media control): it resumed the last player, whose focus ended Live.
 //
-// The call only carries state: Live keeps its own audio (LiveConversation),
-// its notification and its foreground service (LiveCall.kt). The call's
+// The call carries state: Live keeps its own audio (LiveConversation), its
+// notification and its foreground service (LiveCall.kt). But Telecom decides
+// where a call plays: without a headset on the earpiece, which on Android 17
+// outranks the speaker Live asks AudioManager for, so Live asks Telecom for
+// the speaker, too ([useSpeaker]). The call's
 // silence and Live's mute go together both ways; a disconnect from elsewhere
 // (a car, a watch, another call) ends Live. It can't be held, and Telecom
 // dials no phone call while it is up (it asks in a dialog whether to end it,
@@ -22,6 +25,7 @@ package at.quickme.prism.assistant
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -30,6 +34,7 @@ import android.util.Log
 import androidx.core.telecom.CallAttributesCompat
 import androidx.core.telecom.CallControlResult
 import androidx.core.telecom.CallControlScope
+import androidx.core.telecom.CallEndpointCompat
 import androidx.core.telecom.CallsManager
 import androidx.core.telecom.extensions.LocalCallSilenceExtension
 import at.quickme.prism.AudioContext
@@ -39,7 +44,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Live's call in Telecom while [LiveCall] runs one; does nothing before Android 14. Main thread. */
@@ -171,6 +180,7 @@ internal class LiveTelecom(
                 Log.i(TAG, "Live is a call in Telecom")
                 // Live's mute may have changed while the call came up.
                 silence.updateIsLocallySilenced(muted)
+                launch { useSpeaker() }
                 // Telecom's own mute, from a surface without the extension: Live follows it.
                 launch {
                     isMuted.collect { on ->
@@ -196,9 +206,42 @@ internal class LiveTelecom(
         onDisconnect()
     }
 
+    /**
+     * Keeps the call off the earpiece while the phone has only its own devices.
+     * A headset gets the call from Telecom, also one that connects later. One
+     * that just left may still be listed for a moment: hence the tries.
+     * Asked before the audio is on the earpiece, Android 17 refuses, and
+     * Telecom takes the next request only 3 s later.
+     */
+    private suspend fun CallControlScope.useSpeaker() {
+        val audio = context.getSystemService(AudioManager::class.java)
+        combine(currentCallEndpoint, availableEndpoints) { current, available ->
+            available.firstOrNull { it.type == CallEndpointCompat.TYPE_SPEAKER }
+                .takeIf { current.type == CallEndpointCompat.TYPE_EARPIECE }
+        }.collectLatest { speaker ->
+            if (speaker == null) return@collectLatest
+            // Cancelled once the call has left the earpiece.
+            repeat(SPEAKER_TRIES) {
+                delay(SPEAKER_RETRY_MS)
+                // (AudioService may hold its locks for a while: not on the main thread.)
+                val onEarpiece = withContext(Dispatchers.IO) {
+                    audio.communicationDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE &&
+                        AudioContext.handsetOnly(audio.availableCommunicationDevices)
+                }
+                // The request names no call: a late one would move the next call.
+                if (ended) return@collectLatest
+                if (onEarpiece) {
+                    Log.i(TAG, "Live's call to the speaker: ${requestEndpointChange(speaker)}")
+                }
+            }
+        }
+    }
+
     private companion object {
         const val TAG = "PrismLive"
         const val SCHEME = "prism"
         const val FINISH_MS = 3_000L
+        const val SPEAKER_TRIES = 20
+        const val SPEAKER_RETRY_MS = 250L
     }
 }
