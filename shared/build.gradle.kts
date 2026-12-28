@@ -9,7 +9,7 @@ plugins {
 
 overdub {
     // The update trust anchor ships with the host.
-    keep = """OverdubKey\.kt"""
+    keep = """Overdub(Key|Tracks)\.kt"""
 }
 
 kotlin {

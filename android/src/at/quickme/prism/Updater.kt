@@ -24,6 +24,8 @@ import android.content.pm.Signature
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import at.quickme.overdub.ui.TrackFeed
+import at.quickme.prism.shared.OverdubTracks
 import at.quickme.prism.watch.PhoneTasks
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
@@ -247,6 +249,14 @@ object Updater {
     /** The newest Overdub update for this APK, null if there is none. */
     internal fun overdubFile(c: Context): ByteArray? =
         get("$RELEASE_URL/overdub-${ownVersion(c)}.ovd", "application/octet-stream", 8 shl 20)
+
+    internal fun tracks(c: Context): TrackFeed {
+        val tracks = OverdubTracks("android-updates", "overdub-${ownVersion(c)}")
+        return TrackFeed(
+            list = { tracks.names(get(tracks.index, "application/json", 1 shl 20) ?: error("No Android release")) },
+            fetch = { get(tracks.download(it), "application/octet-stream", 8 shl 20) },
+        )
+    }
 
     /** Name and number, as in "2026.12 (412)". */
     fun versionText(c: Context): String =

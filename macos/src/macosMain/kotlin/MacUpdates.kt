@@ -6,17 +6,27 @@ package at.quickme.prism.mac
 import at.quickme.overdub.app.OverdubApp
 import at.quickme.overdub.ui.MacPreferences
 import at.quickme.overdub.ui.OverdubState
+import at.quickme.overdub.ui.TrackFeed
 import at.quickme.prism.shared.OVERDUB_KEY
+import at.quickme.prism.shared.OverdubTracks
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import platform.AppKit.NSApplication
 import platform.Foundation.NSBundle
+import platform.Foundation.NSFileManager
 
 private const val LARGEST_UPDATE = 8 shl 20
 
 object MacUpdates {
     val state: OverdubState by lazy {
-        OverdubState(OverdubApp, OVERDUB_KEY, version(), MacPreferences(), restart = ::restart, fetch = ::fetch)
+        val tracks = OverdubTracks("overdub", "mac-${OverdubApp.hostId}")
+        OverdubState(
+            OverdubApp, OVERDUB_KEY, version(), MacPreferences(), restart = ::restart,
+            tracks = TrackFeed(
+                list = { tracks.names(fetch(tracks.index) ?: error("No Mac release")) },
+                fetch = { fetch(tracks.download(it)) },
+            ),
+        ) { fetch("https://github.com/BierDav/prism/releases/download/overdub/mac-${OverdubApp.hostId}.ovd") }
     }
 
     /**
@@ -40,10 +50,23 @@ object MacUpdates {
             state.worked()
         }
         mainScope.launch { state.keepCurrent(isIdle = isIdle) }
+        mainScope.launch {
+            val inbox = "${Files.support}/dev-servers"
+            val files = NSFileManager.defaultManager
+            while (true) {
+                for (entry in files.contentsOfDirectoryAtPath(inbox, null).orEmpty().filterIsInstance<String>()) {
+                    if (!entry.endsWith(".key")) continue
+                    val path = "$inbox/$entry"
+                    val name = Files.text(path) ?: continue
+                    if (state.registerDevServer(entry.removeSuffix(".key"), name)) files.removeItemAtPath(path, null)
+                }
+                delay(3000)
+            }
+        }
     }
 
-    private suspend fun fetch(): ByteArray? {
-        val file = url("https://github.com/BierDav/prism/releases/download/overdub/mac-${OverdubApp.hostId}.ovd") ?: return null
+    private suspend fun fetch(address: String): ByteArray? {
+        val file = url(address) ?: return null
         val answer = http("GET", file)
         return when {
             answer.status == 404 -> null

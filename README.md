@@ -48,7 +48,7 @@ pinned by commit (`prism` in its `flake.nix`). It also uploads the phone's
 settings to the Prism workers (`android-publish --settings-only`) and enrolls
 the phone (`phone-enroll`). The Android app itself doesn't go through fleet:
 CI publishes a signed Overdub update on each compatible push to `main` and
-a signed native APK every night ([Android updates](docs/android-updates.md)).
+a signed APK on incompatible pushes and every night ([Android updates](docs/android-updates.md)).
 When `main` changes `cli/`, `macos/`, `overdub-ui/`, `shared/`, `android/`, the cargo
 workspace or `flake.*`, the
 `fleet-prism` CronJob in `selfhosted-platform` bumps that pin automatically

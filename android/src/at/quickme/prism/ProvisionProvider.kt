@@ -28,10 +28,13 @@ import android.content.pm.PackageManager
 import android.database.Cursor
 import android.net.Uri
 import android.os.Binder
+import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Log
 import at.quickme.prism.netbird.Netbird
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -148,9 +151,26 @@ class ProvisionProvider : ContentProvider() {
 
     override fun onCreate(): Boolean = true
 
-    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+    private fun requireAdb() {
         val uid = Binder.getCallingUid()
         if (uid != Process.SHELL_UID && uid != Process.ROOT_UID) throw SecurityException("only adb provisions Prism")
+    }
+
+    /** The caller must already have adb access. No exported link or network registration. */
+    override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
+        requireAdb()
+        if (method != "registerOverdub") return null
+        val app = context!!.applicationContext
+        val name = extras?.getString("name").orEmpty()
+        // Serialize simultaneous calls and UI selections. Never select a newly registered key.
+        val registered = runBlocking(Dispatchers.Main.immediate) {
+            app.overdub.registerDevServer(arg.orEmpty(), name)
+        }
+        return Bundle().apply { putBoolean("registered", registered) }
+    }
+
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+        requireAdb()
         val c = context!!.applicationContext
         val path = uri.path ?: ""
         try {

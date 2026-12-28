@@ -2,6 +2,7 @@ package at.quickme.overdub.ui
 
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import at.quickme.overdub.Module
@@ -9,6 +10,7 @@ import at.quickme.overdub.Overdub
 import at.quickme.overdub.OverdubHost
 import at.quickme.overdub.SignedUpdate
 import at.quickme.overdub.Updates
+import at.quickme.overdub.dev.DevStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -52,6 +54,7 @@ class OverdubState(
     private val preferences: OverdubPreferences,
     takesUpdates: Boolean = true,
     internal val restart: (() -> Unit)? = null,
+    internal val tracks: TrackFeed? = null,
     private val fetch: suspend () -> ByteArray?,
 ) {
     /** A build without Overdub has no ID. */
@@ -185,70 +188,137 @@ class OverdubState(
         isProblemSeen = true
     }
 
+    // --- Track picker ---
+
+    internal var available by mutableStateOf(emptyList<String>())
+        private set
+    internal var listing by mutableStateOf(false)
+        private set
+    internal var loading by mutableStateOf<String?>(null)
+        private set
+    internal var trackError by mutableStateOf<String?>(null)
+        private set
+    private var selection = 0
+
+    internal suspend fun refreshTracks() {
+        val feed = tracks ?: return
+        if (listing) return
+        listing = true
+        trackError = null
+        try {
+            available = withContext(Dispatchers.Default) { feed.list() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            trackError = "Could not list tracks. ${e.message.orEmpty()}"
+        } finally {
+            listing = false
+        }
+    }
+
+    /** Preview, never replace Main's signed update, sequence number or rollback history. */
+    internal suspend fun preview(name: String) {
+        val feed = tracks ?: return
+        if (name !in available) {
+            trackError = "This track is no longer available. Refresh GitHub tracks."
+            return
+        }
+        val request = ++selection
+        loading = name
+        trackError = null
+        try {
+            val track = withContext(Dispatchers.Default) {
+                val file = feed.fetch(name) ?: error("This track is no longer available")
+                val module = Overdub.open(file, publicKey, host)
+                Source.Track(name, module, SignedUpdate.of(file).order)
+            }
+            if (request != selection) return
+            val key = "track.${host.hostId}.$name"
+            check(track.publishedAt > 0 && track.publishedAt >= (preferences[key]?.toLongOrNull() ?: 0L)) {
+                "This track has an older update"
+            }
+            Overdub.liveProblem(track.module)?.let { error("Cannot switch while running because $it") }
+            preferences[key] = track.publishedAt.toString()
+            select(track)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (request == selection) trackError = "Could not open ${trackTitle(name)}. ${e.message.orEmpty()}"
+        } finally {
+            if (request == selection) loading = null
+        }
+    }
+
     // --- Live previews ---
 
-    internal val hasLive: Boolean get() = livePreview != null
-
-    /** The computer that built the app. It is the only one the app follows without being asked. */
-    internal val builder: Source.Computer? = if (hasLive) host.devServer?.let(::computerKey)?.let { Source.Computer(it) } else null
-
-    internal var computers by mutableStateOf(savedComputers())
+    internal var computers by mutableStateOf(
+        preferences[COMPUTERS].orEmpty().split(' ').filter(DEV_KEY::matches).distinct().map { Source.Computer(it) },
+    )
         private set
+
+    private val serverNames = mutableStateMapOf<String, String>()
 
     internal var snapshots by mutableStateOf(emptyList<Source.Snapshot>())
         private set
 
-    internal var source by mutableStateOf<Source>(if (preferences[LIVE] == null) builder ?: Source.Installed else Source.Installed)
+    internal var source by mutableStateOf<Source>(Source.Installed)
         private set
 
-    internal var status by mutableStateOf(LiveStatus.CONNECTING)
+    internal var status by mutableStateOf(DevStatus.CONNECTING)
         private set
 
     private var snapshotNumber = 0
 
-    private fun savedComputers(): List<Source.Computer> {
-        if (!hasLive) return emptyList()
-        val saved = preferences[COMPUTERS].orEmpty().split(' ').mapNotNull(::computerKey).map { Source.Computer(it) }
-        return (listOfNotNull(builder) + saved).distinct()
-    }
-
-    internal fun onStatus(new: LiveStatus) {
+    internal fun onStatus(new: DevStatus) {
         status = new
     }
 
-    /** Only the computer that built the app is chosen again at the next start. */
     internal fun select(new: Source) {
+        if (new is Source.Computer && new !in computers) return
+        if (new is Source.Snapshot && new !in snapshots) return
+        selection++
+        loading = null
+        trackError = null
         if (new == source) return
-        status = LiveStatus.CONNECTING
+        status = DevStatus.CONNECTING
         source = new
-        if (builder != null) preferences[LIVE] = if (new == builder) null else "off"
     }
 
-    /** False if [text] isn't the key or link of a computer. */
-    internal fun add(text: String): Boolean {
-        val computer = Source.Computer(computerKey(text) ?: return false)
+    /** Called on the UI thread after the platform has checked the caller's device access. */
+    fun registerDevServer(key: String, name: String): Boolean {
+        if (!SERVER_NAME.matches(name) || !DEV_KEY.matches(key)) return false
+        serverNames[key] = name
+        preferences["server.$key"] = name
+        val computer = Source.Computer(key)
         if (computer !in computers) keep(computers + computer)
         return true
     }
 
+    internal fun nameOf(computer: Source.Computer): String =
+        serverNames[computer.key] ?: preferences["server.${computer.key}"] ?: computer.shortKey
+
     internal fun canForget(old: Source): Boolean = when (old) {
-        Source.Installed -> false
-        is Source.Computer -> old != builder && old != source && old != (source as? Source.Snapshot)?.from
+        Source.Installed, is Source.Track -> false
+        is Source.Computer -> old != source && old != (source as? Source.Snapshot)?.from
         is Source.Snapshot -> old != source
     }
 
     internal fun forget(old: Source) {
         if (!canForget(old)) return
-        if (old is Source.Computer) keep(computers - old)
+        if (old is Source.Computer) {
+            keep(computers - old)
+            serverNames.remove(old.key)
+            preferences["server.${old.key}"] = null
+        }
         snapshots = snapshots.filterNot { it == old || it.from == old }
     }
 
     private fun keep(new: List<Source.Computer>) {
         computers = new
-        preferences[COMPUTERS] = (new - listOfNotNull(builder).toSet()).joinToString(" ") { it.key }.ifEmpty { null }
+        preferences[COMPUTERS] = new.joinToString(" ") { it.key }.ifEmpty { null }
     }
 
-    internal val canTakeSnapshot: Boolean get() = source is Source.Computer && status == LiveStatus.ACTIVE
+    internal val canTakeSnapshot: Boolean get() = source is Source.Computer && status == DevStatus.ACTIVE
 
     /** Keeps what the computer shows now, and shows that. Never on disk, as nobody has signed it. */
     internal fun takeSnapshot(module: Module? = Overdub.active) {
@@ -272,8 +342,8 @@ class OverdubState(
         const val NEXT = "next"
         const val RESTARTS = "restarts"
         const val BAR = "bar"
-        const val LIVE = "live"
-        const val COMPUTERS = "computers"
+        const val COMPUTERS = "registered"
+        val SERVER_NAME = Regex("[A-Za-z0-9][A-Za-z0-9._/-]{0,62}")
         const val MOST_SNAPSHOTS = 5
     }
 }

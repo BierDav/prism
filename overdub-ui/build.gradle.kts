@@ -10,16 +10,6 @@ plugins {
     id("com.android.kotlin.multiplatform.library")
 }
 
-// Follows `overdub dev`, which runs any code that a computer sends. Never in a release.
-val live = providers.gradleProperty("prism.live").orNull == "true"
-if (live) {
-    val release = Regex("(assemble|bundle|link|overdub)Release.*")
-    gradle.taskGraph.whenReady {
-        val wrong = allTasks.firstOrNull { release.matches(it.name) }
-        check(wrong == null) { "$wrong is for a release, which must not have -Pprism.live=true" }
-    }
-}
-
 kotlin {
     jvm { compilerOptions.jvmTarget = JvmTarget.JVM_21 }
     android {
@@ -32,10 +22,9 @@ kotlin {
     compilerOptions { allWarningsAsErrors = true }
     sourceSets {
         commonMain {
-            kotlin.srcDir(if (live) "src/live/kotlin" else "src/release/kotlin")
             dependencies {
                 api(overdubLibs.runtime)
-                if (live) implementation(overdubLibs.dev)
+                implementation(overdubLibs.dev)
                 api(libs.compose.mp.runtime)
                 implementation(libs.compose.mp.foundation)
                 implementation(libs.compose.mp.material3)
