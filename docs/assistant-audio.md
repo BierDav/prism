@@ -126,7 +126,9 @@ if the session takes it up, `live_mode` tells it that Live is on already.
 You can mute and unmute the microphone in words too: "Mute the microphone",
 "Mute Live". Level 1 leaves that to the assistant, which calls
 `set_microphone_mute` (`LiveCall.askMute`), as do Live's tasks and
-gpt-realtime (`LiveConversation.muteAsked`). It does what the button does, so
+gpt-realtime (`LiveConversation.muteAsked`). GPT-Live hands on
+a spoken "mute" but only goes quiet at a typed one, so Live does that itself
+(`LiveMode.asksMute`). It does what the button does, so
 Live goes on speaking ("Muting" below). "Start Live and mute it" starts Live
 muted, in one call (`live_mode` with `muted`), so that a turn that fails halfway
 opens no microphone: no session and no microphone until you unmute. A muted Live can't hear
