@@ -14,8 +14,7 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- The assistant overlay's camera in its + menu (AssistCamera.kt); granted by Prism itself as the Device Owner. -->
     <uses-permission android:name="android.permission.CAMERA" />
-    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
-    <!-- Approvals and a ringing subscription full screen (Approver.kt, RingActivity.kt); since
+    <!-- A ringing subscription full screen (RingActivity.kt); since
          Android 14 an app op, which Prism allows itself through the shell (Ringer.ensureAccess). -->
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -188,13 +187,6 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".ApproveActivity"
-            android:exported="false"
-            android:launchMode="singleTop"
-            android:excludeFromRecents="true"
-            android:showWhenLocked="true"
-            android:turnScreenOn="true" />
         <!-- A subscription that rings (RingActivity.kt): over the lock screen, screen on. -->
         <activity
             android:name=".RingActivity"
@@ -508,15 +500,6 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity
-            android:name=".watch.WatchApproveActivity"
-            android:exported="false"
-            android:theme="@android:style/Theme.DeviceDefault"
-            android:taskAffinity="at.quickme.prism.watch"
-            android:excludeFromRecents="true"
-            android:launchMode="singleTop"
-            android:showWhenLocked="false"
-            android:turnScreenOn="true" />
         <activity
             android:name=".watch.WatchQuestionActivity"
             android:exported="false"

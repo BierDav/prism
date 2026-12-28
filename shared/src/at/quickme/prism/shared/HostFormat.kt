@@ -2,13 +2,10 @@
 // /v1/machines/metrics): sizes, rates, shares and uptimes, short enough for a
 // phone's row.
 
-@file:OptIn(kotlin.experimental.ExperimentalObjCRefinement::class)
-
 package at.quickme.prism.shared
 
 import kotlin.math.abs
 import kotlin.math.roundToLong
-import kotlin.native.HiddenFromObjC
 
 object HostFormat {
     private val UNITS = listOf("B", "KB", "MB", "GB", "TB", "PB")
@@ -25,8 +22,6 @@ object HostFormat {
         return (if (n < 0) "-" else "") + text + " " + UNITS[unit]
     }
 
-    /** For Kotlin callers with a Long; Swift has the Double one. */
-    @HiddenFromObjC
     fun bytes(n: Long): String = bytes(n.toDouble())
 
     /** Bytes per second: "1.2 MB/s". */

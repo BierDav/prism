@@ -81,7 +81,7 @@ On a Mac, prism pubkey | self-test | sign | preview run the Prism app
 (PRISM_APP, default /Applications/Prism.app/Contents/MacOS/Prism).
 "#;
 
-/// The Prism app's own subcommands (macos/main.swift).
+/// The Prism app's own subcommands (macos/src/macosMain/kotlin/Main.kt).
 const APP_COMMANDS: [&str; 4] = ["pubkey", "self-test", "sign", "preview"];
 
 /// Where fleet installs the Mac app (traits/prism).

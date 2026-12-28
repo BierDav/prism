@@ -404,7 +404,7 @@ async fn a_buffer_overflow_between_polls_is_a_gap() {
 /// workspace T3 couldn't prepare.
 #[tokio::test]
 async fn a_failed_workspace_preparation_is_retried_as_t3s_own_button_does() {
-    use crate::approvals::tests::mock_t3;
+    use crate::t3_rpc::mock_t3;
     let r = rig().await;
     let phone = r.phone();
     let retry = |id: &str| json!({"requestId": id});

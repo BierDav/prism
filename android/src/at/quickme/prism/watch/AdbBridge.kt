@@ -70,7 +70,7 @@ object AdbBridge {
     @JvmStatic
     @Synchronized
     fun start(c: Context) {
-        if (started || Watch.on(c) || at.quickme.prism.DeviceKey.tv(c)) return
+        if (started || Watch.on(c) || at.quickme.prism.Tv.on(c)) return
         started = true
         val app = c.applicationContext
         at.quickme.prism.netbird.Netbird.listen(Runnable { follow() })

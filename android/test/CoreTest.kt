@@ -1,11 +1,9 @@
-// The Android app's core on a plain JVM: showing untrusted text, the pairing
-// code the owner types for the cluster. (SSHSIG,
-// approvals and host formatting are shared/'s, checked there.)
+// The Android app's core on a plain JVM: the pairing code the owner types for
+// the cluster. (Host formatting is shared/'s, checked there.)
 //
 //   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
 import at.quickme.prism.core.ShellPairing
-import at.quickme.prism.core.Text
 
 private var failed = 0
 
@@ -15,11 +13,6 @@ private fun check(ok: Boolean, what: String) {
 }
 
 internal fun coreChecks() {
-    // --- Untrusted text ---
-    check(Text.visible("a\u0007b") == "a\\x07b", "visible escapes a bell")
-    check(Text.visible("a\u202eb") == "a\\u{202e}b", "visible escapes a bidi override")
-    check(Text.visible("x\ny") == "x\\x0ay" && Text.visible("x\ny", lines = true) == "x\ny", "line breaks only for code")
-
     // --- Pairing the cluster's adb key (shell/Pairing.kt) ---
     check(ShellPairing.code("123456") == "123456", "a six-digit code")
     check(ShellPairing.code(" 123 456\n") == "123456" && ShellPairing.code("123-456") == "123456", "spaces and dashes dropped")

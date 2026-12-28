@@ -1,0 +1,7 @@
+package = prism.aesgcm
+linkerOpts = -framework CryptoKit -L/usr/lib/swift
+---
+#include <stdbool.h>
+// AesGcm.swift
+long prism_gcm(bool is_sealing, const unsigned char *key, const unsigned char *nonce, unsigned char type,
+               const unsigned char *data, long size, unsigned char *out);

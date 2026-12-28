@@ -41,7 +41,7 @@ impl FakeHealth {
         let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let scans: Arc<Mutex<Vec<String>>> = Arc::default();
         let runs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(
-            ["launches", "fixes", "questions", "approvals"]
+            ["launches", "fixes", "questions"]
                 .map(String::from)
                 .to_vec(),
         ));

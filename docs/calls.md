@@ -39,7 +39,7 @@ It runs the call bridge as the shell user instead, which holds
   the Mac says so (`TelecomManager`), and while the call is on the Mac it
   carries the call's audio both ways, over Bluetooth when it can (below).
   When the call ends it exits.
-- **Mac** (`macos/PhoneCalls.swift`, `macos/CallPanel.swift`): Prism for
+- **Mac** (`macos/src/macosMain/kotlin/calls/`): Prism for
   macOS advertises an L2CAP channel for the phone over Bluetooth and
   listens on TCP port 47470, shows the panel, and plays
   and records the call through the Mac's speakers and microphone with

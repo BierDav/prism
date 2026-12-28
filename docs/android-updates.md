@@ -15,6 +15,9 @@ native libraries and assets differ.
 - Each push to `main` builds a cumulative patch against the current signed
   APK. Devices can skip intermediate patches. Returning to the original
   Kotlin code publishes an empty signed patch to clear the previous one.
+- An update is compiled from the whole app, and `overdub publish` keeps only what
+  a build needs. So a class that can't be in an update at all blocks every
+  update, until its file is in `keep` in `android/build.gradle.kts`.
 - Overdub can change Kotlin functions in `:android` and `:shared`. Changes to native code,
   dependencies, resources, other modules, the updater itself and changes the
   plugin refuses wait for the next APK. The workflow records the reason.
@@ -35,7 +38,8 @@ Prism checks for a patch at startup and in the regular update check. Overdub
 verifies the signature, host ID and sequence number, then applies the patch
 at the next process start. It rolls back after a failed launch. Background
 starts do not count as UI launches. Prism marks a launch successful five
-seconds after an activity resumes. An APK update replaces the native host.
+seconds after an activity resumes. A bar above the app says when an update is
+ready, and **Phone > Updates** opens [Overdub's page](../overdub-ui/README.md). An APK update replaces the native host.
 Check logcat under `PrismUpdate` for download and rollback messages.
 
 The `android-release` environment is restricted to `main`. It holds the APK
@@ -47,7 +51,7 @@ signed channels while allowing unsigned native builds.
 ## Check a change locally
 
 Use a fresh version number for each host. The manifest is kept under
-`android/build/overdub/releases/<versionCode>`. A clean removes it.
+`android/overdub/<versionCode>`, which Git ignores.
 
 ```sh
 python3 -I android/build.py --overdub --version-code 101
@@ -56,6 +60,6 @@ python3 -I android/build.py --overdub --version-code 101
 overdub inspect android/build/overdub/patch/android/update.ovd
 ```
 
-The [Overdub CLI](https://github.com/BierDav/overdub/releases/tag/v0.1.0-beta.2)
-must match the plugin in `build.gradle.kts`. Overdub is experimental.
+The [Overdub CLI](https://github.com/BierDav/overdub/releases/tag/v0.1.0-beta.5)
+must match `gradle/overdub.settings.gradle.kts`. Overdub is experimental.
 The signed release APK remains the recovery path.

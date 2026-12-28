@@ -38,7 +38,8 @@ key=$(mktemp)
 trap 'rm -f "$key"' EXIT
 printf '%s' "$OVERDUB_KEY" > "$key"
 unset OVERDUB_KEY
-overdub-cli-0.1.0-beta.2/bin/overdub publish update.ovd --key "$key" --to site
-mv site/*/*.ovd "$asset"
+overdub-cli/bin/overdub publish update.ovd --key "$key" --to site
+# The same file also has a name with its hash.
+mv site/*/current.ovd "$asset"
 test "$(stat -c %s "$asset")" -le 8388608
 gh release upload "$tag" "$asset#$label" --clobber -R "$GITHUB_REPOSITORY"

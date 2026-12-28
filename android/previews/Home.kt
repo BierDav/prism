@@ -43,17 +43,15 @@ import at.quickme.prism.Sample
 import at.quickme.prism.SubscriptionsContent
 import at.quickme.prism.SubscriptionsState
 import at.quickme.prism.Tab
-import at.quickme.prism.shared.Approval
 import at.quickme.prism.ui.Appearance
 
-/** The main screen on [tab] with the sample data; [pending] approvals and [questions] in its badges and subtitle. */
+/** The main screen on [tab] with the sample data; [questions] in its badges and subtitle. */
 @Composable
 internal fun SampleHome(
     tab: Tab,
     alerts: AlertsState = remember { sampleAlerts() },
     /** An alert open beside the list (Sample.alerts' ids). */
     alert: Long? = null,
-    pending: List<Approval> = emptyList(),
     questions: QuestionsState = remember { QuestionsState() },
     enrolled: Boolean = true,
     subscriptions: SubscriptionsState = remember { sampleSubscriptions() },
@@ -61,7 +59,7 @@ internal fun SampleHome(
     val machines = remember { sampleMachines() }
     val nav = remember { HomeNav(HomeNav.start(tab)).apply { alert?.let(::openAlert) } }
     HomeScaffold(
-        nav, alerts, pending, questions,
+        nav, alerts, questions,
         subscriptions = subscriptions,
         snackbar = remember { SnackbarHostState() },
         tabContent = { t, padding -> SampleTab(t, padding, alerts, machines, subscriptions, enrolled, nav.alert) },
@@ -90,14 +88,13 @@ private fun SampleTab(
         )
         Tab.Phone -> PhoneContent(
             padding, remember { Sample.phoneStatus("vps-falkenstein") }, "1.0 (1)",
-            onNetbird = {}, onCheckUpdates = {}, onRelease = {},
+            onNetbird = {}, onCheckUpdates = {}, onOverdub = {}, onRelease = {},
             models = {
                 ModelsContent(
                     ModelsState("claude-opus-5-5(low)", "", published = "", available = Sample.MODELS),
                     onPick = { _, _ -> }, onReload = {},
                 )
             },
-            deviceKey = remember { sampleDeviceKey() },
         )
     }
 }

@@ -1,6 +1,5 @@
 //! Phase 3 Rocky tables and typed client API:
 //! - T3 MCP sessions (`t3_sessions`) and client sessions (`t3_client_sessions`)
-//! - Approvals (`approvals`, `approval_answers`)
 //! - Questions (`questions`, `question_answers`)
 //! - Agents (`agents`, `agent_requests`, `agent_messages`, `agent_activity`)
 //! - Machines, projects, settings, and Android releases
@@ -61,36 +60,6 @@ pub struct T3ClientSessionRow {
     pub token: String,
     pub environment_id: String,
     pub expires_at: i64,
-}
-
-// ---------------------------------------------------------------------------
-// Approvals
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ApprovalRow {
-    pub approval_id: String,
-    pub machine: String,
-    pub thread_id: String,
-    pub request_id: String,
-    pub payload: String,
-    pub state: String,
-    pub created_at: i64,
-    pub updated_at: i64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ApprovalAnswerRow {
-    pub request_id: String,
-    pub approval_id: String,
-    pub message: String,
-    pub signature: String,
-    pub requested_by: String,
-    pub requested_at: i64,
-    pub claimed_by: Option<String>,
-    pub claimed_at: Option<i64>,
-    pub done_at: Option<i64>,
-    pub error: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -253,7 +222,8 @@ pub const ATTACHMENT_IMAGE: &str = "image";
 /// [`MAX_FILE_ATTACHMENT_BYTES`]).
 pub const ATTACHMENT_FILE: &str = "file";
 /// The images T3 takes as type [`ATTACHMENT_IMAGE`].
-pub const IMAGE_ATTACHMENT_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/webp", "image/gif"];
+pub const IMAGE_ATTACHMENT_TYPES: [&str; 4] =
+    ["image/jpeg", "image/png", "image/webp", "image/gif"];
 /// The largest [`ATTACHMENT_IMAGE`] T3 takes: 10 MB.
 pub const MAX_IMAGE_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
 /// The largest [`ATTACHMENT_FILE`] T3 takes: 50 MB.
@@ -323,7 +293,6 @@ pub struct RequestOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestTable {
     AlertActions,
-    ApprovalAnswers,
     QuestionAnswers,
     AgentRequests,
     AgentMessages,
@@ -333,7 +302,6 @@ impl RequestTable {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::AlertActions => "alert_actions",
-            Self::ApprovalAnswers => "approval_answers",
             Self::QuestionAnswers => "question_answers",
             Self::AgentRequests => "agent_requests",
             Self::AgentMessages => "agent_messages",
@@ -480,71 +448,47 @@ impl PrismClient {
         Ok(held)
     }
 
-    /// Forgets finished requests and closed approvals and questions older
-    /// than `keep_secs` (leader only), so these replicated tables, which
-    /// every phone and Mac holds, don't grow without bound. A device retrying
-    /// a request after that long writes a new one.
+    /// Forgets finished requests and closed questions older than `keep_secs`
+    /// (leader only), so these replicated tables, which every phone and Mac
+    /// holds, don't grow without bound. A device retrying a request after
+    /// that long writes a new one. Nothing uses `approvals` and
+    /// `approval_answers` any more, so whatever an older version left there goes.
     ///
     /// Checks each table before opening a write transaction so an empty prune
     /// emits no Rocky frames across the six scopes.
     pub async fn prune_phase3(&self, now: i64, keep_secs: i64) -> Result<(), PrismError> {
+        const DONE: &str = "done_at IS NOT NULL AND done_at < ?";
         let before = now - keep_secs;
         let _guard = self.alerts_lock.lock().await;
-        let mut req_tables = Vec::new();
-        for table in [
-            "approval_answers",
-            "question_answers",
-            "agent_requests",
-            "agent_messages",
+        let mut stale = Vec::new();
+        for (table, old) in [
+            ("question_answers", DONE),
+            ("agent_requests", DONE),
+            ("agent_messages", DONE),
+            ("questions", "state != 'open' AND updated_at < ?"),
+            ("approvals", "updated_at < ?"),
+            ("approval_answers", "requested_at < ?"),
         ] {
             let mut rows = self
                 .db
                 .query(
-                    &format!(
-                        "SELECT 1 FROM {table} WHERE done_at IS NOT NULL AND done_at < ? LIMIT 1"
-                    ),
+                    &format!("SELECT 1 FROM {table} WHERE {old} LIMIT 1"),
                     params![before],
                 )
                 .await
                 .map_err(storage_err)?;
             if rows.next().await.map_err(storage_err)?.is_some() {
-                req_tables.push(table);
+                stale.push((table, old));
             }
         }
-        let mut item_tables = Vec::new();
-        for table in ["approvals", "questions"] {
-            let mut rows = self
-                .db
-                .query(
-                    &format!(
-                        "SELECT 1 FROM {table} WHERE state != 'open' AND updated_at < ? LIMIT 1"
-                    ),
-                    params![before],
-                )
-                .await
-                .map_err(storage_err)?;
-            if rows.next().await.map_err(storage_err)?.is_some() {
-                item_tables.push(table);
-            }
-        }
-        if req_tables.is_empty() && item_tables.is_empty() {
+        if stale.is_empty() {
             return Ok(());
         }
         self.db
             .write(async move |tx| {
-                for table in req_tables {
-                    tx.execute(
-                        &format!("DELETE FROM {table} WHERE done_at IS NOT NULL AND done_at < ?"),
-                        params![before],
-                    )
-                    .await?;
-                }
-                for table in item_tables {
-                    tx.execute(
-                        &format!("DELETE FROM {table} WHERE state != 'open' AND updated_at < ?"),
-                        params![before],
-                    )
-                    .await?;
+                for (table, old) in stale {
+                    tx.execute(&format!("DELETE FROM {table} WHERE {old}"), params![before])
+                        .await?;
                 }
                 Ok::<_, rocky_sdk::Error>(())
             })
@@ -773,295 +717,6 @@ impl PrismClient {
             by_machine.entry(item.machine.clone()).or_insert(item);
         }
         Ok(by_machine.into_values().collect())
-    }
-
-    // --- Approvals ---
-
-    /// Inserts or re-opens an approval. Returns `true` if it was newly opened.
-    pub async fn upsert_open_approval(&self, row: &ApprovalRow) -> Result<bool, PrismError> {
-        let _guard = self.alerts_lock.lock().await;
-        let mut existing = self
-            .db
-            .query(
-                "SELECT state FROM approvals WHERE approval_id = ?",
-                params![row.approval_id.clone()],
-            )
-            .await
-            .map_err(storage_err)?;
-        if let Some(first) = existing.next().await.map_err(storage_err)? {
-            let state = col_str(&first, "state");
-            drop(existing);
-            if state == "open" {
-                return Ok(false);
-            }
-            if state == "closed" {
-                self.exec_one(
-                    "UPDATE approvals SET state = 'open', payload = ?, updated_at = ? WHERE approval_id = ?",
-                    params![row.payload.clone(), row.updated_at, row.approval_id.clone()],
-                )
-                .await?;
-                return Ok(true);
-            }
-            return Ok(false);
-        }
-        drop(existing);
-        self.insert_one(
-            "approvals",
-            "INSERT INTO approvals (id, approval_id, machine, thread_id, request_id, payload, state, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)",
-            params![
-                row.approval_id.clone(),
-                row.machine.clone(),
-                row.thread_id.clone(),
-                row.request_id.clone(),
-                row.payload.clone(),
-                row.created_at,
-                row.updated_at,
-            ],
-        )
-        .await?;
-        Ok(true)
-    }
-
-    fn row_to_approval(r: &Row) -> ApprovalRow {
-        ApprovalRow {
-            approval_id: col_str(r, "approval_id"),
-            machine: col_str(r, "machine"),
-            thread_id: col_str(r, "thread_id"),
-            request_id: col_str(r, "request_id"),
-            payload: col_str(r, "payload"),
-            state: col_str(r, "state"),
-            created_at: col_i64(r, "created_at"),
-            updated_at: col_i64(r, "updated_at"),
-        }
-    }
-
-    pub async fn list_open_approvals(
-        &self,
-        machine: Option<&str>,
-    ) -> Result<Vec<ApprovalRow>, PrismError> {
-        let mut rows = match machine {
-            Some(m) => {
-                self.db
-                    .query(
-                        "SELECT approval_id, machine, thread_id, request_id, payload, state, created_at, updated_at
-                         FROM approvals WHERE state = 'open' AND machine = ? ORDER BY created_at ASC, approval_id ASC",
-                        params![m],
-                    )
-                    .await
-                    .map_err(storage_err)?
-            }
-            None => {
-                self.db
-                    .query(
-                        "SELECT approval_id, machine, thread_id, request_id, payload, state, created_at, updated_at
-                         FROM approvals WHERE state = 'open' ORDER BY created_at ASC, approval_id ASC",
-                        params![],
-                    )
-                    .await
-                    .map_err(storage_err)?
-            }
-        };
-        let mut seen = BTreeMap::new();
-        while let Some(r) = rows.next().await.map_err(storage_err)? {
-            let item = Self::row_to_approval(&r);
-            seen.entry(item.approval_id.clone()).or_insert(item);
-        }
-        Ok(seen.into_values().collect())
-    }
-
-    pub async fn get_open_approval(
-        &self,
-        approval_id: &str,
-    ) -> Result<Option<ApprovalRow>, PrismError> {
-        let mut rows = self
-            .db
-            .query(
-                "SELECT approval_id, machine, thread_id, request_id, payload, state, created_at, updated_at
-                 FROM approvals WHERE approval_id = ? AND state = 'open' LIMIT 1",
-                params![approval_id],
-            )
-            .await
-            .map_err(storage_err)?;
-        Ok(rows
-            .next()
-            .await
-            .map_err(storage_err)?
-            .map(|r| Self::row_to_approval(&r)))
-    }
-
-    /// Reads an approval row regardless of its current `state`.
-    pub async fn get_approval(&self, approval_id: &str) -> Result<Option<ApprovalRow>, PrismError> {
-        let mut rows = self
-            .db
-            .query(
-                "SELECT approval_id, machine, thread_id, request_id, payload, state, created_at, updated_at
-                 FROM approvals WHERE approval_id = ? LIMIT 1",
-                params![approval_id],
-            )
-            .await
-            .map_err(storage_err)?;
-        Ok(rows
-            .next()
-            .await
-            .map_err(storage_err)?
-            .map(|r| Self::row_to_approval(&r)))
-    }
-
-    /// Atomically transitions an approval from `from_state` to `to_state`
-    /// inside a single `db.write` transaction, returning `true` only if a row
-    /// actually changed.
-    pub async fn transition_approval_state(
-        &self,
-        approval_id: &str,
-        from_state: &str,
-        to_state: &str,
-        now: i64,
-    ) -> Result<bool, PrismError> {
-        let approval_id = approval_id.to_owned();
-        let from_state = from_state.to_owned();
-        let to_state = to_state.to_owned();
-        let changed = self
-            .db
-            .write(async move |tx| {
-                tx.execute(
-                    "UPDATE approvals SET state = ?, updated_at = ? WHERE approval_id = ? AND state = ?",
-                    params![to_state, now, approval_id, from_state],
-                )
-                .await
-            })
-            .await
-            .map_err(storage_err)?;
-        Ok(changed > 0)
-    }
-
-    pub async fn close_approval(
-        &self,
-        approval_id: &str,
-        state: &str,
-        now: i64,
-    ) -> Result<(), PrismError> {
-        let _guard = self.alerts_lock.lock().await;
-        self.exec_one(
-            "UPDATE approvals SET state = ?, updated_at = ? WHERE approval_id = ? AND state = 'open'",
-            params![state, now, approval_id],
-        )
-        .await
-    }
-
-    pub async fn request_approval_answer(
-        &self,
-        request_id: &str,
-        approval_id: &str,
-        message: &str,
-        signature: &str,
-        requested_by: &str,
-        now: i64,
-    ) -> Result<(), PrismError> {
-        let _guard = self.alerts_lock.lock().await;
-        // The same request ID (a device retrying) is written once.
-        if self.request_exists("approval_answers", request_id).await? {
-            return Ok(());
-        }
-        let claim = self
-            .approval_answer_host(approval_id, now)
-            .await?
-            .map(|h| crate::host_claim(&h.machine));
-        let (claimed_by, claimed_at) = crate::hosts::claim_columns(claim, now);
-        self.insert_one(
-            "approval_answers",
-            "INSERT INTO approval_answers (id, request_id, approval_id, message, signature, requested_by, requested_at, claimed_by, claimed_at, done_at, error)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
-            params![
-                request_id,
-                approval_id,
-                message,
-                signature,
-                requested_by,
-                now,
-                claimed_by,
-                claimed_at,
-                SqlValue::Null,
-            ],
-        )
-        .await
-    }
-
-    pub async fn claimable_approval_answers(
-        &self,
-        stale_before: i64,
-    ) -> Result<Vec<ApprovalAnswerRow>, PrismError> {
-        self.claimable_approval_answers_for(stale_before, "").await
-    }
-
-    /// [`PrismClient::claimable_approval_answers`], plus the rows `own` (a `host:` or `device:`
-    /// claim) unacknowledged or stale: a runner
-    /// that crashed mid-answer retries its own claims after the claim
-    /// timeout. Others' `host:` and `device:` claims stay theirs.
-    pub async fn claimable_approval_answers_for(
-        &self,
-        stale_before: i64,
-        own: &str,
-    ) -> Result<Vec<ApprovalAnswerRow>, PrismError> {
-        let mut rows = self
-            .db
-            .query(
-                "SELECT request_id, approval_id, message, signature, requested_by, requested_at, claimed_by, claimed_at, done_at, error
-                 FROM approval_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'host:%') OR (claimed_by = ? AND (claimed_at <= requested_at OR claimed_at < ?)))
-                 ORDER BY requested_at ASC",
-                params![stale_before, own, stale_before],
-            )
-            .await
-            .map_err(storage_err)?;
-        let mut out = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        while let Some(r) = rows.next().await.map_err(storage_err)? {
-            if !seen.insert(col_str(&r, "request_id")) {
-                continue;
-            }
-            out.push(ApprovalAnswerRow {
-                request_id: col_str(&r, "request_id"),
-                approval_id: col_str(&r, "approval_id"),
-                message: col_str(&r, "message"),
-                signature: col_str(&r, "signature"),
-                requested_by: col_str(&r, "requested_by"),
-                requested_at: col_i64(&r, "requested_at"),
-                claimed_by: col_opt_str(&r, "claimed_by"),
-                claimed_at: col_opt_i64(&r, "claimed_at"),
-                done_at: col_opt_i64(&r, "done_at"),
-                error: col_str(&r, "error"),
-            });
-        }
-        Ok(out)
-    }
-
-    /// Claims a request for `worker` (leader only), as `claim_alert_action`
-    /// does: true when the worker now holds it, i.e. it was unclaimed, its
-    /// claim went stale, or it was already this worker's, and it is not done.
-    pub async fn claim_approval_answer(
-        &self,
-        request_id: &str,
-        worker: &str,
-        now: i64,
-        stale_before: i64,
-    ) -> Result<bool, PrismError> {
-        self.claim_request("approval_answers", request_id, worker, now, stale_before)
-            .await
-    }
-
-    pub async fn finish_approval_answer(
-        &self,
-        request_id: &str,
-        worker: &str,
-        now: i64,
-        error: &str,
-    ) -> Result<(), PrismError> {
-        let _guard = self.alerts_lock.lock().await;
-        self.exec_one(
-            "UPDATE approval_answers SET done_at = ?, error = ? WHERE request_id = ? AND claimed_by = ? AND done_at IS NULL",
-            params![now, error, request_id, worker],
-        )
-        .await
     }
 
     // --- Questions ---

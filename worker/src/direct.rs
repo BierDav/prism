@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 /// The `settings` key of the config the leader publishes for hosts and devices.
 pub const CONFIG_SETTING: &str = "t3.config";
 const SESSION_PREFIX: &str = "t3.device.";
-/// A T3 client API session: reads threads and answers approvals.
+/// A T3 client API session: reads and operates threads.
 pub const KIND_CLIENT: &str = "client";
 /// A T3 MCP session with full access: what the workers launch with.
 pub const KIND_MCP: &str = "mcp";
@@ -203,7 +203,7 @@ pub(crate) async fn verify_host_session(
             "The machine's T3 did not answer.".to_string(),
         )
     };
-    let rpc = crate::approvals::T3Rpc::new(&reach, token);
+    let rpc = crate::t3_rpc::T3Rpc::new(&reach, token);
     let desc: EnvDesc = rpc
         .get("/.well-known/t3/environment")
         .await

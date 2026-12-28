@@ -3,8 +3,8 @@
 //! through sync. A task on the worker's replica stands in for the leader.
 
 use rocky_prism::{
-    AGENT_STOP, AgentRow, AlertActionOutcome, ApprovalRow, MachineRow, PrismClient, ProjectIconRow,
-    QuestionRow, RunningThreadRow,
+    AGENT_STOP, AgentRow, AlertActionOutcome, MachineRow, PrismClient, ProjectIconRow, QuestionRow,
+    RunningThreadRow,
 };
 use rocky_prism_ffi::{ApiRequest, Replica, open_provisioned_replica};
 use rocky_sdk::Network;
@@ -202,28 +202,6 @@ async fn lead(worker: Arc<PrismClient>, running: Arc<AtomicBool>, seen: Seen) {
                 .await
                 .expect("finish");
         }
-        for a in worker
-            .claimable_approval_answers(t - 300)
-            .await
-            .expect("approvals")
-        {
-            if !worker
-                .claim_approval_answer(&a.request_id, WORKER, t, t - 300)
-                .await
-                .expect("claim")
-            {
-                continue;
-            }
-            note(
-                "approval_answers",
-                &a.request_id,
-                format!("{}:{}:{}", a.requested_by, a.signature, a.message),
-            );
-            worker
-                .finish_approval_answer(&a.request_id, WORKER, t, "")
-                .await
-                .expect("finish");
-        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -331,22 +309,6 @@ async fn the_phone_reads_and_acts_through_its_replica() {
         })
         .await
         .expect("favicon");
-    let approval = json!({"id": "a-1", "title": "Run rm", "source": "claude", "requestedAt": now(),
-        "expiresAt": 0, "summary": "", "details": "", "thread": null,
-        "options": [{"decision": "accept", "label": "Allow"}], "decision": null});
-    worker
-        .upsert_open_approval(&ApprovalRow {
-            approval_id: "a-1".into(),
-            machine: "demo-mb".into(),
-            payload: approval.to_string(),
-            state: "open".into(),
-            created_at: now(),
-            updated_at: now(),
-            ..ApprovalRow::default()
-        })
-        .await
-        .expect("approval");
-
     let published = json!({"device": "demo-pixel", "settings": {"relay_token": "r", "t3_url": null},
         "updatedAt": now(), "updatedBy": "demo-mm"});
     worker
@@ -469,12 +431,6 @@ async fn the_phone_reads_and_acts_through_its_replica() {
     assert_eq!(favicon["data"], "iVBORw0KGgo=");
     let (status, _) = call(&on_phone, "GET", "/v1/projects/repo%3Anone/favicon", None).await;
     assert_eq!(status, 404);
-    let approvals = eventually(&on_phone, "/v1/approvals", |b| {
-        b["approvals"].as_array().is_some_and(|a| !a.is_empty())
-    })
-    .await;
-    assert_eq!(approvals["approvals"][0], approval);
-
     // This phone's settings only.
     let settings = eventually(&on_phone, "/v1/android/settings", |b| {
         b["device"] == "demo-pixel"
@@ -548,15 +504,6 @@ async fn the_phone_reads_and_acts_through_its_replica() {
     let (status, body) = call(
         &on_phone,
         "POST",
-        "/v1/approvals/a-1/answer",
-        Some(json!({"message": "bWVzc2FnZQ==", "signature": "SSHSIG"})),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-
-    let (status, body) = call(
-        &on_phone,
-        "POST",
         "/v1/alerts/1/fix",
         Some(json!({"requestId": "fix-1"})),
     )
@@ -602,11 +549,6 @@ async fn the_phone_reads_and_acts_through_its_replica() {
     assert_eq!(detail("agent_messages", "stop-1"), "stop:");
     assert_eq!(detail("agent_messages", "msg-1"), "message:and the casks");
     assert_eq!(detail("question_answers", "ans-1"), r#"{"color":["Red"]}"#);
-    let approval_answer = seen
-        .iter()
-        .find(|(t, _, _)| t == "approval_answers")
-        .expect("approval answer");
-    assert_eq!(approval_answer.2, "demo-pixel:SSHSIG:bWVzc2FnZQ==");
     assert_eq!(
         seen.iter()
             .filter(|(t, _, _)| t == "agent_requests")
@@ -662,13 +604,6 @@ async fn bad_requests_get_the_servers_errors() {
             Some(json!({"answers": {}})),
             400,
             "invalid",
-        ),
-        (
-            "POST",
-            "/v1/approvals/a-9/answer",
-            Some(json!({"message": "eA=="})),
-            404,
-            "not_found",
         ),
         (
             "PUT",

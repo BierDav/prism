@@ -1,7 +1,6 @@
-// The screens beside the main one: an alert (AlertScreen), the approval
-// screen (ApproveActivity), a ringing subscription (RingActivity), NetBird (NetbirdActivity),
+// The screens beside the main one: an alert (AlertScreen), a ringing subscription (RingActivity), NetBird (NetbirdActivity),
 // shell access (ShellActivity) and an app's request for it (PermissionActivity),
-// and what the assistant may do in other apps (AppActionsActivity).
+// what the assistant may do in other apps (AppActionsActivity), and updates (overdub-ui/).
 
 package at.quickme.prism.previews
 
@@ -9,9 +8,14 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.tooling.preview.Preview
+import at.quickme.overdub.OverdubHost
+import at.quickme.overdub.ui.Changes
+import at.quickme.overdub.ui.OverdubFrame
+import at.quickme.overdub.ui.OverdubPage
+import at.quickme.overdub.ui.OverdubState
+import at.quickme.overdub.ui.TemporaryPreferences
 import at.quickme.prism.AlertContent
 import at.quickme.prism.AppActionsContent
-import at.quickme.prism.ApproveScreen
 import at.quickme.prism.HotspotContent
 import at.quickme.prism.HotspotState
 import at.quickme.prism.NetbirdContent
@@ -54,27 +58,6 @@ private fun AlertBusyPreview() = Themed { SampleAlert(405, busy = "fix", error =
 @Composable
 private fun AlertLoadingPreview() = Themed {
     AlertContent(412, null, null, null, remember { SnackbarHostState() }, onBack = {}, onAction = {})
-}
-
-/** The sample approval, the first of two. */
-@ScreenPreviews
-@Composable
-private fun ApprovePreview() = Themed {
-    ApproveScreen(
-        remember { Sample.approval() }, position = 1, count = 2, notice = null,
-        onDeny = {}, onApprove = {}, onOpenThread = {}, canOpenThread = true,
-    )
-}
-
-/** A long command, and what went wrong with the last try. */
-@ScreenPreviews
-@Composable
-private fun ApproveLongPreview() = Themed {
-    ApproveScreen(
-        remember { Sample.approval(long = true) }, position = 1, count = 1,
-        notice = "No fingerprint is available (11).",
-        onDeny = {}, onApprove = {}, onOpenThread = {}, canOpenThread = true,
-    )
 }
 
 /** A subscription that rings, full screen over the lock screen (RingActivity). */
@@ -187,3 +170,26 @@ private fun ShellPairingFailedPreview() = Themed {
 @ScreenPreviews
 @Composable
 private fun ShellPermissionPreview() = Themed { PermissionContent("App Manager", "io.github.muntashirakon.AppManager", onDecide = {}) }
+
+/** Overdub's page and its bar over a tab (OverdubFrame), with an update that is ready. */
+@ScreenPreviews
+@Composable
+private fun OverdubPreview() = Themed { OverdubPage(sampleUpdates(), onBack = {}) }
+
+@Preview(name = "bar", device = PHONE)
+@Composable
+private fun OverdubBarPreview() = Themed { OverdubFrame(sampleUpdates(), isPageOpen = false, onPage = {}) { SampleAlert(412) } }
+
+private object SampleApp : OverdubHost() {
+    override val hostId get() = "6f1c2a9be0d47753"
+    override val nFns get() = 0
+    override fun call(id: Int, o: Array<Any?>, p: LongArray, b: Int) = Unit
+    override suspend fun callS(id: Int, o: Array<Any?>, p: LongArray, b: Int): Any? = null
+}
+
+@Composable
+private fun sampleUpdates() = remember {
+    OverdubState(SampleApp, "", "2026.12.412 (412)", TemporaryPreferences(), restart = {}) { null }.apply {
+        pretendReady(1_766_750_400_000, Changes(listOf("AlertScreen.Actions", "HomeNav.HomeRail", "PhoneTab.PhoneContent"), 1, listOf("ic_prism.xml")))
+    }
+}

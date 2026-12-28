@@ -1,7 +1,6 @@
 use rocky_prism::{
-    AgentActivityRow, AgentRow, AlertFilter, AndroidReleaseRow, ApprovalRow, HostEventError,
-    HostEventReport, MachineRow, PrismClient, ProjectRow, QuestionRow, T3ClientSessionRow,
-    T3SessionRow,
+    AgentActivityRow, AgentRow, AlertFilter, AndroidReleaseRow, HostEventError, HostEventReport,
+    MachineRow, PrismClient, ProjectRow, QuestionRow, T3ClientSessionRow, T3SessionRow,
 };
 
 #[tokio::test]
@@ -142,57 +141,6 @@ async fn phase3_tables_round_trip() {
             .list_t3_client_sessions(600)
             .await
             .expect("expired")
-            .is_empty()
-    );
-
-    // Approvals & answers
-    let opened = client
-        .upsert_open_approval(&ApprovalRow {
-            approval_id: "apr-1".into(),
-            machine: "demo-mb".into(),
-            thread_id: "t-1".into(),
-            request_id: "r-1".into(),
-            payload: r#"{"id":"apr-1"}"#.into(),
-            state: "open".into(),
-            created_at: 100,
-            updated_at: 100,
-        })
-        .await
-        .expect("upsert approval");
-    assert!(opened);
-    assert_eq!(
-        client.list_open_approvals(None).await.expect("list").len(),
-        1
-    );
-    client
-        .request_approval_answer("req-a1", "apr-1", "bXNn", "sig", "demo-pixel", 101)
-        .await
-        .expect("req answer");
-    assert_eq!(
-        client
-            .claimable_approval_answers(0)
-            .await
-            .expect("claimable")
-            .len(),
-        1
-    );
-    client
-        .claim_approval_answer("req-a1", "worker-0", 102, 0)
-        .await
-        .expect("claim");
-    client
-        .finish_approval_answer("req-a1", "worker-0", 103, "")
-        .await
-        .expect("finish");
-    client
-        .close_approval("apr-1", "answered", 103)
-        .await
-        .expect("close");
-    assert!(
-        client
-            .list_open_approvals(None)
-            .await
-            .expect("list")
             .is_empty()
     );
 
@@ -526,24 +474,24 @@ async fn finished_requests_and_closed_rows_are_pruned_after_a_week() {
         .request_agent_message("open", "thread-1", "go on", "demo-pixel", 100)
         .await
         .unwrap();
-    for (id, state) in [("a-closed", "closed"), ("a-open", "open")] {
+    let question = |id: &str, at: i64| QuestionRow {
+        question_id: id.into(),
+        payload: "{}".into(),
+        state: "open".into(),
+        created_at: at,
+        updated_at: at,
+        ..QuestionRow::default()
+    };
+    for id in ["q-closed", "q-open"] {
         client
-            .upsert_open_approval(&ApprovalRow {
-                approval_id: id.into(),
-                machine: "m".into(),
-                thread_id: "t".into(),
-                request_id: "r".into(),
-                payload: "{}".into(),
-                state: "open".into(),
-                created_at: 100,
-                updated_at: 100,
-            })
+            .upsert_open_question(&question(id, 100))
             .await
             .unwrap();
-        if state == "closed" {
-            client.close_approval(id, "closed", 100).await.unwrap();
-        }
     }
+    client
+        .close_question("q-closed", "closed", 100)
+        .await
+        .unwrap();
 
     client.prune_phase3(200 + WEEK, WEEK).await.unwrap();
 
@@ -564,28 +512,21 @@ async fn finished_requests_and_closed_rows_are_pruned_after_a_week() {
         .map(|m| m.request_id)
         .collect();
     assert_eq!(ids, ["open", "old"]);
-    // Open approvals stay; closed ones are forgotten.
-    client
-        .upsert_open_approval(&ApprovalRow {
-            approval_id: "a-closed".into(),
-            machine: "m".into(),
-            thread_id: "t".into(),
-            request_id: "r".into(),
-            payload: "{}".into(),
-            state: "open".into(),
-            created_at: 300,
-            updated_at: 300,
-        })
-        .await
-        .unwrap();
-    let open: Vec<String> = client
-        .list_open_approvals(None)
+    // Open questions stay; closed ones are forgotten, so one reopens as new.
+    assert!(
+        client
+            .upsert_open_question(&question("q-closed", 300))
+            .await
+            .unwrap()
+    );
+    let open: Vec<(String, i64)> = client
+        .list_open_questions()
         .await
         .unwrap()
         .into_iter()
-        .map(|a| a.approval_id)
+        .map(|q| (q.question_id, q.created_at))
         .collect();
-    assert_eq!(open, ["a-closed", "a-open"]);
+    assert_eq!(open, [("q-closed".into(), 300), ("q-open".into(), 100)]);
 }
 
 #[tokio::test]

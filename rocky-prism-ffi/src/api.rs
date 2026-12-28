@@ -6,8 +6,8 @@
 //! and their sample mode, and only swap the transport.
 //!
 //! Reads come from the replica. Each action writes a request row (an alert
-//! action, an agent start, message or stop, a question or approval answer),
-//! which the worker leading the cluster claims and runs; `call` then waits up
+//! action, an agent start, message or stop, a question answer), which
+//! the worker leading the cluster claims and runs; `call` then waits up
 //! to `wait_seconds` for its outcome to replicate back and answers with it,
 //! like the server did. While the leader is unreachable (offline, no worker
 //! leading) it answers `202` with `"pending": true` and the row stays queued:
@@ -42,8 +42,7 @@ pub struct ApiRequest {
     /// The JSON body, if any.
     #[uniffi(default = None)]
     pub body: Option<String>,
-    /// This device's name (`demo-pixel`, `demo-mb`): who requested an
-    /// action, and whose key the worker checks an approval's signature with.
+    /// This device's name (`demo-pixel`, `demo-mb`): who requested an action.
     pub device: String,
     /// The T3 host the agent screen launches on by default;
     /// empty: the one the leader names (the `cluster_machine` setting).
@@ -81,11 +80,10 @@ const MAX_MESSAGE_ATTACHMENTS: usize = 10;
 const MAX_REQUEST_ID_BYTES: usize = 200;
 const POLL: Duration = Duration::from_millis(200);
 /// The tables the outcome of a request the API writes syncs back in.
-const REQUEST_TABLES: [&str; 5] = [
+const REQUEST_TABLES: [&str; 4] = [
     "agent_requests",
     "agent_messages",
     "alert_actions",
-    "approval_answers",
     "question_answers",
 ];
 /// How long a health check's answer holds: reachable, and unreachable.
@@ -537,8 +535,6 @@ impl Api {
             ("GET", ["v1", "projects", id, "favicon"]) => self.project_favicon(id).await,
             ("GET", ["v1", "questions"]) => self.questions().await,
             ("POST", ["v1", "questions", id, "answer"]) => self.answer_question(id, &body).await,
-            ("GET", ["v1", "approvals"]) => self.approvals().await,
-            ("POST", ["v1", "approvals", id, "answer"]) => self.answer_approval(id, &body).await,
             ("GET", ["v1", "subscriptions"]) => self.subscriptions().await,
             ("POST", ["v1", "subscriptions"]) => self.save_subscription(&body).await,
             ("POST", ["v1", "subscriptions", "test"]) => self.test_subscription(&body).await,
@@ -656,7 +652,9 @@ impl Api {
             // workers; creating a watch needs T3 and goes to them.
             ("GET", ["v1", "live", "inbox"]) => {
                 self.need_device()?;
-                let limit = query(&q, "limit").and_then(|l| l.parse().ok()).unwrap_or(20);
+                let limit = query(&q, "limit")
+                    .and_then(|l| l.parse().ok())
+                    .unwrap_or(20);
                 let page = self
                     .client
                     .live_inbox(&self.device, query(&q, "cursor").unwrap_or(""), limit)
@@ -665,7 +663,8 @@ impl Api {
             }
             ("POST", ["v1", "live", "inbox", "ack"]) => {
                 self.need_device()?;
-                let acks = prism_worker::live_watch::parse_acks(&body).map_err(ApiError::invalid)?;
+                let acks =
+                    prism_worker::live_watch::parse_acks(&body).map_err(ApiError::invalid)?;
                 let c = &self.client;
                 let n = retrying(|| c.ack_live_inbox(&self.device, &acks, now_unix())).await?;
                 ok(json!({"acked": n}))
@@ -673,13 +672,19 @@ impl Api {
             ("GET", ["v1", "live", "watches"]) => {
                 self.need_device()?;
                 let closed = query(&q, "closed") == Some("true");
-                let watches = self.client.list_live_watches(&self.device, closed, now_unix()).await?;
-                ok(json!({"watches": watches.iter().map(prism_worker::live_watch::watch_json).collect::<Vec<_>>()}))
+                let watches = self
+                    .client
+                    .list_live_watches(&self.device, closed, now_unix())
+                    .await?;
+                ok(
+                    json!({"watches": watches.iter().map(prism_worker::live_watch::watch_json).collect::<Vec<_>>()}),
+                )
             }
             ("DELETE", ["v1", "live", "watches", id]) => {
                 self.need_device()?;
                 let (c, id) = (&self.client, id.to_string());
-                let was_open = retrying(|| c.cancel_live_watch(&id, &self.device, now_unix())).await?;
+                let was_open =
+                    retrying(|| c.cancel_live_watch(&id, &self.device, now_unix())).await?;
                 ok(json!({"cancelled": was_open}))
             }
             _ => Err(ApiError::not_found()),
@@ -1337,7 +1342,7 @@ impl Api {
         }))
     }
 
-    // --- Questions and approvals -------------------------------------------
+    // --- Questions ---------------------------------------------------------
 
     async fn question_view(&self, q: &QuestionRow) -> Result<Value, ApiError> {
         let agent = self.client.get_agent(&q.thread_id).await?;
@@ -1441,73 +1446,6 @@ impl Api {
         let done = self
             .idempotent_finished(
                 RequestTable::QuestionAnswers,
-                &request_id,
-                unreachable.clone(),
-            )
-            .await?;
-        Ok(pending_detail(
-            done_or_pending(done.is_some()),
-            &unreachable,
-        ))
-    }
-
-    async fn approvals(&self) -> Result<Reply, ApiError> {
-        let now = now_unix();
-        let mut out: Vec<(i64, Value)> = Vec::new();
-        for a in self.client.list_open_approvals(None).await? {
-            if a.approval_id.starts_with("message:") || a.approval_id.starts_with("mail:") {
-                let _ = self
-                    .client
-                    .close_approval(&a.approval_id, "closed", now)
-                    .await;
-                continue;
-            }
-            let v = parse(&a.payload);
-            let expires = v["expiresAt"].as_i64().unwrap_or(0);
-            if !v.is_object() || (expires != 0 && expires <= now) {
-                continue;
-            }
-            out.push((a.created_at, v));
-        }
-        out.sort_by_key(|(at, _)| *at);
-        ok(json!({"approvals": out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()}))
-    }
-
-    /// The answer as the device signed it; the worker checks the signature
-    /// with this device's key (worker/src/approvals.rs).
-    async fn answer_approval(&self, id: &str, body: &Value) -> Result<Reply, ApiError> {
-        let message = str_field(body, "message");
-        let signature = str_field(body, "signature");
-        if message.is_empty() {
-            return Err(ApiError::invalid("message is required."));
-        }
-        let Some(approval) = self.client.get_open_approval(id).await? else {
-            return Err(ApiError::not_found());
-        };
-        // The body has no request ID: the same signed answer is one request.
-        let request_id = format!(
-            "approval:{}",
-            sha256_hex(&format!("{}:{id}:{message}:{signature}", self.device))
-        );
-        let c = &self.client;
-        probe_hosts(c, &host_of(c, &approval.machine).await).await;
-        retrying(|| {
-            c.request_approval_answer(
-                &request_id,
-                id,
-                &message,
-                &signature,
-                &self.device,
-                now_unix(),
-            )
-        })
-        .await?;
-        let unreachable = self
-            .unless_reachable(RequestTable::ApprovalAnswers, &request_id)
-            .await?;
-        let done = self
-            .idempotent_finished(
-                RequestTable::ApprovalAnswers,
                 &request_id,
                 unreachable.clone(),
             )

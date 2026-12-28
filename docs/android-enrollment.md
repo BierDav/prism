@@ -73,14 +73,14 @@ Steps:
    - installs Prism (signed with the release key);
    - runs `dpm set-device-owner at.quickme.prism/.DeviceAdmin`;
    - writes the settings and checks every value arrived (by hash);
-   - prints Prism's status, with the phone's device key and NetBird.
+   - prints Prism's status, with NetBird.
 5. Wait about a minute for NetBird to join, then run
    `prism-phone-enroll --settings-only` again. It prints the NetBird IP.
    "Connected, 0 peers" means the peer is in no group a policy covers: add it
    to Developers.
 6. Server side (selfhosted-platform; an agent can do it):
-   - the device key goes into `manifests/alerting/prism-config.json` as
-     `devices.demo-pixel.key` (the workers check approvals with it);
+   - `manifests/alerting/prism-config.json` names the phone under `devices`
+     (`demo-pixel`);
    - the NetBird IP replaces the old one in
      `manifests/cliproxy/admin-access.yaml` and in shizuku-bootstrap's
      config (the phone's address and its policies).
@@ -156,13 +156,8 @@ sends its battery metrics to the phone.
    WRITE_SECURE_SETTINGS, the microphone and notifications. It also puts Prism
    on the battery allowlist and turns Gemini off for the owner
    (`pm disable-user com.google.android.wearable.assistant`, undone with
-   `pm enable`), so the watch's button opens Prism's assistant. It prints
-   the watch's key.
-3. Put that key in selfhosted-platform's `prism-config.json` as
-   `devices.demo-watch.key`. The watch signs its approvals with it (a
-   StrongBox key, usable only while the watch is unlocked, i.e. on the
-   wrist), and the phone hands them to the workers as `demo-watch`.
-4. Pair the cluster's adb key: in Prism on the watch, "Pair with the
+   `pm enable`), so the watch's button opens Prism's assistant.
+3. Pair the cluster's adb key: in Prism on the watch, "Pair with the
    cluster", then Wireless debugging › Pair new device, and leave the code
    on the watch's screen: Prism on the phone asks for it in a notification
    ("Type the watch's pairing code"). The cluster reaches the watch through the

@@ -2,7 +2,7 @@
 // forwards; docs/click-n-load.md): what Prism answers on 127.0.0.1:9666 the
 // way JDownloader does, and what Ferry's answer to POST /api/cnl means for
 // the notification. The same answers as Prism for macOS
-// (macos/ClickNLoad.swift).
+// (macos/src/macosMain/kotlin/ferry/ClickNLoad.kt).
 
 package at.quickme.prism.core
 

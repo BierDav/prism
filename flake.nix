@@ -52,10 +52,10 @@
       # What CI built of these sources for the hosts, so that they download
       # it (host-programs.json, which scripts/host-programs.py writes for
       # .github/workflows/worker.yaml and mac-programs.yaml): per system the
-      # programs `prism` and `prism-worker`, for the Mac also
-      # PrismShared.framework. Each names the sources it was built from; with
-      # any others (a changed checkout, a commit CI hasn't built yet) Nix
-      # compiles them itself.
+      # programs `prism` and `prism-worker`, for the Mac also `app`, the
+      # executable of Prism.app. Each names the sources it was built from;
+      # with any others (a changed checkout, a commit CI hasn't built yet) Nix
+      # compiles the programs itself. It can't do that for the app.
       hostPrograms = builtins.fromJSON (builtins.readFile ./host-programs.json);
       hostSources =
         let
@@ -63,12 +63,13 @@
         in
         {
           programs = key workspaceSrc;
-          framework = "${key workspaceSrc}+${
+          app = "${key workspaceSrc}+${
             key (
               nixpkgs.lib.fileset.toSource {
                 root = ./.;
                 fileset = nixpkgs.lib.fileset.unions [
                   ./shared
+                  ./overdub-ui
                   ./macos/build.gradle.kts
                   ./macos/src
                   ./gradle
@@ -226,13 +227,13 @@
       # The Android app's prebuilt native code (android/default.nix); the app
       # itself builds with Gradle (android/build.gradle.kts).
       android = system: import ./android { pkgs = androidPkgs system; };
-      # The code both apps share, Kotlin Multiplatform (shared/).
-      shared = system: import ./shared { pkgs = nixpkgs.legacyPackages.${system}; };
+      # rocky-prism for the apps (rocky-prism-ffi/).
+      ffi = system: import ./rocky-prism-ffi { pkgs = nixpkgs.legacyPackages.${system}; };
     in
     {
       lib = {
-        # The Mac app's sources with PrismShared.framework (shared/) next to
-        # them; `install.sh` there builds the app. Apple Silicon only.
+        # `install.sh`, which puts Prism.app together, with everything that
+        # goes into it. Apple Silicon only.
         macosApp = "${self.packages.aarch64-darwin.prism-macos-app}";
         # The sources of this commit's host programs, for CI to publish with
         # them, and whether it has published all of them: fleet-prism waits
@@ -240,7 +241,7 @@
         inherit hostSources;
         hostProgramsReady =
           (hostPrograms.armv7l-linux.embedded.source or null) == hostSources.embedded
-          && fromCI "aarch64-darwin" "framework" != null
+          && fromCI "aarch64-darwin" "app" != null
           && builtins.all (system: fromCI system "programs" != null) [
             "x86_64-linux"
             "aarch64-linux"
@@ -269,8 +270,8 @@
           # rocky-prism for the apps (rocky-prism-ffi): the host's library
           # and bindgen, the Kotlin bindings, and the Android libraries
           # (arm64-v8a, x86_64).
-          rocky-prism-ffi = (shared system).ffi.host;
-          rocky-prism-bindings = (shared system).ffi.bindings;
+          rocky-prism-ffi = (ffi system).host;
+          rocky-prism-bindings = (ffi system).bindings;
           rocky-prism-ffi-android = (import ./rocky-prism-ffi { pkgs = androidPkgs system; }).android;
         }
         # Prism for a jailbroken Kindle (ereader/, docs/ereader.md): the
@@ -292,31 +293,28 @@
             embedded = embeddedFor nixpkgs.legacyPackages.${system};
           };
         }
-        # PrismShared.framework (shared/), which macos/install.sh links into
-        # Prism.app.
+        # The Mac app (macos/), which Gradle builds on CI's Mac.
         // nixpkgs.lib.optionalAttrs (system == "aarch64-darwin") {
           macos-media-control = nixpkgs.legacyPackages.${system}.callPackage ./macos/media-control.nix { };
-          macos-sentry = nixpkgs.legacyPackages.${system}.callPackage ./macos/sentry.nix { };
-          prism-shared-framework =
+          prism-macos-app =
             let
-              src = fromCI system "framework";
+              pkgs = nixpkgs.legacyPackages.${system};
+              app = fromCI system "app";
             in
-            if src == null then
-              (shared system).framework
-            else
-              nixpkgs.legacyPackages.${system}.runCommand "prism-shared-framework" { } ''
-                mkdir $out
-                tar -C $out -xzf ${src}
-              '';
-          prism-macos-app = nixpkgs.legacyPackages.${system}.runCommand "prism-macos-app" { } ''
-            cp -r ${./macos} $out
-            chmod u+w $out
-            ln -s ${
-              self.packages.${system}.prism-shared-framework
-            }/PrismShared.framework $out/PrismShared.framework
-            ln -s ${self.packages.${system}.macos-sentry}/Sentry.framework $out/Sentry.framework
-            ln -s ${self.packages.${system}.macos-media-control} $out/media-control
-          '';
+            pkgs.runCommand "prism-macos-app" { } (
+              if app == null then
+                ''
+                  echo "CI hasn't built the Mac app from these sources. In a checkout, run macos/install.sh." >&2
+                  exit 1
+                ''
+              else
+                ''
+                  mkdir $out
+                  tar -C $out -xzf ${app} Prism
+                  cp ${./macos/install.sh} $out/install.sh
+                  ln -s ${self.packages.${system}.macos-media-control} $out/media-control
+                ''
+            );
         }
       );
 

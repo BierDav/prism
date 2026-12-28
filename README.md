@@ -19,20 +19,16 @@ workers behind them and the `prism` CLI machines report with.
 | `ereader/` | **Prism for the e-reader** (a jailbroken Kindle): `prism-ereader`, the device's Rocky replica serving the owner's inbox on loopback, and the KOReader plugin that shows it (Tools → Prism); `packages.<system>.prism-ereader`, which fleet's `prism-eb-enroll` copies over SSH; `docs/ereader.md` |
 | `embedded/` | [Signed Kotlin updates](docs/client-updates.md) for the Samsung TV and Kindle through DotKt and NativeAOT |
 | `tizen/` | **Prism for the Samsung TV** (Tizen 9): a .NET app that runs NetBird's static client in userspace, so the TV is a fleet peer and its sdb answers the dev hosts over NetBird; `packages.<system>.prism-tizen` (the unsigned package) and `tizen/enroll.py`, which signs it with the owner's Samsung certificates and installs it over sdb; `docs/tizen-tv.md` |
-| `macos/` | **Prism for macOS**: a menu-bar popout with the server's alerts and agents, the hosts' performance and the subscriptions, the approval dialog, Touch ID and the Secure Enclave key; `install.sh` builds it |
-| `shared/` | The code both apps share: Kotlin Multiplatform, a Gradle module the Android app depends on, linked into the Mac app as `PrismShared.framework` (Kotlin/Native, built by Gradle); `shared/README.md` |
-| `android/` | **Prism for Android**: the same, a StrongBox key behind a fingerprint; Kotlin and Jetpack Compose (Material 3 Expressive), built with Gradle (`android/build.gradle.kts`) |
-| `settings.gradle.kts`, `gradlew`, `libs.versions.toml`, `buildSrc/` | Gradle modules, wrapper, dependency catalog and Rust build tasks for Android and the shared Kotlin code |
+| `macos/` | **Prism for macOS**: a menu-bar popout with the server's alerts and agents, the hosts' performance and the subscriptions; Kotlin/Native and Compose, built with Gradle (`macos/build.gradle.kts`); `install.sh` puts `Prism.app` together |
+| `overdub-ui/` | Overdub's page and bar for any Compose app, used by both; `overdub-ui/README.md` |
+| `shared/` | The code both apps share: Kotlin Multiplatform, a Gradle module that both depend on; `shared/README.md` |
+| `android/` | **Prism for Android**: the same; Kotlin and Jetpack Compose (Material 3 Expressive), built with Gradle (`android/build.gradle.kts`) |
+| `settings.gradle.kts`, `gradlew`, `libs.versions.toml`, `buildSrc/` | Gradle modules, wrapper, dependency catalog and build tasks for the apps and the shared Kotlin code |
 | `android/shizuku/` | Shell access (uid 2000) on Android: Prism's own shell server, started by the dev hosts' prism host over adb, which also serves apps built on Shizuku's API (v13) as Shizuku would, with Prism asking the owner per app; the native starter and the contract with the cluster; derived from Shizuku (Apache-2.0) and Shizuku-API (MIT), notices in `android/shizuku/NOTICE`; `android/shizuku/README.md` |
 | `android/netbird/` | NetBird's client library (github.com/netbirdio/netbird v0.83.1, `client/android`, BSD-3-Clause; notice in `android/netbird/NOTICE`, also in the APK), built with gobind and the NDK; the app joins the owner's NetBird network itself (`netbird/NetbirdVpn.kt`, a VpnService), enrolled once by the setting `netbird_setup_key`, which only enrollment over USB writes; it routes the NetBird peers, the resources (networks and domains) switched on on the Phone tab's "Resources" page (none by default), and everything through an exit node if one is picked there (`Client.networks()` / `selectRoute` / `deselectRoute`, kept in the app's preferences and applied again on every connect and route change) |
 | `android/publish.py` | Publishes settings and optional worker-hosted APKs. Release devices get signed APKs and Overdub updates from GitHub Releases ([Android updates](docs/android-updates.md)). |
 | `android/enroll.py` | Enrolls the phone over USB: installs Prism, makes it the Device Owner, writes its settings (fleet's `prism-phone-enroll` on demo-mb; `docs/android-enrollment.md`) |
-| `flake.nix` | `packages.<system>.prism` (the CLI, also `default`), `prism-worker`, `android-prebuilts` and `netbird-android` (the app's prebuilt native code), `prism-shared-framework` and `prism-macos-app` (Apple Silicon); `lib.macosApp`; checks. The CLI, `prism-worker` and the framework are downloaded where CI has built these sources (`host-programs.json`), else compiled |
-
-Both apps have a generic **approval** queue (`shared/`, `Approvals.kt`):
-something asks the owner to approve, the app shows what is asked, and Approve
-signs it with the device key (Touch ID or a fingerprint; SSHSIG, namespace
-`approval@prism.quickme.at`). T3 approvals appear here when Prism has a scoped client session on that host.
+| `flake.nix` | `packages.<system>.prism` (the CLI, also `default`), `prism-worker`, `android-prebuilts` and `netbird-android` (the app's prebuilt native code), `prism-macos-app` (Apple Silicon); `lib.macosApp`; checks. The CLI and `prism-worker` are downloaded where CI has built these sources (`host-programs.json`), else compiled. The Mac app comes only from CI |
 
 When a device can't reach the workers, it sends its fixes, agents,
 follow-ups, stops and answers to T3 itself, over NetBird, with T3 sessions
@@ -53,11 +49,11 @@ settings to the Prism workers (`android-publish --settings-only`) and enrolls
 the phone (`phone-enroll`). The Android app itself doesn't go through fleet:
 CI publishes a signed Overdub update on each compatible push to `main` and
 a signed native APK every night ([Android updates](docs/android-updates.md)).
-When `main` changes `cli/`, `macos/`, `shared/`, `android/`, the cargo
+When `main` changes `cli/`, `macos/`, `overdub-ui/`, `shared/`, `android/`, the cargo
 workspace or `flake.*`, the
 `fleet-prism` CronJob in `selfhosted-platform` bumps that pin automatically
 within five minutes, and every host then deploys `main` on its own. For a
-change to the cargo workspace or `shared/` it first waits until CI has tested
+change to the cargo workspace, `macos/`, `overdub-ui/` or `shared/` it first waits until CI has tested
 and built it, as the hosts download that build (`host-programs.json`,
 `scripts/host-programs.py`).
 
@@ -95,43 +91,32 @@ The menu-bar popout's tabs:
   phone; add the current, a nearby, a known or a typed network, or remove one
   (docs/hotspot.md).
 
-**Click'n'Load** (`macos/ClickNLoad.swift`, docs/click-n-load.md): on
+**Click'n'Load** (`macos/src/macosMain/kotlin/ferry/ClickNLoad.kt`, docs/click-n-load.md): on
 127.0.0.1:9666 Prism answers link sites' Click'n'Load buttons the way
 JDownloader does. It hands the links to Ferry, the owner's downloader, which
 adds them as a package right away, and a notification says what Ferry made
 of them. With it, Prism solves the captchas Ferry meets when it signs in to
-a hoster (`macos/FerryCaptcha.swift`), as JDownloader's browser solver does,
+a hoster (`macos/src/macosMain/kotlin/ferry/FerryCaptchas.kt`), as JDownloader's browser solver does,
 and downloads for Ferry what a file server gives only to a browser that
-passed its check (`macos/FerryDownload.swift`).
+passed its check (`macos/src/macosMain/kotlin/ferry/FerryDownloads.kt`).
 It is on where fleet sets `fleet.prism.clickNLoad`. Prism for Android does
 the same Click'n'Load on the phone (`ClickNLoad.kt`), with the settings
 `ferry_url` and `ferry_token`; the captchas and browser downloads stay on the
 Mac.
 
-Approvals are generic (`shared/`: `Approvals.kt`): something asks, with a
-title, its source, a summary, details and optionally the T3 thread that asks,
-and the dialog shows it until it expires; the menu-bar glyph is filled while
-one waits. This Mac's public key is in the popout's ⋯ menu (Copy Public Key)
-and `prism pubkey`. Approve takes one touch of Touch ID
-and signs the approval with the Secure Enclave key (SSHSIG, namespace
-`approval@prism.quickme.at`); Deny is Esc. T3 approvals offer one-time or session approval where the provider supports it.
-
 The Mac's Prism data is its own replica of Prism's Rocky database
 (`~/Library/Application Support/Prism/rocky`), enrolled from the
 provisioning fleet writes for it (`rocky.provisioningFile` and `rocky.peers`
 in the app's config) and synced with the workers on its own; there is no
-token and no sign-in. Push is the relay's `prism-events` topic. The key and
-the approvals' history live in `~/Library/Application Support/Prism`.
+token and no sign-in. Push is the relay's `prism-events` topic.
 
 The Mac uses its replica as the phone does, through `shared/`:
 `PrismReplica.client` answers every API call from the replica,
 `RelayStream` reads the push, and the views show shared/'s objects
-(`Api.kt`) as they come. The Swift code (`macos/Alerts.swift`) keeps only
-what is the Mac's own: the popout, the notifications and the Secure Enclave
-key.
+(`Api.kt`) as they come. `macos/` keeps only what is the
+Mac's own: the popout, the notifications and what needs the Mac's hardware.
 
-**Trackpad media gestures** (`macos/Trackpad.swift`,
-`macos/TrackpadGestures.swift`): tap with four fingers to play or pause
+**Trackpad media gestures** (`macos/src/macosMain/kotlin/trackpad/`): tap with four fingers to play or pause
 the current Now Playing session, or open Metrolist when there is no session.
 Swipe up or down with four fingers for the volume, and right or left for
 the next or previous track. A track skip has a
@@ -176,18 +161,16 @@ other-1.jsonl` (scrolling, pinches, resting hands), check with
 other-*.jsonl`. These and `trackpad-status` and `trackpad-haptic` are
 subcommands of `/Applications/Prism.app/Contents/MacOS/Prism`.
 
-On a Mac, `prism pubkey | self-test | sign -n NAMESPACE FILE | preview` run
+On a Mac, `prism self-test | preview` run
 the app (the CLI hands these subcommands to
 `/Applications/Prism.app/Contents/MacOS/Prism`).
 
 ### Prism for Android
 
 The same alerts and actions, the Machines tab with the hosts' performance,
-approvals signed with a StrongBox key behind a fingerprint, T3's questions
-answered on the phone (approvals and questions each wait as a sticky
-notification until they are decided or answered, here, in T3 or elsewhere;
-it opens them full screen: `ApproveActivity`, `Questions.kt`; the device
-key to copy is on the Phone tab), the Subscriptions tab (what the
+T3's questions answered on the phone (each waits as a sticky notification
+until it is answered, here, in T3 or elsewhere; it opens full screen:
+`Questions.kt`), the Subscriptions tab (what the
 assistant's subscriptions watch, each with its schedule, urgency and last
 run, and the notifications they sent; one opens with its log, error and
 script, to pause, run now, delete or make louder or quieter;
@@ -305,19 +288,16 @@ OS) runs the same code (`android/src/at/quickme/prism/watch/`, `Watch.kt`) in
 an APK of its own (about 6 MB, `android/variants.py`), and the phone is its hub over Play services' Data Layer, which only apps with
 one package and signature share. On a watch none of the phone's services
 run (no replica, no relay connection, no NetBird). Its own screens are Wear
-Compose: the inbox and the agents, one approval, one question, one agent,
+Compose: the inbox and the agents, one question, one agent,
 the assistant.
 - **The phone first:** costly work (update checks, the shell server's signal)
   runs on the phone while it is in Bluetooth's range, on the watch only when
   it isn't (`PhoneTasks.kt`, `core/PhoneFirst.kt`, ADR 0011).
-- **Approvals and questions:** the phone writes its pending approvals and
-  open questions to the watch whenever they change (`PhoneHub.kt`), and the
-  watch shows each as its own notification and screen (the phone's are
-  ongoing, which Wear OS never mirrors). An approval approved on the watch is
-  signed with the watch's own StrongBox key, which signs only while the watch
-  is unlocked, i.e. on the wrist. The phone hands it to the workers as
-  `demo-watch` (`watch_name`), and they check it against
-  `devices.demo-watch.key`. An answer to a question goes the same way.
+- **Questions:** the phone writes its open questions to the watch whenever
+  they change (`PhoneHub.kt`), and the watch shows each as its own
+  notification and screen (the phone's are ongoing, which Wear OS never
+  mirrors). The phone hands an answer to the workers as `demo-watch`
+  (`watch_name`).
 - **Agents:** the phone writes the server's agents to the watch (the
   active ones, then those that ended in the last 7 days; at most 12), but only
   when one starts, ends or begins to wait, so the watch doesn't wake for every
@@ -395,11 +375,10 @@ also serves as the server's JSON through a `PrismTransport`). The old Nix previe
 ./gradlew :apk:assembleDebug          # the debug APK, with sample data
 python3 -I android/build.py        # the release APK (unsigned), with the commit's version
 nix flake check                    # the CLI and the worker
-prism self-test                    # SSHSIG approvals and enrollment messages against ssh-keygen -Y verify, and shared/
+prism self-test                    # the replica, the Wi-Fi and gesture logic, calls and downloads
 prism preview --dark --expand 40   # the Mac's popout with sample alerts, in a window for screencapture
 prism preview --machines --snapshot m.png   # the Machines tab with sample hosts, drawn into a PNG
 prism preview --subscriptions --snapshot s.png  # the Subscriptions tab with sample subscriptions and notifications
-prism preview --approval --snapshot d.png   # the approval dialog with a sample approval
 ```
 
 ## The server
@@ -470,7 +449,7 @@ final message of each turn and pushes `agent.finished`.
 Any other top-level T3 thread that finishes a turn reaches the phone as
 `thread.finished` ("Finished threads" channel), but only while the owner is
 away from their Macs: each Mac reports whether the owner is at it
-(`macos/Presence.swift`: asleep, screen locked, lid closed outside clamshell
+(`macos/src/macosMain/kotlin/Presence.kt`: asleep, screen locked, lid closed outside clamshell
 mode, displays asleep, or a minute without keyboard or mouse input means
 away). A turn that ends while they are at a Mac is held; input after it
 drops it, and the idle minute running out without input sends it then
@@ -706,9 +685,7 @@ leader, enrollment and the HTTP routes. In short:
 - The owner's admin commands run in a worker pod over the admin routes:
   `kubectl -n monitoring exec prism-worker-0 -- /prism machines`, `pair`.
   There are no device tokens: the apps read from their own replica.
-- Devices that sign approvals are `devices` in the config, each with its
-  public key (`key`: the Mac's Secure Enclave key, the phone's StrongBox
-  key) and `kind`.
+- The phone and the Macs are `devices` in the config, by name.
 - Tokens are read from files on every use (`T3_ACCESS_TOKEN_FILE`,
   `PRISM_EVENT_KEY_FILE`, `PRISM_PUSH_TOKEN_FILE`, ...), so a renewed Sealed
   Secret takes effect without a restart.

@@ -192,7 +192,7 @@ jobs:
           mkdir -p apk
           mv "${out[0]}" apk/prism-release-unsigned.apk
           echo "version_name=${out[2]}" >> "$GITHUB_OUTPUT"
-          release=android/build/overdub/releases/$VERSION_CODE
+          release=android/overdub/$VERSION_CODE
           test -s "$release/android.manifest"
           test -s "$release/android.libraries"
           test -s "$release/shared/android.manifest"
@@ -206,7 +206,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          release=android/build/overdub/releases/$VERSION_CODE
+          release=android/overdub/$VERSION_CODE
           mkdir -p "$release"
           gh release download android-updates -p "overdub-$VERSION_CODE.tar.gz" -O - | tar -xz -C "$release"
           if ! .github/android-inputs.sh | cmp - "$release/native.sha256"; then
@@ -270,10 +270,7 @@ jobs:
           distribution: temurin
           java-version: "21"
       - name: Fetch Overdub CLI
-        run: |
-          curl -fsSL --retry 3 https://github.com/BierDav/overdub/releases/download/v0.1.0-beta.2/overdub-cli-0.1.0-beta.2.zip -o cli.zip
-          echo '0d26d4259b938d9b251939c5c021829ca29b760cd6f5bfce3aa7792e08d7397e  cli.zip' | sha256sum -c
-          unzip -q cli.zip
+        run: .github/overdub-cli.sh
       - name: Sign and publish the update
         env:
           GH_TOKEN: ${{ github.token }}
@@ -465,4 +462,4 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v5
       - name: Test
-        run: .github/maven-retry.sh ./gradlew :shared:jvmTest :android:testAndroidHostTest -Poverdub.mode=off
+        run: .github/maven-retry.sh ./gradlew :shared:jvmTest :overdub-ui:jvmTest :android:testAndroidHostTest -Poverdub.mode=off

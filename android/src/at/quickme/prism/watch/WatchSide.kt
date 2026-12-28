@@ -18,13 +18,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.util.Log
-import at.quickme.prism.Approver
 import at.quickme.prism.Metrics
 import at.quickme.prism.R
 import at.quickme.prism.Settings
 import at.quickme.prism.Updater
 import at.quickme.prism.core.PhoneTask
-import at.quickme.prism.shared.Approval
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.Question
 import at.quickme.prism.shell.Pairing
@@ -44,7 +42,6 @@ object WatchSide : LinkEnd {
     private const val TAG = "PrismWatch"
     private const val PREFS = "watch"
 
-    const val CHANNEL_APPROVALS = "watch-approvals"
     const val CHANNEL_QUESTIONS = "watch-questions"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -228,27 +225,17 @@ object WatchSide : LinkEnd {
         e.message
     }
 
-    /** Approves (with the watch key's [signature]) or denies [approval] through the phone. */
-    suspend fun answer(c: Context, approval: Approval, approve: Boolean, signature: String?): String? {
-        val error = answer(c, PhoneTasks.APPROVAL, ApprovalAnswer(approval.id, approve, signature))
-        if (error == null) gone(c, approval = approval.id)
-        return error
-    }
-
     /** Answers [question] through the phone ([answers]: an item's id to the labels or one text). */
     suspend fun answer(c: Context, question: Question, answers: Map<String, List<String>>): String? {
         val error = answer(c, PhoneTasks.QUESTION, QuestionAnswer(question.id, answers))
-        if (error == null) gone(c, question = question.id)
+        if (error == null) gone(c, question.id)
         return error
     }
 
     /** Answered here: off the inbox and its notification now, before the phone's document says so. */
-    private fun gone(c: Context, approval: String? = null, question: String? = null) {
+    private fun gone(c: Context, question: String) {
         val before = inboxState.value
-        val now = before.copy(
-            approvals = before.approvals.filterNot { it.id == approval },
-            questions = before.questions.filterNot { it.id == question },
-        )
+        val now = Inbox(before.questions.filterNot { it.id == question })
         inboxState.value = now
         notifications(c.applicationContext, before, now)
     }
@@ -257,11 +244,7 @@ object WatchSide : LinkEnd {
 
     private fun createChannels(c: Context) {
         val nm = c.getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_APPROVALS, "Approvals", NotificationManager.IMPORTANCE_HIGH).apply {
-                description = "Something waits for your approval"
-            },
-        )
+        nm.deleteNotificationChannel("watch-approvals")
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_QUESTIONS, "Agent questions", NotificationManager.IMPORTANCE_HIGH).apply {
                 description = "An agent asks you something"
@@ -269,37 +252,15 @@ object WatchSide : LinkEnd {
         )
     }
 
-    private fun approvalTag(id: String) = "watch-approval:$id"
     private fun questionTag(id: String) = "watch-question:$id"
 
-    /** One notification per approval and question, posted as they come and gone as they go. */
+    /** One notification per question, posted as they come and gone as they go. */
     private fun notifications(c: Context, before: Inbox, now: Inbox) {
         val nm = c.getSystemService(NotificationManager::class.java)
-        val approvals = now.approvals.mapTo(HashSet()) { it.id }
         val questions = now.questions.mapTo(HashSet()) { it.id }
-        for (a in before.approvals) if (a.id !in approvals) nm.cancel(approvalTag(a.id), 0)
         for (q in before.questions) if (q.id !in questions) nm.cancel(questionTag(q.id), 0)
         val shown = nm.activeNotifications.mapTo(HashSet()) { it.tag }
-        for (a in now.approvals) if (approvalTag(a.id) !in shown) notifyApproval(c, nm, a)
         for (q in now.questions) if (questionTag(q.id) !in shown) notifyQuestion(c, nm, q)
-    }
-
-    private fun notifyApproval(c: Context, nm: NotificationManager, a: Approval) {
-        val open = PendingIntent.getActivity(
-            c, approvalTag(a.id).hashCode(), WatchApproveActivity.intent(c, a.id),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val b = Notification.Builder(c, CHANNEL_APPROVALS)
-            .setSmallIcon(R.drawable.ic_prism)
-            .setColor(0xFF4553C4.toInt())
-            .setContentTitle(Approver.shorten(a.title, 60))
-            .setContentText(Approver.shorten(listOf(a.source, a.summary).filter { it.isNotBlank() }.joinToString(" · "), 120))
-            .setCategory(Notification.CATEGORY_REMINDER)
-            .setContentIntent(open)
-            .setFullScreenIntent(open, true)
-            .setAutoCancel(false)
-        if (a.expiresAt != 0L) b.setTimeoutAfter(maxOf(1000, a.expiresAt * 1000 - System.currentTimeMillis()))
-        nm.notify(approvalTag(a.id), 0, b.build())
     }
 
     private fun notifyQuestion(c: Context, nm: NotificationManager, q: Question) {

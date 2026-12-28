@@ -1,4 +1,4 @@
-use crate::approvals::register_t3_client_session;
+use crate::t3_rpc::register_t3_client_session;
 use crate::authorize::{HttpRoutes, MachineIdentity, SurfacePermission as Permission};
 use crate::config::Config;
 use crate::health::Eligibility;
