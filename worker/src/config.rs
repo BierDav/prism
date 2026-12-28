@@ -69,6 +69,25 @@ impl HealthDataConfig {
     }
 }
 
+/// The owner's recordings (`recordings.rs`, docs/recordings.md). Off until it
+/// has an `s3_url`, a `bucket`, a named device and the bucket's keys
+/// (PRISM_RECORDINGS_S3_KEY_ID, PRISM_RECORDINGS_S3_SECRET).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RecordingsConfig {
+    /// The S3 server, without the bucket.
+    pub s3_url: String,
+    pub bucket: String,
+    /// The devices (of `devices`) whose recordings are stored.
+    pub devices: Vec<String>,
+}
+
+impl RecordingsConfig {
+    pub(crate) fn on(&self) -> bool {
+        !self.s3_url.trim().is_empty() && !self.bucket.is_empty()
+    }
+}
+
 /// The owner's MCP tool gateway (ADR 0004), for subscriptions
 /// (docs/automations.md).
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -248,6 +267,8 @@ pub struct Config {
     pub text_generation: TextGenerationConfig,
     #[serde(default)]
     pub health_data: HealthDataConfig,
+    #[serde(default)]
+    pub recordings: RecordingsConfig,
     #[serde(default)]
     pub tool_gateway: ToolGatewayConfig,
     #[serde(default)]

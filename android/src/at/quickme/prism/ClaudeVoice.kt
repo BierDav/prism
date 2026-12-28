@@ -41,6 +41,7 @@ import at.quickme.prism.core.Cleanup
 import at.quickme.prism.core.Lead
 import at.quickme.prism.core.MicShare
 import at.quickme.prism.core.PressAudio
+import at.quickme.prism.recordings.Recordings
 import at.quickme.prism.wake.WakeWord
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -219,6 +220,7 @@ internal class ClaudeVoice(
     }
 
     private fun record(language: String, from: Long?) {
+        val archive = Recordings.enabled(context)
         val frame = ClaudeSpeech.FRAME_BYTES
         val rec = (audio ?: { mic(from) })() ?: run {
             micEnded()
@@ -280,7 +282,7 @@ internal class ClaudeVoice(
                         post { events.speech() }
                     }
                     ClaudeSpeech.Endpointer.Event.End, ClaudeSpeech.Endpointer.Event.TooLong -> {
-                        end(live, utterance.toByteArray(), language, keyterms)
+                        end(live, utterance.toByteArray(), language, keyterms, archive)
                         live = null
                         utterance.reset()
                         recording = false
@@ -290,7 +292,7 @@ internal class ClaudeVoice(
                 }
             }
             // Stopped mid-utterance: what was said still counts.
-            if (!cancelled && endpointer.speaking && utterance.size() > frame * 3) end(live, utterance.toByteArray(), language, keyterms)
+            if (!cancelled && endpointer.speaking && utterance.size() > frame * 3) end(live, utterance.toByteArray(), language, keyterms, archive)
             else live?.abandon()
         } finally {
             rec.close()
@@ -317,7 +319,8 @@ internal class ClaudeVoice(
      * transcript, or the whole of it in one request if the session broke.
      * After the ones before it.
      */
-    private fun end(live: Live?, whole: ByteArray, language: String, keyterms: () -> List<String>) {
+    private fun end(live: Live?, whole: ByteArray, language: String, keyterms: () -> List<String>, archive: Boolean) {
+        val endedMs = System.currentTimeMillis()
         post {
             pending++
             events.writing()
@@ -330,6 +333,10 @@ internal class ClaudeVoice(
             } catch (e: Exception) {
                 Log.w(TAG, "transcription failed", e)
                 Result.failure(e)
+            }
+            // Also what couldn't be written down: that is the speech worth having.
+            if (archive && !cancelled) {
+                Recordings.dictation(context, whole, language, result.getOrDefault(""), if (audio == null) "phone" else "watch", endedMs)
             }
             post {
                 pending--

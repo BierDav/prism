@@ -94,6 +94,8 @@ internal class LiveRtc(
     private val onArrived: (gap: Boolean, unsureMs: Long) -> Unit,
     /** The camera failed or another app took it. */
     private val onCameraLost: (String) -> Unit = {},
+    /** Gets Live's voice as it is played: mono samples and their rate (WebRTC's audio thread). */
+    private val onVoice: (ShortArray, Int) -> Unit = { _, _ -> },
 ) {
     /** The gateway or ChatGPT turned the session down: [code] and what it said. */
     class Refused(val code: Int, val body: String) : Exception("GPT-Live refused the session ($code)") {
@@ -137,8 +139,11 @@ internal class LiveRtc(
     private val previews = mutableSetOf<VideoSink>()
     /** Live's voice as it is played: the chat's words go by it. */
     val sound = VoiceSound()
-    private val listening = AudioTrackSink { data, bits, _, channels, frames, _ ->
-        if (bits == 16) sound.played(rms(data, frames * channels), SystemClock.elapsedRealtime())
+    private val listening = AudioTrackSink { data, bits, rate, channels, frames, _ ->
+        if (bits != 16) return@AudioTrackSink
+        sound.played(rms(data, frames * channels), SystemClock.elapsedRealtime())
+        val samples = data.duplicate().order(ByteOrder.nativeOrder()).asShortBuffer()
+        onVoice(ShortArray(minOf(frames, samples.remaining() / channels)) { samples.get(it * channels) }, rate)
     }
     /** Live's voice level, in 16-bit sample units, as getStats last read it. */
     var voiceLevel = 0f

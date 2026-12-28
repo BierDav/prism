@@ -29,6 +29,7 @@ class BootReceiver : BroadcastReceiver() {
         at.quickme.prism.assistant.LiveCall.resume(context, updated = action == Intent.ACTION_MY_PACKAGE_REPLACED)
         Metrics.schedule(context)
         at.quickme.prism.healthdata.HealthExport.schedule(context)
+        at.quickme.prism.recordings.Recordings.schedule(context)
         Netbird.start(context)
         Updater.schedule(context)
         at.quickme.prism.watch.AdbBridge.start(context)

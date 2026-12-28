@@ -15,6 +15,7 @@ class UpdateJob : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
         worker = jobThread(params, "update-check", "PrismUpdate", after = { Updater.finished(this) }) {
             val settings = ServerSettings.sync(this)
+            at.quickme.prism.recordings.Recordings.schedule(this)
             val chat = T3Chat.check(this)
             Updater.check(this) && settings && chat
         }

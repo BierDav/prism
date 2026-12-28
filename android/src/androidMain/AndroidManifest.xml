@@ -287,6 +287,12 @@
             android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />
 
+        <!-- Uploads dictations and Live conversations (recordings/Recordings.kt). -->
+        <service
+            android:name=".recordings.RecordingsJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
         <!-- Sharing health data (healthdata/HealthExport.kt): its job, and its
              page, which Health Connect also opens to say what Prism does with
              the data (by its own action up to Android 13, from 14 on by the

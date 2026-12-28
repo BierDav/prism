@@ -27,6 +27,9 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
     private var chimeFrom = 0
     private var chimed = 0
 
+    /** Gets what is added too, as it comes: what the owner says to Live (recordings/LiveTape.kt). */
+    @Volatile var onAdd: ((ShortArray, Int) -> Unit)? = null
+
     /** How much waits. */
     @get:Synchronized
     val size: Int get() = to - next
@@ -34,6 +37,7 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
     /** [chime]: [pcm] may be only Prism's own sound. */
     @Synchronized
     fun add(pcm: ShortArray, count: Int = pcm.size, chime: Boolean = false) {
+        onAdd?.invoke(pcm, count)
         if (to + count > samples.size) {
             val kept = to - from
             val room = if ((kept + count) * 2 > samples.size) ShortArray((kept + count) * 2) else samples
