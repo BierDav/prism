@@ -3,6 +3,8 @@ package at.quickme.overdub.ui
 import at.quickme.overdub.Overdub
 import at.quickme.overdub.OverdubHost
 import at.quickme.overdub.SignedUpdate
+import at.quickme.overdub.dev.DevStatus
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
@@ -123,7 +125,8 @@ class OverdubStateTest {
         state.restartIfIdle { true }
         state.pretendReady(1_000, Changes(emptyList(), 0, emptyList()))
         state.restartIfIdle { false }
-        state.select(Source.Computer(computer))
+        assertTrue(state.registerDevServer(computer, "voice"))
+        state.select(state.computers.single())
         state.restartIfIdle { true }
         state.select(Source.Installed)
         state.setRestartsItself(false)
@@ -144,20 +147,33 @@ class OverdubStateTest {
     }
 
     @Test
-    fun `only links and keys of computers are taken`() {
-        assertEquals(computer, computerKey(" overdub://dev/$computer\n"))
-        assertEquals(computer, computerKey(computer.uppercase()))
-        for (text in listOf("", "overdub://dev/", "https://example.org/$computer", "${computer}a", "g".repeat(64))) assertNull(computerKey(text), text)
+    fun `registration only accepts a public key and never a link`() {
+        val state = state()
+        for (text in listOf("", "overdub://dev/$computer", "https://example.org/$computer", "${computer}a", "g".repeat(64), " $computer")) {
+            assertFalse(state.registerDevServer(text, "voice"), text)
+        }
+        assertTrue(state.computers.isEmpty())
+        assertTrue(state.registerDevServer(computer, "voice"))
+        assertEquals(Source.Installed, state.source)
     }
 
     @Test
-    fun `a computer is never followed before it is chosen`() {
-        val state = state()
-        assertFalse(state.add("nonsense"))
-        assertTrue(state.add("overdub://dev/$computer"))
-        assertTrue(state.add(computer))
-        assertEquals(1, state.computers.size)
+    fun `only device registrations can be selected and forgetting revokes stale choices`() {
+        val prefs = TemporaryPreferences()
+        prefs["computers"] = computer // Old paste-a-link settings don't grant device access.
+        val state = state(prefs)
+        assertTrue(state.computers.isEmpty())
+        val old = Source.Computer(computer)
+        state.select(old)
         assertEquals(Source.Installed, state.source)
+        assertTrue(state.registerDevServer(computer, "voice"))
+        state.select(old)
+        assertEquals(old, state.source)
+        state.select(Source.Installed)
+        state.forget(old)
+        state.select(old)
+        assertEquals(Source.Installed, state.source)
+        assertTrue(state(prefs).computers.isEmpty())
     }
 
     @Test
@@ -167,12 +183,12 @@ class OverdubStateTest {
         state.takeSnapshot(module())
         assertTrue(state.snapshots.isEmpty())
 
-        state.add(computer)
+        assertTrue(state.registerDevServer(computer, "voice"))
         val source = state.computers.single()
         repeat(6) {
             state.select(source)
             assertFalse(state.canTakeSnapshot)
-            state.onStatus(LiveStatus.ACTIVE)
+            state.onStatus(DevStatus.ACTIVE)
             state.takeSnapshot(module())
         }
         assertEquals(listOf(6, 5, 4, 3, 2), state.snapshots.map { it.number })
@@ -183,6 +199,97 @@ class OverdubStateTest {
         state.forget(source)
         assertTrue(state.computers.isEmpty())
         assertTrue(state.snapshots.isEmpty())
+    }
+
+    @Test
+    fun `two checkouts are separate choices and registration never switches the preview`() {
+        val prefs = TemporaryPreferences()
+        val state = state(prefs)
+        assertFalse(state.registerDevServer("not-a-key", "voice"))
+        assertFalse(state.registerDevServer(computer, "invalid name"))
+        assertTrue(state.registerDevServer(computer, "voice"))
+        assertEquals(Source.Installed, state.source)
+        val voice = state.computers.single()
+        state.select(voice)
+        state.onStatus(DevStatus.ACTIVE)
+        assertTrue(state.registerDevServer("b".repeat(64), "focus"))
+        assertTrue(state.registerDevServer(computer, "voice"))
+        assertEquals(2, state.computers.size)
+        assertEquals(voice, state.source)
+        assertEquals("voice · connected", state.summary.bar)
+        state.select(state.computers.last())
+        assertEquals("focus · connecting…", state.summary.bar)
+        assertTrue(state.registerDevServer("b".repeat(64), "focus-v2"))
+        assertEquals("focus-v2 · connecting…", state.summary.bar)
+        val reopened = state(prefs)
+        assertEquals(state.computers, reopened.computers)
+        assertEquals(Source.Installed, reopened.source)
+        reopened.forget(voice)
+        assertEquals("focus-v2", state(prefs).let { it.nameOf(it.computers.single()) })
+    }
+
+    @Test
+    fun `only verified previews can replace the selected source and Main stays intact`() = runBlocking {
+        var file: ByteArray? = null
+        val prefs = TemporaryPreferences()
+        val feed = TrackFeed({ listOf("pr-12", "pr-13") }, { file })
+        val state = OverdubState(TestApp, publicKey(), "dev", prefs, tracks = feed) { null }
+        state.refreshTracks()
+        state.pretendReady(99, Changes(emptyList(), 0, emptyList()))
+        state.preview("pr-12")
+        assertIs<Source.Installed>(state.source)
+        file = update(200)
+        state.preview("pr-12")
+        val first = assertIs<Source.Track>(state.source)
+        assertEquals("PR #12", state.summary.title)
+        file = update(300, newKeys().private)
+        state.preview("pr-13")
+        assertEquals(first, state.source)
+        assertTrue(state.trackError.orEmpty().contains("signed"))
+        file = update(199)
+        state.preview("pr-12")
+        assertEquals(first, state.source)
+        assertTrue(state.trackError.orEmpty().contains("older"))
+        state.preview("pr-13")
+        assertEquals("PR #13", state.summary.title)
+        state.select(Source.Installed)
+        assertEquals(99, state.ready?.publishedAt)
+        assertNull(prefs["next"])
+    }
+
+    @Test
+    fun `a failed refresh leaves the previous list and selection available`() = runBlocking {
+        var online = true
+        val feed = TrackFeed({ if (online) listOf("beta") else error("offline") }, { update(100) })
+        val state = OverdubState(TestApp, publicKey(), "dev", TemporaryPreferences(), tracks = feed) { null }
+        state.refreshTracks()
+        state.preview("beta")
+        online = false
+        state.refreshTracks()
+        assertEquals(listOf("beta"), state.available)
+        assertEquals("beta", state.summary.title)
+        assertTrue(state.trackError.orEmpty().contains("offline"))
+        assertFalse(state.listing)
+    }
+
+    @Test
+    fun `a late GitHub download cannot take over a more recent selection`() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val feed = TrackFeed({ listOf("pr-12") }, {
+            started.complete(Unit)
+            finish.await()
+            update(300)
+        })
+        val state = OverdubState(TestApp, publicKey(), "dev", TemporaryPreferences(), tracks = feed) { null }
+        state.refreshTracks()
+        val pending = launch { state.preview("pr-12") }
+        started.await()
+        state.select(Source.Installed)
+        finish.complete(Unit)
+        pending.join()
+        assertIs<Source.Installed>(state.source)
+        assertNull(state.loading)
     }
 
     @Test

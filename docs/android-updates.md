@@ -12,16 +12,20 @@ native libraries and assets differ.
   The build time in seconds provides a new version code even if the commit
   is unchanged. The first push after enabling Overdub also
   builds an APK because installed versions have no Overdub runtime.
-- Each push to `main` builds a cumulative patch against the current signed
+- Each push to `main` first tries a cumulative patch against the current signed
   APK. Devices can skip intermediate patches. Returning to the original
   Kotlin code publishes an empty signed patch to clear the previous one.
 - An update is compiled from the whole app, and `overdub publish` keeps only what
   a build needs. So a class that can't be in an update at all blocks every
   update, until its file is in `keep` in `android/build.gradle.kts`.
-- Overdub can change Kotlin functions in `:android` and `:shared`. Changes to native code,
-  dependencies, resources, other modules, the updater itself and changes the
-  plugin refuses wait for the next APK. The workflow records the reason.
-  Run **Android APK** manually on `main` to ship a native change sooner.
+- If the [native inputs](../.github/android-inputs.sh) differ from the
+  published APK or Overdub explicitly refuses the update, the same run
+  builds a full APK with a fresh version code. The run summary explains why.
+  The APK and native library build in parallel. The next run checks the new
+  base after publication. A failed download, compiler error or missing output
+  fails the run. Test these decisions with `.github/test-android-update.sh`.
+- A publishing pause skips push delivery. Scheduled and manual runs can
+  still produce unsigned APKs for enrollment.
 
 The release job uploads the four signed APKs and `overdub-<versionCode>.tar.gz`
 to the `android-updates` GitHub release before replacing `updates.json`.
@@ -39,7 +43,11 @@ verifies the signature, host ID and sequence number, then applies the patch
 at the next process start. It rolls back after a failed launch. Background
 starts do not count as UI launches. Prism marks a launch successful five
 seconds after an activity resumes. A bar above the app says when an update is
-ready, and **Phone > Updates** opens [Overdub's page](../overdub-ui/README.md). An APK update replaces the native host.
+ready. Under **Phone**, tap the arrow beside **Updates** to open
+[Overdub's page](../overdub-ui/README.md) and [choose a track](client-updates.md#choosing-a-track).
+An APK update replaces the native host. Release builds also support
+[live previews](client-updates.md#two-agents-on-one-device) from dev servers
+registered over adb and selected on the device.
 Check logcat under `PrismUpdate` for download and rollback messages.
 
 The `android-release` environment is restricted to `main`. It holds the APK

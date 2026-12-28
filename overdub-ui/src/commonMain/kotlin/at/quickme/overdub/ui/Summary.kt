@@ -1,6 +1,7 @@
 package at.quickme.overdub.ui
 
 import androidx.compose.ui.graphics.vector.ImageVector
+import at.quickme.overdub.dev.DevStatus
 
 /** The state in a few words, for the bar, the top of the page and an app's own settings. */
 class OverdubSummary internal constructor(
@@ -17,6 +18,10 @@ val OverdubState.summary: OverdubSummary
         val source = source
         return when {
             source is Source.Computer -> live(source)
+            source is Source.Track -> OverdubSummary(
+                trackTitle(source.name), "Signed preview for this session. Published ${momentText(source.publishedAt)}.",
+                Icons.overdub, bar = "Preview · ${trackTitle(source.name)}",
+            )
             source is Source.Snapshot -> OverdubSummary("Snapshot ${source.number}", "Taken ${momentText(source.takenAt)} from ${nameOf(source.from)}", Icons.snapshot)
             problem != null && !isReady -> OverdubSummary(runningTitle, problem.orEmpty().replaceFirstChar { it.uppercase() }, Icons.problem, isProblem = true)
             isReady -> OverdubSummary("An update is ready", readyText, Icons.ready)
@@ -45,16 +50,14 @@ internal val OverdubState.checkText: String
         is Check.Failed -> "No update: ${check.reason}"
     }
 
-internal fun OverdubState.nameOf(computer: Source.Computer): String = if (computer == builder) "the computer that built the app" else computer.shortKey
-
 private fun OverdubState.live(computer: Source.Computer): OverdubSummary {
     val (bar, detail) = when (status) {
-        LiveStatus.CONNECTING -> "connecting…" to "Looking for overdub dev…"
-        LiveStatus.DISCONNECTED -> "not connected" to "Not connected. The last change stays."
-        LiveStatus.ACTIVE -> "connected" to "Shows every change as it is saved"
-        LiveStatus.NEEDS_BUILD -> "needs a new build" to "The last change needs a new build of the app"
-        LiveStatus.REFUSED -> "can't show the last change" to "The last change can't be shown, see the app's log"
+        DevStatus.STOPPED, DevStatus.CONNECTING -> "connecting…" to "Looking for overdub dev…"
+        DevStatus.DISCONNECTED -> "not connected" to "Not connected. The last change stays."
+        DevStatus.ACTIVE -> "connected" to "Shows every change as it is saved"
+        DevStatus.REQUIRES_NEW_BUILD -> "needs a new build" to "The last change needs a new build of the app"
+        DevStatus.REFUSED -> "can't show the last change" to "The last change can't be shown, see the app's log"
     }
-    val isProblem = status == LiveStatus.NEEDS_BUILD || status == LiveStatus.REFUSED
-    return OverdubSummary("Live from ${nameOf(computer)}", detail, if (isProblem) Icons.problem else Icons.live, isProblem, bar = "Live preview · $bar")
+    val isProblem = status == DevStatus.REQUIRES_NEW_BUILD || status == DevStatus.REFUSED
+    return OverdubSummary("Live from ${nameOf(computer)}", detail, if (isProblem) Icons.problem else Icons.live, isProblem, bar = "${nameOf(computer)} · $bar")
 }

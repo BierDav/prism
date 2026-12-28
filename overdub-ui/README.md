@@ -38,12 +38,18 @@ always if that is switched on.
 The module doesn't have Overdub's plugin, so no update can change it. A bad
 update can't break the page that says so.
 
-## Live previews
+## Tracks and live previews
 
-`-Pprism.live=true` builds the app with `overdub-dev`. It then follows
-`overdub dev` on the computer that built it, and others that are added on the
-page. It runs any code that such a computer sends, so release tasks refuse
-the property. Snapshots keep what a computer showed until the app ends.
+Pass a `TrackFeed` to list and download signed previews for the current host.
+The page verifies a chosen preview with the app's public key and keeps it
+in memory for the session. **Main** returns to the installed app.
+
+Release and debug builds both list dev servers. After checking device
+access, the platform calls `registerDevServer(key, name)` on the UI thread.
+Registration only adds a choice. The app always starts on Main and never
+follows the checkout that built it implicitly. Selecting a server lets it
+run code with the app's permissions. A snapshot holds one revision in
+memory until the app ends. See [the Prism launcher](../docs/client-updates.md#two-agents-on-one-device).
 
 ```sh
 ./gradlew :overdub-ui:jvmTest

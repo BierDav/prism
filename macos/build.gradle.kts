@@ -1,6 +1,5 @@
 // The Mac app: one native executable with Compose for its windows. install.sh
-// puts it into Prism.app. -Pprism.live=true makes a development build that can
-// follow `overdub dev` (overdub-ui/).
+// puts it into Prism.app. Live previews follow registered servers (overdub-ui/).
 import at.quickme.prism.build.CompileSwift
 import at.quickme.prism.build.FetchSentry
 import org.jetbrains.kotlin.gradle.plugin.mpp.NativeBuildType

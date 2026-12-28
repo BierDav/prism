@@ -11,7 +11,7 @@ Where things come from:
 
 | What | First time | Later |
 | --- | --- | --- |
-| The APK (the phone's own, `android/variants.py`) | `prism-phone-enroll` over USB (demo-mb) | [GitHub Releases](android-updates.md) with signed Overdub updates on pushes to `main` and nightly native APKs |
+| The APK (the phone's own, `android/variants.py`) | `prism-phone-enroll` over USB (demo-mb) | [GitHub Releases](android-updates.md) with signed patches or full APKs on pushes to `main` and nightly APKs |
 | Settings and secrets | `prism-phone-enroll` writes them through adb's stdin | The phone's replica (`android.settings.demo-pixel`, which the workers keep from `PUT /v1/android/settings`), uploaded by fleet (`android-publish --settings-only`); `prism-phone-enroll --settings-only` still works |
 | Prism's data | `rocky_provisioning` and `rocky_peers`, written with the settings | The phone's own Rocky replica, synced with the workers |
 | NetBird setup key, `prism_url`, `rocky_provisioning`, `rocky_peers` | `prism-phone-enroll` only | — |
