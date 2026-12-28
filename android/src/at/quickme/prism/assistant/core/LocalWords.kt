@@ -30,15 +30,16 @@ object ExplicitThread {
         RegexOption.IGNORE_CASE,
     )
 
-    /** "Tell me", "let me know", "keep me posted", "sag mir", "gib Bescheid". */
+    /** "Tell me", "let me know", "keep me posted", "watch", "sag mir", "gib Bescheid". */
     private val TELL = Regex(
-        """(?<![\p{L}\p{N}])(?:tell\s+me|let\s+me\s+know|notify\s+me|keep\s+me|sag\p{L}*\s+mir|bescheid|auf\s+dem\s+laufenden|informier\p{L}*\s+mich)(?![\p{L}\p{N}])""",
+        """(?<![\p{L}\p{N}])(?:tell(?:ing)?\s+me|let(?:ting)?\s+me\s+know|notify(?:ing)?\s+me|keep(?:ing)?\s+me|watch(?:ing)?|""" +
+            """sag\p{L}*\s+mir|bescheid|auf\s+dem\s+laufenden|informier\p{L}*\s+mich)(?![\p{L}\p{N}])""",
         RegexOption.IGNORE_CASE,
     )
 
-    /** Threads there are already: "my T3 threads", "any T3 thread", "einer meiner T3-Threads". */
+    /** Threads there are already: "T3 threads", "any T3 thread", "einer meiner T3-Threads". */
     private val EXISTING = Regex(
-        """(?<![\p{L}\p{N}])(?:(?:any|every|each|jeder|jeden|irgendein)\s+t[\s-]?3[\s-]*thread|(?:any|all|my|the|alle\p{L}*|meine\p{L}*|die|der)\s+t[\s-]?3[\s-]*threads)(?![\p{L}\p{N}])""",
+        """(?<![\p{L}\p{N}])(?:(?:any|every|each|jeder|jeden|irgendein)\s+t[\s-]?3[\s-]*thread|t[\s-]?3[\s-]*threads)(?![\p{L}\p{N}])""",
         RegexOption.IGNORE_CASE,
     )
 

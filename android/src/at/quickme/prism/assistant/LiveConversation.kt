@@ -251,7 +251,9 @@ internal class LiveConversation(
     private var unwritten: String? = null
 
     /** A task: what the owner [asked], and its [words]; its result goes to [item] of [session], GPT-Live's that handed it on (null: typed while parked). */
-    private class Task(val asked: String, val words: String, var session: LiveRtc?, var item: String?) {
+    private inner class Task(val asked: String, val words: String, var session: LiveRtc?, var item: String?) {
+        /** When the owner said it. */
+        val askedAt = spokeAt
         var done: LiveDelegate.Done? = null
         /** Which of the owner's lines asked for it ([ownerLines]). */
         var line = 0
@@ -263,6 +265,8 @@ internal class LiveConversation(
         /** The chat went on after that: no session hands it on again. */
         var answered = false
     }
+    /** The task that runs now. */
+    private var doing: Task? = null
     private var announcedToolTurn: Int? = null
     private var waiting: Job? = null
     /** Gemini Live's sounds (Earcons.kt). */
@@ -295,7 +299,7 @@ internal class LiveConversation(
     private var ended = false
     /** When the owner last said or typed something in this call (elapsed realtime, ms; 0: not yet). */
     private var spokeAt = 0L
-    /** When the microphone was last muted or unmuted in this call (elapsed realtime, ms; 0: not yet). */
+    /** When the microphone was last muted or unmuted in this call, or that was asked for in words (elapsed realtime, ms; 0: not yet). */
     private var muteSetAt = 0L
     private var ready = false
     private var held = false
@@ -967,6 +971,7 @@ internal class LiveConversation(
             previous?.join()
             if (ended) return@launch
             asked.begun = true
+            doing = asked
             if (!held && !replies.speaking) phase = Phase.Thinking
             log("delegation started typed=${asked.session == null}")
             val callsBefore = phoneCalls
@@ -985,6 +990,7 @@ internal class LiveConversation(
                 LiveDelegate.Done("Prism's assistant couldn't do that.")
             } finally {
                 asked.over = true
+                doing = null
             }
             if (ended) return@launch
             asked.done = done
@@ -1394,11 +1400,13 @@ internal class LiveConversation(
      * the microphone" from before the unmute that opened it. Returns what to
      * tell the model.
      */
-    fun muteAsked(on: Boolean, askedAt: Long = spokeAt): String {
+    fun muteAsked(on: Boolean, askedAt: Long = doing?.askedAt ?: spokeAt): String {
         if (ended) return LiveMode.NOT_ON
         if (on == muted) return LiveMode.muteAlready(on)
         if (askedAt <= muteSetAt) return LiveMode.MUTE_OUTDATED
         mute(on)
+        // What the owner asked for since then still counts ("unmute", then at once "mute again").
+        muteSetAt = askedAt
         return if (away != null) LiveMode.muteAfterPause(on) else LiveMode.muteDone(on)
     }
 
@@ -2526,7 +2534,9 @@ internal class LiveConversation(
                 "Always speak in English, even when the owner speaks another language; messages the owner asks you to send keep their language. " +
                 "Talk and answer what you know yourself. Hand everything else to Prism by delegating: the phone, calls and messages, " +
                 "the owner's mail, calendar and other accounts, the smart home, the web and anything current, " +
-                "T3 Code threads (finding, reading, sending to, watching), updates from watched threads, muting or unmuting your microphone, ending Live itself when the owner asks to stop it or hang up, and anything about what the owner's camera shows: you can't see it, Prism sees the current view. " +
+                "T3 Code threads (finding, reading, sending to, watching), updates from watched threads, ending Live itself when the owner asks to stop it or hang up, and anything about what the owner's camera shows: you can't see it, Prism sees the current view. " +
+                "\"Mute\", \"mute yourself\" and \"mute the microphone\" ask Prism to turn your microphone off, as \"unmute\" asks to turn it on: " +
+                "delegate that at once like any other task. You can't do it, and staying silent instead leaves the microphone on. " +
                 "Put everything Prism needs into the task, in the owner's words. While Prism works, say at most one short sentence. " +
                 "Then tell the owner what Prism found, confirmed or couldn't do, in your own words; never claim more than it said. " +
                 "Updates from watched threads never interrupt you; when the owner asks for them, delegate."

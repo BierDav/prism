@@ -151,9 +151,10 @@ internal class LiveInbox(
                     ThreadNews.standings(questions(), threads(), agents("recent"), recentThreads()) to
                         liveWatches(closed = true).filter { it.announce }
                 }
-                fun of(vararg states: String) = watches.filter { it.state in states }.mapTo(HashSet()) { it.threadId }
+                val open = watches.filter { it.state == "pending" || it.state == "active" }.groupBy({ it.threadId }, { it.watchId }).mapValues { it.value.toSet() }
+                val reported = watches.filter { it.state == "done" || it.state == "failed" }.mapTo(HashSet()) { it.watchId }
                 // Turned off meanwhile: the next round clears it.
-                threadNews.update(threads, of("pending", "active"), of("done", "failed"), System.currentTimeMillis() / 1000)
+                threadNews.update(threads, open, reported, System.currentTimeMillis() / 1000)
             } else threadNews.clear()
             count()
         } catch (e: CancellationException) {
