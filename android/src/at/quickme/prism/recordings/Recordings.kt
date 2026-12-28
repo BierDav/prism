@@ -129,7 +129,9 @@ internal object Recordings {
         if (!available(c) || waiting(c).isEmpty()) return
         val scheduler = c.getSystemService(JobScheduler::class.java)
         // Do not keep moving the first upload back during repeated dictation.
-        if (scheduler.getPendingJob(JOB_ID) != null) return
+        // One from before FLAC may still take any network.
+        @Suppress("DEPRECATION")
+        if (scheduler.getPendingJob(JOB_ID)?.networkType == JobInfo.NETWORK_TYPE_UNMETERED) return
         val result = scheduler.schedule(
             JobInfo.Builder(JOB_ID, ComponentName(c, RecordingsJob::class.java))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
@@ -161,10 +163,11 @@ internal object Recordings {
                 uploadRecording(described) { path, data, type ->
                     Http.requestBytes("PUT", "$base/$path", data, mapOf(auth, "Content-Type" to type), readMs = 75_000)
                 }
+                prefs(c).edit { remove("refused:${described.name}") }
             } catch (e: HttpException) {
                 Log.w(TAG, "a recording wasn't taken: HTTP ${e.status}")
                 when {
-                    e.status == 400 && System.currentTimeMillis() - described.lastModified() < REFUSED_MS -> later = true
+                    e.status == 400 && System.currentTimeMillis() - refusedSince(c, described.name) < REFUSED_MS -> later = true
                     // Sending this one again won't help: it stays here, out of the way of the others.
                     e.status == 400 || e.status == 413 -> if (!described.renameTo(File(described.path + ".refused"))) {
                         problem = "Couldn't set aside a refused recording"
@@ -182,6 +185,13 @@ internal object Recordings {
         prefs(c).edit { putString("problem", problem) }
         changes.update { it + 1 }
         return problem.isEmpty() && waiting(c).isEmpty()
+    }
+
+    /** When the server first refused [name]. */
+    private fun refusedSince(c: Context, name: String): Long {
+        val first = prefs(c).getLong("refused:$name", 0)
+        if (first > 0) return first
+        return System.currentTimeMillis().also { now -> prefs(c).edit { putLong("refused:$name", now) } }
     }
 
     /** The Phone tab's line; null where nothing is recorded. */
