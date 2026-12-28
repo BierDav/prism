@@ -2,14 +2,19 @@ package at.quickme.overdub.ui
 
 import at.quickme.overdub.Module
 
+/** Each name identifies a signed preview built for this installation. */
+class TrackFeed(val list: suspend () -> List<String>, val fetch: suspend (String) -> ByteArray?)
+
 /** Where the app's changes come from. */
 internal sealed interface Source {
     /** The installed app with its published updates. */
     data object Installed : Source
 
-    /** A computer that runs `overdub dev`, by its public key. */
+    /** A verified alternative to the installed track, for this session only. */
+    class Track(val name: String, val module: Module, val publishedAt: Long) : Source
+
+    /** A checkout running overdub dev. Its public key is its identity, even on a shared Mac. */
     data class Computer(val key: String) : Source {
-        /** The key is too long to compare as a whole. */
         val shortKey: String get() = "${key.take(8)}…${key.takeLast(6)}"
     }
 
@@ -17,7 +22,7 @@ internal sealed interface Source {
     class Snapshot(val number: Int, val from: Computer, val module: Module, val takenAt: Long) : Source
 }
 
-private val KEY = Regex("[a-f0-9]{64}")
+internal fun trackTitle(name: String): String =
+    if (name.startsWith("pr-") && name.drop(3).toIntOrNull() != null) "PR #${name.drop(3)}" else name
 
-/** The public key in what `overdub dev` prints, or in the key itself. Null if it is neither. */
-internal fun computerKey(text: String): String? = text.trim().removePrefix("overdub://dev/").lowercase().takeIf(KEY::matches)
+internal val DEV_KEY = Regex("[a-f0-9]{64}")

@@ -1,6 +1,5 @@
-# A push compiles a cumulative patch against the current signed APK. A
-# schedule, manual run or first install builds that APK and freezes its
-# Overdub manifest. Only the two publish jobs can read signing keys.
+# A push ships a cumulative patch if possible, otherwise a complete APK.
+# Only the two publish jobs can read signing keys.
 name: Android APK
 on:
   push:
@@ -10,6 +9,11 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# Plan against the APK the preceding run actually published. Cumulative
+# updates let the newest queued push replace intermediate pushes.
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: false
 env:
   RUST_TOOLCHAIN: "1.99"
   CARGO_TERM_COLOR: always
@@ -20,38 +24,53 @@ env:
 jobs:
   plan:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     outputs:
-      mode: ${{ steps.plan.outputs.mode }}
-      code: ${{ steps.plan.outputs.code }}
+      mode: ${{ steps.patch.outputs.mode || steps.base.outputs.mode }}
+      code: ${{ steps.patch.outputs.code || steps.base.outputs.code }}
+    env:
+      PRISM_ANDROID_NATIVES_CACHE: ${{ github.workspace }}/.natives-standin
     steps:
-      - id: plan
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            url="https://github.com/$GITHUB_REPOSITORY/releases/download/android-updates/updates.json"
-            status=$(curl -sSL --retry 3 -o updates.json -w '%{http_code}' "$url")
-            case "$status" in
-              200) code=$(jq -er .versionCode updates.json) ;;
-              404) ;; # No signed release yet.
-              *) echo "Reading updates.json failed with HTTP $status" >&2; exit 1 ;;
-            esac
-            if [[ "$status" == 200 ]] && jq -e '.overdub == true' updates.json >/dev/null; then
-              echo mode=patch >> "$GITHUB_OUTPUT"
-              echo "code=$code" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
-          echo mode=host >> "$GITHUB_OUTPUT"
-          echo "code=$(date +%s)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+      - name: Test release decisions
+        run: .github/test-android-update.sh
+      - id: base
+        name: Check the published APK and its native inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_PUBLISH_PAUSED: ${{ vars.ANDROID_PUBLISH_PAUSED }}
+        run: .github/android-update.sh plan
+
+      - id: setup
+        if: steps.base.outputs.base
+        uses: ./.github/actions/android-setup
+      - id: patch
+        name: Build Overdub update
+        if: steps.base.outputs.base
+        env:
+          BASE: ${{ steps.base.outputs.base }}
+        run: .github/android-update.sh patch
+      - uses: actions/upload-artifact@v4
+        if: steps.patch.outputs.mode == 'patch'
+        with:
+          name: android-build
+          path: android/build/overdub/patch/android/update.ovd
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - &save-library
+        name: Save host library
+        if: steps.setup.outputs.save-key
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.PRISM_UNIFFI_CACHE }}
+          key: ${{ steps.setup.outputs.save-key }}
 
   natives:
     needs: plan
     if: needs.plan.outputs.mode == 'host'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    concurrency:
-      group: android-natives-${{ github.ref }}
-      cancel-in-progress: true
     env:
       PRISM_ANDROID_NATIVES_CACHE: ${{ github.workspace }}/.rust-outputs/natives
     steps:
@@ -113,72 +132,22 @@ jobs:
 
   build:
     needs: plan
+    if: needs.plan.outputs.mode == 'host'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
       version_code: ${{ needs.plan.outputs.code }}
       version_name: ${{ steps.apk.outputs.version_name }}
-      patch: ${{ steps.patch.outputs.ready }}
     env:
       PRISM_ANDROID_NATIVES_CACHE: ${{ github.workspace }}/.natives-standin
       VERSION_CODE: ${{ needs.plan.outputs.code }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-      - uses: gradle/actions/setup-gradle@v5
-
-      # The bindings depend only on the FFI: rocky-prism-ffi (the only crate
-      # with uniffi), its bindgen and the uniffi versions. A host library
-      # with the same FFI generates the same bindings, so any earlier one
-      # with that prefix does; the test job, which runs the library, takes
-      # only the exact one.
-      - name: FFI
-        id: ffi
-        run: |
-          uniffi=$(grep -A1 -E '^name = "(uniffi|uniffi_[a-z_]+|gobley-[a-z-]+)"$' Cargo.lock | sha256sum | cut -c1-16)
-          echo "key=$uniffi-${{ hashFiles('rocky-prism-ffi/src/**', 'rocky-prism-ffi/uniffi.toml', 'rocky-prism-ffi/Cargo.toml', 'uniffi-bindgen/**', 'buildSrc/**') }}" >> "$GITHUB_OUTPUT"
-
-      - name: Host library
-        id: uniffi
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ env.PRISM_UNIFFI_CACHE }}
-          key: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'uniffi-bindgen/**', 'buildSrc/**') }}
-          restore-keys: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-
-
-      # The Markdown engine's library (vendor/enriched-markdown: C and C++
-      # through a small crate, about a minute for both ABIs) is built here,
-      # and when the FFI changed, the host library too.
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
-          rustup default "$RUST_TOOLCHAIN"
-      - name: libclang
-        if: steps.uniffi.outputs.cache-matched-key == ''
-        run: |
-          if ! ls /usr/lib/llvm-*/lib/libclang.so* >/dev/null 2>&1; then
-            sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends libclang-dev
-          fi
-      - uses: Swatinem/rust-cache@v2
-        if: steps.uniffi.outputs.cache-matched-key == ''
-        with:
-          key: android-host
-
-      # The stand-in for Rocky's library (an arm64 library from the NDK):
-      # the natives job builds the real one, and publish puts it into the
-      # APKs.
-      - name: Stand-in for Rocky's library
-        run: |
-          mkdir -p "$PRISM_ANDROID_NATIVES_CACHE/arm64-v8a"
-          cp "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
-            "$PRISM_ANDROID_NATIVES_CACHE/arm64-v8a/librocky_prism_ffi.so"
+      - id: setup
+        uses: ./.github/actions/android-setup
 
       - name: Build release APK and keep the matching Overdub release
         id: apk
-        if: needs.plan.outputs.mode == 'host'
         env:
           PRISM_MAPS_API_KEY: ${{ secrets.PRISM_MAPS_API_KEY }}
         run: |
@@ -199,35 +168,7 @@ jobs:
           .github/android-inputs.sh > "$release/native.sha256"
           tar -czf "apk/overdub-$VERSION_CODE.tar.gz" -C "$release" .
 
-      - name: Build Overdub update
-        id: patch
-        if: needs.plan.outputs.mode == 'patch' && vars.ANDROID_PUBLISH_PAUSED != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          release=android/overdub/$VERSION_CODE
-          mkdir -p "$release"
-          gh release download android-updates -p "overdub-$VERSION_CODE.tar.gz" -O - | tar -xz -C "$release"
-          if ! .github/android-inputs.sh | cmp - "$release/native.sha256"; then
-            echo "::notice::Native inputs changed. The nightly APK will deliver this push."
-            exit 0
-          fi
-          .github/maven-retry.sh ./gradlew :android:overdubUpdate -Poverdub.mode=patch \
-            -Poverdub.release="$VERSION_CODE" -Poverdub.refused=ok
-          patch=android/build/overdub/patch/android
-          if [[ -s "$patch/refused.txt" ]]; then
-            echo "::notice::Overdub requires a native build. The nightly APK will deliver this push."
-            cat "$patch/refused.txt" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          test -s "$patch/update.ovd"
-          mkdir -p apk
-          cp "$patch/update.ovd" apk/
-          echo ready=true >> "$GITHUB_OUTPUT"
-
       - uses: actions/upload-artifact@v4
-        if: needs.plan.outputs.mode == 'host' || steps.patch.outputs.ready == 'true'
         with:
           name: android-build
           path: apk/
@@ -235,25 +176,16 @@ jobs:
           compression-level: 0
           retention-days: 3
 
-      # Only a library this job built: one restored by prefix may be older.
-      - name: Save host library
-        if: steps.uniffi.outputs.cache-matched-key == ''
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ env.PRISM_UNIFFI_CACHE }}
-          key: ${{ steps.uniffi.outputs.cache-primary-key }}
+      - *save-library
 
   ota:
-    needs: [plan, build]
-    if: github.ref == 'refs/heads/main' && needs.build.outputs.patch == 'true' && vars.ANDROID_PUBLISH_PAUSED != 'true'
+    needs: plan
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.mode == 'patch' && vars.ANDROID_PUBLISH_PAUSED != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: android-release
     permissions:
       contents: write
-    concurrency:
-      group: ota-overdub-${{ needs.plan.outputs.code }}.ovd
-      cancel-in-progress: false
     env:
       ASSET: overdub-${{ needs.plan.outputs.code }}.ovd
       ARTIFACT: android-build
@@ -281,11 +213,6 @@ jobs:
     needs: [natives, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    # One at a time, in order: a newer run waits; of several waiting, only
-    # the newest runs.
-    concurrency:
-      group: android-publish-${{ github.ref }}
-      cancel-in-progress: false
     permissions:
       contents: write
     environment: ${{ (github.ref == 'refs/heads/main' && vars.ANDROID_PUBLISH_PAUSED != 'true') && 'android-release' || '' }}

@@ -11,7 +11,7 @@ universal APK from it into DIR (variants.py), by CI's file names.
 The version code must grow with every build the phone installs: by default
 it is the commit's time (seconds, fits Android's int until 2038), the name
 1.0-<short commit>, with -dirty for uncommitted changes. CI passes the time of the
-nightly build and keeps the Overdub manifest for that version.
+full build and keeps the Overdub manifest for that version.
 """
 
 import argparse

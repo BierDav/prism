@@ -27,7 +27,7 @@ class PrismApplication : Application() {
     internal val updates by lazy {
         OverdubState(
             OverdubApp, OVERDUB_KEY, Updater.versionText(this), AndroidPreferences(this),
-            takesUpdates = !isDebug, restart = { restartApp(this) }, fetch = { Updater.overdubFile(this) },
+            takesUpdates = !isDebug, tracks = Updater.tracks(this), restart = { restartApp(this) }, fetch = { Updater.overdubFile(this) },
         )
     }
 
