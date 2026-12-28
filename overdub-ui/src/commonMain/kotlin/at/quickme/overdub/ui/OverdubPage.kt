@@ -1,11 +1,9 @@
 package at.quickme.overdub.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -20,8 +18,6 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -30,7 +26,6 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -46,15 +41,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
@@ -80,10 +72,8 @@ fun OverdubSettings(state: OverdubState, modifier: Modifier = Modifier) {
     DisposableEffect(state) { onDispose { if (state.problem != null) state.problemSeen() } }
     Column(modifier.fillMaxWidth(), Arrangement.spacedBy(20.dp)) {
         Status(state)
-        if (state.hasLive) {
-            Computers(state)
-            Snapshots(state)
-        }
+        Tracks(state)
+        Snapshots(state)
         Options(state)
         About(state)
     }
@@ -110,12 +100,13 @@ private fun Status(state: OverdubState) {
                 }
             }
         }
-        state.ready?.let { ChangeList(if (it.changes.isEmpty) "Goes back to the app as installed" else "Will change", it.changes) }
+        (state.source as? Source.Track)?.let { ChangeList("Preview changes", it.module.changes()) }
+        state.ready?.takeIf { isInstalled }?.let { ChangeList(if (it.changes.isEmpty) "Goes back to the app as installed" else "Will change", it.changes) }
         state.running?.takeIf { isInstalled }?.let { ChangeList("Changes", it.changes) }
         if (!isInstalled || state.takesUpdates) {
             FlowRow(Modifier.padding(16.dp, 8.dp), Arrangement.spacedBy(8.dp), Arrangement.spacedBy(4.dp)) {
                 val restart = state.restart
-                if (!isInstalled) Button({ state.select(Source.Installed) }) { Text("Back to the installed app") }
+                if (!isInstalled) Button({ state.select(Source.Installed) }) { Text("Back to Main") }
                 else if (state.isReady && restart != null) Button(restart) { Text("Restart now") }
                 if (state.canTakeSnapshot) FilledTonalButton({ state.takeSnapshot() }) { Text("Take a snapshot") }
                 if (isInstalled) {
@@ -161,18 +152,41 @@ private fun Choice(title: String, detail: String, isOn: Boolean, onChange: (Bool
 // --- Live previews ---
 
 @Composable
-private fun Computers(state: OverdubState) {
-    Section("Live preview") {
-        Text(
-            "Shows changes from a computer that runs overdub dev while they are saved. It can run any code in this app.",
-            Modifier.padding(16.dp, 8.dp), MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
-        )
-        SourceItem(state, Source.Installed, "Installed app", null)
-        for (computer in state.computers) {
-            val name = if (computer == state.builder) "The computer that built the app" else computer.shortKey
-            SourceItem(state, computer, name, if (computer == state.builder) computer.shortKey else null)
+private fun Tracks(state: OverdubState) {
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(state) { state.refreshTracks() }
+    Section("Update track") {
+        SourceItem(state, Source.Installed, "Main", if (state.takesUpdates) "Installed app and signed updates" else "Installed app")
+        val current = (state.source as? Source.Track)?.name
+        for (name in (state.available + listOfNotNull(current)).distinct()) {
+            val detail = if (state.loading == name) "Verifying…" else "GitHub preview for this session"
+            TrackRow(name == current, trackTitle(name), detail, { scope.launch { state.preview(name) } })
         }
-        AddComputer(state)
+        if (state.tracks != null) {
+            if (state.available.isEmpty() && !state.listing && state.trackError == null) {
+                Text(
+                    "No other GitHub tracks for this build", Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            state.trackError?.let {
+                Text(it, Modifier.padding(horizontal = 16.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                    color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+            }
+            TextButton(
+                { scope.launch { state.refreshTracks() } }, Modifier.padding(start = 4.dp), enabled = !state.listing,
+            ) { Text(if (state.listing) "Looking for tracks…" else "Refresh GitHub tracks") }
+        }
+    }
+    Section("Dev servers") {
+        if (state.computers.isEmpty()) Item("No registered servers", "Start a dev server with access to this device.")
+        else Text(
+            "The selected server can run code with this app’s permissions.", Modifier.padding(16.dp, 8.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+        )
+        for (computer in state.computers) {
+            SourceItem(state, computer, state.nameOf(computer), computer.shortKey)
+        }
     }
 }
 
@@ -192,43 +206,22 @@ private fun Snapshots(state: OverdubState) {
 
 @Composable
 private fun SourceItem(state: OverdubState, source: Source, title: String, detail: String?) {
-    val isSelected = state.source == source
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Row(
-            Modifier.weight(1f).selectable(isSelected, role = Role.RadioButton) { state.select(source) }.padding(start = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            RadioButton(isSelected, null)
-            Item(title, detail)
-        }
+    TrackRow(state.source == source, title, detail, { state.select(source) }) {
         if (state.canForget(source)) IconButton({ state.forget(source) }) { Icon(Icons.remove, "Forget $title", Modifier.size(18.dp)) }
     }
 }
 
-/** A field in the page and no dialog, because not every host of Compose can show one. */
 @Composable
-private fun ColumnScope.AddComputer(state: OverdubState) {
-    var link by remember { mutableStateOf<String?>(null) }
-    var isWrong by remember { mutableStateOf(false) }
-    val text = link ?: return Item("Add a computer", modifier = Modifier.clickable { link = "" }, icon = Icons.add)
-    val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { focus.requestFocus() }
-    fun add() {
-        isWrong = !state.add(text)
-        if (!isWrong) link = null
-    }
-    Column(Modifier.padding(16.dp, 8.dp).animateContentSize(), Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(
-            text, { link = it; isWrong = false }, Modifier.fillMaxWidth().focusRequester(focus),
-            label = { Text("Link or key from overdub dev") }, placeholder = { Text("overdub://dev/…") },
-            supportingText = { Text(if (isWrong) "This is not the link or key of a computer" else "Only add a computer that you trust") },
-            isError = isWrong, singleLine = true,
-            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done), keyboardActions = KeyboardActions { add() },
-        )
-        Row(Modifier.align(Alignment.End), Arrangement.spacedBy(8.dp)) {
-            TextButton({ link = null; isWrong = false }) { Text("Cancel") }
-            Button(::add, enabled = text.isNotBlank()) { Text("Add") }
+private fun TrackRow(selected: Boolean, title: String, detail: String?, choose: () -> Unit, trailing: @Composable () -> Unit = {}) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.weight(1f).selectable(selected, role = Role.RadioButton, onClick = choose).padding(start = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RadioButton(selected, null)
+            Item(title, detail)
         }
+        trailing()
     }
 }
 
@@ -246,7 +239,6 @@ private fun About(state: OverdubState) {
                 Item("Build ID", build)
             }
         }
-        if (!state.hasLive) Item("Live preview", "Only development builds can show changes from a computer")
         TextButton(
             {
                 copy(listOfNotNull("Version ${state.version}", "Build $build", state.summary.title, state.checkText, state.problem).joinToString("\n"))

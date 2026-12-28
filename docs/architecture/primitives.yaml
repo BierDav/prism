@@ -145,9 +145,11 @@ primitives:
   - id: overdub-ui
     group: clients
     name: Overdub page
-    summary: Overdub's update page, bar and live previews for any Compose app, without Prism dependencies. It will move to Overdub.
+    summary: Shared Compose picker for signed tracks, registered dev servers and snapshots. Prism supplies GitHub releases and registers development checkouts.
     code:
       - overdub-ui/
+      - scripts/prism-dev.py
+      - shared/src/at/quickme/prism/shared/OverdubTracks.kt
     docs:
       - overdub-ui/README.md
       - docs/client-updates.md

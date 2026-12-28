@@ -15,7 +15,8 @@ The app stays usable without GitHub.
 
 ## Releases
 
-At 01:17 UTC the Android, Mac and ARM workflows rebuild native code. Mac and
+At 01:17 UTC the Android, Mac and ARM workflows rebuild native code. Android also
+builds an APK when a push cannot ship as a patch. Mac and
 ARM builds also run when their inputs change. Rocky, the generated
 UniFFI bindings, [Overdub's own page](../overdub-ui/README.md), the Tizen launcher and the Rust and Lua parts of the reader
 need native delivery. The watch checks while charging. The Mac app runs for
@@ -45,6 +46,66 @@ Mac and ARM clients get `mac-<host>.ovd` and `arm-<host>.ovd` from the
 Android keeps its versioned assets in `android-updates`. The ARM archive retains the manifests of
 previously published builds. Each push produces cumulative patches for those
 hosts as well, so sideloaded devices can skip nightly installs.
+
+## Choosing a track
+
+Open **Phone → Updates** on Android or **… → Updates** on the Mac.
+**Main** runs the installed app with its usual signed updates. The picker
+lists alternative tracks from the assets of the corresponding GitHub
+release. Today CI publishes only Main. A publisher can add these assets
+for a compatible build.
+
+| Release | Main | Example preview |
+| --- | --- | --- |
+| `android-updates` | `overdub-<versionCode>.ovd` | `overdub-<versionCode>-pr-42.ovd` |
+| `overdub` | `mac-<host>.ovd` | `mac-<host>-pr-42.ovd` |
+
+A track name has 1–48 lowercase letters, digits or hyphens, beginning
+with a letter or digit. The picker displays `pr-42` as **PR #42**.
+Selecting a track downloads the file from the fixed release path and checks
+its signature, host and sequence. A removed, invalid or incompatible update
+leaves the current choice in place. Select the track again to fetch a new
+revision. Only changes that Overdub can switch while running are eligible.
+**Back to Main** or ending the process leaves the preview. Main keeps its
+own pending update and rollback history.
+
+### Two agents on one device
+
+Release and debug builds both support live previews. Keep the signed app
+installed. In each checkout, start a server with access to the device.
+The launcher prepares Overdub's local reference build if needed.
+
+```sh
+# In the first checkout
+scripts/prism-dev.py --serial demo-pixel --name voice-tuning
+# In the second checkout
+scripts/prism-dev.py --serial demo-pixel --name focus-mode
+```
+
+With a single adb device, omit `--serial`. The launcher starts the pinned
+Overdub CLI and registers its public key through Prism's provisioning
+provider. The provider checks Android's calling UID and accepts only the
+adb shell or root. The provider itself ships in the native APK. No link,
+network message or build-time key registers a server. Registration is
+idempotent and keeps the current selection.
+
+Choose a checkout under **Dev servers**. Overdub authenticates it with the
+registered key. After registration the connection can also use the network.
+The key belongs to a checkout. Launching two servers in the same checkout
+would reuse the same key and port. One app follows one checkout at a
+time. Take a snapshot before switching to keep a particular revision
+available while both agents continue editing.
+
+Overdub's [parallel scenes](https://github.com/BierDav/overdub/blob/ba6712425179193f8ac70ba80f86fa7c83b825eb/docs/agent-tools.md)
+run separate desktop fixtures. They landed after Prism's pinned beta.5.
+The picker controls the app on the device.
+
+On a Mac run `scripts/prism-dev.py --mac --name voice-tuning`. The installed
+app imports keys from the owner's private Prism application support directory.
+A selected server can run code with the app's permissions. Return to Main
+and use × to forget it and its snapshots. Registration lasts until removed.
+Every process starts on Main. Live changes and snapshots stay in memory,
+separate from signed updates on disk.
 
 ## Local checks
 
