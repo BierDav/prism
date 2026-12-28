@@ -11,9 +11,12 @@
 //
 // The call carries state: Live keeps its own audio (LiveConversation), its
 // notification and its foreground service (LiveCall.kt). But Telecom decides
-// where a call plays: without a headset on the earpiece, which on Android 17
-// outranks the speaker Live asks AudioManager for, so Live asks Telecom for
-// the speaker, too ([useSpeaker]). The call's
+// where a call plays, and on Android 17 that outranks the speaker Live asks
+// AudioManager for. Without a headset an audio call starts on the earpiece, and
+// a video call on the speaker: so Live's is a video call, though it has no
+// video. Should it land on the earpiece all the same, core-telecom asks for the
+// speaker at once (as for any video call), and Live once Android takes the
+// request ([useSpeaker]). The call's
 // silence and Live's mute go together both ways; a disconnect from elsewhere
 // (a car, a watch, another call) ends Live. It can't be held, and Telecom
 // dials no phone call while it is up (it asks in a dialog whether to end it,
@@ -136,12 +139,14 @@ internal class LiveTelecom(
     @SuppressLint("MissingPermission") // MANAGE_OWN_CALLS, a normal permission, in the manifest
     private suspend fun add() {
         val calls = CallsManager(context)
-        calls.registerAppWithTelecom(CallsManager.CAPABILITY_BASELINE)
+        // Without it Telecom makes the call an audio call.
+        calls.registerAppWithTelecom(CallsManager.CAPABILITY_SUPPORTS_VIDEO_CALLING)
         val attributes = CallAttributesCompat(
             displayName = "Live with Prism",
             address = Uri.fromParts(SCHEME, "live", null),
             direction = CallAttributesCompat.DIRECTION_OUTGOING,
-            callType = CallAttributesCompat.CALL_TYPE_AUDIO_CALL,
+            // For the speaker from the first moment: an audio call is on the earpiece for its first second.
+            callType = CallAttributesCompat.CALL_TYPE_VIDEO_CALL,
             // No hold: another call disconnects Live's, as a phone call ends Live anyway.
             callCapabilities = 0,
         )
