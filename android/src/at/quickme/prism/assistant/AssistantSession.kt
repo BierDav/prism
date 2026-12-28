@@ -499,6 +499,7 @@ class AssistantSession(
                 escalationTool(turn),
                 statusTool(),
                 liveModeTool(turn),
+                microphoneTool(turn),
             ) + appTools(guard) + ThreadTools(app).chatTools()
         }
         return Harness(
@@ -611,6 +612,17 @@ class AssistantSession(
             if (!args.boolean("on")) return@withContext ToolOutput(LiveCall.turnOff(app))
             val said = LiveCall.ask(app, turn.conversation)
             ToolOutput(if (said == LiveMode.STARTING) LiveMode.STARTS_AFTER else said)
+        }
+    }
+
+    /** set_microphone_mute: mutes or unmutes Live, also one that live_mode is about to start (LiveCall.askMute). */
+    private fun microphoneTool(turn: Turns.Turn) = object : AssistantTool(
+        Tools.MIC_MUTE,
+        SystemPrompt.MIC_MUTE,
+        required = listOf(boolParam("muted", SystemPrompt.MIC_MUTE_PARAM)),
+    ) {
+        override suspend fun run(args: Args): ToolOutput = withContext(Dispatchers.Main) {
+            ToolOutput(LiveCall.askMute(app, turn.conversation, args.boolean("muted")))
         }
     }
 

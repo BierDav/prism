@@ -125,7 +125,7 @@ internal object CallUpdates {
 
     private suspend fun watch(app: Context, since: Long): Unit = coroutineScope {
         // Only signalled: there is no Live to say them.
-        val inbox = LiveInbox(app, this, floor = { AWAY }, since = since, announce = { _, done -> done(false) })
+        val inbox = LiveInbox(app, this, floor = { AWAY }, since = since, ofAllThreads = false, announce = { _, done -> done(false) })
         inbox.start()
         awaitCancellation()
     }

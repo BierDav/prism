@@ -1154,7 +1154,7 @@ private fun Assist(
         if (!voice.active) AssistFocus.release()
     }
 
-    fun startLive(target: AssistantSession) {
+    fun startLive(target: AssistantSession, muted: Boolean) {
         liveStarting = true
         scope.launch {
             try {
@@ -1176,7 +1176,7 @@ private fun Assist(
                 voice.cancel()
                 Speaker.stop()
                 sendError = null
-                LiveCall.start(context, target, at.quickme.prism.assistant.ThreadTools.INSTRUCTIONS)
+                LiveCall.start(context, target, at.quickme.prism.assistant.ThreadTools.INSTRUCTIONS, muted = muted)
             } finally {
                 // Started, Live itself shows from here; else the field goes back.
                 liveStarting = false
@@ -1185,18 +1185,20 @@ private fun Assist(
     }
 
     var livePermissionTarget by remember { mutableStateOf<AssistantSession?>(null) }
+    var livePermissionMuted by remember { mutableStateOf(false) }
     val livePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val target = livePermissionTarget
         livePermissionTarget = null
         liveStarting = false
-        if (granted && target != null) startLive(target)
+        if (granted && target != null) startLive(target, livePermissionMuted)
         if (!granted) sendError = "Prism needs microphone access to go Live."
     }
-    fun goLive() {
-        if (voice.permitted()) startLive(session) else {
+    fun goLive(muted: Boolean = false) {
+        if (voice.permitted()) startLive(session, muted) else {
             // Its field stays Live's while Android asks for the microphone.
             liveStarting = true
             livePermissionTarget = session
+            livePermissionMuted = muted
             livePermission.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
@@ -1206,10 +1208,10 @@ private fun Assist(
         snapshotFlow { LiveCall.asked.takeIf { !sending && !leaving } }.collectLatest { id ->
             val target = AssistantSession.live(id ?: return@collectLatest) ?: return@collectLatest
             snapshotFlow { target.canStartLive }.first { it }
-            if (!LiveCall.takeAsked(id)) return@collectLatest
+            val asked = LiveCall.takeAsked(id) ?: return@collectLatest
             // Asked on the watch, say, with another chat open here.
             if (session !== target) showSession(target)
-            goLive()
+            goLive(asked.muted)
         }
     }
 
@@ -1551,7 +1553,7 @@ private fun Assist(
             placeholder = "Ask Prism",
             voice = voice,
             onMic = ::listen,
-            onLive = if (!ghost && session.canStartLive && !sending) ::goLive else null,
+            onLive = if (!ghost && session.canStartLive && !sending) ({ goLive() }) else null,
             live = live.takeUnless { ghost },
             liveStarting = liveStarting && !ghost,
             attachments = attached,

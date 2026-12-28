@@ -129,12 +129,12 @@ object JevProtocol {
         // "Navigate to … with Google Maps" opened Maps and went nowhere.
         LocalCapability.OPEN_APP to "Open or launch an app on the phone, with nothing to do in it (not playing, finding or continuing something, not navigating to a place)",
         // Narrow on purpose: "ditch this permanent notification" was read as a setting (0.81) and switched DND.
-        LocalCapability.DEVICE_SETTING to "Switch the phone's flashlight or Do Not Disturb, make it louder or quieter, mute or unmute it (\"Lauter\", \"Ton wieder an\"); nothing else (not notifications, Bluetooth, Wi-Fi, the screen, or how Prism behaves)",
+        LocalCapability.DEVICE_SETTING to "Switch the phone's flashlight or Do Not Disturb, make it louder or quieter, mute or unmute it (\"Lauter\", \"Stummschalten\", \"Unmute\", \"Ton wieder an\"); nothing else (not the microphone or Live mode, not notifications, Bluetooth, Wi-Fi, the screen, or how Prism behaves)",
         LocalCapability.TIMER to "Start a timer that runs for a length of time",
         // Two options, not one and a second question: one call decides it.
         LocalCapability.LIVE_ON to "Turn on Prism's own Live mode, a live, spoken conversation with Prism (\"Start live mode\", \"Go live\", \"Talk live with me\", \"Live-Modus an\"); " +
-            "not a live stream, broadcast, concert or score, and not a question about Live mode or a change to it",
-        LocalCapability.LIVE_OFF to "Turn off or end Prism's own Live mode (\"Stop live mode\", \"End Live\", \"Live-Modus aus\"); not other playback, streams or calls",
+            "not a live stream, broadcast, concert or score, not with its microphone muted, and not a question about Live mode or a change to it",
+        LocalCapability.LIVE_OFF to "Turn off or end Prism's own Live mode (\"Stop live mode\", \"End Live\", \"Live-Modus aus\"); not muting it, and not other playback, streams or calls",
     )
 
     /**
@@ -142,7 +142,7 @@ object JevProtocol {
      * each other in one pass. `agent` is a T3 thread at once, `other` the
      * quick assistant (Koog): general knowledge, cooking, lookups and
      * the phone's own management stay on the phone. On the owner's labelled
-     * utterances (android/prompts/eval) this routes 205/206; the options
+     * utterances (android/prompts/eval) this routes 239/240; the options
      * before it routed 82%, sending "T3 thread" and "Change the wake word in
      * Prism" to Koog and every timer to `other`.
      */
@@ -151,12 +151,12 @@ object JevProtocol {
             ROUTE_ID,
             "How should Prism handle what the owner says now?",
             CAPABILITY_OPTIONS.mapKeys { (cap, _) -> routeOption(cap) } + linkedMapOf(
-                ROUTE_MULTI to "Two or more of the actions above in one request (a light AND a call, the weather AND a message)",
+                ROUTE_MULTI to "Two or more of the actions above in one request (a light AND a call, the weather AND a message); not Live mode together with muting it",
                 ROUTE_AGENT to "Hand it to a T3 agent on a computer: the owner asks for T3, a thread or a hand-off (\"T3\", \"T3 thread\"); " +
                     "or it is real work for a computer: coding, building, fixing or changing an app or Prism itself (its notifications, wake word, behaviour), " +
                     "repositories, servers, the fleet, files on a notebook, installing apps, analysing logs or battery drain, research over many steps, " +
                     "solving an exam or homework",
-                ROUTE_OTHER to "Prism's quick phone assistant answers it: a question from general knowledge (facts, numbers, prices, wages, incomes, " +
+                ROUTE_OTHER to "Prism's quick phone assistant answers it: the microphone or Live mode muted or unmuted (\"Mute the mic\", \"Start Live muted\"), keeping the owner up to date on the threads they have (\"Tell me when any thread finishes\"), a question from general knowledge (facts, numbers, prices, wages, incomes, " +
                     "definitions, translations, health, maths, time, cooking and recipes), a quick lookup (web, mail, calendar, contacts, chats, " +
                     "call history), directions or navigation to a place, a reminder or calendar entry, " +
                     "playing, finding or continuing a film, series, music or podcast (on a TV too), chit-chat, a test, a fragment, or nothing to do",
@@ -171,7 +171,7 @@ object JevProtocol {
         JevQuestion.Bool(LocalCapability.SMARTHOME.id, "Does the user want to control smart home devices in the house, such as lights, plugs, heating, blinds or the TV (not the phone's own flashlight or volume)?"),
         JevQuestion.Bool(LocalCapability.WEATHER.id, "Is the user asking about the weather?"),
         JevQuestion.Bool(LocalCapability.OPEN_APP.id, "Does the user want to open or launch an app on the phone?"),
-        JevQuestion.Bool(LocalCapability.DEVICE_SETTING.id, "Does the user want to change a phone setting like flashlight, volume, or do not disturb?"),
+        JevQuestion.Bool(LocalCapability.DEVICE_SETTING.id, "Does the user want to change a phone setting like flashlight, volume, or do not disturb (not mute the microphone or Live mode)?"),
         JevQuestion.Bool(LocalCapability.TIMER.id, "Does the user want to start a timer?"),
         JevQuestion.Bool(LocalCapability.LIVE_ON.id, "Does the user want to turn on Prism's Live mode, the spoken conversation with the assistant?"),
         JevQuestion.Bool(LocalCapability.LIVE_OFF.id, "Does the user want to turn off Prism's Live mode, the spoken conversation with the assistant?"),
@@ -207,8 +207,8 @@ object JevProtocol {
             "dnd" to "Turn the phone's Do Not Disturb mode on or off",
             "volume_up" to "Make the phone louder",
             "volume_down" to "Make the phone quieter",
-            "mute" to "Mute the phone: turn its sound off",
-            "unmute" to "Unmute the phone: turn its sound back on",
+            "mute" to "Mute the phone: turn its sound off (not the microphone)",
+            "unmute" to "Unmute the phone: turn its sound back on (not the microphone)",
             SETTING_NONE to "None of these: anything else, such as another setting, a notification, an app's behaviour, or a change to Prism itself",
         )),
         JevQuestion.Bool("setting_on", "Should the setting be turned on?"),

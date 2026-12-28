@@ -12,11 +12,17 @@ import at.quickme.prism.PrismApi
 import at.quickme.prism.shared.LiveInboxItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /**
  * Live's inbox while a session runs (docs/live-watches.md): watched threads'
@@ -34,6 +40,10 @@ import kotlinx.coroutines.launch
  * While Live makes way for media or a phone call, one short tone takes the
  * sentence's place (UpdateTones.kt); what it told of stays unread, and isn't
  * said later.
+ *
+ * While the owner wants to hear of all threads ([changeAllThreads]), what the
+ * replica shows of them joins the inbox here ([ThreadNews]), unread until said
+ * or read, and gone when Live ends.
  */
 internal class LiveInbox(
     private val context: Context,
@@ -43,15 +53,20 @@ internal class LiveInbox(
     private val announce: (text: String, done: (Boolean) -> Unit) -> Unit,
     /** A tone tells only of updates from then on (s since the epoch). */
     private val since: Long = 0,
+    /** Whether it may tell of all threads, when the owner wants that: only Live does. */
+    private val ofAllThreads: Boolean = true,
 ) : ThreadInbox {
     /** Unread updates, for the silent indicator. */
     var unread by mutableIntStateOf(0)
         private set
     /** Live's Focus: no spoken announcements at all. */
-    var focus by mutableStateOf(focusSaved(context))
-        private set
+    val focus: Boolean get() = focusOn(context)
 
     private var items: List<LiveInboxItem> = emptyList()
+    /** Unread rows on Prism, without what was just handed on. */
+    private var stored = 0
+    private val threadNews = ThreadNews()
+    private val loadingThreads = Mutex()
     private var lastAnnouncedMs = 0L
     private val jobs = ArrayList<Job>()
     /** The keys announced or handed to the model, waiting for their ack to land. */
@@ -70,7 +85,23 @@ internal class LiveInbox(
         jobs += scope.launch {
             while (isActive) {
                 refresh()
+                if (ofAllThreads) refreshThreads()
                 delay(POLL_MS)
+            }
+        }
+        if (ofAllThreads) {
+            jobs += scope.launch { allThreads.collect { refreshThreads() } }
+            jobs += scope.launch {
+                try {
+                    PrismApi.changes(THREAD_TABLES).conflate().collect {
+                        refreshThreads()
+                        delay(THREADS_EVERY_MS)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Live's thread changes stopped", e)
+                }
             }
         }
         jobs += scope.launch {
@@ -84,11 +115,6 @@ internal class LiveInbox(
     fun stop() {
         jobs.forEach { it.cancel() }
         jobs.clear()
-    }
-
-    fun changeFocus(on: Boolean) {
-        focus = on
-        runCatching { prefs(context).edit().putBoolean(FOCUS, on).apply() }
     }
 
     private fun dnd(): Boolean = runCatching {
@@ -109,21 +135,49 @@ internal class LiveInbox(
     private suspend fun loadInbox() {
         val page = PrismApi.call(context) { liveInbox("", 50) }
         items = page.items.filter { handed[it.key] != it.version }
-        unread = maxOf(0, page.unread - (page.items.size - items.size))
+        stored = maxOf(0, page.unread - (page.items.size - items.size))
+        count()
+    }
+
+    private fun count() {
+        unread = stored + threadNews.unread.size
+    }
+
+    /** Compares all threads with how they stood before, while the owner wants to hear of them. */
+    private suspend fun refreshThreads() = loadingThreads.withLock {
+        try {
+            if (allThreadsOn(context)) {
+                val (threads, watched) = PrismApi.call(context) {
+                    ThreadNews.standings(questions(), threads(), agents("recent"), recentThreads()) to
+                        liveWatches().filter { it.announce }.mapTo(HashSet()) { it.threadId }
+                }
+                // Turned off meanwhile: the next round clears it.
+                threadNews.update(threads, watched, System.currentTimeMillis() / 1000)
+            } else threadNews.clear()
+            count()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Live's threads didn't load: ${e.message}")
+        }
     }
 
     /** For `check_inbox`: the unread items now (the caller acks them once delivered). */
-    override suspend fun unreadNow(limit: Int, skip: (LiveInboxItem) -> Boolean): Pair<List<LiveInboxItem>, Int> {
+    override suspend fun unreadNow(limit: Int, skip: (LiveInboxItem) -> Boolean): Pair<List<LiveInboxItem>, Int> = withContext(Dispatchers.Main.immediate) {
         loadInbox()
-        return items.filterNot(skip).take(limit) to unread
+        (items + threadNews.unread).filterNot(skip).take(limit) to unread
     }
 
-    /** [delivered] reached the owner: read. */
-    fun delivered(delivered: List<LiveInboxItem>) {
+    /** [all] of these reached the owner: read. */
+    fun delivered(all: List<LiveInboxItem>) {
+        val (threads, delivered) = all.partition { it.watchId == ThreadNews.WATCH }
+        threads.forEach(threadNews::delivered)
+        count()
         if (delivered.isEmpty()) return
         delivered.forEach { handed[it.key] = it.version }
         items = items.filter { handed[it.key] != it.version }
-        unread = maxOf(0, unread - delivered.size)
+        stored = maxOf(0, stored - delivered.size)
+        count()
         scope.launch {
             try {
                 PrismApi.call(context) { ackLiveInbox(delivered) }
@@ -139,16 +193,17 @@ internal class LiveInbox(
 
     private fun maybeAnnounce() {
         val now = SystemClock.elapsedRealtime()
-        val waiting = items.filter { told[it.key] != it.version }
+        val waiting = (items + threadNews.unread).filter { told[it.key] != it.version }
         if (waiting.isEmpty()) return
         val floor = floor()
         val policy = LiveAttention.Policy(focus, dnd())
         if (floor.away) return signal(LiveAttention.toSignal(waiting, policy, lastAnnouncedMs, now, since), now)
         val why = LiveAttention.blocker(floor, policy, lastAnnouncedMs, now)
         if (why != null) return
-        val item = LiveAttention.next(waiting) ?: return
+        val said = LiveAttention.together(waiting)
+        if (said.isEmpty()) return
         lastAnnouncedMs = now
-        announce(LiveAttention.phrase(item)) { played -> if (played) delivered(listOf(item)) }
+        announce(said.joinToString(" ", transform = LiveAttention::phrase)) { played -> if (played) delivered(said) }
     }
 
     private var signalling: Job? = null
@@ -174,9 +229,37 @@ internal class LiveInbox(
         private val told = HashMap<String, Long>()
         private const val POLL_MS = 15_000L
         private const val FOCUS = "focus"
+        private const val ALL_THREADS = "all_threads"
+        /** What the replica knows of threads ([ThreadNews.standings]), and how often its changes are looked at. */
+        private val THREAD_TABLES = listOf("running_threads", "thread_finishes", "agents", "questions")
+        private const val THREADS_EVERY_MS = 3_000L
+
+        /** Set in Live or in the chat, for whichever Live runs; null: as saved. */
+        private var focusNow by mutableStateOf<Boolean?>(null)
+        private val allThreads = MutableStateFlow<Boolean?>(null)
 
         private fun prefs(c: Context) = c.getSharedPreferences("prism-live", Context.MODE_PRIVATE)
 
-        fun focusSaved(c: Context): Boolean = runCatching { prefs(c).getBoolean(FOCUS, false) }.getOrDefault(false)
+        fun focusOn(c: Context): Boolean = focusNow ?: saved(c, FOCUS)
+
+        /** Turns Live's Focus on or off, now and for later Lives. Main thread. */
+        fun changeFocus(c: Context, on: Boolean) {
+            focusNow = on
+            save(c, FOCUS, on)
+        }
+
+        /** Whether Live tells of every T3 thread that finishes, fails or waits for the owner. */
+        fun allThreadsOn(c: Context): Boolean = allThreads.value ?: saved(c, ALL_THREADS)
+
+        fun changeAllThreads(c: Context, on: Boolean) {
+            save(c, ALL_THREADS, on)
+            allThreads.value = on
+        }
+
+        private fun saved(c: Context, key: String): Boolean = runCatching { prefs(c).getBoolean(key, false) }.getOrDefault(false)
+
+        private fun save(c: Context, key: String, on: Boolean) {
+            runCatching { prefs(c).edit().putBoolean(key, on).apply() }
+        }
     }
 }
