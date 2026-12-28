@@ -39,7 +39,7 @@ object ExplicitThread {
 
     /** Threads there are already: "T3 threads", "any T3 thread", "einer meiner T3-Threads". */
     private val EXISTING = Regex(
-        """(?<![\p{L}\p{N}])(?:(?:any|every|each|jeder|jeden|irgendein)\s+t[\s-]?3[\s-]*thread|t[\s-]?3[\s-]*threads)(?![\p{L}\p{N}])""",
+        """(?<![\p{L}\p{N}])(?:(?:any|every|each|jeder|jeden|irgendein)\s+t[\s-]?(?:3|three|drei)[\s-]*thread|t[\s-]?(?:3|three|drei)[\s-]*threads)(?![\p{L}\p{N}])""",
         RegexOption.IGNORE_CASE,
     )
 
