@@ -111,8 +111,13 @@ internal class LiveConversation(
      * Nothing the microphone hears is sent, once [lastWords] are over; once
      * the conversation has been quiet for [PARK_AFTER_MS], it is [parked].
      */
-    var muted by mutableStateOf(false)
-        private set
+    var muted: Boolean
+        get() = mutedState
+        private set(value) {
+            mutedState = value
+            tapeMic()
+        }
+    private var mutedState by mutableStateOf(false)
     /** Just muted, Live still listens for [LAST_WORDS_MS]: the owner often mutes before the last word is quite out. */
     private var lastWords: Job? = null
     /** Whether what the microphone hears counts. */
@@ -306,6 +311,16 @@ internal class LiveConversation(
     private var muteSetAt = 0L
     private var ready = false
     private var held = false
+        set(value) {
+            field = value
+            tapeMic()
+        }
+
+    /** The recording's own microphone is open only while Live hears the owner. */
+    private fun tapeMic() {
+        tape?.mic(!mutedState && !held)
+    }
+
     /**
      * What Live makes way for now (LiveCall.handOver, makeWay): it is held and
      * [parked], with no microphone, voice, audio focus or session, until

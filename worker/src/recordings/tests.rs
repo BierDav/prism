@@ -24,6 +24,12 @@ const OPUS: &str = concat!(
     "\0\0\0\0",
     "\x01\x13OpusHead\x01\x02\0\0\0\0\0\0\0\0\0"
 );
+// `fLaC` and its 34-byte STREAMINFO block.
+const FLAC: &str = concat!(
+    "fLaC\0\0\0\x22",
+    "\x10\0\x10\0\0\0\0\0\0\0\x0b\x77\x02\x70\0\0\0\0",
+    "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+);
 const ID: &str = "20261228T191500Z-0123456789ab";
 const AT: &str = "test-phone/2026/12/28/20261228T191500Z-0123456789ab";
 /// What the phone sends: android/test/RecordingsTest.kt writes the same.
@@ -121,32 +127,43 @@ async fn a_recording_is_stored_with_its_words_and_a_row() {
     // Without its audio, or with half of it, there is no row.
     assert_eq!(put(&app, ID, &phone(), PHONE).await.0, StatusCode::CONFLICT);
     let audio = |body: &'static str| put_audio_as(&app, body);
-    assert_eq!(audio("OggS12").await, StatusCode::BAD_REQUEST);
-    assert_eq!(audio(&OPUS[..OPUS.len() - 1]).await, StatusCode::OK);
+    assert_eq!(audio("fLaC12").await, StatusCode::BAD_REQUEST);
+    assert_eq!(audio(&FLAC[..FLAC.len() - 1]).await, StatusCode::OK);
     assert_eq!(put(&app, ID, &phone(), PHONE).await.0, StatusCode::CONFLICT);
     assert_eq!(app.client.recordings(0, i64::MAX, 10).await.unwrap(), []);
 
     // Whole, and sent twice because the first answer was lost.
-    assert_eq!(audio(OPUS).await, StatusCode::OK);
+    assert_eq!(audio(FLAC).await, StatusCode::OK);
     for _ in 0..2 {
         let (status, answer) = put(&app, ID, &phone(), PHONE).await;
         assert_eq!(status, StatusCode::OK, "{answer}");
-        assert_eq!(answer["object"], format!("s3://voice/{AT}.ogg"));
+        assert_eq!(answer["object"], format!("s3://voice/{AT}.flac"));
     }
     let rows = app.client.recordings(0, i64::MAX, 10).await.unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].object, format!("s3://voice/{AT}.ogg"));
+    assert_eq!(rows[0].object, format!("s3://voice/{AT}.flac"));
     assert_eq!(
         (rows[0].kind.as_str(), rows[0].bytes),
-        ("live", OPUS.len() as i64)
+        ("live", FLAC.len() as i64)
     );
     assert_eq!(rows[0].started_ms, described["started_ms"]);
 
     let objects = objects.lock().unwrap();
-    assert_eq!(objects[&format!("/voice/{AT}.ogg")], OPUS.as_bytes());
+    assert_eq!(objects[&format!("/voice/{AT}.flac")], FLAC.as_bytes());
     let words: Value = serde_json::from_slice(&objects[&format!("/voice/{AT}.json")]).unwrap();
     assert_eq!(words["said"], described["said"]);
     assert_eq!(words["device"], "test-phone");
+    assert_eq!(words["audio"], format!("{AT}.flac"));
+    for field in [
+        "codec",
+        "sample_rate",
+        "device_rate",
+        "capture",
+        "input",
+        "raw_from_ms",
+    ] {
+        assert_eq!(words[field], described[field], "{field}");
+    }
     assert_eq!(objects.len(), 2);
 }
 
@@ -154,6 +171,7 @@ async fn put_audio_as(app: &App, body: &'static str) -> StatusCode {
     put(app, &format!("{ID}/audio"), &phone(), body).await.0
 }
 
+/// What an app from before FLAC still has waiting: Opus, and a description that doesn't say so.
 #[tokio::test]
 async fn keeps_watch_dictation_even_when_transcription_failed() {
     let objects = Objects::default();
@@ -173,6 +191,8 @@ async fn keeps_watch_dictation_even_when_transcription_failed() {
     let saved: Value = serde_json::from_slice(&objects[&format!("/voice/{AT}.json")]).unwrap();
     assert_eq!(saved["said"], json!([]));
     assert_eq!(saved["source"], "watch");
+    assert_eq!(saved["codec"], "opus");
+    assert_eq!(saved["audio"], format!("{AT}.ogg"));
 }
 
 #[tokio::test]
@@ -217,6 +237,9 @@ async fn only_a_named_device_stores_and_only_recordings() {
         ("kind", json!("dictation")),
         ("said", json!([{"who": "guest", "text": "hi"}])),
         ("extra", json!(1)),
+        ("codec", json!("mp3")),
+        ("sample_rate", json!(1)),
+        ("raw_from_ms", json!(61_501)),
     ] {
         let mut wrong: Value = serde_json::from_str(PHONE).unwrap();
         wrong[field] = value;

@@ -49,6 +49,7 @@ import at.quickme.prism.PrismAssistantSession
 import at.quickme.prism.R
 import at.quickme.prism.Speaker
 import at.quickme.prism.core.WakeSpeech
+import at.quickme.prism.recordings.RawMic
 import kotlin.math.sqrt
 
 private const val TAG = "PrismWake"
@@ -143,7 +144,9 @@ class WakeWordService : Service() {
         val audioManager = getSystemService(AudioManager::class.java)
         val yielding = MicYield()
         fun others(configs: List<AudioRecordingConfiguration>) = configs.count {
-            it.clientAudioSessionId != record.audioSessionId && it.clientAudioSource in MicYield.MIC_SOURCES
+            it.clientAudioSessionId != record.audioSessionId && it.clientAudioSource in MicYield.MIC_SOURCES &&
+                // The dictation that reads from here records the raw microphone too.
+                !RawMic.isOwn(it.clientAudioSessionId)
         }
         val recordings = object : AudioManager.AudioRecordingCallback() {
             override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
