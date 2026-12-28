@@ -728,6 +728,8 @@ ORDER BY branch_hits DESC;
 
 The worker keeps the paths that outside callers use:
 
+- `PUT /v1/recordings/{id}/audio` and `PUT /v1/recordings/{id}` store
+  [voice recordings](recordings.md) from an allowed device using its upload token.
 - `POST /alerts/cluster`: Alertmanager, handled as the Go server did (400 for
   an invalid payload, which Alertmanager does not retry; 503 for a storage
   failure, which it does; 413 without a body or over 2 MiB). The Go server
