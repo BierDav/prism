@@ -41,9 +41,12 @@ internal class LiveTape private constructor(private val context: Context, privat
     /** Live hears the owner: neither muted nor on hold. */
     private var open = true
     @Volatile private var raw: RawMic? = null
-    /** When it was opened, and when it last gave sound (elapsed realtime, ms). */
-    @Volatile private var rawOpenedAt = 0L
+    /** When it last gave sound (elapsed realtime, ms). */
     private var rawAt = 0L
+    /** What Live heard since then: only needed if the raw microphone is gone. */
+    private val waiting = ArrayDeque<Pair<ShortArray, Long>>()
+    /** Live hears the owner again after a mute: a new file, so the pause between is in none. */
+    private var resumed = false
     /** What Live hears, and Prism's voice, at [RATE]. */
     private val heardWide = ToRate(LiveBacklog.RATE, RATE)
     private var voice = ToRate(RATE, RATE)
@@ -67,6 +70,10 @@ internal class LiveTape private constructor(private val context: Context, privat
      * once: nothing more of the microphone is recorded, and it closes.
      */
     @Synchronized fun mic(on: Boolean) {
+        if (on && !open) run {
+            resumed = true
+            rawAt = 0
+        }
         open = on
         if (!on) closeRaw()
     }
@@ -84,23 +91,16 @@ internal class LiveTape private constructor(private val context: Context, privat
         val now = SystemClock.elapsedRealtime()
         synchronized(this) {
             if (!open || closed || failed) return
-            if (raw == null) {
-                rawOpenedAt = now
-                lateinit var mic: RawMic
-                mic = RawMic.start(context, besideCall = true) { samples, at -> raw(mic, samples, at) }
-                raw = mic
-            }
+            if (raw == null) raw = RawMic.start(context, besideCall = true) { samples, at -> raw(this, samples, at) }
         }
         val heard = pcm.copyOf(count)
         run {
+            resume()
+            waiting += heardWide.of(heard) to now
             if (now - rawAt < RAW_GONE_MS) return@run
-            if (part?.rawFromMs != null) {
-                // Just unmuted: it opens again.
-                if (now - rawOpenedAt < RAW_OPENS_MS) return@run
-                // Another app took it: a recording never goes back from it.
-                finish()
-            }
-            add(TwoTracks.OWNER, heardWide.of(heard), now)
+            // Another app took it: a file never goes back from it.
+            if (part?.rawFromMs != null) finish()
+            while (waiting.isNotEmpty()) waiting.removeFirst().let { (samples, at) -> add(TwoTracks.OWNER, samples, at) }
         }
     }
 
@@ -109,7 +109,9 @@ internal class LiveTape private constructor(private val context: Context, privat
         // Android gives a recorder it silences zeros.
         if (raw !== mic || pcm.all { it.toInt() == 0 }) return
         run {
+            resume()
             rawAt = now
+            waiting.clear()
             val from = add(TwoTracks.OWNER, pcm, now) ?: return@run
             part?.let {
                 if (it.rawFromMs == null) it.rawFromMs = from
@@ -118,6 +120,14 @@ internal class LiveTape private constructor(private val context: Context, privat
                 it.deviceRate = mic.deviceRate
             }
         }
+    }
+
+    /** On [worker]. */
+    private fun resume() {
+        if (!resumed) return
+        resumed = false
+        waiting.clear()
+        finish()
     }
 
     /** What the speaker plays of Prism's voice (mono). */
@@ -185,7 +195,8 @@ internal class LiveTape private constructor(private val context: Context, privat
             offUntil = now + PAUSE_MS
             return null
         }
-        val startedMs = System.currentTimeMillis()
+        // What waited was heard a little earlier.
+        val startedMs = System.currentTimeMillis() - (SystemClock.elapsedRealtime() - now)
         val id = RecordingInfo.id(startedMs)
         return Part(Recordings.audio(context, id), id, startedMs, now).also { part = it }
     }
@@ -213,11 +224,10 @@ internal class LiveTape private constructor(private val context: Context, privat
 
         const val RATE = RawMic.RATE
         private const val PART_MS = 5 * 60_000L
-        /** Noise compresses badly; the server takes 64 MiB. */
-        private const val PART_BYTES = 40L shl 20
+        /** Noise compresses badly, and a server from before FLAC takes 32 MiB. */
+        private const val PART_BYTES = 24L shl 20
         /** Silent for this long, the raw microphone is gone. */
         private const val RAW_GONE_MS = 500L
-        private const val RAW_OPENS_MS = 1_500L
         private const val PAUSE_MS = 10_000L
     }
 }

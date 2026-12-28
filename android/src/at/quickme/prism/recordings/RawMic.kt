@@ -28,9 +28,11 @@ import java.util.concurrent.ConcurrentHashMap
 
 /** Records from [start] until closed. [heard] gets 20 ms at a time and when the last of it was heard, on a thread of its own. */
 internal class RawMic private constructor(
-    private val context: Context, private val besideCall: Boolean, private val heard: (ShortArray, Long) -> Unit,
+    private val context: Context, private val besideCall: Boolean, private val heard: RawMic.(ShortArray, Long) -> Unit,
 ) : Closeable {
     @Volatile private var running = true
+    /** While it is open; [close] stops it, on any thread. */
+    private var recorder: AudioRecord? = null
 
     /** The source Android really tuned it for: `unprocessed`, `voice_recognition`, `voice_call` or `other`. */
     @Volatile var capture = ""
@@ -59,10 +61,14 @@ internal class RawMic private constructor(
                 // Half a second, so a busy phone loses nothing.
                 RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, RATE),
             )
-            if (mic.state != AudioRecord.STATE_INITIALIZED || !running) return
+            if (mic.state != AudioRecord.STATE_INITIALIZED) return
             // Before it records: the wake word must not take it for another app's.
             own += mic.audioSessionId
-            mic.startRecording()
+            synchronized(this) {
+                if (!running) return
+                mic.startRecording()
+                recorder = mic
+            }
             var pieces = 0
             while (running) {
                 val pcm = ShortArray(RATE / 50)
@@ -70,7 +76,7 @@ internal class RawMic private constructor(
                 while (count < pcm.size && running) {
                     val n = mic.read(pcm, count, pcm.size - count)
                     if (n <= 0) {
-                        Log.w(Recordings.TAG, "the raw microphone stopped ($n)")
+                        if (running) Log.w(Recordings.TAG, "the raw microphone stopped ($n)")
                         return
                     }
                     count += n
@@ -87,12 +93,20 @@ internal class RawMic private constructor(
         } catch (e: RuntimeException) {
             Log.w(Recordings.TAG, "no raw microphone", e)
         } finally {
+            synchronized(this) { recorder = null }
             mic?.release()
         }
     }
 
-    override fun close() {
+    /** At once: Android stops recording before this returns. */
+    @Synchronized override fun close() {
         running = false
+        try {
+            recorder?.stop()
+        } catch (e: IllegalStateException) {
+            Log.w(Recordings.TAG, "the raw microphone had stopped", e)
+        }
+        recorder = null
     }
 
     companion object {
@@ -105,7 +119,7 @@ internal class RawMic private constructor(
         fun isOwn(session: Int): Boolean = session in own
 
         /** Returns at once; the microphone opens on its own thread. [besideCall]: next to Live, else next to dictation. */
-        fun start(context: Context, besideCall: Boolean, heard: (ShortArray, Long) -> Unit): RawMic =
+        fun start(context: Context, besideCall: Boolean, heard: RawMic.(ShortArray, Long) -> Unit): RawMic =
             RawMic(context.applicationContext, besideCall, heard).also { Thread(it::record, "raw-mic").start() }
 
         private fun name(source: Int): String = when (source) {
@@ -129,18 +143,23 @@ internal class RawMic private constructor(
 /** The raw microphone next to one dictation, kept in memory until [take]. */
 internal class RawTake(context: Context) : Closeable {
     private val pieces = ArrayList<ShortArray>()
-    private val mic = RawMic.start(context, besideCall = false) { pcm, _ ->
-        synchronized(pieces) { if (pieces.size < MAX_PIECES) pieces += pcm }
+    private var heardAt = 0L
+    private val mic = RawMic.start(context, besideCall = false) { pcm, now ->
+        synchronized(pieces) {
+            if (pieces.size < MAX_PIECES) pieces += pcm
+            heardAt = now
+        }
     }
 
     val capture get() = mic.capture
     val input get() = mic.input
     val deviceRate get() = mic.deviceRate
 
-    /** Ends it: all it heard, up to now. */
+    /** Ends it: all it heard, up to now; nothing if it stopped before. */
     fun take(): ShortArray {
         close()
         return synchronized(pieces) {
+            if (SystemClock.elapsedRealtime() - heardAt > STOPPED_MS) pieces.clear()
             val all = ShortArray(pieces.sumOf { it.size })
             var at = 0
             for (piece in pieces) {
@@ -157,5 +176,6 @@ internal class RawTake(context: Context) : Closeable {
     private companion object {
         /** 150 s: a dictation ends after two minutes. */
         const val MAX_PIECES = 150 * 50
+        const val STOPPED_MS = 200L
     }
 }

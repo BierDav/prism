@@ -154,6 +154,8 @@ class RecordingsTest {
         assertNull(Spliced.of(low(said), ShortArray(said.size)))
         assertNull(Spliced.of(low(said), said.copyOfRange(2_000 * 48, said.size)))
         assertNull(Spliced.of(low(said), ShortArray(0)))
+        // Silenced for a moment only.
+        assertNull(Spliced.of(low(said), said.copyOf().also { it.fill(0, 48_000, 48_000 + 6_000) }))
     }
 
     @Test fun aFlacFileSaysHowLongItIs() {

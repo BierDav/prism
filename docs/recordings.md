@@ -48,13 +48,13 @@ The description says what Android really gave, not what Prism asked for:
 Where the phone doesn't give two recorders at once, or gives the second one
 silence, the file has what dictation or Live heard. A dictation then stays at
 16 kHz, as does one from the watch. Live starts a new part if it loses the second
-recorder mid-call. The two differ in level and tone, so cut the beginning
+recorder mid-call, and after each mute. The two differ in level and tone, so cut the beginning
 before `raw_from_ms` off for training.
 
 ### Live's parts
 
 A part covers about five minutes at most. A gap of more than ten seconds
-between audio buffers also starts a new part. Group by `call_id`, then sort by
+between audio buffers and an unmute also start a new part. Group by `call_id`, then sort by
 `part` starting at zero. `conversation_id` identifies the chat. The `said`
 entries are the chat's available transcripts. Their optional `at_ms` offsets
 mark when text arrived within that file. Transcription can arrive late or be

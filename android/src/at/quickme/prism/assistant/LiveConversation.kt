@@ -318,7 +318,7 @@ internal class LiveConversation(
 
     /** The recording's own microphone is open only while Live hears the owner. */
     private fun tapeMic() {
-        tape?.mic(!mutedState && !held)
+        tape?.mic(!mutedState && !held && !ended)
     }
 
     /**
@@ -2512,6 +2512,8 @@ internal class LiveConversation(
     fun end(message: String? = null) {
         if (ended) return
         ended = true
+        // First: the rest of the end takes a while.
+        tapeMic()
         log("call ended phase=$phase" + (message?.let { " error=$it" } ?: ""))
         waiting?.cancel()
         lastWords?.cancel()

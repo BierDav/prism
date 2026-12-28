@@ -74,6 +74,8 @@ internal class Spliced(val samples: ShortArray, val rawFrom: Int) {
         private const val SHIFT = RATE * 4 / 10
         private const val PROBE = RATE * 4 / 10
         private const val ALIKE = 0.3
+        /** 100 ms at 48 kHz: no microphone is this quiet by itself. */
+        private const val SILENCED = 4_800
 
         /**
          * [heard] is the dictation at 16 kHz, as it was recognized; [raw] the
@@ -87,10 +89,12 @@ internal class Spliced(val samples: ShortArray, val rawFrom: Int) {
             val first = maxOf(0, -start)
             val size = minOf(heard.size * TIMES, raw.size - start)
             if (size - first < heard.size * TIMES / 2) return null
-            // A second recorder that Android silences gets zeros.
+            // A second recorder that Android silences, if only for a while, gets zeros.
             var zeros = 0
-            for (i in first until size) if (raw[start + i].toInt() == 0) zeros++
-            if (zeros > (size - first) / 2) return null
+            for (i in first until size) {
+                zeros = if (raw[start + i].toInt() == 0) zeros + 1 else 0
+                if (zeros == SILENCED) return null
+            }
             val out = ShortArray(size)
             if (first > 0) {
                 val lead = heard.copyOf(minOf(heard.size, first / TIMES + 1))

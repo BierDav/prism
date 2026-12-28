@@ -31,7 +31,7 @@ use serde_json::json;
 
 pub(crate) const KEY_ID_SECRET: &str = "PRISM_RECORDINGS_S3_KEY_ID";
 pub(crate) const KEY_SECRET: &str = "PRISM_RECORDINGS_S3_SECRET";
-/// The phone starts a new file every 5 minutes or 40 MiB; one is about 20 MB.
+/// The phone starts a new file every 5 minutes or 24 MiB; one is about 20 MB.
 pub(crate) const MAX_AUDIO: usize = 64 << 20;
 pub(crate) const MAX_BODY: usize = 4 << 20;
 const MAX_DURATION_MS: i64 = 6 * 60 * 60 * 1000;
