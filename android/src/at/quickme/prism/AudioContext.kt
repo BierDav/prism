@@ -357,6 +357,15 @@ object AudioContext {
     internal fun isBluetoothCarKit(c: Context, device: AudioDeviceInfo): Boolean =
         bluetoothClass(c, device) == AudioOut.BT_CAR_AUDIO
 
+    /** Whether a call can use only the phone's own earpiece and speaker: no headset, car or other device. */
+    internal fun handsetOnly(devices: List<AudioDeviceInfo>): Boolean = devices.all {
+        when (it.type) {
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE -> true
+            else -> false
+        }
+    }
+
     /** The Bluetooth class of the bonded device behind [d], by its address (or, anonymized, its name); null when unknown. */
     @SuppressLint("MissingPermission")
     private fun bluetoothClass(a: Context, d: AudioDeviceInfo): Int? {

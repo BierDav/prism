@@ -2032,13 +2032,7 @@ internal class LiveConversation(
         // A communication headset selection routes both the reply and the matching microphone.
         val headset = headsets.firstOrNull { it.id == current?.id } ?: headsets.firstOrNull()
         headsetRoute = headset?.id
-        val handsetOnly = devices.all {
-            when (it.type) {
-                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
-                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE -> true
-                else -> false
-            }
-        }
+        val handsetOnly = AudioContext.handsetOnly(devices)
         val route = headset ?: devices.firstOrNull { handsetOnly && it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
         if (route?.id != requestedRoute) {
             if (route != null && runCatching { audioManager.setCommunicationDevice(route) }.getOrDefault(false)) {
