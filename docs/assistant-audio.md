@@ -137,6 +137,10 @@ doesn't end it: the chat stays the assistant's
 is also a call in Telecom (`assistant/LiveTelecom.kt`), so headsets treat it
 as one: the Pixel Buds' tap mutes and unmutes it (docs/pixel-buds.md, "Tap
 to mute in Live"), and a car's or watch's hang up ends it.
+Telecom starts such a call on the earpiece when no headset is connected, and on
+Android 17 its choice outranks `AudioManager.setCommunicationDevice`. Live
+therefore also asks Telecom for the speaker, as long as the phone has only its
+own earpiece and speaker for calls.
 
 Muting stops the microphone, not Prism. The phone's microphone is free again,
 and Android's indicator goes, about a second after a mute on gpt-realtime. On
