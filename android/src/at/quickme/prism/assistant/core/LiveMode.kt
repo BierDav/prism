@@ -31,6 +31,20 @@ object LiveMode {
     /** Asked for before the microphone was last muted or unmuted, as when a new session takes up a request of the chat. */
     const val MUTE_OUTDATED = "The microphone stays as the owner last set it, and nothing is left to do. Answer only: \"Okay.\""
 
+    private val MUTE = Regex(
+        """(?:(?:okay|ok|please|now|bitte)[\s,]+)*(?:mute(?:\s+(?:yourself|me|it|live|(?:the|your|my)\s+mic(?:rophone)?))?|""" +
+            """(?:(?:schalte?|stelle?|mach)\s+)?(?:dich\s+|(?:(?:das|dein|mein)\s+)?mi[kc]ro(?:f|ph)?(?:on)?\s+)?stumm(?:schalten)?)""" +
+            """(?:[\s,]+(?:again|now|please|wieder|jetzt|bitte))*[\s.!]*""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * All that the owner typed asks Live to mute its microphone. Live does it
+     * by itself: said, GPT-Live hands that on, but typed it only goes quiet,
+     * and no instruction changes that.
+     */
+    fun asksMute(text: String): Boolean = MUTE.matches(text.trim())
+
     fun muteDone(muted: Boolean) =
         if (muted) "The microphone is muted. Live stays on and still says updates and answers. The owner unmutes it with its microphone button, or by typing that they want to."
         else "The microphone is on, and Live listens."

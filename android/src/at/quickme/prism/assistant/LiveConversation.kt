@@ -1402,7 +1402,11 @@ internal class LiveConversation(
      */
     fun muteAsked(on: Boolean, askedAt: Long = doing?.askedAt ?: spokeAt): String {
         if (ended) return LiveMode.NOT_ON
-        if (on == muted) return LiveMode.muteAlready(on)
+        if (on == muted) {
+            // An earlier "unmute" that still waits its turn is out of date.
+            muteSetAt = maxOf(muteSetAt, askedAt)
+            return LiveMode.muteAlready(on)
+        }
         if (askedAt <= muteSetAt) return LiveMode.MUTE_OUTDATED
         mute(on)
         // What the owner asked for since then still counts ("unmute", then at once "mute again").
@@ -1748,6 +1752,11 @@ internal class LiveConversation(
         if (ended || held || (text.isBlank() && files.isEmpty())) return false
         spokeAt = SystemClock.elapsedRealtime()
         if (parked) return askPrism(text, files)
+        if (files.isEmpty() && LiveMode.asksMute(text)) {
+            lines.owner(text.trim(), typed = true)
+            muteAsked(true, spokeAt)
+            return true
+        }
         if (!ready) return false
         stopAnnouncement()
         active()
@@ -2534,9 +2543,7 @@ internal class LiveConversation(
                 "Always speak in English, even when the owner speaks another language; messages the owner asks you to send keep their language. " +
                 "Talk and answer what you know yourself. Hand everything else to Prism by delegating: the phone, calls and messages, " +
                 "the owner's mail, calendar and other accounts, the smart home, the web and anything current, " +
-                "T3 Code threads (finding, reading, sending to, watching), updates from watched threads, ending Live itself when the owner asks to stop it or hang up, and anything about what the owner's camera shows: you can't see it, Prism sees the current view. " +
-                "\"Mute\", \"mute yourself\" and \"mute the microphone\" ask Prism to turn your microphone off, as \"unmute\" asks to turn it on: " +
-                "delegate that at once like any other task. You can't do it, and staying silent instead leaves the microphone on. " +
+                "T3 Code threads (finding, reading, sending to, watching), updates from watched threads, muting or unmuting your microphone, ending Live itself when the owner asks to stop it or hang up, and anything about what the owner's camera shows: you can't see it, Prism sees the current view. " +
                 "Put everything Prism needs into the task, in the owner's words. While Prism works, say at most one short sentence. " +
                 "Then tell the owner what Prism found, confirmed or couldn't do, in your own words; never claim more than it said. " +
                 "Updates from watched threads never interrupt you; when the owner asks for them, delegate."
