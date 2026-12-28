@@ -4,7 +4,8 @@
 //!
 //! The phone sends a recording in two steps, each safe to repeat:
 //!
-//! 1. `PUT /v1/recordings/{id}/audio`: the Ogg Opus file.
+//! 1. `PUT /v1/recordings/{id}/audio`: the FLAC file, or Ogg Opus from an app
+//!    that recorded before FLAC.
 //! 2. `PUT /v1/recordings/{id}`: what it is and what was said ([`Recording`]),
 //!    stored next to the audio as JSON. Only then the row is written, so a row
 //!    never points to audio that isn't there.
@@ -30,10 +31,50 @@ use serde_json::json;
 
 pub(crate) const KEY_ID_SECRET: &str = "PRISM_RECORDINGS_S3_KEY_ID";
 pub(crate) const KEY_SECRET: &str = "PRISM_RECORDINGS_S3_SECRET";
-/// The phone starts a new file every 10 minutes, which is about 5 MB.
-pub(crate) const MAX_AUDIO: usize = 32 << 20;
+/// The phone starts a new file every 5 minutes or 24 MiB; one is about 20 MB.
+pub(crate) const MAX_AUDIO: usize = 64 << 20;
 pub(crate) const MAX_BODY: usize = 4 << 20;
 const MAX_DURATION_MS: i64 = 6 * 60 * 60 * 1000;
+
+/// What the audio is written in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Codec {
+    /// Of the first recordings, whose descriptions don't say so.
+    #[default]
+    Opus,
+    Flac,
+}
+
+impl Codec {
+    /// By how the file begins: the first packet on the first Ogg page must be
+    /// `OpusHead`, the first block of a FLAC file its 34 byte STREAMINFO.
+    fn of(audio: &[u8]) -> Option<Self> {
+        let first_packet = 27 + audio.get(26).copied().unwrap_or_default() as usize;
+        if audio.starts_with(b"OggS\x00")
+            && audio.get(first_packet..first_packet + 8) == Some(b"OpusHead")
+        {
+            return Some(Self::Opus);
+        }
+        let block = audio.get(4..8)?;
+        (audio.starts_with(b"fLaC") && block[0] & 127 == 0 && block[1..] == [0, 0, 34])
+            .then_some(Self::Flac)
+    }
+
+    fn file(self, key: &str) -> String {
+        match self {
+            Self::Opus => format!("{key}.ogg"),
+            Self::Flac => format!("{key}.flac"),
+        }
+    }
+
+    fn mime(self) -> &'static str {
+        match self {
+            Self::Opus => "audio/ogg",
+            Self::Flac => "audio/flac",
+        }
+    }
+}
 
 /// Something said in a recording.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -61,6 +102,23 @@ pub(crate) struct Recording {
     channels: Vec<String>,
     /// The size of the audio, so half an upload is noticed.
     bytes: u64,
+    #[serde(default)]
+    codec: Codec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sample_rate: Option<u32>,
+    /// The rate Android recorded the owner's channel at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_rate: Option<u32>,
+    /// What Android tuned it for: `unprocessed`, `voice_recognition`,
+    /// `voice_call` or `other` (docs/recordings.md).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    capture: String,
+    /// Which microphone: `builtin`, `bluetooth`, `wired`, `usb` or `other`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    input: String,
+    /// Where the recording's own microphone begins in the owner's channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_from_ms: Option<i64>,
     #[serde(default)]
     language: String,
     /// The model that wrote it down.
@@ -101,7 +159,21 @@ impl Recording {
         if self.said.iter().any(|l| !self.channels.contains(&l.who)) {
             return Err("who must be owner or prism");
         }
+        if self
+            .sample_rate
+            .is_some_and(|rate| !(8_000..=192_000).contains(&rate))
+        {
+            return Err("sample_rate is out of range");
+        }
+        if self
+            .raw_from_ms
+            .is_some_and(|from| !(0..=self.duration_ms).contains(&from))
+        {
+            return Err("raw_from_ms is out of range");
+        }
         if [
+            &self.capture,
+            &self.input,
             &self.language,
             &self.model,
             &self.conversation_id,
@@ -184,7 +256,7 @@ fn invalid(message: impl Into<String>) -> Response {
     refuse(StatusCode::BAD_REQUEST, message, "invalid_recording")
 }
 
-/// `PUT /v1/recordings/{id}/audio`: the Ogg Opus file.
+/// `PUT /v1/recordings/{id}/audio`: the FLAC or Ogg Opus file.
 pub(crate) async fn put_audio(
     State(state): State<AppState>,
     Extension(DeviceIdentity(device)): Extension<DeviceIdentity>,
@@ -201,17 +273,13 @@ pub(crate) async fn put_audio(
     let Some(key) = object_key(&device, &id) else {
         return invalid("Not a recording's ID.");
     };
-    // The first packet on the first Ogg page must be OpusHead.
-    let first_packet = 27 + body.get(26).copied().unwrap_or_default() as usize;
-    if !body.starts_with(b"OggS\x00")
-        || body.get(first_packet..first_packet + 8) != Some(b"OpusHead")
-    {
-        return invalid("Not an Ogg Opus file.");
-    }
+    let Some(codec) = Codec::of(&body) else {
+        return invalid("Not a FLAC or Ogg Opus file.");
+    };
     let bytes = body.len();
     match keys
         .bucket(&state.cfg.recordings)
-        .put(&format!("{key}.ogg"), "audio/ogg", body.into())
+        .put(&codec.file(&key), codec.mime(), body.into())
         .await
     {
         Ok(()) => Json(json!({ "bytes": bytes })).into_response(),
@@ -252,7 +320,7 @@ pub(crate) async fn put_recording(
         return invalid(format!("Invalid recording: {why}."));
     }
     let bucket = keys.bucket(&state.cfg.recordings);
-    let audio = format!("{key}.ogg");
+    let audio = recording.codec.file(&key);
     match bucket.size(&audio).await {
         Ok(Some(size)) if size == recording.bytes => {}
         Ok(_) => {
@@ -264,7 +332,7 @@ pub(crate) async fn put_recording(
         }
         Err(err) => return failed(err),
     }
-    let mut described = json!({ "id": id, "device": device, "audio": audio, "codec": "opus" });
+    let mut described = json!({ "id": id, "device": device, "audio": audio });
     if let (Some(all), Ok(serde_json::Value::Object(own))) =
         (described.as_object_mut(), serde_json::to_value(&recording))
     {

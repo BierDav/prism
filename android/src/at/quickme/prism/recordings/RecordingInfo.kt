@@ -29,6 +29,20 @@ internal data class RecordingInfo(
     val channels: List<String>,
     /** The audio file's size. */
     val bytes: Long = 0,
+    @SerialName("sample_rate") val sampleRate: Int,
+    /**
+     * What Android tuned the owner's channel for: `unprocessed`,
+     * `voice_recognition`, `voice_call` (what Live hears: echo and noise
+     * reduced) or `other`.
+     */
+    val capture: String,
+    /** Which microphone, if known: `builtin`, `bluetooth`, `wired`, `usb` or `other`. */
+    val input: String = "",
+    /** The rate Android recorded it at, if known: there is nothing above half of it. */
+    @SerialName("device_rate") val deviceRate: Int = 0,
+    /** From here on it is the recording's own 48 kHz microphone, as [capture] says; before that, what dictation or Live heard. Null: all of it is. */
+    @SerialName("raw_from_ms") val rawFromMs: Long? = null,
+    @EncodeDefault val codec: String = "flac",
     @EncodeDefault val language: String = "",
     /** The model that wrote it down. */
     @EncodeDefault val model: String = "",
