@@ -126,7 +126,7 @@ Body:
   datagram (5 bytes, port 9) to each cluster node: the A records of
   `telemetry.quickme.at` that are NetBird addresses (100.64.0.0/10), unioned
   with the fixed node list (`100.123.47.63`, `100.123.155.242`,
-  `100.123.98.20`, `100.123.183.14`, `100.123.134.145`, `100.123.214.158`) so
+  `100.123.98.20`, `100.123.183.14`, `100.123.134.145`) so
   a node omitted from DNS is still woken. NetBird's
   lazy connections wake an idle tunnel only from the sending side, so this
   brings the phone↔node tunnels up for the cluster's adb connection. Nothing
