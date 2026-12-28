@@ -295,6 +295,20 @@ primitives:
       - docs/worker.md
     adrs: []
 
+  - id: recordings
+    group: runtime
+    name: Voice recordings
+    summary: The phone archives dictations and Live audio with transcripts in private S3 storage. Rocky holds a reference per file.
+    code:
+      - android/src/at/quickme/prism/recordings/
+      - worker/src/recordings.rs
+      - worker/src/s3.rs
+      - rocky-prism/src/recordings.rs
+    docs:
+      - docs/recordings.md
+    adrs:
+      - docs/decisions/0013-voice-archive.md
+
   - id: health-data
     group: runtime
     name: Health data

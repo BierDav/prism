@@ -27,8 +27,10 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// (rocky-prism/src/live.rs, docs/live-watches.md). Version 16 adds
 /// `subscription_options` and `subscription_actions`: what a subscription is
 /// configured with, may do without asking, and proposes
-/// (rocky-prism/src/subscription_actions.rs, docs/automations.md).
-pub const SCHEMA_VERSION: u32 = 16;
+/// (rocky-prism/src/subscription_actions.rs, docs/automations.md). Version 17
+/// adds `recordings`: where the audio of each dictation and Live conversation is
+/// (rocky-prism/src/recordings.rs, docs/recordings.md).
+pub const SCHEMA_VERSION: u32 = 17;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
@@ -1328,6 +1330,24 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                         .required()
                         .default(0),
                 ),
+        )
+        .table(
+            // Where a recording's audio is (rocky-prism/src/recordings.rs):
+            // insert-only, one row per `recording_id`. Small on purpose, since
+            // the audio and what was said stay in the bucket.
+            Table::replayed("recordings")
+                .column(Column::new("recording_id", Affinity::Text).required())
+                .column(Column::new("kind", Affinity::Text).required())
+                .column(Column::new("device", Affinity::Text).required())
+                .column(
+                    Column::new("conversation_id", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("started_ms", Affinity::Integer).required())
+                .column(Column::new("duration_ms", Affinity::Integer).required())
+                .column(Column::new("object", Affinity::Text).required())
+                .column(Column::new("bytes", Affinity::Integer).required()),
         )
         .build()
         .map_err(|err| PrismError::Storage(err.to_string()))

@@ -37,6 +37,9 @@ pub(crate) enum SurfacePermission {
     /// Storing health records (`health_data.rs`): the upload token of a
     /// device that is configured and named in `health_data.export_devices`.
     HealthWrite,
+    /// Storing recordings (`recordings.rs`): the upload token of a device that
+    /// is configured and named in `recordings.devices`.
+    RecordingWrite,
     /// Prism's MCP endpoint (`/mcp`, `mcp.rs`): a dev host's machine token
     /// (`dev_hosts`, full tool set including `status_set`/`status_clear`) or a
     /// configured device token (`devices`, scoped to notifications,
@@ -241,6 +244,33 @@ pub(crate) fn authorize(
                 return Err(error(
                     StatusCode::FORBIDDEN,
                     format!("{device} may not store health records (health_data.export_devices)."),
+                    "forbidden",
+                ));
+            }
+            Ok(Grant::Device(DeviceIdentity(device)))
+        }
+        Permission::RecordingWrite => {
+            let key = key.ok_or_else(|| {
+                error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Recordings need PRISM_EVENT_KEY.",
+                    "unavailable",
+                )
+            })?;
+            let Some(device) = bearer.and_then(|token| verify_device_upload_token(key, token))
+            else {
+                return Err(error(
+                    StatusCode::UNAUTHORIZED,
+                    "Storing recordings needs a device's upload token.",
+                    "unauthorized",
+                ));
+            };
+            if !state.cfg.devices.contains_key(&device)
+                || !state.cfg.recordings.devices.contains(&device)
+            {
+                return Err(error(
+                    StatusCode::FORBIDDEN,
+                    format!("{device} may not store recordings (recordings.devices)."),
                     "forbidden",
                 ));
             }
