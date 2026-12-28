@@ -228,7 +228,7 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 ),
         )
         .table(
-            // T3 client API sessions (`PUT /v1/t3/client-session`), used for approvals.
+            // T3 client API sessions (`PUT /v1/t3/client-session`).
             Table::replayed("t3_client_sessions")
                 .column(Column::new("machine", Affinity::Text).required())
                 .column(Column::new("origin", Affinity::Text).required())
@@ -241,7 +241,7 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 .column(Column::new("expires_at", Affinity::Integer).required()),
         )
         .table(
-            // Pending/answered/closed T3 command approvals.
+            // Unused since Prism answers no T3 approvals; older versions still write it.
             Table::replayed("approvals")
                 .column(Column::new("approval_id", Affinity::Text).required())
                 .column(Column::new("machine", Affinity::Text).required())
@@ -253,7 +253,7 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 .column(Column::new("updated_at", Affinity::Integer).required()),
         )
         .table(
-            // Owner's signed answer to an approval, claimed and dispatched by the leader.
+            // Unused, as `approvals`.
             Table::replayed("approval_answers")
                 .column(Column::new("request_id", Affinity::Text).required())
                 .column(Column::new("approval_id", Affinity::Text).required())

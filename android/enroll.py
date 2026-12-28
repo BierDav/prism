@@ -401,16 +401,7 @@ def main():
     nb = s.get("netbird") or {}
     print("NetBird: %s%s" % (nb.get("status", "?"), " · " + nb["ip"] if nb.get("ip") else ""))
     if s.get("tv"):
-        # The workers read only a device's key, as one that may accept
-        # approvals; a TV updates without one (GET /v1/android/release).
-        print("A TV: no entry in prism-config.json (a device key there could accept approvals).")
-    elif s.get("publicKey"):
-        device = settings.get("device_name") or ("demo-watch" if args.watch else "demo-pixel")
-        print("The device key (devices.%s.key in selfhosted-platform's prism-config.json, which the workers read):"
-              % device)
-        print("  " + s["publicKey"])
-    elif s.get("publicKeyError"):
-        print("No device key yet (%s): set a screen lock, then run this again." % s["publicKeyError"])
+        print("A TV: no entry in prism-config.json.")
     print("Updates:", s.get("update", "?"))
     return 0
 

@@ -9,17 +9,20 @@ The app stays usable without GitHub.
 | Client | Kotlin in an update | Native delivery |
 | --- | --- | --- |
 | Android phone, TV, watch, universal | `:android` and `:shared` | [Signed APKs](android-updates.md) |
-| Apple Silicon Mac | `:shared` in the Gradle `:macos` framework | Fleet signs and installs the menu bar app |
+| Apple Silicon Mac | `:macos` and `:shared` | Fleet signs and installs the menu bar app |
 | Samsung Tizen TV | NetBird reconnect decisions and status in [Device.kt](../embedded/app/Device.kt) | [Samsung-signed TPK](tizen-tv.md) |
 | Kindle | Alert order and machine percentages from [Display.kt](../shared/src/at/quickme/prism/shared/Display.kt) | [KOReader plugin and daemon](ereader.md) |
 
 ## Releases
 
 At 01:17 UTC the Android, Mac and ARM workflows rebuild native code. Mac and
-ARM builds also run when their inputs change. Swift, Rocky, the generated
-UniFFI bindings, the Tizen launcher and the Rust and Lua parts of the reader
-need native delivery. The watch checks while charging. A Mac built locally
-with the Nix source fallback has no Overdub runtime.
+ARM builds also run when their inputs change. Rocky, the generated
+UniFFI bindings, [Overdub's own page](../overdub-ui/README.md), the Tizen launcher and the Rust and Lua parts of the reader
+need native delivery. The watch checks while charging. The Mac app runs for
+weeks, so it shows a bar when an update is ready. By default Prism restarts
+after five minutes without input, with the popout closed and no call, ringing
+alert, Ferry download or live preview. Turn off **Restart for updates** under **Updates**
+to restart manually instead.
 
 [Mac programs](../.github/workflows/mac-programs.yaml) and
 [Tizen and Kindle libraries](../.github/workflows/embedded.yaml) publish
@@ -50,8 +53,8 @@ then build an update against that release. Use a fresh release name for each
 new host.
 
 ```sh
-./gradlew -Pprism.target=macosArm64 -Poverdub.release=local :macos:overdubReleaseMacosArm64 :macos:linkReleaseFrameworkMacosArm64
-PRISM_SHARED_FRAMEWORK="$PWD/macos/build/bin/macosArm64/releaseFramework/PrismShared.framework" BUILD_ONLY=1 bash macos/install.sh "$PWD/build/manual"
+./gradlew -Pprism.target=macosArm64 -Poverdub.release=local :macos:overdubReleaseMacosArm64 :macos:linkReleaseExecutableMacosArm64
+PROGRAM="$PWD/macos/build/bin/macosArm64/releaseExecutable/Prism.kexe" BUILD_ONLY=1 bash macos/install.sh "$PWD/build/manual"
 ./gradlew -Pprism.target=macosArm64 -Poverdub.release=local -Poverdub.mode=patch :macos:overdubUpdateMacosArm64
 ```
 

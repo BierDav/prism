@@ -22,7 +22,7 @@ workers started empty.
 | Enrollment | Automatic. Every device joins with an invitation from pod 0, which worker pods ask for themselves and fleet gets for the other devices; no QR codes or pairing codes. |
 | Dev hosts | Each runs `prism host`, a replica of its own that runs the requests addressed to it, with or without the cluster. |
 | Data from Postgres | Dropped. |
-| Frontends | Android stays Compose, and the Mac app stays SwiftUI. Both use the KMP `shared/` module for logic only, with no Compose Multiplatform. The Mac app moves into this KMP project. |
+| Frontends | Kotlin with Compose on Android and the Mac ([ADR 0012](decisions/0012-the-mac-app-is-kotlin-and-compose.md)). Both use the KMP `shared/` module for logic only. |
 | Transport | `rocky-tcp` over WebSockets through `prism.quickme.at`; plain TCP between workers in the cluster. Rocky encrypts and authenticates above both. |
 
 ## Pieces
@@ -36,7 +36,8 @@ uniffi-bindgen/    Rust: gobley's bindgen, generating the Kotlin Multiplatform b
                    (Android and the JVM through JNA, macOS through Kotlin/Native's cinterop)
 shared/            KMP logic: view models and state on top of rocky-prism, no UI
 android/           Compose UI
-macos/             SwiftUI UI, consuming shared/ as an XCFramework
+macos/             Compose UI on Kotlin/Native
+overdub-ui/        Overdub's page and bar, for both
 ```
 
 `rocky-prism` owns the Rocky `Schema` and typed reads and writes, so the
@@ -78,18 +79,9 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   `prism register-t3-mcp`, `PUT /v1/t3/mcp-session`).
 - `t3_client_sessions(machine, url, token, environment_id, updated_at)`: T3
   client API sessions registered by T3 hosts via `PUT /v1/t3/client-session`
-  for scanning and answering command approvals.
-- `approvals(id, machine, environment_id, thread_id, request_id, payload_json, created_at, updated_at)`:
-  pending T3 command approvals collected by the leader from `t3_client_sessions`.
-- `approval_answers(request_id, approval_id, message, signature, requested_by, requested_at, claimed_by, claimed_at, done_at, error)`:
-  owner answers to an approval. `message` is the base64 of the approval as
-  the app shows it with the chosen `decision`; an accept needs `signature`,
-  the SSHSIG (namespace `approval@prism.quickme.at`, `ecdsa-sha2-nistp256`
-  from the apps, or `ssh-ed25519`) of that message, made by the key
-  configured for `requested_by` in `devices` and embedding exactly that key.
-  The leader checks that the approval is still open and unchanged, rereads
-  the thread and dispatches `runtime-request.respond` over T3's WebSocket RPC
-  only while T3 still asks exactly that; otherwise the approval closes.
+  for T3's own client API: a thread's favicon, retrying a failed preparation.
+- `approvals`, `approval_answers`: unused since Prism stopped answering T3's
+  permission approvals; the leader empties them of what older versions left.
 - `questions(id, machine, environment_id, thread_id, request_id, payload_json, created_at, updated_at)`:
   pending T3 agent questions collected by the leader across all reachable T3s,
   and Prism's own "Launch again?" questions (`prism.relaunch.*`, client
@@ -194,11 +186,11 @@ live host or unclaimed for the leader (docs/direct-fix.md). A `device:<name>`
 claim an older app wrote is taken back once it is stale; since that app may
 have launched it without a marker, the owner is asked before it is claimed
 or launched ("Launch records").
-The leader forgets finished requests and closed approvals and
-questions after a week.
+The leader forgets finished requests and closed questions
+after a week.
 
 A device asks for anything with a side effect (start an agent, send a follow-up,
-answer a question or approval, fix an alert) by **writing a
+answer a question, fix an alert) by **writing a
 request row**. It never calls a worker directly. Requests become `claimed_by` a
 worker, then `done_at`.
 
@@ -207,7 +199,6 @@ worker, then `done_at`.
 | App screen / action | Reads | Writes |
 | --- | --- | --- |
 | Alerts list & detail | `alerts`, `alert_numbers`, `alert_actions`, `agents` | `alert_actions` (`fix`) |
-| Approvals | `approvals`, `approval_answers` | `approval_answers` (signed with device SSH key) |
 | Questions | `questions`, `question_answers` | `question_answers` |
 | Agents / Assistant | `agents`, `agent_activity`, `agent_requests`, `agent_messages`, `machines`, `projects` | `agent_requests`, `agent_messages` |
 | Machines & metrics | `machines` | — |
@@ -221,9 +212,7 @@ The apps reach all of it through the HTTP API's paths and JSON
 API's objects, and an action writes its request row and waits up to 20 s for
 the leader's `done_at` to sync back (`RequestOutcome`), answering `202
 pending` otherwise. Stopping an agent is an `agent_messages` row of `kind`
-`stop`. An approval answer's `request_id` is
-`approval:<sha256(device:approval:message:signature)>`, so the same signed
-answer is one request.
+`stop`.
 
 ## Rocky's own status
 
@@ -756,7 +745,7 @@ The worker keeps the paths that outside callers use:
   errors, 429 past 30 an hour per machine): a `subscription_events` row with
   the machine as `source`, which the leader posts within a second
 - `PUT /v1/t3/client-session`: T3 hosts registering their client API session
-  for approvals (machine token)
+  (machine token)
 - `GET /v1/t3/device-sessions`, `PUT /v1/t3/device-session`: T3 hosts
   pairing every device with their T3 (`prism register-t3-devices`, machine
   token; docs/direct-fix.md)
@@ -1378,7 +1367,7 @@ settings are environment variables:
 | `PRISM_HOST_T3_ORIGIN` | This host's T3 (default `http://127.0.0.1:3773`). |
 | `PRISM_HOST_T3_TOKEN(_FILE)` | A full-access T3 MCP session: launches, follow-ups, stops, alert fixes, questions, and local T3 scans. |
 | `PRISM_HOST_T3_TOKEN_EXPIRES_AT` | Optional Unix expiry timestamp for the host's MCP credential, for expiry reminders. |
-| `PRISM_HOST_T3_CLIENT_TOKEN(_FILE)`, `PRISM_HOST_T3_ENVIRONMENT` | A T3 client API session and its environment ID, for scanning and answering approvals. |
+| `PRISM_HOST_T3_CLIENT_TOKEN(_FILE)`, `PRISM_HOST_T3_ENVIRONMENT` | A T3 client API session and its environment ID, for threads' favicons and retrying a failed preparation. |
 | `PRISM_HOST_T3_CLIENT_TOKEN_EXPIRES_AT` | Optional Unix expiry timestamp for the host's client credential, for expiry reminders. |
 | `PRISM_HOST_ROUTINE_SEALS` | `off`: this host leaves routine seals to the other admins ("Sealing"). |
 | `PRISM_HOST_COMPACT_PERCENT`, `PRISM_HOST_RETENTION_BYTES`, `PRISM_HOST_RETENTION_HANDLES` | When the replica counts as under retention pressure: its files at 75% (default) of 64 MiB (default; 65,536 handles), Rocky's limits. |
@@ -1631,11 +1620,11 @@ Each host serves `GET /health` on its NetBird address and `127.0.0.1`, port 7412
 in a task of its own, so nothing the host runs can hold it up (a wildcard bind
 only when `PRISM_HOST_HEALTH_BIND` says so). It answers `{machine, scans, runs}`:
 `scans` lists what this binary scans and answers itself (`t3` with an MCP
-session, `approvals` with a client session; left out by a binary from before
+session; left out by a binary from before
 P10 step 6, and while the leader's published config doesn't hand hosts their
 scans, see "Local T3 scans"); `runs` lists what it can run of what it holds
 besides agents and follow-ups, whatever the config says (`fixes`,
-`fixes-anywhere` and `questions` with an MCP session, `approvals` with a client session; a binary
+`fixes-anywhere` and `questions` with an MCP session; a binary
 from before P10 step 6 says nothing and runs only agents and follow-ups).
 Probers keep both in memory with the answer; neither is registered in the
 replica. A host with a config file also answers `leading`: it runs the
@@ -1646,7 +1635,7 @@ Every worker pod and every host probes every registered host every 30 seconds;
 the phone and the Macs probe a host when they need to know (before writing a
 request for it, a fix or an answer that may go to it, and before taking one
 over). For a fix the phone probes every host the fix may run on (the alert's
-machine's, or each SSH runner's) at once; for a question or approval answer,
+machine's, or each SSH runner's) at once; for a question's answer,
 the host of its T3. So a phone with nothing probed yet and the cluster down
 still writes them pre-claimed for a live host, which reads only its own
 claims. Each keeps what it found in its own
@@ -1699,8 +1688,6 @@ A request addressed to a registered host is written already claimed as
   agent" below): the phone picks a new thread's project itself, so its
   request skips the leader;
 - a follow-up or stop for an agent whose T3 is a live registered host;
-- an approval answer for an approval whose machine's host is live to the
-  writer and says `approvals` in `/health`;
 - a question answer for a question whose T3's host is live to the writer
   and says `t3`;
 - an alert fix, for the least busy host, which may hand it on (by the `load` in `/health`: a
@@ -1729,9 +1716,9 @@ that first probe forever.
 
 Every two seconds, and at once when one of the request tables changes in
 its replica (Rocky's observe on `agent_requests`, `agent_messages`,
-`alert_actions`, `approval_answers` and `question_answers`: a device's
+`alert_actions` and `question_answers`: a device's
 pre-claimed write or the leader's handoff syncing in), the host runs the
-requests it holds, oldest first: approval and question answers, alert
+requests it holds, oldest first: question answers, alert
 fixes, new agents, then follow-ups and stops. It keeps the T3 MCP session of
 its request runs while the published config stays the same, and a launch
 skips its `orchestrator_capabilities` check when that T3 answered a call in
@@ -1756,8 +1743,8 @@ things take one over:
   claims in every table (fixes and answers as well as agents and
   follow-ups), and its ordinary pass routes them again, never to that host
   while it is down, or runs them itself. A host that runs no requests gives
-  back only what needs MCP (it still answers approvals). A live host whose
-  `/health` doesn't say it runs fixes, questions or approvals (rolled back to
+  back all it holds. A live host whose
+  `/health` doesn't say it runs fixes or questions (rolled back to
   an older binary) gives those back. It never takes back a request the host
   acknowledged less than the claim timeout ago: the host may be launching it
   right now. A down host keeps a request whose launch it started (below);
@@ -1945,7 +1932,7 @@ be reachable for their respective duties.
 ### Local T3 scans
 
 Every 30 seconds, whether the cluster is reachable or not, each `prism host`
-scans its own T3: approvals (with its client session), agents' questions,
+scans its own T3: agents' questions,
 finished threads, active agents whose T3 is this machine, its machine and
 project catalogue, local credential expiry reminders, and pruning after 7
 days. Scans write to Rocky only on change, keeping idle history growth near
@@ -1972,7 +1959,7 @@ copied value from taking effect under another leader, not a member that
 writes both rows.
 
 The leader stops scanning a T3 whose host's last answer to the leader's
-probes says it scans it (`t3`, `approvals`), unless that host is down (failed
+probes says it scans it (`t3`), unless that host is down (failed
 probes and no Rocky activity for two minutes). A host rolled back to an
 older binary answers without `scans`, so the leader scans its T3 again from
 its next probe; nothing replicated says otherwise. Ownership is per T3, not
@@ -2006,8 +1993,7 @@ pending-push row in one transaction (the agent's reported run, the thread's
 pending-push loop is the one path that posts them.
 
 That outbox is **at least once**. The leader posts each row once it sees
-it, if what it announces still holds (an approval still open or an agent
-not done, at most a day old; a question still open, whatever its age; an
+it, if what it announces still holds (an agent not done, at most a day old; a question still open, whatever its age; an
 event such as "agent finished" at most an hour old), and only then settles
 it: it records the key and drops
 the row in one transaction. A crash or a failover before that, even right
@@ -2275,7 +2261,7 @@ Beyond the network settings above:
    ranking ported from Go (since moved to T3, docs/placement.md).
 2. Alerts: the Alertmanager webhook, alert rows, the leader, request
    claiming, fix-thread launches, ntfy.
-3. Approvals, questions, agents, activity and machines from T3's RPC.
+3. Questions, agents, activity and machines from T3's RPC.
 4. Enrollment: `prism-worker provision` and the fleet wiring.
 5. `shared/` on rocky-prism (UniFFI, gobley). Android reads and writes its replica.
 6. The apps move off the Go server's HTTP API onto their replicas:

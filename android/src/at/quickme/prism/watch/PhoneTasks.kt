@@ -43,16 +43,13 @@ internal object PhoneTasks {
         "metrics", Wire.bytes, wire(), alsoHere = false, timeoutMs = 90_000,
     ) { c, body -> Metrics.post(c, body) }
 
-    /** Answers an approval as the watch: what went wrong, or null. */
-    val APPROVAL = PhoneTask<Context, ApprovalAnswer, String?>("approval", wire(), wire(), alsoHere = false, work = PhoneHub::approval)
-
     /** Answers a question as the watch: what went wrong, or null. */
     val QUESTION = PhoneTask<Context, QuestionAnswer, String?>("question", wire(), wire(), alsoHere = false, work = PhoneHub::question)
 
     /** An agent's latest steps, a reply to it or its stop. */
     val AGENT = PhoneTask<Context, AgentRequest, AgentReply>("agent", wire(), wire(), alsoHere = false, work = PhoneHub::agent)
 
-    private val all = listOf(SIGNAL, RELEASE, METRICS, APPROVAL, QUESTION, AGENT).associateBy { it.name }
+    private val all = listOf(SIGNAL, RELEASE, METRICS, QUESTION, AGENT).associateBy { it.name }
 
     val first = PhoneFirst<Context>(Watch::on, ::ask)
 

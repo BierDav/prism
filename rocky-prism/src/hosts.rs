@@ -69,8 +69,7 @@
 //! "auto" is not pre-claimed: picking the project takes the workers' text
 //! generation, which a host doesn't have; the leader hands it on.
 //!
-//! Approval and question answers and alert fixes are pre-claimed too, for
-//! a live host whose `/health` says it scans that itself ([`SCAN_T3`],
+//! Question answers and alert fixes are pre-claimed too, for a live host whose `/health` says it scans that itself ([`SCAN_T3`],
 //! [`PrismClient::host_serves`]).
 
 use crate::alerts::HOST_CLAIM_PREFIX;
@@ -223,11 +222,10 @@ pub struct LeaderMark {
 }
 
 /// The request tables a host's claims can hold.
-pub const HOST_TABLES: [crate::RequestTable; 5] = [
+pub const HOST_TABLES: [crate::RequestTable; 4] = [
     crate::RequestTable::AlertActions,
     crate::RequestTable::AgentRequests,
     crate::RequestTable::AgentMessages,
-    crate::RequestTable::ApprovalAnswers,
     crate::RequestTable::QuestionAnswers,
 ];
 
@@ -267,23 +265,19 @@ pub struct HostEntry {
 /// What a host's `/health` says it scans and answers itself, beside its
 /// name (`prism_worker::host::HealthAnswer::scans`): its T3 (questions,
 /// agents, finished threads, projects, and the fixes, questions and agents
-/// routed to it) with [`SCAN_T3`], its approvals with [`SCAN_APPROVALS`].
+/// routed to it) with [`SCAN_T3`].
 /// Read from the probe that answered, never from the replica: a host rolled
 /// back to a binary without them answers without them on its next probe,
 /// and nothing replicated has to change.
 pub const SCAN_T3: &str = "t3";
-/// See [`SCAN_T3`].
-pub const SCAN_APPROVALS: &str = "approvals";
 /// What a host's `/health` says it can run (`runs`), whatever it scans:
-/// alert fixes, question answers, approval answers. Kept with the scans
+/// alert fixes, question answers. Kept with the scans
 /// ([`PrismClient::host_scans`]) under these names. A binary from before
 /// P10 step 6 says nothing and runs only agents and follow-ups, so the
 /// leader takes back the rest from it (`prism_worker::host::lead_hosts`).
 pub const RUNS_FIXES: &str = "run:fixes";
 /// See [`RUNS_FIXES`].
 pub const RUNS_QUESTIONS: &str = "run:questions";
-/// See [`RUNS_FIXES`].
-pub const RUNS_APPROVALS: &str = "run:approvals";
 /// A host whose `/health` says it `runs` `launches` reads a request's
 /// launch record before it launches (`crate::launches`). A binary without
 /// it launches an agent request again whatever its record says, so the
@@ -856,7 +850,7 @@ impl PrismClient {
     }
 
     /// Records what `machine`'s answered probe said it scans itself
-    /// ([`SCAN_T3`], [`SCAN_APPROVALS`]), in memory only.
+    /// ([`SCAN_T3`]), in memory only.
     pub fn note_host_scans(&self, machine: &str, scans: &[String]) {
         self.liveness
             .lock()
@@ -1015,22 +1009,6 @@ impl PrismClient {
             .await?
             .filter(|h| self.host_live(h, now))
             .map(|h| host_claim(&h.machine)))
-    }
-
-    /// The host an answer to approval `id` is routed to: the live host of
-    /// the approval's machine that answers approvals itself.
-    pub async fn approval_answer_host(
-        &self,
-        id: &str,
-        now: i64,
-    ) -> Result<Option<HostEntry>, PrismError> {
-        let Some(row) = self.get_open_approval(id).await? else {
-            return Ok(None);
-        };
-        Ok(self
-            .host_for_target(&row.machine)
-            .await?
-            .filter(|h| self.host_serves(h, SCAN_APPROVALS, now)))
     }
 
     /// The host an answer to question `id` is routed to: the live host of

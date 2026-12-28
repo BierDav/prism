@@ -451,8 +451,8 @@ The scheduler combines four signals, reusing what Prism already collects:
      and `/health` (never replicated through Rocky and never written as exact
      `cpu_seconds`).
 4. **Owner activity and battery on interactive hosts.**
-   - **Timestamped local feed (`macos/Presence.swift` → local `prism host`):**
-     Because `Presence.swift` runs in the logged-in Mac user session while
+   - **Timestamped local feed (`macos/src/macosMain/kotlin/Presence.kt` → local `prism host`):**
+     Because `Presence.kt` runs in the logged-in Mac user session while
      `prism host` runs as a host daemon, the Mac app posts a local heartbeat
      every **15 s** (and on state transitions) to local `prism host` with
      `{ sampled_at, presence_state, last_input_at, foreground_load }`. If no
@@ -686,7 +686,7 @@ changes are always staged before writers and before flipping UI defaults.
    - *Prism:* extend `worker/src/host_load.rs`, `rocky-prism/src/hosts.rs`, and
      `worker/src/workloads.rs` to report live per-thread `/health` estimates,
      harvest only locally executed items, record exact `cpu_seconds` + coverage;
-     add the 15 s timestamped local feed from `macos/Presence.swift` to local
+     add the 15 s timestamped local feed from `macos/src/macosMain/kotlin/Presence.kt` to local
      `prism host` (45 s expiry → `"unknown"`), direct OS battery sampling, and
      non-idle-IDE foreground load measurement.
    - *Verification:* `cargo test` in a T3 thread produces exact `cpu_seconds`

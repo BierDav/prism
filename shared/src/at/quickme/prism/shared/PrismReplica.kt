@@ -6,7 +6,6 @@ import at.quickme.prism.rocky.openProvisionedReplica
 import at.quickme.prism.rocky.openReplica
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.map
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 
@@ -58,9 +57,8 @@ class PrismReplica private constructor(private val replica: Replica, private val
     /**
      * The Prism API (docs/prism-api.md) answered by this replica: the
      * [PrismClient] the apps used for the server, for [device] (the name the
-     * workers know this device by, whose key checks its approval
-     * signatures). Reads come from the replica; each action is written for
-     * the leading worker, and answers once its outcome synced back, or with
+     * workers know this device by). Reads come from the replica; each action
+     * is written for the leading worker, and answers once its outcome synced back, or with
      * `202` after [waitSeconds] while no worker is reachable (the action
      * stays queued and runs when one is).
      *
@@ -117,10 +115,6 @@ class PrismReplica private constructor(private val replica: Replica, private val
             changes.destroy()
         }
     }
-
-    /** [changes] for Swift: each change's tables, comma-separated. */
-    fun updates(tables: List<String>?): Watchable<String> = Watchable(changes(tables).map { it.joinToString(",") })
-
 }
 
 /** What [PrismReplica.client]'s requests name as their origin: no server. */

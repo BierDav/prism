@@ -1,7 +1,7 @@
 // The phone's half of the watch (Watch.kt): it says what the watch should show
-// (the pending approvals, the open questions, the agents) and the settings the
+// (the open questions, the agents) and the settings the
 // watch needs, which PairSync.kt brings there, and does what the watch asks
-// (PhoneTasks.kt): answers approvals and questions as the watch's device,
+// (PhoneTasks.kt): answers questions as the watch's device,
 // shows, steers and stops agents. It also runs the assistant for the watch.
 //
 // Cheap when there is no watch: a document is a local write that Play
@@ -11,7 +11,6 @@ package at.quickme.prism.watch
 
 import android.content.Context
 import android.util.Log
-import at.quickme.prism.Approver
 import at.quickme.prism.PrismApi
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.AssistantRouteSource
@@ -21,8 +20,6 @@ import at.quickme.prism.assistant.Turns
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.shared.Agent
-import at.quickme.prism.shared.Approval
-import at.quickme.prism.shared.Approvals
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
 import at.quickme.prism.shared.Question
@@ -39,7 +36,7 @@ import kotlinx.coroutines.withContext
 object PhoneHub : LinkEnd {
     private const val TAG = "PrismWatchHub"
 
-    /** Changes that come together (a load posts approvals and questions) go as one write. */
+    /** Changes that come together (questions and agents) go as one write. */
     private const val PUBLISH_AFTER_MS = 300L
 
     /** How often the watch hears of a running assistant turn. */
@@ -47,8 +44,7 @@ object PhoneHub : LinkEnd {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    /** Null until the queue is loaded: an inbox without them would take them off the watch. */
-    @Volatile private var approvals: List<Approval>? = null
+    /** Null until they are loaded: an inbox without them would take them off the watch. */
     @Volatile private var questions: List<Question>? = null
     private var publishing: Job? = null
     /** The agents as last read. */
@@ -72,18 +68,10 @@ object PhoneHub : LinkEnd {
     /** The phone's Prism started (PushService): the watch hears of its settings and the agents. */
     @JvmStatic
     fun start(c: Context) {
-        if (Watch.on(c) || at.quickme.prism.DeviceKey.tv(c)) return
+        if (Watch.on(c) || at.quickme.prism.Tv.on(c)) return
         val app = c.applicationContext
         publishSoon(app)
         publishAgentsSoon(app, Read.OPEN)
-    }
-
-    /** The pending approvals changed (Approver's queue). */
-    @JvmStatic
-    fun approvals(c: Context, pending: List<Approval>) {
-        if (Watch.on(c)) return
-        approvals = pending
-        publishSoon(c.applicationContext)
     }
 
     /** The open questions are [open] (a load of the list, QuestionNotifications.sync). */
@@ -134,7 +122,7 @@ object PhoneHub : LinkEnd {
      */
     @JvmStatic
     fun agentsChanged(c: Context) {
-        if (Watch.on(c) || at.quickme.prism.DeviceKey.tv(c)) return
+        if (Watch.on(c) || at.quickme.prism.Tv.on(c)) return
         publishAgentsSoon(c.applicationContext, Read.IF_OPEN)
     }
 
@@ -209,9 +197,7 @@ object PhoneHub : LinkEnd {
                 adbKeys = Settings.value(app, "adb_keys"),
             ),
         )
-        // Not loaded since Prism started: load them, which publishes.
-        val pending = approvals ?: return Approver.load(app)
-        PhoneSync.say(app, Watch.INBOX, Inbox(pending, known.orEmpty()))
+        PhoneSync.say(app, Watch.INBOX, Inbox(known.orEmpty()))
     }
 
     /** Something came from the watch (HubService). */
@@ -242,32 +228,6 @@ object PhoneHub : LinkEnd {
 
     override fun onPipe(c: Context, pipe: Pipe) {
         if (pipe.path.startsWith(Watch.VOICE)) PhoneVoice.onPipe(c, pipe)
-    }
-
-    /** Answers an approval as the watch (PhoneTasks.APPROVAL); returns what went wrong, or null. */
-    internal suspend fun approval(app: Context, a: ApprovalAnswer): String? {
-        // Prism just started here: not loaded isn't "no longer pending".
-        if (approvals == null) Approver.load(app)
-        val approval = Approver.queue(app).pending.value.firstOrNull { it.id == a.id }
-            ?: approvals?.firstOrNull { it.id == a.id }
-            ?: return "This approval is no longer pending."
-        val answer = if (a.approve) {
-            if (a.signature.isNullOrBlank()) return "The watch sent no signature."
-            approval
-        } else {
-            val decision = approval.options.firstOrNull { it.decision == "decline" || it.decision == "cancel" }?.decision
-                ?: return "This approval can't be declined."
-            Approvals.choosing(approval, decision)
-        }
-        return try {
-            PrismApi.callAs(app, Settings.watchName(app)) { answerApproval(answer, if (a.approve) a.signature else null) }
-            null
-        } catch (e: PrismError) {
-            e.message ?: "The workers refused it."
-        } finally {
-            // The queue (and so the watch's inbox) follows the workers.
-            scope.launch { Approver.load(app) }
-        }
     }
 
     /** Answers a question as the watch (PhoneTasks.QUESTION); returns what went wrong, or null. */

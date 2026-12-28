@@ -803,7 +803,7 @@ async fn fetch_favicon(
     old: Option<&ProjectIconRow>,
 ) -> Result<(String, Option<String>, Option<String>), String> {
     use data_encoding::BASE64;
-    let rpc = crate::approvals::T3Rpc::new(&session.origin, &session.token);
+    let rpc = crate::t3_rpc::T3Rpc::new(&session.origin, &session.token);
     let minted = rpc
         .call(
             "assets.createUrl",
@@ -1130,7 +1130,7 @@ async fn prepare_again(
             "Prism has no T3 client session for the thread's machine now.".into(),
         ));
     };
-    if let Err(err) = crate::approvals::T3Rpc::new(&session.origin, &session.token)
+    if let Err(err) = crate::t3_rpc::T3Rpc::new(&session.origin, &session.token)
         .call(
             "orchestration.dispatchCommand",
             json!({
@@ -1143,7 +1143,7 @@ async fn prepare_again(
         .await
     {
         eprintln!("prism-worker: retrying thread {id} on {runs_on} failed: {err}");
-        return Err(if err == crate::approvals::T3_REFUSED {
+        return Err(if err == crate::t3_rpc::T3_REFUSED {
             nothing()
         } else {
             (

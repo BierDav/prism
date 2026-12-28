@@ -4,9 +4,7 @@ Prism on the e-reader: the owner's inbox in KOReader (Tools → Prism).
 It reads and acts through prism-ereader on loopback (prismclient.lua), which
 answers from the device's own replica of Prism's database: agents'
 questions, alerts with their fix, agents with their latest steps, a
-follow-up or a stop, a new agent, the machines, and the approvals waiting,
-which only the phone and the Macs can answer (they need the hardware key
-behind the owner's fingerprint). docs/ereader.md.
+follow-up or a stop, a new agent and the machines. docs/ereader.md.
 
 Everything the API returns is untrusted text and shown as plain text.
 --]]
@@ -219,7 +217,6 @@ function Prism:showHome()
                 questions = "/v1/questions",
                 alerts = "/v1/alerts",
                 agents = "/v1/agents",
-                approvals = "/v1/approvals",
             } do
                 local data, err = self.client:get(path)
                 if not data then
@@ -238,7 +235,6 @@ function Prism:showHome()
         table.insert(items, { text = _("Questions"), mandatory = count(counts.questions), callback = function() self:showQuestions() end })
         table.insert(items, { text = _("Alerts"), mandatory = count(counts.alerts), callback = function() self:showAlerts() end })
         table.insert(items, { text = _("Agents"), mandatory = count(counts.agents), callback = function() self:showAgents() end })
-        table.insert(items, { text = _("Approvals"), mandatory = count(counts.approvals), callback = function() self:showApprovals() end })
         table.insert(items, { text = _("Machines"), callback = function() self:showMachines() end })
         table.insert(items, { text = _("New agent…"), callback = function() self:newAgent() end })
         return items
@@ -572,46 +568,6 @@ function Prism:newAgent()
     table.insert(buttons, {{ text = _("Cancel"), callback = function() UIManager:close(dialog) end }})
     dialog = ButtonDialog:new{ title = _("Start an agent on"), buttons = buttons }
     UIManager:show(dialog)
-end
-
--- Approvals --------------------------------------------------------------
-
-function Prism:showApprovals()
-    self:showList(_("Approvals"), function()
-        local data, err = self:fetch("/v1/approvals")
-        if not data then
-            self:failed(err)
-            return {}
-        end
-        local items = {}
-        for __, approval in ipairs(value(data.approvals) or {}) do
-            table.insert(items, {
-                text = str(approval.title),
-                mandatory = str(approval.source),
-                callback = function() self:showApproval(approval) end,
-            })
-        end
-        if #items == 0 then
-            table.insert(items, { text = _("No approvals waiting."), select_enabled = false })
-        end
-        return items
-    end)
-end
-
-function Prism:showApproval(approval)
-    local lines = {}
-    add(lines, nil, approval.summary)
-    add(lines, _("From"), approval.source)
-    add(lines, _("Asked"), when(approval.requestedAt))
-    add(lines, _("Expires"), when(approval.expiresAt))
-    for __, detail in ipairs(value(approval.details) or {}) do
-        table.insert(lines, "")
-        add(lines, nil, str(detail.label) .. ":")
-        add(lines, nil, detail.value)
-    end
-    table.insert(lines, "")
-    table.insert(lines, _("Approve or deny it on your phone or a Mac: an approval is signed with the hardware key behind your fingerprint, which this e-reader doesn't have."))
-    self:showText(str(approval.title), table.concat(lines, "\n"))
 end
 
 -- Machines ---------------------------------------------------------------

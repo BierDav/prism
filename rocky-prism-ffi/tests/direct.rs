@@ -6,7 +6,7 @@
 
 use axum::{
     Json, Router,
-    extract::{State, ws::Message, ws::WebSocketUpgrade},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -14,7 +14,7 @@ use axum::{
 use prism_worker::direct::{
     CONFIG_SETTING, DeviceSession, KIND_CLIENT, KIND_MCP, device_config, session_key,
 };
-use rocky_prism::{PrismClient, T3ClientSessionRow};
+use rocky_prism::PrismClient;
 use rocky_prism_ffi::{ApiRequest, Replica, open_replica};
 use serde_json::{Value, json};
 use std::sync::{
@@ -44,14 +44,12 @@ async fn serve(app: Router) -> String {
     format!("http://{addr}")
 }
 
-/// T3 on demo-server: MCP launches and stops, and one pending approval
-/// on its client API.
+/// T3 on demo-server: MCP launches and stops, and any call to its client API.
 #[derive(Clone, Default)]
 struct FakeT3 {
     launches: Arc<Mutex<Vec<Value>>>,
     interrupts: Arc<Mutex<Vec<Value>>>,
-    decisions: Arc<Mutex<Vec<String>>>,
-    answered: Arc<AtomicBool>,
+    client_calls: Arc<Mutex<Vec<String>>>,
 }
 
 fn authed(h: &HeaderMap) -> bool {
@@ -99,66 +97,15 @@ async fn mcp(State(t3): State<FakeT3>, h: HeaderMap, Json(req): Json<Value>) -> 
         .into_response()
 }
 
-fn projection(t3: &FakeT3) -> String {
-    let status = if t3.answered.load(Ordering::SeqCst) {
-        "resolved"
-    } else {
-        "pending"
-    };
-    json!({"projection": {
-        "runtimeRequests": [{"id": "request:1", "kind": "command", "status": status}],
-        "turnItems": [{"type": "approval_request", "requestId": "request:1", "prompt": "printf hello",
-            "options": [{"decision": "accept", "label": "Allow once"}, {"decision": "decline", "label": "Deny"}]}],
-    }})
-    .to_string()
-}
-
 impl FakeT3 {
     fn router(&self) -> Router {
         Router::new()
             .route("/mcp", post(mcp))
-            .route(
-                "/api/orchestration/shell",
-                get(|h: HeaderMap| async move {
-                    if !authed(&h) {
-                        return StatusCode::UNAUTHORIZED.into_response();
-                    }
-                    Json(json!({"threads": [{"id": "thread:1", "title": "Test",
-                        "pendingRuntimeRequest": {"id": "request:1"}}]}))
-                    .into_response()
-                }),
-            )
-            .route(
-                "/api/orchestration/threads/{id}",
-                get(|State(t3): State<FakeT3>, h: HeaderMap| async move {
-                    if !authed(&h) {
-                        return StatusCode::UNAUTHORIZED.into_response();
-                    }
-                    projection(&t3).into_response()
-                }),
-            )
-            .route(
-                "/ws",
-                get(
-                    |State(t3): State<FakeT3>, h: HeaderMap, ws: WebSocketUpgrade| async move {
-                        if !authed(&h) {
-                            return StatusCode::UNAUTHORIZED.into_response();
-                        }
-                        ws.on_upgrade(move |mut socket| async move {
-                            if let Some(Ok(Message::Text(raw))) = socket.recv().await {
-                                let v: Value = serde_json::from_str(&raw).expect("frame");
-                                let d = v["payload"]["decision"].as_str().unwrap_or("");
-                                t3.decisions.lock().expect("decisions").push(d.into());
-                                t3.answered.store(true, Ordering::SeqCst);
-                                let _ = socket
-                                    .send(Message::Text(
-                                        r#"{"_tag":"Exit","requestId":"1","exit":{"_tag":"Success","value":{"sequence":1}}}"#.into(),
-                                    ))
-                                    .await;
-                            }
-                        })
-                    },
-                ),
+            .fallback(
+                |State(t3): State<FakeT3>, uri: axum::http::Uri| async move {
+                    t3.client_calls.lock().expect("calls").push(uri.to_string());
+                    StatusCode::NOT_FOUND
+                },
             )
             .with_state(self.clone())
     }
@@ -198,8 +145,8 @@ struct Phone {
     dir: tempfile::TempDir,
 }
 
-/// The phone's replica as the workers left it: alert #1 open, an approval
-/// pending on demo-server, the published config and, with `sessions`, the
+/// The phone's replica as the workers left it: alert #1 open, the
+/// published config and, with `sessions`, the
 /// phone's own sessions with demo-server's T3.
 async fn phone(sessions: bool) -> Phone {
     phone_with_host(sessions, None).await
@@ -240,33 +187,6 @@ async fn phone_with_host(sessions: bool, health: Option<String>) -> Phone {
         .set_setting(CONFIG_SETTING, &device_config(&cfg), at)
         .await
         .expect("config");
-    // The workers' approval scan, with their own client session.
-    worker
-        .upsert_t3_client_session(&T3ClientSessionRow {
-            machine: "demo-server".into(),
-            origin: origin.clone(),
-            token: TOKEN.into(),
-            environment_id: "env".into(),
-            expires_at: at + 3600,
-        })
-        .await
-        .expect("worker session");
-    let pusher =
-        prism_worker::push::Pusher::new("http://127.0.0.1:9", "t", Arc::new(|_: &str| None));
-    prism_worker::approvals::scan_approvals(&worker, &pusher, at)
-        .await
-        .expect("scan");
-    // The workers' session expires, so only the phone's own can answer.
-    worker
-        .upsert_t3_client_session(&T3ClientSessionRow {
-            machine: "demo-server".into(),
-            origin: origin.clone(),
-            token: "expired".into(),
-            environment_id: "env".into(),
-            expires_at: at - 1,
-        })
-        .await
-        .expect("expire");
     if sessions {
         for kind in [KIND_CLIENT, KIND_MCP] {
             let s = DeviceSession {
@@ -333,8 +253,8 @@ async fn host_health(machine: &'static str) -> String {
     let url = serve(Router::new().route(
         "/health",
         get(move || async move {
-            Json(json!({"machine": machine, "scans": ["t3", "approvals"],
-                "runs": ["fixes", "questions", "approvals"]}))
+            Json(json!({"machine": machine, "scans": ["t3"],
+                "runs": ["fixes", "questions"]}))
         }),
     ))
     .await;
@@ -367,9 +287,8 @@ impl Phone {
 }
 
 /// Round 3, decision A: the phone never runs a request itself. With the
-/// workers unreachable and no `prism host` for the machine, a fix, a new
-/// agent, a stop, a question answer and an approval answer are each
-/// written unclaimed for the leader and answered `202` at once; nothing
+/// workers unreachable and no `prism host` for the machine, a fix and a
+/// new agent are each written unclaimed for the leader and answered `202` at once; nothing
 /// reaches T3 from the phone, sessions or not.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_the_workers_the_phone_never_launches_and_leaves_it_to_the_leader() {
@@ -404,27 +323,12 @@ async fn without_the_workers_the_phone_never_launches_and_leaves_it_to_the_leade
         )
         .await;
     assert_eq!(status, 202, "{body}");
-    let (_, list) = phone.call("", "GET", "/v1/approvals", json!({}), 0).await;
-    let mut view = list["approvals"][0].clone();
-    let id = view["id"].as_str().expect("approval").to_string();
-    view["decision"] = "decline".into();
-    let message = data_encoding_base64(&serde_json::to_vec(&view).expect("json"));
-    let (status, body) = phone
-        .call(
-            &down,
-            "POST",
-            &format!("/v1/approvals/{}/answer", encode(&id)),
-            json!({"message": message}),
-            20,
-        )
-        .await;
-    assert_eq!(status, 202, "{body}");
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "no wait for the unreachable workers"
     );
     assert!(phone.t3.launches.lock().expect("launches").is_empty());
-    assert!(phone.t3.decisions.lock().expect("decisions").is_empty());
+    assert!(phone.t3.client_calls.lock().expect("calls").is_empty());
     assert!(phone.t3.interrupts.lock().expect("interrupts").is_empty());
 
     phone.replica.shutdown().await.expect("shutdown");
@@ -443,14 +347,6 @@ async fn without_the_workers_the_phone_never_launches_and_leaves_it_to_the_leade
         .expect("read")
         .expect("agent");
     assert_eq!(agent.claimed_by, None);
-    assert!(
-        client
-            .claimable_approval_answers(i64::MAX)
-            .await
-            .expect("answers")
-            .iter()
-            .all(|a| a.claimed_by.is_none())
-    );
     client.close().await.expect("close");
 }
 
@@ -472,34 +368,18 @@ async fn slow_workers_are_waited_for_and_never_replaced_by_the_phone() {
         .await;
     assert_eq!(status, 202, "{body}");
     assert_eq!(body["pending"], true);
-    let (_, list) = phone.call("", "GET", "/v1/approvals", json!({}), 0).await;
-    let mut view = list["approvals"][0].clone();
-    let id = view["id"].as_str().expect("approval").to_string();
-    view["decision"] = "decline".into();
-    let message = data_encoding_base64(&serde_json::to_vec(&view).expect("json"));
-    let (status, body) = phone
-        .call(
-            &workers,
-            "POST",
-            &format!("/v1/approvals/{}/answer", encode(&id)),
-            json!({"message": message}),
-            2,
-        )
-        .await;
-    assert_eq!(status, 202, "{body}");
     assert!(phone.t3.launches.lock().expect("launches").is_empty());
-    assert!(phone.t3.decisions.lock().expect("decisions").is_empty());
+    assert!(phone.t3.client_calls.lock().expect("calls").is_empty());
 }
 
 /// Re-review 4 (and nit 8): with the cluster down and nothing probed yet (a
 /// cold cache, a fresh phone for each case), the phone probes the host a
-/// fix, a question answer or an approval answer goes to before it writes
-/// it, so each is written pre-claimed for that live host, which reads only
+/// fix or a question answer goes to before it writes it, so each is written pre-claimed for that live host, which reads only
 /// its own claims.
 #[tokio::test(flavor = "multi_thread")]
 async fn with_the_cluster_down_a_cold_phone_hands_fixes_and_answers_to_the_live_host() {
     let down = nobody().await;
-    for case in ["fix", "question", "approval"] {
+    for case in ["fix", "question"] {
         let phone = phone_with_host(false, Some(host_health("demo-server").await)).await;
         let (status, body) = match case {
             "fix" => {
@@ -513,29 +393,13 @@ async fn with_the_cluster_down_a_cold_phone_hands_fixes_and_answers_to_the_live_
                     )
                     .await
             }
-            "question" => {
+            _ => {
                 phone
                     .call(
                         &down,
                         "POST",
                         "/v1/questions/q1/answer",
                         json!({"answers": {"Disk": "sda"}, "requestId": "answer-cold"}),
-                        0,
-                    )
-                    .await
-            }
-            _ => {
-                let (_, list) = phone.call("", "GET", "/v1/approvals", json!({}), 0).await;
-                let mut view = list["approvals"][0].clone();
-                let id = view["id"].as_str().expect("approval").to_string();
-                view["decision"] = "decline".into();
-                let message = data_encoding_base64(&serde_json::to_vec(&view).expect("json"));
-                phone
-                    .call(
-                        &down,
-                        "POST",
-                        &format!("/v1/approvals/{}/answer", encode(&id)),
-                        json!({"message": message}),
                         0,
                     )
                     .await
@@ -549,8 +413,7 @@ async fn with_the_cluster_down_a_cold_phone_hands_fixes_and_answers_to_the_live_
             .expect("open");
         let table = match case {
             "fix" => rocky_prism::RequestTable::AlertActions,
-            "question" => rocky_prism::RequestTable::QuestionAnswers,
-            _ => rocky_prism::RequestTable::ApprovalAnswers,
+            _ => rocky_prism::RequestTable::QuestionAnswers,
         };
         let held = client
             .held_requests(table, "host:demo-server")
@@ -665,31 +528,4 @@ async fn a_fix_waits_for_no_dead_host_when_another_can_take_it() {
     let fix = client.alert_action("fix-asleep").await.expect("read");
     assert_eq!(fix.expect("fix").claimed_by, None);
     client.close().await.expect("close");
-}
-
-fn encode(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
-fn data_encoding_base64(data: &[u8]) -> String {
-    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let n = chunk.iter().fold(0u32, |n, b| (n << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }

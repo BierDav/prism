@@ -21,7 +21,7 @@ primitives:
   - id: android-app
     group: clients
     name: Android app
-    summary: Native Android client with a Rocky replica, live voice and dictation, approvals, questions, notifications, Click'n'Load for Ferry, and integrations through MCP.
+    summary: Native Android client with a Rocky replica, live voice and dictation, questions, notifications, Click'n'Load for Ferry, and integrations through MCP.
     code:
       - android/
       - buildSrc/
@@ -110,7 +110,7 @@ primitives:
   - id: ereader-app
     group: clients
     name: E-reader client
-    summary: Prism on a jailbroken Kindle (Rocky replica in a static armv7 daemon, the owner's inbox on loopback for a KOReader plugin; questions, alerts, agents, read-only approvals).
+    summary: Prism on a jailbroken Kindle (Rocky replica in a static armv7 daemon, the owner's inbox on loopback for a KOReader plugin; questions, alerts, agents).
     code:
       - ereader/
     docs:
@@ -131,7 +131,7 @@ primitives:
   - id: macos-app
     group: clients
     name: macOS app
-    summary: Native macOS client (Rocky replica, approvals, notifications, Click'n'Load, captchas and browser downloads for Ferry).
+    summary: Kotlin/Native and Compose client for macOS (Rocky replica, notifications, Click'n'Load, captchas and browser downloads for Ferry).
     code:
       - macos/
     docs:
@@ -140,6 +140,18 @@ primitives:
       - docs/direct-fix.md
     adrs:
       - docs/decisions/0002-inbox-and-garden.md
+      - docs/decisions/0012-the-mac-app-is-kotlin-and-compose.md
+
+  - id: overdub-ui
+    group: clients
+    name: Overdub page
+    summary: Overdub's update page, bar and live previews for any Compose app, without Prism dependencies. It will move to Overdub.
+    code:
+      - overdub-ui/
+    docs:
+      - overdub-ui/README.md
+      - docs/client-updates.md
+    adrs: []
 
   - id: embedded-kotlin
     group: clients
@@ -381,7 +393,7 @@ primitives:
   - id: rocky-prism-ffi
     group: sync
     name: Rocky Prism FFI bindings
-    summary: UniFFI Rust-to-Kotlin/Swift bindings for the Android and macOS apps.
+    summary: UniFFI Rust-to-Kotlin bindings for the Android and macOS apps.
     code:
       - rocky-prism-ffi/
       - uniffi-bindgen/
