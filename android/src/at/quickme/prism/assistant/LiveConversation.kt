@@ -1395,12 +1395,13 @@ internal class LiveConversation(
 
     /**
      * The owner asked for it in words (set_microphone_mute), at [askedAt]
-     * (elapsed realtime, ms). Nothing changes when they muted or unmuted since:
+     * (elapsed realtime, ms): of the task that runs, or gpt-realtime's own
+     * call, what was said last. Nothing changes when they muted or unmuted since:
      * a new session may hand on the chat's last task, which is then the "mute
      * the microphone" from before the unmute that opened it. Returns what to
      * tell the model.
      */
-    fun muteAsked(on: Boolean, askedAt: Long = doing?.askedAt ?: spokeAt): String {
+    fun muteAsked(on: Boolean, askedAt: Long = doing?.askedAt?.takeIf { toolCall?.isActive != true } ?: spokeAt): String {
         if (ended) return LiveMode.NOT_ON
         if (on == muted) {
             // An earlier "unmute" that still waits its turn is out of date.
@@ -1751,12 +1752,13 @@ internal class LiveConversation(
     fun sendText(text: String, files: List<AssistAttachment> = emptyList()): Boolean {
         if (ended || held || (text.isBlank() && files.isEmpty())) return false
         spokeAt = SystemClock.elapsedRealtime()
-        if (parked) return askPrism(text, files)
+        // Also parked: it counts at once, before an "unmute" that still waits its turn.
         if (files.isEmpty() && LiveMode.asksMute(text)) {
             lines.owner(text.trim(), typed = true)
             muteAsked(true, spokeAt)
             return true
         }
+        if (parked) return askPrism(text, files)
         if (!ready) return false
         stopAnnouncement()
         active()
