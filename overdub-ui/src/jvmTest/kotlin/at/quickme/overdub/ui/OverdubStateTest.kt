@@ -3,6 +3,9 @@ package at.quickme.overdub.ui
 import at.quickme.overdub.Overdub
 import at.quickme.overdub.OverdubHost
 import at.quickme.overdub.SignedUpdate
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import java.security.KeyPairGenerator
@@ -84,6 +87,15 @@ class OverdubStateTest {
         assertTrue(state.showsBar)
         assertTrue(state.check(), "the same file again leaves the update ready")
         assertEquals(1_000, state.ready?.publishedAt)
+
+        // The settings page closes while a blocking download finishes.
+        file = {
+            currentCoroutineContext().cancel()
+            update(2_000)
+        }
+        launch { state.check() }.join()
+        assertEquals("2000", preferences["next"])
+        assertEquals(2_000, state.ready?.publishedAt)
     }
 
     @Test

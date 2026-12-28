@@ -5,7 +5,7 @@
 //! (`main.go` and `client.go`) with the same
 //! arguments, settings, output and exit codes. `prism serve` is gone: the
 //! server is prism-worker. On a Mac it also passes the Prism app's own
-//! subcommands (pubkey, self-test, sign, preview) on to the app.
+//! subcommands (self-test and preview) on to the app.
 
 mod client;
 mod devices;
@@ -77,12 +77,12 @@ PRISM_EVENT_KEY_FILE): run them on a dev host with the loopback URL in
 client.json, or in a prism-worker pod (default http://127.0.0.1:8080).
 PRISM_URL can override the address.
 
-On a Mac, prism pubkey | self-test | sign | preview run the Prism app
+On a Mac, prism self-test | preview run the Prism app
 (PRISM_APP, default /Applications/Prism.app/Contents/MacOS/Prism).
 "#;
 
 /// The Prism app's own subcommands (macos/src/macosMain/kotlin/Main.kt).
-const APP_COMMANDS: [&str; 4] = ["pubkey", "self-test", "sign", "preview"];
+const APP_COMMANDS: [&str; 2] = ["self-test", "preview"];
 
 /// Where fleet installs the Mac app (traits/prism).
 const DEFAULT_APP: &str = "/Applications/Prism.app/Contents/MacOS/Prism";

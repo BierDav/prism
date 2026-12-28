@@ -5,7 +5,6 @@
 
 package at.quickme.prism.mac.popout
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -207,7 +207,7 @@ private fun ReliableNetworks(wifi: WiFiSwitch, popout: PopoutState) {
     Row(
         Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 12.dp)
             .tip("A network on which Prism saw working internet joins this list, unless you removed it before")
-            .clickable(role = Role.Checkbox) { networks.learns = !networks.learns },
+            .toggleable(networks.learns, role = Role.Checkbox) { networks.learns = it },
         Arrangement.spacedBy(6.dp), Alignment.CenterVertically,
     ) {
         Symbol(if (networks.learns) "checkmark.square.fill" else "square", 13.dp, if (networks.learns) colors.accent else colors.secondary)

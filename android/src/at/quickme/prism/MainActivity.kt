@@ -96,7 +96,8 @@ class MainActivity : ComponentActivity() {
         at.quickme.prism.watch.AdbBridge.start(this)
         setContent {
             PrismTheme {
-                var isOverdubOpen by rememberSaveable { mutableStateOf(false) }
+                // A notification must bring Home back into composition to consume its route.
+                var isOverdubOpen by rememberSaveable(request) { mutableStateOf(false) }
                 OverdubFrame(overdub, isOverdubOpen, { isOverdubOpen = it }) {
                     Home(request, onRequestDone = { request = null }, onOverdub = { isOverdubOpen = true })
                 }

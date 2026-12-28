@@ -9,6 +9,7 @@ import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerEventType
 import kotlinx.cinterop.CValue
 import kotlinx.cinterop.useContents
+import platform.AppKit.NSAccessibilityGroupRole
 import platform.AppKit.NSEvent
 import platform.AppKit.NSScreen
 import platform.AppKit.NSTextInputClientProtocol
@@ -31,6 +32,10 @@ import kotlinx.cinterop.COpaquePointer
 class ComposeView internal constructor(private val host: ComposeHost) :
     NSView(NSMakeRect(0.0, 0.0, 10.0, 10.0)), NSTextInputClientProtocol {
     private var tracking: NSTrackingArea? = null
+
+    override fun isAccessibilityElement() = true
+    override fun accessibilityRole() = NSAccessibilityGroupRole
+    override fun accessibilityChildren() = host.accessibility.children(this)
 
     override fun wantsUpdateLayer() = true
 

@@ -134,9 +134,17 @@ class CallAudio(private val send: (ByteArray) -> Unit) {
     fun stop() = microphone.sync {
         isWatching = false
         onRestart = { _, _ -> }
+        stopEngine()
+    }
+
+    private fun stopEngine() {
         val (engine, player) = lock.withLock {
             isRunning = false
-            engine to player
+            // The engine owns a sink whose callback holds this CallAudio.
+            val previous = engine to player
+            engine = null
+            player = null
+            previous
         }
         player?.stop()
         engine?.stop()
@@ -200,12 +208,7 @@ class CallAudio(private val send: (ByteArray) -> Unit) {
 
     private fun restart() {
         val hasVoiceProcessing = ++restarts < 3
-        val (engine, player) = lock.withLock {
-            isRunning = false
-            engine to player
-        }
-        player?.stop()
-        engine?.stop()
+        stopEngine()
         try {
             build(hasVoiceProcessing)
             onRestart("the microphone stopped; started the audio over" + if (hasVoiceProcessing) "" else " without echo cancellation", hasVoiceProcessing)

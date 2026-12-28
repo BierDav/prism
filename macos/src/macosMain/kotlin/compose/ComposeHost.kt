@@ -100,6 +100,7 @@ class ComposeHost(
     }
 
     private val windowInfo = HostWindowInfo()
+    internal val accessibility = Accessibility()
     private val owner = DefaultArchitectureComponentsOwner().apply { enableSavedStateHandles() }
     private val skia = SkiaLayer()
     private val recomposer = FrameRecomposer(Dispatchers.Main) { render() }
@@ -219,10 +220,13 @@ class ComposeHost(
             windowInfo.containerDpSize = with(scene.density) { DpSize(width.toDp(), height.toDp()) }
             scene.size = size
             with(rendering) { holder.drawInto(canvas) { scene.render(recomposer, this@drawInto, nanoTime) } }
+            if (isWindow) accessibility.rendered(view)
         }
     }
 
     private inner class Context : PlatformContext.Empty() {
+        override val screenReader get() = accessibility
+        override val semanticsOwnerListener get() = accessibility
         override val windowInfo: WindowInfo get() = this@ComposeHost.windowInfo
         override val architectureComponentsOwner get() = owner
         override val isWindowTransparent get() = true
