@@ -14,8 +14,9 @@
 // where a call plays, and on Android 17 that outranks the speaker Live asks
 // AudioManager for. Without a headset an audio call starts on the earpiece, and
 // a video call on the speaker: so Live's is a video call, though it has no
-// video. Should it land on the earpiece all the same, Live asks Telecom for
-// the speaker ([useSpeaker]). The call's
+// video. Should it land on the earpiece all the same, core-telecom asks for the
+// speaker at once (as for any video call), and Live once Android takes the
+// request ([useSpeaker]). The call's
 // silence and Live's mute go together both ways; a disconnect from elsewhere
 // (a car, a watch, another call) ends Live. It can't be held, and Telecom
 // dials no phone call while it is up (it asks in a dialog whether to end it,
