@@ -36,7 +36,7 @@ import kotlinx.coroutines.launch
 object PrismPush {
     /** The replica's tables the screens show (rocky-prism's schema). */
     private val REFRESH_TABLES = listOf(
-        "alerts", "alert_actions", "agents", "agent_activity", "questions", "approvals", "machines", "projects",
+        "alerts", "alert_actions", "agents", "agent_activity", "questions", "machines", "projects",
         "profiles", "profile_entries", "actions", "policy", "settings", "call_requests",
         "subscriptions", "subscription_state", "subscription_events", "subscription_options", "subscription_actions", "running_threads",
         // Garden's Spaces and their threads.
@@ -121,6 +121,7 @@ object PrismPush {
         nm.createNotificationChannels(listOf(critical, alerts, agents, quiet, threads, subSilent, subNormal, subUrgent, subRing))
         // The retired "Published services" channel (`prism publish`, removed).
         nm.deleteNotificationChannel("publications")
+        nm.deleteNotificationChannel("approvals")
     }
 
     /** Drops the connection to make a new one at once (new network, new settings). */
@@ -148,8 +149,6 @@ object PrismPush {
         stream = relay
         scope.launch {
             // Catch up with whatever happened while away.
-            // (Approvals only while the replica is wanted anyway: a pending one
-            // also comes as a message, which opens it.)
             relay.status.collect {
                 if (it.connected) {
                     changed()
@@ -157,10 +156,7 @@ object PrismPush {
                         Ringer.ensureAccess(c)
                         PrismNotificationListener.ensureAccess(c)
                     }
-                    if (PrismApi.wanted(c)) {
-                        Approver.load(c)
-                        syncQuestions(c)
-                    }
+                    if (PrismApi.wanted(c)) syncQuestions(c)
                 }
             }
         }
@@ -172,7 +168,6 @@ object PrismPush {
             PrismApi.changes(REFRESH_TABLES).onEach { synchronized(changedTables) { changedTables += it } }.debounce(300).collect {
                 val tables = synchronized(changedTables) { changedTables.toSet().also { changedTables.clear() } }
                 changed()
-                if ("approvals" in tables) Approver.load(c)
                 if ("questions" in tables) syncQuestions(c)
                 if ("settings" in tables) Updater.checkSoon(c) // published settings, maybe this phone's
                 if ("call_requests" in tables) Calls.handleDialRequests(c)
@@ -184,18 +179,10 @@ object PrismPush {
         }
         scope.launch {
             relay.messages.collect { m ->
-                // An approval is read and signed from the replica: open it for a
-                // while, so the approval syncs in. Everything else carries its
-                // text, and the screens catch up when the screen comes on
-                // (PrismApi), so it doesn't open the replica (tens of pushes
-                // an hour while agents work).
-                if (m.type.startsWith("approval.")) {
-                    PrismApi.warm(c, 2 * PrismApi.CALL_HOLD_MS)
-                }
-                if (seen.firstTime(m.key)) {
-                    handle(c, m)
-                    if (m.type == "approval.pending" || m.type == "approval.closed") Approver.load(c)
-                }
+                // A message carries its text, and the screens catch up when the
+                // screen comes on (PrismApi), so it doesn't open the replica
+                // (tens of pushes an hour while agents work).
+                if (seen.firstTime(m.key)) handle(c, m)
             }
         }
     }

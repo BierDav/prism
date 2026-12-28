@@ -73,7 +73,6 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
-import at.quickme.prism.shared.Approval
 import at.quickme.prism.ui.EmptyState
 import at.quickme.prism.ui.PrismIcons
 import at.quickme.prism.ui.SpectrumGlyph
@@ -161,7 +160,6 @@ internal fun usesRail(width: Dp, height: Dp): Boolean = width >= 600.dp || heigh
 internal fun HomeScaffold(
     nav: HomeNav,
     alerts: AlertsState,
-    pending: List<Approval>,
     questions: QuestionsState,
     subscriptions: SubscriptionsState,
     snackbar: SnackbarHostState,
@@ -176,7 +174,7 @@ internal fun HomeScaffold(
                 Tab.Machines, Tab.Phone -> 0
             }
         }
-        val subtitle = summary(pending.size, questions.questions.size, alerts)
+        val subtitle = summary(questions.questions.size, alerts)
         val display: @Composable (Modifier) -> Unit = { modifier ->
             HomeDisplay(nav, subtitle, snackbar, tabContent, alertContent, modifier)
         }
@@ -209,7 +207,7 @@ internal fun HomeScaffold(
 @Composable
 private fun HomeRail(nav: HomeNav, badge: (Tab) -> Int) {
     val focus = remember { FocusRequester() }
-    val tv = DeviceKey.tv(LocalContext.current)
+    val tv = Tv.on(LocalContext.current)
     WideNavigationRail(
         arrangement = if (tv) Arrangement.Center else Arrangement.Top,
     ) {
@@ -329,12 +327,10 @@ private fun TabScreen(tab: Tab, subtitle: String, snackbar: SnackbarHostState, c
     }
 }
 
-private fun summary(pending: Int, questions: Int, alerts: AlertsState): String {
+private fun summary(questions: Int, alerts: AlertsState): String {
     val critical = alerts.criticalCount()
     val open = alerts.alerts?.size ?: 0
     return when {
-        pending == 1 -> "An approval is waiting"
-        pending > 1 -> "$pending approvals are waiting"
         questions == 1 -> "An agent asks you something"
         questions > 1 -> "$questions agent questions wait for you"
         critical == 1 -> "1 critical alert"

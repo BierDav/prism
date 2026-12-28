@@ -204,7 +204,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_routes_it_doesnt_serve() {
-        let request = Request::post("/v1/approvals/x/answer")
+        let request = Request::post("/v1/calls/dial")
             .header(header::HOST, "localhost:7413")
             .header(CLIENT_HEADER, "koreader")
             .body(Body::from("{}"))

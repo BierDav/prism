@@ -1,6 +1,6 @@
 [package]
 name = "prism-uniffi-bindgen"
-description = "gobley's UniFFI bindgen for Kotlin Multiplatform, run on librocky_prism_ffi (shared/default.nix)"
+description = "gobley's UniFFI bindgen for Kotlin Multiplatform, run on librocky_prism_ffi (shared/bindings)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

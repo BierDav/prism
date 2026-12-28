@@ -1,4 +1,4 @@
-@file:OptIn(kotlin.io.encoding.ExperimentalEncodingApi::class, kotlin.experimental.ExperimentalObjCRefinement::class)
+@file:OptIn(kotlin.io.encoding.ExperimentalEncodingApi::class)
 
 package at.quickme.prism.shared
 
@@ -26,8 +26,6 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import kotlin.io.encoding.Base64
-import kotlin.native.HiddenFromObjC
 
 /**
  * A failed call: the server's `error` text for the owner (safe to show
@@ -168,18 +166,6 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
         decode(send("GET", "/v1/agent-options?target=${T3Links.encode(target)}"), AgentOptions.serializer())
 
     // --- Questions ---
-
-    @Throws(Exception::class)
-    suspend fun approvals(): List<Approval> =
-        decode(send("GET", "/v1/approvals"), ApprovalList.serializer()).approvals
-
-    @Throws(Exception::class)
-    suspend fun answerApproval(approval: Approval, signature: String?) {
-        send("POST", "/v1/approvals/${T3Links.encode(approval.id)}/answer", buildJsonObject {
-            put("message", Base64.encode(Approvals.message(approval)))
-            if (signature != null) put("signature", signature)
-        })
-    }
 
     /** Every top-level T3 thread running on every host, newest first (docs/prism-api.md, "Threads"). */
     @Throws(Exception::class)
@@ -531,7 +517,6 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
         const val NOT_ENROLLED = "This device is not enrolled with Prism yet."
 
         /** The JSON of the server's answers: unknown fields ignored, null as the default. */
-        @HiddenFromObjC
         val json = Json {
             ignoreUnknownKeys = true
             explicitNulls = false
@@ -548,7 +533,6 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
         }
 
         /** The body of POST /v1/questions/{id}/answer. */
-        @HiddenFromObjC
         fun answerBody(question: Question, answers: Map<String, List<String>>, requestId: String): JsonObject =
             buildJsonObject {
                 put(
@@ -603,9 +587,6 @@ private class ConversationList(val conversations: List<AssistantConversation> = 
 
 @Serializable
 private class ConversationAnswer(val conversation: AssistantConversation)
-
-@Serializable
-private class ApprovalList(val approvals: List<Approval> = emptyList())
 
 /** The platform's Ktor client (OkHttp, NSURLSession) for the API: 120 s per
  *  request, since actions that start agents ask the target's T3 first. */

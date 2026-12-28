@@ -3,12 +3,11 @@
 #
 # - `host`: the library for this machine (lib/librocky_prism_ffi.{dylib,so,a})
 #   and gobley's bindgen (bin/uniffi-bindgen, ../uniffi-bindgen). The JVM
-#   check loads the cdylib; on an Apple Silicon Mac the staticlib is the
-#   one PrismShared.framework links.
+#   check loads the cdylib; an Apple Silicon Mac's app links the
+#   staticlib.
 # - `bindings`: the Kotlin Multiplatform sources and C header the bindgen
 #   reads out of the library (commonMain, jvmMain, nativeMain,
-#   nativeInterop/cinterop/headers); shared/default.nix puts them into
-#   shared/'s source sets.
+#   nativeInterop/cinterop/headers), to read them.
 # - `android`: the cdylib for Android (lib/<abi>/librocky_prism_ffi.so, for
 #   arm64-v8a, armeabi-v7a for 32-bit TVs and, for the emulator, x86_64;
 #   `androidAbi` builds one),

@@ -2,6 +2,7 @@ package at.quickme.prism
 
 import android.app.Activity
 import android.app.Application
+import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.os.Bundle
 import android.os.Handler
@@ -9,27 +10,43 @@ import android.os.Looper
 import android.util.Log
 import at.quickme.overdub.Updates
 import at.quickme.overdub.app.OverdubApp
+import at.quickme.overdub.ui.AndroidPreferences
+import at.quickme.overdub.ui.OverdubState
+import at.quickme.overdub.ui.restartApp
 import at.quickme.prism.shared.OVERDUB_KEY
 import io.sentry.android.core.SentryAndroid
+import kotlinx.coroutines.runBlocking
 import kotlin.concurrent.thread
 
+/** Overdub's updates, which change Prism without a new APK. */
+val Context.overdub: OverdubState get() = (applicationContext as PrismApplication).updates
+
 class PrismApplication : Application() {
+    private val isDebug get() = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
+    internal val updates by lazy {
+        OverdubState(
+            OverdubApp, OVERDUB_KEY, Updater.versionText(this), AndroidPreferences(this),
+            takesUpdates = !isDebug, restart = { restartApp(this) }, fetch = { Updater.overdubFile(this) },
+        )
+    }
+
     override fun onCreate() {
         super.onCreate()
-        if (OverdubApp.hostId.isNotEmpty() && (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) startUpdates()
+        if (updates.takesUpdates) startUpdates()
         initSentry()
     }
 
     private fun startUpdates() {
         // A push or a service may start Prism without ever showing a screen.
-        Updates.start(noBackupFilesDir.path, OVERDUB_KEY, OverdubApp, withUi = false)
+        updates.start(noBackupFilesDir.path, withUi = false)
         Updates.problem?.let { Log.w("PrismUpdate", it) }
-        thread(name = "overdub") { Updater.fetchPatch(this) }
+        thread(name = "overdub") { runBlocking { updates.check() } }
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
-            override fun onActivityCreated(activity: Activity, state: Bundle?) = Updates.opened()
+            override fun onActivityCreated(activity: Activity, state: Bundle?) = updates.opened()
             override fun onActivityResumed(activity: Activity) {
                 unregisterActivityLifecycleCallbacks(this)
-                Handler(Looper.getMainLooper()).postDelayed({ Updates.worked() }, 5_000)
+                Handler(Looper.getMainLooper()).postDelayed(updates::worked, 5_000)
             }
             override fun onActivityStarted(activity: Activity) {}
             override fun onActivityPaused(activity: Activity) {}
@@ -40,7 +57,6 @@ class PrismApplication : Application() {
     }
 
     private fun initSentry() {
-        val isDebug = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         SentryAndroid.init(this) { options ->
             options.dsn = SENTRY_DSN
             options.environment = if (isDebug) "debug" else "production"

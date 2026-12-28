@@ -13,7 +13,7 @@ routes.
 
 Nobody pairs by hand. Every fleet T3 host (`dev-host` and `prism-client`)
 runs fleet's hourly `prism-t3-client-session` timer. The timer registers the
-workers' own approval session (`prism register-t3`), the workers' own MCP
+workers' own client session (`prism register-t3`), the workers' own MCP
 session when they want one from that machine (`prism register-t3-mcp`,
 docs/worker.md) and, with
 `prism register-t3-devices http://<host>.netbird.cloud:3773`, each Prism
@@ -21,7 +21,7 @@ device's sessions:
 
 | Kind | What it is | Used for |
 | --- | --- | --- |
-| `client` | `t3 auth session issue`, orchestration read and operate, 30 days | approvals (T3's client API) |
+| `client` | `t3 auth session issue`, orchestration read and operate, 30 days | T3's client API |
 | `mcp` | full-access MCP session, 30 days, from T3's MCP OAuth with a pairing code the host mints with a five-minute `access:write` session | Fix, Do…, follow-ups, stop, question answers |
 
 The devices are `devices` in the workers' config (david-pixel, david-mb,
@@ -48,8 +48,7 @@ claimed `host:<machine>` when that host is live to the device: its
 `/health` (port 7412 on its NetBird address) answered and says it runs that
 kind of request (docs/worker.md, "prism host"). That covers a new agent for
 that host (unless its project is `auto`), a follow-up or stop for an agent
-on it, a question answer for its T3, an approval answer for its machine and
-a fix whose execution host it is. The device probes those hosts before it
+on it, a question answer for its T3 and a fix whose execution host it is. The device probes those hosts before it
 writes, all at once and bounded to 2 seconds, so a cold probe cache during a
 cluster outage still finds a live host. The host acknowledges the request as
 it picks it up and runs it; its outcome reaches the device by sync. The
@@ -91,7 +90,7 @@ the call answers `202` at once with the reason and the request waits for
 the leader.
 
 A device never claims a request as `device:<name>` and never calls T3 to
-launch, answer or approve anything. A `device:` claim an older app wrote
+launch or answer anything. A `device:` claim an older app wrote
 goes back to the leader (or a host it routes it to) once it is older than
 the claim timeout (5 minutes). An older app launched without the marker a
 thread is looked for by, so the runner never launches such a request
@@ -100,5 +99,4 @@ the attempt as `uncertain` and asks the owner whether to launch it, as for
 a launch whose outcome is unknown (docs/worker.md, "Launch records"). The
 record comes first because the claim overwrites who held the request.
 
-New alerts and approvals still reach the devices through the workers, who
-watch every T3 for approvals with their own sessions and push them.
+New alerts still reach the devices through the workers, who push them.

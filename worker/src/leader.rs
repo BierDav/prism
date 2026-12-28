@@ -24,7 +24,7 @@ use tokio::sync::watch;
 /// A request claimed this long ago and never finished is claimed again: a
 /// T3 launch gives up after 150 seconds.
 pub const CLAIM_TIMEOUT_SECS: i64 = 5 * 60;
-/// How long finished requests and closed approvals and questions stay.
+/// How long finished requests and closed questions stay.
 const PHASE3_KEEP_SECS: i64 = 7 * 24 * 60 * 60;
 /// How long forgotten staged picture references stay in `settings` before pruning.
 const MESSAGE_ATTACHMENTS_KEEP_SECS: i64 = 24 * 60 * 60;
@@ -46,11 +46,10 @@ pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// The tables a new request from the owner arrives in: a change to one
 /// wakes the leader's and a host's request loops at once ([`Wake`]).
-pub(crate) const REQUEST_TABLES: [&str; 5] = [
+pub(crate) const REQUEST_TABLES: [&str; 4] = [
     "agent_requests",
     "agent_messages",
     "alert_actions",
-    "approval_answers",
     "question_answers",
 ];
 /// The least time between two runs a change woke, so a run whose own
@@ -271,15 +270,6 @@ impl LeaderWork {
         self.run_requests()
             .await
             .map_err(|err| format!("requests: {err}"))?;
-        crate::approvals::run_approval_answers(
-            &self.client,
-            &self.cfg,
-            &self.pusher,
-            &self.worker,
-            (self.now)(),
-            CLAIM_TIMEOUT_SECS,
-        )
-        .await?;
         crate::questions::run_question_answers(
             &self.client,
             &self.t3,
@@ -476,16 +466,12 @@ impl LeaderWork {
         let names = |h: &rocky_prism::HostEntry| {
             std::iter::once(h.machine.clone()).chain(h.aliases.clone())
         };
-        let scanning = |scan: &str| -> BTreeSet<String> {
-            hosts
-                .iter()
-                .filter(available)
-                .filter(|h| self.client.host_scans(&h.machine, scan))
-                .flat_map(names)
-                .collect()
-        };
-        let owned = scanning(rocky_prism::SCAN_T3);
-        let approvals = scanning(rocky_prism::SCAN_APPROVALS);
+        let owned: BTreeSet<String> = hosts
+            .iter()
+            .filter(available)
+            .filter(|h| self.client.host_scans(&h.machine, rocky_prism::SCAN_T3))
+            .flat_map(names)
+            .collect();
         let t3 = &self.t3;
         if let Ok(sessions) = self.client.list_t3_sessions().await {
             t3.load_paired_sessions(&sessions);
@@ -506,12 +492,6 @@ impl LeaderWork {
             .await
         {
             eprintln!("prism-worker: agent watcher failed: {err}");
-        }
-        if let Err(err) =
-            crate::approvals::scan_approvals_except(&self.client, &self.pusher, now, &approvals)
-                .await
-        {
-            eprintln!("prism-worker: approval scanner failed: {err}");
         }
         for machine in self.cfg.machines.keys().filter(|m| !owned.contains(*m)) {
             if let Err(err) =
@@ -2287,13 +2267,13 @@ mod tests {
         rig.clock.fetch_add(60, Ordering::SeqCst);
         assert_eq!(host.run_held().await.expect("host"), 1);
         let p2 = outcome(&rig, "p2").await;
-        // Meanwhile the host found an approval that closed again before the
-        // leader was back: that push no longer holds.
+        // Meanwhile a host from before Prism dropped approvals announced one:
+        // that push no longer holds.
         host.client
             .queue_push(
                 &rocky_prism::Notification {
                     kind: "approval.pending".into(),
-                    key: "approval.pending:gone".into(),
+                    key: "approval.pending:old".into(),
                     time: NOW + 60,
                     title: "Approval".into(),
                     ..Default::default()
@@ -2310,7 +2290,7 @@ mod tests {
             Some(format!("agent.started:{}", p2.thread_id).as_str())
         );
         let keys = rig.client.pushed_keys().await.expect("keys");
-        assert!(keys.contains("approval.pending:gone"), "recorded unposted");
+        assert!(keys.contains("approval.pending:old"), "recorded unposted");
         assert!(
             rig.client
                 .pending_pushes()

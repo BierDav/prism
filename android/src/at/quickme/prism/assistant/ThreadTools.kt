@@ -90,7 +90,7 @@ internal class ThreadTools(private val context: Context) {
             Field("mode", "focus or normal", values = listOf("focus", "normal"))),
         schema(Tools.LIVE_MODE, "Turn Live mode off (on false), which ends this spoken conversation: when the owner asks to stop, end or turn off Live, or to hang up. It is on now.",
             Field("on", "false to end Live", type = "boolean")),
-        schema("list_questions", "Find the questions T3 threads asked with their question tool, and approvals waiting in the Prism app. Most threads end their turn and ask in their last message instead: list_threads with an empty query has those too."),
+        schema("list_questions", "Find the questions T3 threads asked with their question tool. Most threads end their turn and ask in their last message instead: list_threads with an empty query has those too."),
         schema("answer_question", "Submit the owner's explicit answers to a pending question. Use exact option labels where applicable.",
             f("id", "Request ID from list_questions"),
             f("answers", "JSON object mapping each question item ID to an array of answers; your own words in English")),
@@ -390,7 +390,7 @@ internal class ThreadTools(private val context: Context) {
     }
 
     private suspend fun listQuestions(): String {
-        val (questions, approvals) = PrismApi.call(context) { questions() to runCatching { approvals() }.getOrDefault(emptyList()) }
+        val questions = PrismApi.call(context) { questions() }
         val text = questions.take(12).joinToString("\n\n") { question ->
             buildString {
                 appendLine("${question.id} | ${question.title} | thread ${question.threadId}")
@@ -400,9 +400,7 @@ internal class ThreadTools(private val context: Context) {
                 }
             }
         }
-        val waiting = if (approvals.isEmpty()) "" else
-            "\n\n${approvals.size} approval(s) wait in the Prism app; they need the owner's signature there, not here."
-        return (text + waiting).trim().ifBlank { "No pending T3 questions." } +
+        return text.trim().ifBlank { "No pending T3 questions." } +
             "\n\nThreads whose turn ended can wait for the owner without a question here: list_threads with an empty query has them."
     }
 

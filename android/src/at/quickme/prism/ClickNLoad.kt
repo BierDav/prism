@@ -1,5 +1,5 @@
 // Click'n'Load for Ferry, the owner's downloader, on the phone
-// (docs/click-n-load.md; Prism for macOS: macos/ClickNLoad.swift). Link
+// (docs/click-n-load.md; Prism for macOS: macos/src/macosMain/kotlin/ferry/ClickNLoad.kt). Link
 // sites with a Click'n'Load button post their links to JDownloader's port
 // 9666 on the device the browser runs on; Prism listens there, on 127.0.0.1
 // only, and answers like JDownloader (core/ClickNLoadHttp.kt). The form of

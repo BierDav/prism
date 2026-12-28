@@ -13,7 +13,7 @@
 //! one Prism can't read `unavailable`, and only the newest
 //! [`MAX_PAGES_PER_THREAD`] pages of a thread carry their HTML.
 
-use crate::approvals::T3Rpc;
+use crate::t3_rpc::T3Rpc;
 use crate::t3::T3Hub;
 use rocky_prism::T3ClientSessionRow;
 use serde::{Deserialize, Serialize};

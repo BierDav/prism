@@ -8,7 +8,6 @@ pub mod agent_status;
 pub mod agents;
 pub mod android;
 pub mod android_settings;
-pub mod approvals;
 mod assistant_routes;
 pub mod auth;
 mod authorize;
@@ -47,6 +46,7 @@ pub mod spaces;
 #[cfg(feature = "scripts")]
 pub mod subscriptions;
 pub mod t3;
+pub mod t3_rpc;
 pub mod telemetry;
 #[cfg(test)]
 mod testutil;

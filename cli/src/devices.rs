@@ -5,8 +5,8 @@
 //! gets two sessions with this host's T3, which it uses only when it can't
 //! reach the workers (prism worker/src/direct.rs):
 //!
-//! - `client`: a T3 client session (orchestration read and operate) for
-//!   answering approvals, from `t3 auth session issue`;
+//! - `client`: a T3 client session (orchestration read and operate),
+//!   from `t3 auth session issue`;
 //! - `mcp`: a full-access MCP session, as the workers launch with, for
 //!   launches, follow-ups, stops and answers. `t3 auth session issue` can't
 //!   give an MCP session full access, so this host mints a pairing code with

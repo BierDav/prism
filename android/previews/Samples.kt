@@ -10,7 +10,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.tooling.preview.Preview
 import at.quickme.prism.AlertsState
-import at.quickme.prism.DeviceKeyStatus
 import at.quickme.prism.MachinesState
 import at.quickme.prism.QuestionsState
 import at.quickme.prism.Sample
@@ -57,8 +56,3 @@ fun sampleQuestions() = QuestionsState().apply {
 fun sampleSubscriptions() = SubscriptionsState().apply {
     list = Sample.subscriptionList()
 }
-
-internal fun sampleDeviceKey() = DeviceKeyStatus(
-    "P-256 in StrongBox (Titan M)",
-    "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHq3cN5Yv0mYVd4kR2bq8Jt1fXc8m2T0p7xZf4G9Lw6yQe1sA3uKd0R5tN8vB2cH7jM4nP9aX6wE1rT3yU5iO0k=",
-)

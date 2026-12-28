@@ -1,11 +1,9 @@
 // The main screen: four tabs. Alerts (the Prism server's alerts and agents,
 // an alert beside the list where there is room), Machines (the hosts' CPU,
 // memory, disk and network), Subscriptions (what the assistant's scripts
-// watch, and what they sent) and Phone (NetBird, push, metrics, the device
-// key; "TV" on a TV). Approvals and T3 questions wait as sticky
-// notifications (Approver, Questions.kt), each opening its own full-screen
-// activity. HomeNav.kt lays it out
-// for the window: a phone, a foldable, a tablet or a TV. Everything reloads
+// watch, and what they sent) and Phone (NetBird, push and metrics;
+// "TV" on a TV). T3 questions wait as sticky notifications (Questions.kt),
+// each opening its own full-screen activity. HomeNav.kt lays it out for the window: a phone, a foldable, a tablet or a TV. Everything reloads
 // by itself: on resume, on every push, and every 30 s while on screen.
 
 package at.quickme.prism
@@ -22,7 +20,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -32,6 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import at.quickme.overdub.ui.OverdubFrame
 import at.quickme.prism.netbird.Netbird
 import at.quickme.prism.shell.Shell
 import at.quickme.prism.ui.PrismIcons
@@ -98,7 +96,10 @@ class MainActivity : ComponentActivity() {
         at.quickme.prism.watch.AdbBridge.start(this)
         setContent {
             PrismTheme {
-                Home(request, onRequestDone = { request = null })
+                var isOverdubOpen by rememberSaveable { mutableStateOf(false) }
+                OverdubFrame(overdub, isOverdubOpen, { isOverdubOpen = it }) {
+                    Home(request, onRequestDone = { request = null }, onOverdub = { isOverdubOpen = true })
+                }
             }
         }
     }
@@ -140,10 +141,10 @@ enum class Tab(val key: String, val label: String, private val glyph: ImageVecto
 
     /** The tab's name; the Phone tab is "TV" on a TV. */
     @Composable
-    fun title(): String = if (this == Phone && DeviceKey.tv(LocalContext.current)) "TV" else label
+    fun title(): String = if (this == Phone && Tv.on(LocalContext.current)) "TV" else label
 
     @Composable
-    fun icon(): ImageVector = if (this == Phone && DeviceKey.tv(LocalContext.current)) PrismIcons.Tv else glyph
+    fun icon(): ImageVector = if (this == Phone && Tv.on(LocalContext.current)) PrismIcons.Tv else glyph
 
     companion object {
         fun of(key: String?) = entries.firstOrNull { it.key == key } ?: Alerts
@@ -154,6 +155,7 @@ enum class Tab(val key: String, val label: String, private val glyph: ImageVecto
 private fun Home(
     request: Route?,
     onRequestDone: () -> Unit,
+    onOverdub: () -> Unit,
 ) {
     val context = LocalContext.current
     val nav = rememberSaveable(saver = HomeNav.Saver) { HomeNav() }
@@ -180,7 +182,6 @@ private fun Home(
             scope.launch { alerts.load(context) }
             scope.launch { questions.load(context) }
             scope.launch { subscriptions.load(context) }
-            scope.launch { Approver.load(context) }
         }
         PrismPush.listen(reload)
         Netbird.listen(reload)
@@ -197,10 +198,9 @@ private fun Home(
             poll.cancel()
         }
     }
-    val pending by remember { Approver.queue(context) }.pending.collectAsState()
 
     HomeScaffold(
-        nav, alerts, pending, questions,
+        nav, alerts, questions,
         subscriptions = subscriptions,
         snackbar = snackbar,
         tabContent = { t, padding ->
@@ -217,7 +217,7 @@ private fun Home(
                     MachinesTab(machines, padding)
                 }
                 Tab.Subscriptions -> SubscriptionsTab(subscriptions, padding, show)
-                Tab.Phone -> PhoneTab(padding)
+                Tab.Phone -> PhoneTab(padding, onOverdub)
             }
         },
         alertContent = { id -> AlertScreen(id, onBack = nav::back) },

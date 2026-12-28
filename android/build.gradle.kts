@@ -12,8 +12,9 @@ plugins {
 
 overdub {
     release = providers.gradleProperty("prism.versionCode").orElse("dev")
-    releases = layout.buildDirectory.dir("overdub/releases")
-    keep = """PrismApplication\.kt|Updater\.kt"""
+    // Server.kt is the shell server, a process of its own that never loads an
+    // update. An update contains the whole app, and this class can't be in one.
+    keep = """PrismApplication\.kt|Updater\.kt|Server\.kt"""
 }
 
 abstract class NativeLibraries : DefaultTask() {
@@ -66,6 +67,7 @@ kotlin {
             kotlin.srcDir("src")
             dependencies {
                 implementation(project(":shared"))
+                implementation(project(":overdub-ui"))
                 // The assistant's Markdown (assistant/AssistantMarkdown.kt): the engine
                 // T3's mobile app renders chat with, vendored.
                 implementation(project(":enriched-markdown"))

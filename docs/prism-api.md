@@ -14,12 +14,12 @@ of this contract on the device, from that replica
 
 - **Reads** (`GET`) come from the replica's tables, which the worker leading
   the cluster keeps current: alerts from Alertmanager and `prism run`, the
-  agents it started and their latest steps, the questions and approvals
-  waiting in every T3 it reaches, machines, metrics, projects.
+  agents it started and their latest steps, the questions waiting
+  in every T3 it reaches, machines, metrics, projects.
 - **Actions** (`POST`, and `PUT` of the model settings) write a request row
   into the replica (`alert_actions`, `agent_requests`, `agent_messages`,
-  `question_answers`, `approval_answers`, `settings`). The leader claims it,
-  runs it (asks T3, checks a signature, ends an alert) and records how it
+  `question_answers`, `settings`). The leader claims it,
+  runs it (asks T3, ends an alert) and records how it
   ended; `call` waits for that outcome to sync back and answers with it, as
   the server did. While no worker is reachable it answers **`202`** with
   `"pending": true` after about 20 s, and the request stays queued: the
@@ -70,12 +70,7 @@ Phones and Macs only dial (`Options::dialer()`), so no worker lists them in
 `PRISM_WORKER_PEERS`; an old dial-only contact (route `tcp://127.0.0.1:9`)
 there is skipped.
 
-The device name is also who requested an action (`requestedBy`), and the
-name the workers check an approval's signature under: each device's
-hardware key (the Mac's Secure Enclave key, the phone's StrongBox key) is in
-the workers' config (`devices.<name>.key`, selfhosted-platform
-`manifests/alerting/prism-config.json`). `prism pubkey` prints a Mac's; the
-phone shows its key on the Phone tab, and `prism-phone-enroll` prints it.
+The device name is also who requested an action (`requestedBy`).
 
 There are no device tokens: a device's identity is its replica's
 provisioning. (The workers' `prism_` device tokens, `prism device-token`,
@@ -100,8 +95,7 @@ are gone; nothing used them.)
 - Every action takes an optional `requestId` (any string, at most 200
   bytes). The leader performs an action only once per `requestId` and a
   retry waits for the same request. Send a fresh UUID per user tap and reuse
-  it when you retry. An approval answer has none: the same signed answer is
-  one request.
+  it when you retry.
 
 ## Alerts
 
@@ -540,13 +534,9 @@ The server collects every pending T3 user question (an agent asking the owner
 with its ask-user-question tool) from **every thread** on every T3 it reaches:
 the machines it calls directly and every machine their T3 links reach, not only
 the agents Prism started. It scans them about every 30 seconds. A thread that a
-machine reaches both directly and through a link is counted once. Permission
-approvals are handled separately through `GET /v1/approvals` and
-`POST /v1/approvals/{id}/answer`. Prism forwards the chosen decision to
-T3’s client API. A device signature binds the approval to the selected scope.
-Fleet registers a short-lived T3 client session using `prism register-t3`;
-this client session is separate from the MCP session used for agent actions,
-which each T3 host registers with `prism register-t3-mcp` (docs/worker.md).
+machine reaches both directly and through a link is counted once. Prism doesn't answer
+T3's permission approvals: a thread that waits for one shows as waiting, and
+the owner answers it in T3.
 
 ### List
 

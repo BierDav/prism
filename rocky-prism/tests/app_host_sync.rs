@@ -2,12 +2,12 @@
 //! - Apps add the hosts as they register and never remove a peer: not the
 //!   one they joined through, not one added by hand, not a retired host.
 //!   Peer changes add nothing to the replicated history.
-//! - With the invitation's issuer (the worker) offline, an approval and an
+//! - With the invitation's issuer (the worker) offline, a question and an
 //!   agent request make the round trip through two hosts, one of which the
 //!   app found only through its registration. The app only dials
 //!   (`Options::dialer()`), and no host has a route to it.
 
-use rocky_prism::{ApprovalRow, HostEntry, HostPeerSync, PrismClient, RequestTable};
+use rocky_prism::{HostEntry, HostPeerSync, PrismClient, QuestionRow, RequestTable};
 use rocky_sdk::Network;
 use std::{
     net::SocketAddr,
@@ -237,7 +237,7 @@ async fn apps_add_registered_hosts_and_remove_no_peer() {
 
 /// The phone's configuration names only h1; the worker that issued its
 /// invitation goes offline right after it joins. The running sync adds h2
-/// from its registration, and an approval (through h1) and an agent request
+/// from its registration, and a question (through h1) and an agent request
 /// (through h2) make the round trip. Neither host has a route to the app.
 #[tokio::test(flavor = "multi_thread")]
 async fn app_round_trip_through_two_hosts_with_the_issuer_offline() {
@@ -286,47 +286,47 @@ async fn app_round_trip_through_two_hosts_with_the_issuer_offline() {
         })
         .await;
 
-    // 1) Approval round trip through h1.
-    h1.upsert_open_approval(&ApprovalRow {
-        approval_id: "appr-1".into(),
-        machine: "h1".into(),
+    // 1) Question round trip through h1.
+    h1.upsert_open_question(&QuestionRow {
+        question_id: "q-1".into(),
+        host: "h1".into(),
         thread_id: "thread-1".into(),
-        request_id: "req-1".into(),
-        payload: r#"{"command":"ls"}"#.into(),
+        payload: r#"{"questions":[]}"#.into(),
         state: "open".into(),
         created_at: 200,
         updated_at: 200,
+        ..QuestionRow::default()
     })
     .await
-    .expect("upsert approval");
+    .expect("upsert question");
 
     deadline
-        .wait("app sees approval from h1", || async {
-            app.list_open_approvals(None)
+        .wait("app sees the question from h1", || async {
+            app.list_open_questions()
                 .await
-                .is_ok_and(|list| list.iter().any(|a| a.approval_id == "appr-1"))
+                .is_ok_and(|list| list.iter().any(|a| a.question_id == "q-1"))
         })
         .await;
 
-    app.request_approval_answer("ans-1", "appr-1", "accept", "sig", "david-pixel", 201)
+    app.request_question_answer("ans-1", "q-1", r#"{"a":"b"}"#, "david-pixel", 201)
         .await
-        .expect("answer approval");
+        .expect("answer question");
 
     deadline
-        .wait("h1 claims approval answer", || async {
-            h1.claim_approval_answer("ans-1", "host:h1", 202, 0)
+        .wait("h1 claims the answer", || async {
+            h1.claim_question_answer("ans-1", "host:h1", 202, 0)
                 .await
                 .unwrap_or(false)
         })
         .await;
 
-    h1.finish_approval_answer("ans-1", "host:h1", 203, "")
+    h1.finish_question_answer("ans-1", "host:h1", 203, "")
         .await
         .expect("finish answer");
 
     deadline
-        .wait("app sees approval answer done", || async {
-            app.request_outcome(RequestTable::ApprovalAnswers, "ans-1")
+        .wait("app sees the answer done", || async {
+            app.request_outcome(RequestTable::QuestionAnswers, "ans-1")
                 .await
                 .ok()
                 .flatten()
