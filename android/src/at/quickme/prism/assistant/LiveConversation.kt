@@ -26,6 +26,7 @@ import at.quickme.prism.AssistFocus
 import at.quickme.prism.AudioContext
 import at.quickme.prism.Earcons
 import at.quickme.prism.Settings
+import at.quickme.prism.Speaker
 import at.quickme.prism.assistant.LiveConversationProtocol.string
 import at.quickme.prism.assistant.core.AnswerPace
 import at.quickme.prism.assistant.core.LiveMode
@@ -221,10 +222,10 @@ internal class LiveConversation(
     /** Results that found no session to go to: while parked, Prism says them itself, else the next session does. */
     private val replies: LiveReplies = LiveReplies(object : LiveReplies.Voice {
         override val free get() = parked && muted && !held && !ended && announcing == null
-        override fun say(text: String, done: (Boolean) -> Unit) {
+        override fun say(text: String, next: List<String>, done: (Boolean) -> Unit) {
             phase = Phase.Speaking
             onKeep()
-            speakLocally(text, chime = false, done = done)
+            speakLocally(text, chime = false, next = next, done = done)
         }
         override fun begins(reply: LiveDelegate.Done) {
             lines.prism(reply.text)
@@ -380,7 +381,13 @@ internal class LiveConversation(
      * Realtime conversation.
      */
     val inbox = LiveInbox(context, scope, ::attention, ::announce)
-    /** Android's on-device voice for the inbox's announcements (not the model). */
+    /** Prism's own voice while Live is muted: the one that reads the assistant's answers aloud. */
+    private val voice = LiveVoice(scope,
+        make = { withContext(Dispatchers.IO) { Speaker.synthesize(context, it) } },
+        play = Speaker::playOver,
+        failed = { log("the assistant's voice failed (${it.javaClass.simpleName}): Android's own says it", warning = true) },
+    )
+    /** Android's on-device voice for the inbox's announcements (not the model), and for what [voice] can't say. */
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     /** The announcement playing, and what to call when it ends (true: played to its end). */
@@ -394,7 +401,7 @@ internal class LiveConversation(
 
     /** Where the conversation stands, for [LiveAttention]. */
     fun attention() = LiveAttention.Floor(
-        // Parked, announcements (Android's own voice) still play.
+        // Parked, announcements (Prism's own voice) still play.
         ready = ready || parked,
         ended = ended,
         held = held,
@@ -410,7 +417,7 @@ internal class LiveConversation(
     )
 
     /**
-     * Says [text] with Android's own voice. The mic sends silence until it finishes.
+     * Says [text] itself ([speakLocally]). The mic sends silence until it finishes.
      * [done] says whether it played to its end so interrupted updates stay unread.
      */
     private fun announce(text: String, done: (Boolean) -> Unit) = speakLocally(text, chime = true) { played ->
@@ -419,9 +426,9 @@ internal class LiveConversation(
         replies.speak()
     }
 
-    private fun speakLocally(text: String, chime: Boolean, done: (Boolean) -> Unit) {
-        val voice = tts
-        if (ended || announcing != null || voice == null || !ttsReady) {
+    /** Muted, in the assistant's voice, else in Android's own; [next] is said after it. */
+    private fun speakLocally(text: String, chime: Boolean, next: List<String> = emptyList(), done: (Boolean) -> Unit) {
+        if (ended || announcing != null || (!muted && !ttsReady)) {
             done(false)
             return
         }
@@ -431,8 +438,10 @@ internal class LiveConversation(
         sendMicrophone()
         // Muted, without it: the unmute's sound says that the microphone is on.
         if (chime && !muted) earcons.liveUnmute()
-        if (voice.speak(text, TextToSpeech.QUEUE_FLUSH, android.os.Bundle(), id) != TextToSpeech.SUCCESS) {
-            finishAnnouncement(false)
+        voice.say(text, muted, next, played = { finishAnnouncement(true, id) }) {
+            if (!ttsReady || tts?.speak(text, TextToSpeech.QUEUE_FLUSH, android.os.Bundle(), id) != TextToSpeech.SUCCESS) {
+                finishAnnouncement(false, id)
+            }
         }
     }
 
@@ -455,6 +464,7 @@ internal class LiveConversation(
 
     private fun stopAnnouncement() {
         if (announcing == null) return
+        voice.stop()
         runCatching { tts?.stop() }
         finishAnnouncement(false)
     }
@@ -1931,7 +1941,8 @@ internal class LiveConversation(
                         if (!hasSpokenPreamble) {
                             val finished = CompletableDeferred<Boolean>()
                             speakLocally(notice, chime = false) { finished.complete(it) }
-                            if (withTimeoutOrNull(5_000) { finished.await() } == null) stopAnnouncement()
+                            // Muted, its voice is made first.
+                            if (withTimeoutOrNull(if (muted) 10_000 else 5_000) { finished.await() } == null) stopAnnouncement()
                         }
                     }
                 }
@@ -2459,6 +2470,7 @@ internal class LiveConversation(
         videoOn = false
         inbox.stop()
         finishAnnouncement(false)
+        voice.stop()
         runCatching { tts?.stop(); tts?.shutdown() }
         tts = null
         clearPlayback()

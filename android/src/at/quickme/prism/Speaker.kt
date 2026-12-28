@@ -7,7 +7,8 @@
 // then the answer after the tools). Its pieces (core/Speech.kt) are asked for
 // a few at a time and played in order: the first sentence alone, so speech
 // starts after one short request, the rest made while it plays. Other audio
-// ducks while it speaks.
+// ducks while it speaks. A muted Live speaks in the same voice
+// (assistant/LiveVoice.kt).
 
 package at.quickme.prism
 
@@ -37,12 +38,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 
 internal object Speaker {
     private const val TAG = "PrismSpeaker"
+
+    /** How long [playOver] waits for what the track still holds, should the output stall. */
+    private const val DRAIN_MS = 2_000L
 
     /** The answer being read (its key: the transcript entry's ID), while it is made or plays; null when quiet. */
     var current by mutableStateOf<String?>(null)
@@ -169,6 +174,25 @@ internal object Speaker {
             runCatching { track.pause(); track.flush() }
             track.release()
             if (focused) audio.abandonAudioFocusRequest(focus)
+        }
+    }
+
+    /**
+     * Plays [pcm] to its end and nothing else: for Live, which holds the audio
+     * focus itself (asking for it here would end Live), one piece at a time.
+     */
+    suspend fun playOver(pcm: ByteArray) = withContext(Dispatchers.IO) {
+        val track = track(AudioContext.ASSISTANT)
+        try {
+            track.play()
+            write(track, pcm)
+            // Until the last of it was heard; at most the track's buffer is left.
+            withTimeoutOrNull(DRAIN_MS) {
+                while (track.playbackHeadPosition.toLong() and 0xffffffffL < pcm.size / 2) delay(20)
+            } ?: throw IOException("The output stalled")
+        } finally {
+            runCatching { track.pause(); track.flush() }
+            track.release()
         }
     }
 

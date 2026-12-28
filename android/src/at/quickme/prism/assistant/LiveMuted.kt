@@ -1,8 +1,8 @@
 // What a muted Live still says, and whether it still needs its session
 // (docs/assistant-audio.md, "Live"). Muting stops the microphone, not
 // Prism: Live closes its session once nothing needs it, and what tasks come
-// to from then on, Prism says itself with Android's own voice, without a
-// session and without the microphone. Unmuted, Live says what is left.
+// to from then on, Prism says itself in the assistant's voice (LiveVoice.kt),
+// without a session and without the microphone. Unmuted, Live says what is left.
 //
 // No Android here (tested on a plain JVM: android/test/LiveMutedTest.kt).
 
@@ -58,8 +58,8 @@ internal class LiveReplies(private val voice: Voice) {
     interface Voice {
         /** Whether Prism itself may speak now: Live is muted, has no session, and nothing else is being said. */
         val free: Boolean
-        /** Says [text], then calls back whether it played to its end (at once, if it can't speak). */
-        fun say(text: String, done: (Boolean) -> Unit)
+        /** Says [text], then calls back whether it played to its end (at once, if it can't speak). [next] is what follows, to be made meanwhile. */
+        fun say(text: String, next: List<String>, done: (Boolean) -> Unit)
         /** [reply] begins: the chat has it from now on. */
         fun begins(reply: LiveDelegate.Done)
         /** All of [reply] was heard. */
@@ -135,7 +135,7 @@ internal class LiveReplies(private val voice: Voice) {
             voice.quiet()
             return
         }
-        voice.say(piece) { played ->
+        voice.say(piece, reply.pieces.drop(reply.next + 1).take(Speech.AHEAD - 1)) { played ->
             if (saying === reply) {
                 if (played) reply.next++ else reply.stopped = true
                 if (played && (voice.free || reply.next == reply.pieces.size)) say(reply)

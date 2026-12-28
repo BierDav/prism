@@ -166,7 +166,8 @@ and never triggers `response.create`. The owner pulls updates with
 notification.
 
 `LiveAttention` allows at most one short announcement, spoken with Android's
-own on-device voice rather than the model, for an unread `done`, `failed`,
+own on-device voice (muted, with the assistant's voice, Gemini's TTS on the
+gateway) rather than the model, for an unread `done`, `failed`,
 `blocked`, `settled`, `expired`, `undeliverable` or `needs_input` row of a
 watch the owner asked to hear about. It speaks only when all of these hold:
 

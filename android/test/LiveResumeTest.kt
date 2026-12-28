@@ -115,7 +115,7 @@ class LiveResumeTest {
         var playing: ((Boolean) -> Unit)? = null
         fun replies() = LiveReplies(object : LiveReplies.Voice {
             override val free get() = playing == null
-            override fun say(text: String, done: (Boolean) -> Unit) { said += text; playing = done }
+            override fun say(text: String, next: List<String>, done: (Boolean) -> Unit) { said += text; playing = done }
             override fun begins(reply: LiveDelegate.Done) { chat += reply.text }
             override fun heard(reply: LiveDelegate.Done) {}
             override fun quiet() {}
