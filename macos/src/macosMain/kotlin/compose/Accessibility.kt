@@ -17,9 +17,11 @@ import platform.AppKit.NSAccessibilityButtonRole
 import platform.AppKit.NSAccessibilityCheckBoxRole
 import platform.AppKit.NSAccessibilityElement
 import platform.AppKit.NSAccessibilityLayoutChangedNotification
+import platform.AppKit.NSAccessibilityOrientationVertical
 import platform.AppKit.NSAccessibilityPopUpButtonRole
 import platform.AppKit.NSAccessibilityPostNotification
 import platform.AppKit.NSAccessibilityRadioButtonRole
+import platform.AppKit.NSAccessibilityScrollBarRole
 import platform.AppKit.NSAccessibilityStaticTextRole
 import platform.AppKit.NSAccessibilityTextFieldRole
 import platform.AppKit.NSView
@@ -71,11 +73,28 @@ internal class Accessibility : PlatformContext.SemanticsOwnerListener, PlatformS
             val bounds = node.boundsInRoot
             val config = node.config
             if (bounds.isEmpty || SemanticsProperties.HideFromAccessibility in config) continue
+            val old = elements[node.id]
+            val range = config.getOrNull(SemanticsProperties.VerticalScrollAxisRange)
+            val scroll = config.getOrNull(SemanticsActions.ScrollBy)?.action
+            if (range != null && scroll != null && range.maxValue() > 0) {
+                // The tree only includes visible rows. Leave some overlap when paging through them.
+                val page = bounds.height * 0.8f
+                next[node.id] = (old as? ScrollBar ?: ScrollBar()).apply {
+                    move = { scroll(0f, it * page) }
+                    setAccessibilityParent(view)
+                    setAccessibilityValue(range.value() / range.maxValue())
+                    setAccessibilityFrameInParentSpace(
+                        NSMakeRect(bounds.right / scale - 10, height - bounds.bottom / scale, 10.0, bounds.height / scale),
+                    )
+                }
+                continue
+            }
             val click = config.getOrNull(SemanticsActions.OnClick)
             val secret = SemanticsProperties.Password in config
             val description = config.getOrNull(SemanticsProperties.ContentDescription)?.joinToString(", ")
             val text = if (secret) null else config.getOrNull(SemanticsProperties.Text)?.joinToString(", ") { it.text }
-            val label = description ?: text ?: click?.label ?: continue
+            // An icon's description (e.g. severity) supplements the title of its merged row.
+            val label = listOfNotNull(description, text).distinct().joinToString(", ").ifBlank { click?.label ?: continue }
             val role = when (config.getOrNull(SemanticsProperties.Role)) {
                 Role.Checkbox, Role.Switch -> NSAccessibilityCheckBoxRole
                 Role.RadioButton, Role.Tab -> NSAccessibilityRadioButtonRole
@@ -87,7 +106,6 @@ internal class Accessibility : PlatformContext.SemanticsOwnerListener, PlatformS
                 }
             }
             val press = click?.action ?: config.getOrNull(SemanticsActions.RequestFocus)?.action
-            val old = elements[node.id]
             val element = if (press == null) old?.takeUnless { it is Control } ?: NSAccessibilityElement()
             else (old as? Control ?: Control()).apply { action = press }
             val selected = config.getOrNull(SemanticsProperties.Selected)
@@ -116,4 +134,18 @@ internal class Accessibility : PlatformContext.SemanticsOwnerListener, PlatformS
 private class Control : NSAccessibilityElement() {
     lateinit var action: () -> Boolean
     override fun accessibilityPerformPress(): Boolean = isAccessibilityEnabled() && action()
+}
+
+private class ScrollBar : NSAccessibilityElement() {
+    lateinit var move: (Float) -> Boolean
+
+    init {
+        setAccessibilityRole(NSAccessibilityScrollBarRole)
+        setAccessibilityOrientation(NSAccessibilityOrientationVertical)
+        setAccessibilityMinValue(0)
+        setAccessibilityMaxValue(1)
+    }
+
+    override fun accessibilityPerformIncrement() = move(1f)
+    override fun accessibilityPerformDecrement() = move(-1f)
 }

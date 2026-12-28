@@ -96,10 +96,13 @@ class MainActivity : ComponentActivity() {
         at.quickme.prism.watch.AdbBridge.start(this)
         setContent {
             PrismTheme {
-                // A notification must bring Home back into composition to consume its route.
-                var isOverdubOpen by rememberSaveable(request) { mutableStateOf(false) }
-                OverdubFrame(overdub, isOverdubOpen, { isOverdubOpen = it }) {
-                    Home(request, onRequestDone = { request = null }, onOverdub = { isOverdubOpen = true })
+                var isOverdubOpen by rememberSaveable { mutableStateOf(false) }
+                // A notification takes precedence even when restoring the page after process death.
+                OverdubFrame(overdub, isOverdubOpen && request == null, { isOverdubOpen = it }) {
+                    Home(request, onRequestDone = {
+                        isOverdubOpen = false
+                        request = null
+                    }, onOverdub = { isOverdubOpen = true })
                 }
             }
         }
