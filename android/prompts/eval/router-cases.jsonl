@@ -204,3 +204,37 @@
 {"text": "And off again", "want": ["live_off"], "earlier": "Owner: Start live mode.\nPrism: Starting Live."}
 {"text": "Wie wird das Wetter morgen?", "want": ["weather"], "earlier": "Owner: Start live mode.\nPrism: Starting Live."}
 {"text": "What's the capital of Peru?", "want": ["other"], "earlier": "Owner: Start live mode.\nPrism: Starting Live."}
+{"text": "Mute the microphone", "want": ["other"]}
+{"text": "Mute the mic", "want": ["other"]}
+{"text": "Unmute the microphone", "want": ["other"]}
+{"text": "Unmute your mic", "want": ["other"]}
+{"text": "Schalte das Mikrofon stumm", "want": ["other"]}
+{"text": "Mikrofon wieder an", "want": ["other"]}
+{"text": "Mute Live", "want": ["other"]}
+{"text": "Mute live mode but keep it running", "want": ["other"]}
+{"text": "Mute the voice input, I still want to hear the updates", "want": ["other"]}
+{"text": "Start live mode with the microphone muted", "want": ["other"]}
+{"text": "Enable live mode and mute it", "want": ["other"]}
+{"text": "Start Live and mute the microphone", "want": ["other"]}
+{"text": "Keep me up to date, in case I have to decide something or something finished enable live mode and mute it", "want": ["other"]}
+{"text": "I meant mute the voice input so that updates get spoken but microphone is not processed", "want": ["other"], "earlier": "Owner: Enable live mode and mute it\nPrism: Muted."}
+{"text": "And mute the microphone", "want": ["other"], "earlier": "Owner: Start live mode.\nPrism: Starting Live."}
+{"text": "Mute the sound", "want": ["device_setting"]}
+{"text": "Mute the media volume", "want": ["device_setting"]}
+{"text": "Unmute", "want": ["other"], "earlier": "Owner: Mute the microphone\nPrism: The microphone is muted. Live stays on."}
+{"text": "Mute", "want": ["device_setting"]}
+{"text": "Stumm", "want": ["device_setting"]}
+{"text": "Handy stummschalten", "want": ["device_setting"]}
+{"text": "Unmute", "want": ["device_setting"]}
+{"text": "Mute Live again", "want": ["other"]}
+{"text": "Start a live conversation", "want": ["live_on"]}
+{"text": "Keep me up to date on all my threads", "want": ["other"]}
+{"text": "Tell me when any thread finishes or needs a decision", "want": ["other"]}
+{"text": "Halte mich über alle Threads auf dem Laufenden", "want": ["other"]}
+{"text": "Stop telling me about all threads", "want": ["other"]}
+{"text": "Turn off focus mode in Live", "want": ["other"]}
+{"text": "Turn focus on", "want": ["other"]}
+{"text": "Let me know out loud when one of my T3 threads is done", "want": ["other"]}
+{"text": "Sag mir Bescheid, wenn ein Thread fertig ist oder mich braucht", "want": ["other"]}
+{"text": "Start a thread that keeps the dependencies up to date", "want": ["agent"]}
+{"text": "Start a T3 thread that tells me when the build is broken", "want": ["agent"]}

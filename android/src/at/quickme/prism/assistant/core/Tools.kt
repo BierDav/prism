@@ -47,6 +47,7 @@ object Tools {
     const val ESCALATE_T3 = "escalate_to_t3"
     const val SHOW_STATUS = "show_thread_status"
     const val LIVE_MODE = "live_mode"
+    const val MIC_MUTE = "set_microphone_mute"
     const val PRISM_RUN = "prism_run"
     const val LIST_T3 = "list_t3_threads"
     const val SEND_T3 = "send_to_t3_thread"
@@ -120,6 +121,7 @@ object Tools {
             START_T3, ESCALATE_T3 -> "Starting a T3 thread"
             SHOW_STATUS -> if ((args["show"] as? kotlinx.serialization.json.JsonPrimitive)?.content == "false") "Hiding the thread's status" else "Showing the thread's status"
             LIVE_MODE -> if ((args["on"] as? JsonPrimitive)?.content == "false") "Ending Live" else "Starting Live"
+            MIC_MUTE -> if ((args["muted"] as? JsonPrimitive)?.content == "false") "Unmuting the microphone" else "Muting the microphone"
             PRISM_RUN -> "Running Prism SDK script"
             LIST_T3 -> "Looking at T3 threads"
             SEND_T3 -> "Sending to the T3 thread"
@@ -166,6 +168,7 @@ object Tools {
         "send_message" to "Sending to the T3 thread",
         "retry_thread" to "Retrying the T3 thread",
         "watch_thread" to "Watching the T3 thread",
+        "watch_all_threads" to "Setting updates for all threads",
         "list_watches" to "Looking at what is watched",
         "cancel_watch" to "Ending the watch",
         "check_inbox" to "Checking for news from T3",
@@ -197,6 +200,7 @@ object Tools {
         HOME_DEVICES, HOME_CONTROL -> "Home"
         START_T3, ESCALATE_T3, LIST_T3, SEND_T3, T3_PROJECTS, SHOW_STATUS -> "T3"
         LIVE_MODE -> "Live"
+        MIC_MUTE -> "Microphone"
         SHOW_UI -> "Surface"
         SHOW_MAP -> "Map"
         WEB_SEARCH, WEB_FETCH -> "Web"
@@ -229,6 +233,7 @@ object Tools {
         HOME_DEVICES, HOME_CONTROL -> "home_iot_device"
         START_T3, ESCALATE_T3, LIST_T3, SEND_T3, T3_PROJECTS, SHOW_STATUS -> "terminal"
         LIVE_MODE -> "graphic_eq"
+        MIC_MUTE -> "mic_off"
         SHOW_UI -> "dashboard"
         SHOW_MAP -> "map"
         WEB_SEARCH -> "travel_explore"

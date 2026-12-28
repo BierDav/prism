@@ -11,7 +11,7 @@ Code: `rocky-prism/src/live.rs` (the store), `worker/src/live_watch.rs`
 (routes, dispatch, the milestone consumer, sweeps),
 `worker/src/thread_reach.rs` (finding and reaching threads), `worker/src/mcp.rs`
 (`report`), `rocky-prism-ffi/src/api.rs` (the phone's replica routes), and on
-Android `ThreadTools.kt`, `LiveInbox.kt`, `LiveAttention.kt` and
+Android `ThreadTools.kt`, `LiveInbox.kt`, `ThreadNews.kt`, `LiveAttention.kt` and
 `LiveConversation.kt`.
 
 ## Who calls the tools
@@ -27,11 +27,12 @@ delegate are marked read only once Live has the task's result. When Live falls b
 gpt-realtime, that model calls the thread tools directly, as before.
 
 The chat's assistant has the same tools (`ThreadTools.chatTools`), in both
-its quick and its full tier, except `set_attention`, which only sets how
-Live speaks, and Live's `live_mode`, which only ends it. (The quick tier has a
-`live_mode` of its own, which starts Live too:
+its quick and its full tier, except Live's `live_mode`, which only ends it,
+and its `set_microphone_mute`. (The quick tier has its own of these two: its `live_mode`
+starts Live too, and it can mute a Live that is about to start:
 [Live](assistant-audio.md#live).) Watches and the inbox belong to the device, so a watch set in
-the chat shows up in Live and the other way round. In the chat,
+the chat shows up in Live and the other way round. So do Focus
+(`set_attention`) and `watch_all_threads`, which the phone remembers. In the chat,
 `check_inbox` reads Prism's inbox directly (`PrismInbox`), and what it hands
 the model is marked read as the call returns. Only Live speaks reports. Here
 too `list_threads` and `send_message` replace `list_t3_threads` and
@@ -226,9 +227,32 @@ way for, in one that came in and ended Live, and in one without Live
 that come once the call rings or dials get a tone, or once Prism runs, should it
 restart during the call.
 
-Turn Focus on and off by voice ("focus mode" and "normal mode" call
-`set_attention`); Live's call notification shows it while it is on. Focus is
+Turn Focus on and off by voice or in the chat ("focus mode" and "normal mode"
+call `set_attention`); Live's call notification shows it while it is on. Focus is
 remembered on the phone.
+
+## All threads
+
+"Keep me up to date" is about every thread, not one. `watch_all_threads` turns
+that on until you turn it off: while Live runs, muted or not, it says when any
+T3 thread finishes, fails or waits for you, also one started later. It is a
+setting of the phone and no watch: nothing is sent to a thread, nothing is
+stored on Prism, and no thread is asked to report.
+
+`LiveInbox` compares what the replica shows of the threads each time that
+changes, and every 15 seconds (`ThreadNews`): open questions, running threads,
+Prism's agents and the ends its scans saw. These lag T3 by up to half a minute.
+Only changes count. How things stood when Live started, or when you turned this
+on, is no news (`list_threads` has that), and neither is a turn that someone
+stopped. Subagents and delegated work aren't among these threads.
+
+The news joins the inbox on the phone: it counts as unread, `check_inbox` in
+Live reads it, and it follows the rules above, with Focus, Do Not Disturb, the
+quiet floor and the tone. One sentence tells of up to three threads, those that
+wait for you first. A thread has one piece of news at most, its latest, which
+goes when the thread runs again. A thread with a watch you asked to hear speaks
+through that, so its end isn't told twice. Unheard news is gone when Live ends.
+In a phone call without Live there is no tone for it.
 
 ## API
 

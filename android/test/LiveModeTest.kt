@@ -62,4 +62,11 @@ class LiveModeTest {
         assertEquals("Ending Live", label(false))
         assertEquals("Live", Tools.noun(Tools.LIVE_MODE))
     }
+
+    @Test
+    fun the_chat_says_which_way_the_microphone_goes() {
+        fun label(muted: Boolean) = Tools.label(Tools.MIC_MUTE, JsonObject(mapOf("muted" to JsonPrimitive(muted))))
+        assertEquals("Muting the microphone", label(true))
+        assertEquals("Unmuting the microphone", label(false))
+    }
 }
