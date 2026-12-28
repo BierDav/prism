@@ -193,28 +193,52 @@ internal object LiveCall {
      * Level 1, or live_mode in a turn). The overlay starts it, as from its
      * button (the unlock, the microphone's permission), once no turn runs in
      * the chat; not open (asked on the watch, in the app), it opens for it.
-     * Returns what to tell the owner. Main thread.
+     * With [muted] its microphone is muted before anything opens it. Returns
+     * what to tell the owner. Main thread.
      */
-    fun ask(context: Context, conversation: String): String {
+    fun ask(context: Context, conversation: String, muted: Boolean = false): String {
         val paused = current?.away == Away.Media
-        if (!paused && (current != null || resuming != null)) return LiveMode.ON_ALREADY
+        if (!paused && (current != null || resuming != null)) return if (muted) askMute(context, conversation, true) else LiveMode.ON_ALREADY
         LiveConversation.setupProblem(context)?.let { return it }
         AudioContext.now(context).voiceOff()?.let { return "$it." }
-        val asking = LiveMode.Asked(conversation, AssistantSession.live(conversation)?.saidAt ?: 0)
+        val asking = LiveMode.Asked(conversation, AssistantSession.live(conversation)?.saidAt ?: 0, muted)
         // The turn went on after the owner left: Live doesn't open over what they do now.
         if (!asking.holds(SystemClock.elapsedRealtime(), leftAt)) return LiveMode.TOO_LATE
         if (paused) {
+            if (muted) current?.muteAsked(true, asking.saidAt)
             reopen()
             return LiveMode.BACK
         }
-        wanted = asking
+        // Asked for twice in one turn, it keeps the mute asked for between (askMute).
+        wanted = wanted?.takeIf { it == asking.copy(muted = true) } ?: asking
         if (PrismAssistantService.openForLive()) return LiveMode.STARTING
         forgetAsked()
         return LiveMode.NOT_ASSISTANT
     }
 
-    /** The overlay starts the Live asked for in [conversation] now; false when it is no longer wanted. */
-    fun takeAsked(conversation: String): Boolean = (asked == conversation).also { if (it) forgetAsked() }
+    /**
+     * The owner asked in chat [conversation] to mute ([on]) or unmute Live's
+     * microphone (set_microphone_mute): the running Live's, that of one on
+     * its way back, or of the one the same turn asked for, which then starts
+     * so. Returns what to tell the model. Main thread.
+     */
+    fun askMute(context: Context, conversation: String, on: Boolean): String {
+        val asking = LiveMode.Asked(conversation, AssistantSession.live(conversation)?.saidAt ?: 0)
+        // The turn went on after the owner left: it opens no microphone then, as in [ask].
+        if (!on && !asking.holds(SystemClock.elapsedRealtime(), leftAt)) return LiveMode.UNMUTE_TOO_LATE
+        current?.let { return it.muteAsked(on, asking.saidAt) }
+        resuming?.let { saved ->
+            if (saved.muted == on) return LiveMode.muteAlready(on)
+            muteResuming(context, on)
+            return LiveMode.muteDone(on)
+        }
+        if (asked != conversation) return LiveMode.MUTE_NOT_ON
+        wanted = wanted?.copy(muted = on)
+        return LiveMode.muteAtStart(on)
+    }
+
+    /** The overlay starts the Live asked for in [conversation] now, as it was asked for; null when it is no longer wanted. */
+    fun takeAsked(conversation: String): LiveMode.Asked? = wanted.takeIf { asked == conversation }?.also { forgetAsked() }
 
     /** The overlay closes, however it does, or shows another chat: also a turn still running there can't start Live any more. */
     fun chatLeft() {
@@ -236,8 +260,8 @@ internal object LiveCall {
         return if (on) LiveMode.OFF else LiveMode.NOT_ON
     }
 
-    /** Starts Live for [target]'s conversation, or goes on with [saved]; null while one runs already. */
-    fun start(context: Context, target: AssistantSession, instructions: String, saved: LiveSaved? = null): LiveConversation? {
+    /** Starts Live for [target]'s conversation, with its microphone [muted] or not, or goes on with [saved]; null while one runs already. */
+    fun start(context: Context, target: AssistantSession, instructions: String, saved: LiveSaved? = null, muted: Boolean = saved?.muted == true): LiveConversation? {
         if (current != null) return null
         val app = context.applicationContext
         StateChanges.tell(scope + Dispatchers.Main)
@@ -288,6 +312,7 @@ internal object LiveCall {
         )
         tools.inbox = conversation.inbox
         tools.endLive = { withContext(Dispatchers.Main.immediate) { current === conversation && conversation.endAsked() } }
+        tools.muteLive = { on, byTask -> withContext(Dispatchers.Main.immediate) { if (current === conversation) conversation.muteAsked(on, byTask) else LiveMode.NOT_ON } }
         current = conversation
         conversationId = id
         endedWith = null
@@ -308,7 +333,7 @@ internal object LiveCall {
             AudioContext.state.collect { audio -> if (conversation.away == null) audio.voiceOff()?.let { conversation.end(it) } }
         }
         watch = watching
-        conversation.start(instructions, { if (target.conversationId == id) target.liveHistory() else emptyList() }, saved)
+        conversation.start(instructions, { if (target.conversationId == id) target.liveHistory() else emptyList() }, saved, muted)
         if (current !== conversation) return conversation
         if (conversation.away == null) joinTelecom(app, conversation) else followAgain(app, conversation, saved?.app)
         // Once it is as it was: kept before, a second end of the process would find it unmuted and its tasks gone.

@@ -56,10 +56,27 @@ class LiveModeTest {
     }
 
     @Test
+    fun live_mutes_itself_only_when_that_is_all_that_was_asked() {
+        for (said in listOf("mute", " Mute yourself.", "Mute the microphone", "please mute your mic", "Mute again!", "Mikrofon stumm", "Schalte dich stumm", "Stummschalten")) {
+            assertTrue(LiveMode.asksMute(said), said)
+        }
+        for (said in listOf("unmute", "Unmute the microphone", "Mute the TV", "mute the sound", "Don't mute", "What does mute mean?", "Mute Anna in the chat", "")) {
+            assertFalse(LiveMode.asksMute(said), said)
+        }
+    }
+
+    @Test
     fun the_chat_says_which_way_live_mode_goes() {
         fun label(on: Boolean) = Tools.label(Tools.LIVE_MODE, JsonObject(mapOf("on" to JsonPrimitive(on))))
         assertEquals("Starting Live", label(true))
         assertEquals("Ending Live", label(false))
         assertEquals("Live", Tools.noun(Tools.LIVE_MODE))
+    }
+
+    @Test
+    fun the_chat_says_which_way_the_microphone_goes() {
+        fun label(muted: Boolean) = Tools.label(Tools.MIC_MUTE, JsonObject(mapOf("muted" to JsonPrimitive(muted))))
+        assertEquals("Muting the microphone", label(true))
+        assertEquals("Unmuting the microphone", label(false))
     }
 }

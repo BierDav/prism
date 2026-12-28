@@ -123,6 +123,21 @@ answered with "Starting Live." isn't in what the session gets of the chat
 (`core/LiveMode.kt`). One that the assistant answered, or that was dropped, is;
 if the session takes it up, `live_mode` tells it that Live is on already.
 
+You can mute and unmute the microphone in words too: "Mute the microphone",
+"Mute Live". Level 1 leaves that to the assistant, which calls
+`set_microphone_mute` (`LiveCall.askMute`), as do Live's tasks and
+gpt-realtime (`LiveConversation.muteAsked`). GPT-Live hands on
+a spoken "mute" but only goes quiet at a typed one, so Live does that itself
+(`LiveMode.asksMute`). It does what the button does, so
+Live goes on speaking ("Muting" below). "Start Live and mute it" starts Live
+muted, in one call (`live_mode` with `muted`), so that a turn that fails halfway
+opens no microphone: no session and no microphone until you unmute. A muted Live can't hear
+"Unmute": type it, or use the button, the notification or the buds. As with
+starting Live, a request to unmute made to the assistant, not to Live itself, is
+dropped two minutes after you made it and when you close the overlay. A mute or unmute that you asked for before you last
+changed the microphone does nothing, because a new session may take it up again
+from the chat.
+
 Live runs as a call (`assistant/LiveCall.kt`). Closing the overlay keeps it
 listening behind a call-style notification with a timer, its state, Hang up
 and Mute; while media pauses it, it is no call, and has an ordinary one with

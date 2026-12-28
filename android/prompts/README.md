@@ -54,7 +54,8 @@ the levels again.
    is its prompt; it starts a T3 thread for work that needs a computer with
    `escalate_to_t3`, and decides whether the owner needs its live status
    (`status`, `show_thread_status`). `live_mode` turns Live on or off, for
-   requests that Level 1 left to it.
+   requests that Level 1 left to it, with its microphone muted from the start
+   if asked ("Start Live muted"), and `set_microphone_mute` mutes or unmutes it.
    [`level2/background.md`](level2/background.md) is the prompt of a turn
    run in the background when a wait it set is met.
 3. **Level 3: a new T3 thread** on one of the owner's machines, with its
@@ -107,5 +108,8 @@ The Snowman on the Apple TV", "Continue watching"): the router until then
 sent six of the nine to `open_app` or `smarthome`. The same day twelve for
 navigation did: "Navigate to … with Google Maps" went to `open_app`. Then 41
 for Live mode did, among them live streams, scores and changes to Live itself,
-which aren't it. The router here routes 205 or 206 of 206: "Can you start a live
+which aren't it. On 2026-12-28 24 for muting did: the router until then took
+"Mute the microphone" and "Enable live mode and mute it" for the phone's sound.
+Then ten for news of all threads did, one of which went to a T3 agent.
+The router here routes 239 or 240 of 240: "Can you start a live
 conversation?" is on the edge, and goes to Koog at times, which has `live_mode`.

@@ -251,7 +251,9 @@ internal class LiveConversation(
     private var unwritten: String? = null
 
     /** A task: what the owner [asked], and its [words]; its result goes to [item] of [session], GPT-Live's that handed it on (null: typed while parked). */
-    private class Task(val asked: String, val words: String, var session: LiveRtc?, var item: String?) {
+    private inner class Task(val asked: String, val words: String, var session: LiveRtc?, var item: String?) {
+        /** When the owner said it. */
+        val askedAt = spokeAt
         var done: LiveDelegate.Done? = null
         /** Which of the owner's lines asked for it ([ownerLines]). */
         var line = 0
@@ -263,6 +265,8 @@ internal class LiveConversation(
         /** The chat went on after that: no session hands it on again. */
         var answered = false
     }
+    /** The task that runs now. */
+    private var doing: Task? = null
     private var announcedToolTurn: Int? = null
     private var waiting: Job? = null
     /** Gemini Live's sounds (Earcons.kt). */
@@ -293,8 +297,10 @@ internal class LiveConversation(
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = updateCommunicationRoute()
     }
     private var ended = false
-    /** The owner said or typed something in this call. */
-    private var ownerSpoke = false
+    /** When the owner last said or typed something in this call (elapsed realtime, ms; 0: not yet). */
+    private var spokeAt = 0L
+    /** When the microphone was last muted or unmuted in this call, or that was asked for in words (elapsed realtime, ms; 0: not yet). */
+    private var muteSetAt = 0L
     private var ready = false
     private var held = false
     /**
@@ -531,8 +537,8 @@ internal class LiveConversation(
         }
     }
 
-    /** [saved]: this Live's process ended, and it goes on as it was, muted or not. */
-    fun start(instructions: String, history: () -> List<Pair<String, String>>, saved: LiveSaved? = null) {
+    /** [saved]: this Live's process ended, and it goes on as it was. [startMuted]: with no microphone until the owner unmutes. */
+    fun start(instructions: String, history: () -> List<Pair<String, String>>, saved: LiveSaved?, startMuted: Boolean) {
         // Ended before it began (a phone call is on): it said so already.
         if (ended) return
         // Live's sound goes with what the owner sees: the field turned Live
@@ -540,7 +546,7 @@ internal class LiveConversation(
         // (end() plays the end, as the field turns back.)
         // Back after a restart, only the open microphone is worth a sound.
         val paused = saved?.paused == true
-        if (saved == null) earcons.liveStart() else if (!saved.muted && !paused) earcons.liveUnmute()
+        if (saved == null) earcons.liveStart() else if (!startMuted && !paused) earcons.liveUnmute()
         val url = Settings.assistantUrl(context).trimEnd('/').removeSuffix("/v1").toHttpUrlOrNull()
         val key = Settings.assistantApiKey(context)
         if (url == null || !url.isHttps || key.isBlank()) {
@@ -559,7 +565,7 @@ internal class LiveConversation(
         saved?.let(::restore)
         if (paused) {
             // As makeWay left it: nothing of it is heard, or takes the audio, until comeBack.
-            muted = saved.muted
+            muted = startMuted
             held = true
             away = Away.Media
             lastAway = Away.Media
@@ -573,9 +579,9 @@ internal class LiveConversation(
         val open = saved?.let { LiveResume.unanswered(it, history().lastOrNull()) }
         // (Asked after the tasks: [askedSince].)
         if (open != null) ownerLines++
-        if (saved?.muted == true) {
+        if (startMuted) {
             unansweredMuted = open
-            // As it was: no session and no microphone until the owner unmutes.
+            // No session and no microphone until the owner unmutes.
             muted = true
             startCommunicationAudio(output = false)
             begun()
@@ -882,7 +888,7 @@ internal class LiveConversation(
                 val turn = event["turn"] as? JsonObject
                 val user = turn?.string("role") == "user"
                 liveSpeaker = user
-                if (user) ownerSpoke = true
+                if (user) spokeAt = SystemClock.elapsedRealtime()
                 if (user) liveHeard = turn.string("transcript")
                 phase = if (user) Phase.Listening else Phase.Speaking
                 if (!user) liveWords(event)
@@ -965,6 +971,7 @@ internal class LiveConversation(
             previous?.join()
             if (ended) return@launch
             asked.begun = true
+            doing = asked
             if (!held && !replies.speaking) phase = Phase.Thinking
             log("delegation started typed=${asked.session == null}")
             val callsBefore = phoneCalls
@@ -983,6 +990,7 @@ internal class LiveConversation(
                 LiveDelegate.Done("Prism's assistant couldn't do that.")
             } finally {
                 asked.over = true
+                doing = null
             }
             if (ended) return@launch
             asked.done = done
@@ -1356,6 +1364,7 @@ internal class LiveConversation(
         if (ended || on == muted) return
         muteChimeOverWords = listens && (speechActive || backlog.speaking())
         muted = on
+        muteSetAt = SystemClock.elapsedRealtime()
         log("muted=$on parked=$parked")
         // For after the phone call or the media (comeBack): now nothing listens, and a sound would go into it.
         if (away != null) return
@@ -1382,6 +1391,30 @@ internal class LiveConversation(
             if (ready) openMicrophone() else hear()
             wake()
         }
+    }
+
+    /** The set_microphone_mute of the task that runs ([byTask]: asked for when that was), or of gpt-realtime itself. */
+    fun muteAsked(on: Boolean, byTask: Boolean): String = muteAsked(on, doing?.askedAt.takeIf { byTask } ?: spokeAt)
+
+    /**
+     * The owner asked for it in words (set_microphone_mute), at [askedAt]
+     * (elapsed realtime, ms). Nothing changes when they muted or unmuted since:
+     * a new session may hand on the chat's last task, which is then the "mute
+     * the microphone" from before the unmute that opened it. Returns what to
+     * tell the model.
+     */
+    fun muteAsked(on: Boolean, askedAt: Long): String {
+        if (ended) return LiveMode.NOT_ON
+        if (on == muted) {
+            // An earlier "unmute" that still waits its turn is out of date.
+            muteSetAt = maxOf(muteSetAt, askedAt)
+            return LiveMode.muteAlready(on)
+        }
+        if (askedAt <= muteSetAt) return LiveMode.MUTE_OUTDATED
+        mute(on)
+        // What the owner asked for since then still counts ("unmute", then at once "mute again").
+        muteSetAt = askedAt
+        return if (away != null) LiveMode.muteAfterPause(on) else LiveMode.muteDone(on)
     }
 
     /**
@@ -1720,7 +1753,13 @@ internal class LiveConversation(
      */
     fun sendText(text: String, files: List<AssistAttachment> = emptyList()): Boolean {
         if (ended || held || (text.isBlank() && files.isEmpty())) return false
-        ownerSpoke = true
+        spokeAt = SystemClock.elapsedRealtime()
+        // Also parked: it counts at once, before an "unmute" that still waits its turn.
+        if (files.isEmpty() && LiveMode.asksMute(text)) {
+            lines.owner(text.trim(), typed = true)
+            muteAsked(true, spokeAt)
+            return true
+        }
         if (parked) return askPrism(text, files)
         if (!ready) return false
         stopAnnouncement()
@@ -1796,7 +1835,7 @@ internal class LiveConversation(
         when (type) {
             "input_audio_buffer.speech_started" -> if (!held) {
                 stopAnnouncement()
-                ownerSpoke = true
+                spokeAt = SystemClock.elapsedRealtime()
                 speechActive = true
                 // Nothing of a chime that waits was sent: these words began before it.
                 muteChimeOverWords = true
@@ -2428,7 +2467,7 @@ internal class LiveConversation(
      * the "Stop Live" that ended the call before.
      */
     fun endAsked(): Boolean {
-        if (ended || !ownerSpoke) return false
+        if (ended || spokeAt == 0L) return false
         scope.launch {
             // The tool's result reaches the chat first.
             delay(END_PAUSE_MS)
@@ -2508,7 +2547,7 @@ internal class LiveConversation(
                 "Always speak in English, even when the owner speaks another language; messages the owner asks you to send keep their language. " +
                 "Talk and answer what you know yourself. Hand everything else to Prism by delegating: the phone, calls and messages, " +
                 "the owner's mail, calendar and other accounts, the smart home, the web and anything current, " +
-                "T3 Code threads (finding, reading, sending to, watching), updates from watched threads, ending Live itself when the owner asks to stop it or hang up, and anything about what the owner's camera shows: you can't see it, Prism sees the current view. " +
+                "T3 Code threads (finding, reading, sending to, watching), updates from watched threads, muting or unmuting your microphone, ending Live itself when the owner asks to stop it or hang up, and anything about what the owner's camera shows: you can't see it, Prism sees the current view. " +
                 "Put everything Prism needs into the task, in the owner's words. While Prism works, say at most one short sentence. " +
                 "Then tell the owner what Prism found, confirmed or couldn't do, in your own words; never claim more than it said. " +
                 "Updates from watched threads never interrupt you; when the owner asks for them, delegate."

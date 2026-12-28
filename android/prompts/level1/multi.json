@@ -24,7 +24,7 @@
                 "type": "noul"
             },
             "is_device_setting": {
-                "instructions": "Does the user want to change a phone setting like flashlight, volume, or do not disturb?",
+                "instructions": "Does the user want to change a phone setting like flashlight, volume, or do not disturb (not mute the microphone or Live mode)?",
                 "type": "noul"
             },
             "is_timer": {
