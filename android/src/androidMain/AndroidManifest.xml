@@ -321,6 +321,13 @@
             </intent-filter>
         </activity-alias>
 
+        <!-- What becomes of dictations and Live conversations (recordings/). -->
+        <activity
+            android:name=".recordings.RecordingsActivity"
+            android:exported="false"
+            android:label="Voice recordings"
+            android:launchMode="singleTop" />
+
         <!-- NetBird inside the app (netbird/Netbird.kt). -->
         <service
             android:name=".netbird.NetbirdVpn"

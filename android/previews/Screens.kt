@@ -29,6 +29,9 @@ import at.quickme.prism.healthdata.HealthProgress
 import at.quickme.prism.shell.Pairing
 import at.quickme.prism.shell.PermissionContent
 import at.quickme.prism.shell.ShellContent
+import at.quickme.prism.recordings.Recordings
+import at.quickme.prism.recordings.RecordingsContent
+import at.quickme.prism.recordings.RecordingsState
 import at.quickme.prism.ui.Health
 
 @Composable
@@ -129,6 +132,16 @@ private fun HealthDataPreview() = Themed {
             progress = remember { kinds.associateWith { HealthProgress(sent = 1240, syncedAt = System.currentTimeMillis() - 600_000) } },
         ),
         onEnabled = {}, onKinds = {}, onHistory = {}, onAllow = {}, onSync = {}, onForget = {}, onBack = {},
+    )
+}
+
+/** Voice recordings: both kinds kept, some still waiting for Wi-Fi. */
+@ScreenPreviews
+@Composable
+private fun RecordingsPreview() = Themed {
+    RecordingsContent(
+        RecordingsState(Recordings.Kind.entries.toSet(), "prism.example", Health.Busy to "3 recordings waiting for Wi-Fi", waiting = 3, size = 412_000_000),
+        onKind = { _, _ -> }, onUpload = {}, onBack = {},
     )
 }
 

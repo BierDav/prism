@@ -26,9 +26,10 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
-import at.quickme.prism.core.ClaudeSpeech
+import at.quickme.prism.core.MIC_RATE
 import at.quickme.prism.core.MicShare
 import at.quickme.prism.core.PressAudio
+import at.quickme.prism.recordings.micInfo
 import at.quickme.prism.wake.WakeWord
 import java.io.Closeable
 import java.util.concurrent.CountDownLatch
@@ -100,7 +101,7 @@ internal object PressMic {
      * wake word's recording pauses meanwhile, as for any other recorder.
      */
     internal class Recorder(private val pressedAt: Long) : Closeable {
-        val share = MicShare(ClaudeSpeech.SAMPLE_RATE * 10)
+        val share = MicShare(MIC_RATE * 10)
         private val opened = CountDownLatch(1)
         @Volatile private var running = true
         private val hold = WakeWord.audio.hold()
@@ -113,11 +114,11 @@ internal object PressMic {
 
         @SuppressLint("MissingPermission") // checked in press
         private fun record() {
-            val rate = ClaudeSpeech.SAMPLE_RATE
+            val rate = MIC_RATE
             val rec = try {
                 val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
                 AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT, maxOf(min, ClaudeSpeech.FRAME_BYTES * 4))
+                    AudioFormat.ENCODING_PCM_16BIT, maxOf(min, rate * 4 / 5))
             } catch (e: RuntimeException) {
                 Log.w(TAG, "the press could not open the mic", e)
                 null
@@ -135,6 +136,7 @@ internal object PressMic {
                     val n = rec.read(buf, 0, buf.size)
                     if (n < 0) break
                     if (n > 0) share.write(buf, n)
+                    if (share.info == null) share.info = micInfo(rec)
                 }
             } catch (e: RuntimeException) {
                 Log.w(TAG, "the press's recording failed", e)

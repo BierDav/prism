@@ -40,7 +40,7 @@ internal data class RecordingInfo(
     val input: String = "",
     /** The rate Android recorded it at, if known: there is nothing above half of it. */
     @SerialName("device_rate") val deviceRate: Int = 0,
-    /** From here on it is the recording's own 48 kHz microphone, as [capture] says; before that, what dictation or Live heard. Null: all of it is. */
+    /** Live: from here on it is the recording's own microphone, as [capture] says; before that, what Live heard. Null: all of it is what dictation or Live heard. */
     @SerialName("raw_from_ms") val rawFromMs: Long? = null,
     @EncodeDefault val codec: String = "flac",
     @EncodeDefault val language: String = "",

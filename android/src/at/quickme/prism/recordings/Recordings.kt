@@ -14,12 +14,14 @@ import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
 import android.net.ConnectivityManager
+import android.text.format.Formatter
 import android.util.Log
 import androidx.core.content.edit
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.Http
 import at.quickme.prism.assistant.HttpException
 import at.quickme.prism.core.ClaudeSpeech
+import at.quickme.prism.core.MicInfo
 import at.quickme.prism.jobThread
 import at.quickme.prism.ui.Health
 import at.quickme.prism.watch.Watch
@@ -36,14 +38,19 @@ internal object Recordings {
     const val TAG = "PrismRecordings"
     private const val JOB_ID = 4241
     private const val PREFS = "recordings"
-    /** What may wait here: about 9 hours of Live. More isn't recorded until some of it is gone. */
-    private const val MAX_WAITING = 2L shl 30
+    /** What may wait here: about a day of Live. More isn't recorded until some of it is gone. */
+    const val MAX_WAITING = 5_000_000_000L
     /** The phone's update can come before the server's, which then refuses what it doesn't know yet. */
     private const val REFUSED_MS = 3 * 24 * 60 * 60_000L
     /** A file without its description is left from a process that ended; none is written for this long. */
     private const val STALE_MS = 24 * 60 * 60_000L
 
     val changes = MutableStateFlow(0)
+
+    enum class Kind(val label: String, val note: String) {
+        DICTATION("Dictations", "What you say, before it is cleaned up or translated"),
+        LIVE("Live conversations", "Your microphone and Prism's voice, on separate channels"),
+    }
 
     private val encoder = Executors.newSingleThreadExecutor { Thread(it, "recordings").apply { isDaemon = true } }
 
@@ -54,41 +61,40 @@ internal object Recordings {
     /** The watch's dictation is recorded by the phone, which writes it down. */
     fun available(c: Context): Boolean = !Watch.on(c) && Settings.uploadToken(c).isNotEmpty()
 
-    fun enabled(c: Context): Boolean = prefs(c).getBoolean("enabled", true)
+    /** On until the owner switches it off. `enabled` was one switch for both. */
+    fun enabled(c: Context, kind: Kind): Boolean = prefs(c).let { it.getBoolean("enabled:$kind", it.getBoolean("enabled", true)) }
 
-    fun setEnabled(c: Context, on: Boolean) {
-        prefs(c).edit { putBoolean("enabled", on) }
+    fun setEnabled(c: Context, kind: Kind, on: Boolean) {
+        prefs(c).edit { putBoolean("enabled:$kind", on) }
         changes.update { it + 1 }
     }
 
-    /** Whether to record now. */
-    fun on(c: Context): Boolean = available(c) && enabled(c) && files(c).sumOf { it.length() } < MAX_WAITING
+    /** Whether to record one of [kind] now. */
+    fun on(c: Context, kind: Kind): Boolean = available(c) && enabled(c, kind) && size(c) < MAX_WAITING
+
+    /** What is stored here, in bytes. */
+    fun size(c: Context): Long = files(c).sumOf { it.length() }
 
     /** Where the audio of recording [id] is written. */
     fun audio(c: Context, id: String) = File(dir(c), "$id.flac")
 
     /**
-     * One utterance, [pcm] (16 kHz mono 16-bit) as it was recognized, and what
-     * was written down of it. [beside] heard it at 48 kHz ([raw]): the file has
-     * that instead, where it is any use. Returns at once.
+     * One utterance, [pcm] (mono 16-bit at [rate] Hz) as [mic] heard it, and
+     * what was written down of it. Returns at once.
      */
     fun dictation(
-        c: Context, pcm: ByteArray, raw: ShortArray, beside: RawTake?,
+        c: Context, pcm: ByteArray, rate: Int, mic: MicInfo?,
         language: String, text: String, source: String, endedMs: Long,
     ) {
-        if (pcm.size < 2 || !enabled(c)) return
+        if (pcm.size < 2) return
         val app = c.applicationContext
-        val startedMs = endedMs - pcm.size * 1_000L / (ClaudeSpeech.SAMPLE_RATE * 2)
+        val startedMs = endedMs - pcm.size * 1_000L / (rate * 2)
         encoder.execute {
-            if (!on(app)) return@execute
+            if (!on(app, Kind.DICTATION)) return@execute
             val id = RecordingInfo.id(startedMs)
             val file = audio(app, id)
             try {
-                val heard = ShortArray(pcm.size / 2) { ((pcm[it * 2].toInt() and 255) or (pcm[it * 2 + 1].toInt() shl 8)).toShort() }
-                // Stretched from what dictation has itself, it is no better.
-                val spliced = if (beside == null || beside.deviceRate in 1..ClaudeSpeech.SAMPLE_RATE) null else Spliced.of(heard, raw)
-                val samples = spliced?.samples ?: heard
-                val rate = if (spliced == null) ClaudeSpeech.SAMPLE_RATE else RawMic.RATE
+                val samples = ShortArray(pcm.size / 2) { ((pcm[it * 2].toInt() and 255) or (pcm[it * 2 + 1].toInt() shl 8)).toShort() }
                 FlacFile(file, rate, channels = 1).use {
                     it.write(samples)
                     it.finish()
@@ -96,10 +102,8 @@ internal object Recordings {
                 store(app, id, RecordingInfo(
                     kind = "dictation", source = source, startedMs = startedMs, durationMs = maxOf(1, samples.size * 1_000L / rate),
                     channels = listOf("owner"), sampleRate = rate,
-                    capture = if (spliced == null || beside == null) "voice_recognition" else beside.capture,
-                    input = if (spliced == null || beside == null) "" else beside.input,
-                    deviceRate = if (spliced == null || beside == null) 0 else beside.deviceRate,
-                    rawFromMs = spliced?.let { it.rawFrom * 1_000L / rate }, language = language, model = ClaudeSpeech.MODEL,
+                    capture = mic?.capture ?: "voice_recognition", input = mic?.input.orEmpty(), deviceRate = mic?.deviceRate ?: 0,
+                    language = language, model = ClaudeSpeech.MODEL,
                     said = if (text.isBlank()) emptyList() else listOf(SaidLine("owner", text.trim())),
                 ))
             } catch (e: Exception) {
@@ -125,26 +129,26 @@ internal object Recordings {
         }
     }
 
-    /** Uploads what waits as soon as there is Wi-Fi: an hour of Live is about 200 MB. */
-    fun schedule(c: Context) {
+    /** Uploads what waits as soon as there is Wi-Fi: an hour of Live is about 200 MB. [now]: without waiting for more, or after a failure. */
+    fun schedule(c: Context, now: Boolean = false) {
         if (!available(c) || waiting(c).isEmpty()) return
         val scheduler = c.getSystemService(JobScheduler::class.java)
         // Do not keep moving the first upload back during repeated dictation.
         // One from before FLAC may still take any network.
         @Suppress("DEPRECATION")
-        if (scheduler.getPendingJob(JOB_ID)?.networkType == JobInfo.NETWORK_TYPE_UNMETERED) return
+        if (!now && scheduler.getPendingJob(JOB_ID)?.networkType == JobInfo.NETWORK_TYPE_UNMETERED) return
         val result = scheduler.schedule(
             JobInfo.Builder(JOB_ID, ComponentName(c, RecordingsJob::class.java))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
                 // Several dictations in a row go up together.
-                .setMinimumLatency(TimeUnit.SECONDS.toMillis(30))
+                .setMinimumLatency(if (now) 0 else TimeUnit.SECONDS.toMillis(30))
                 .setBackoffCriteria(TimeUnit.MINUTES.toMillis(1), JobInfo.BACKOFF_POLICY_EXPONENTIAL)
                 .build(),
         )
         if (result == JobScheduler.RESULT_FAILURE) Log.w(TAG, "Could not schedule recordings")
     }
 
-    private fun waiting(c: Context) = files(c).filter { it.extension == "json" }.sortedBy { it.name }
+    fun waiting(c: Context) = files(c).filter { it.extension == "json" }.sortedBy { it.name }
 
     /** Sends what waits; true once nothing is left to try again. */
     suspend fun upload(c: Context): Boolean {
@@ -205,15 +209,19 @@ internal object Recordings {
         val count = files.count { it.extension == "json" }
         val refused = files.count { it.extension == "refused" }
         val problem = prefs(c).getString("problem", "").orEmpty()
+        val on = Kind.entries.filter { enabled(c, it) }
         return when {
-            files.sumOf { it.length() } >= MAX_WAITING -> Health.Bad to "Recording paused · 2 GB waiting for Wi-Fi"
-            refused > 0 -> Health.Bad to "Server refused $refused recordings · kept on this phone"
+            files.sumOf { it.length() } >= MAX_WAITING -> Health.Bad to "Paused: ${Formatter.formatShortFileSize(c, MAX_WAITING)} waiting for Wi-Fi"
+            refused > 0 -> Health.Bad to "The server refused ${recordings(refused)}, kept on this phone"
             count > 0 && problem.isNotEmpty() -> Health.Bad to "$problem ($count waiting)"
-            !enabled(c) -> Health.Off to if (count > 0) "Off · $count earlier recordings waiting for Wi-Fi" else "Dictations and Live aren't recorded"
-            count > 0 -> Health.Busy to "$count recordings waiting for Wi-Fi"
-            else -> Health.Good to "Save dictations and both sides of Live to your S3 archive"
+            count > 0 -> Health.Busy to "${recordings(count)} waiting for Wi-Fi"
+            on.isEmpty() -> Health.Off to "Off"
+            on.size == 1 -> Health.Good to "${on.single().label} go to your S3 archive"
+            else -> Health.Good to "Dictations and Live go to your S3 archive"
         }
     }
+
+    fun recordings(n: Int) = if (n == 1) "1 recording" else "$n recordings"
 }
 
 class RecordingsJob : JobService() {
