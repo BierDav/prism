@@ -13,7 +13,8 @@ Files are FLAC, 16-bit at 48 kHz. Recordings made before FLAC are Ogg Opus
 description tells them apart.
 
 - **Dictation** is mono. The description contains the recognizer's text before
-  cleanup and translation. Failed recognition can leave the text empty.
+  cleanup and translation. `model` says which wrote it: Gemini
+  (`gcp/gemini-transcribe-1`) leaves out filler words, `claude-voice` keeps them. Failed recognition can leave the text empty.
   Cancelled dictations, idle wake-word listening and typed messages are excluded.
 - **Live** is stereo. The left channel is the owner's microphone, the right is
   Prism's voice: the WebRTC voice track or the reply handed to Android playback.

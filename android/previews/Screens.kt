@@ -22,6 +22,9 @@ import at.quickme.prism.NetbirdContent
 import at.quickme.prism.Sample
 import at.quickme.prism.assistant.core.ActionApp
 import at.quickme.prism.assistant.core.AppFunction
+import at.quickme.prism.ModelsContent
+import at.quickme.prism.ModelsState
+import at.quickme.prism.core.ClaudeSpeech
 import at.quickme.prism.healthdata.HealthDataContent
 import at.quickme.prism.healthdata.HealthDataState
 import at.quickme.prism.healthdata.HealthKind
@@ -132,6 +135,16 @@ private fun HealthDataPreview() = Themed {
             progress = remember { kinds.associateWith { HealthProgress(sent = 1240, syncedAt = System.currentTimeMillis() - 600_000) } },
         ),
         onEnabled = {}, onKinds = {}, onHistory = {}, onAllow = {}, onSync = {}, onForget = {}, onBack = {},
+    )
+}
+
+/** The models: Gemini writes down, the text model isn't picked. */
+@ScreenPreviews
+@Composable
+private fun ModelsPreview() = Themed {
+    ModelsContent(
+        ModelsState("claude-opus-5-5(low)", "", ClaudeSpeech.GEMINI, published = "", available = Sample.MODELS),
+        onPick = { _, _ -> }, onReload = {}, onBack = {},
     )
 }
 
