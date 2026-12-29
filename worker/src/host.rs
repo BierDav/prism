@@ -5945,15 +5945,14 @@ mod tests {
         partition_and_merge(true).await.nothing_lost();
     }
 
-    fn copy_dir(from: &Path, to: &Path) {
+    /// Puts the database of the closed replica `from` into `to`, whose keys
+    /// stay: what restoring a backup does.
+    fn copy_database(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).expect("mkdir");
-        for entry in std::fs::read_dir(from).expect("read dir") {
-            let entry = entry.expect("entry");
-            let target = to.join(entry.file_name());
-            if entry.file_type().expect("type").is_dir() {
-                copy_dir(&entry.path(), &target);
-            } else {
-                std::fs::copy(entry.path(), target).expect("copy");
+        for name in ["rocky.sqlite", "rocky.sqlite-wal", "rocky.sqlite-shm"] {
+            let _ = std::fs::remove_file(to.join(name));
+            if from.join(name).exists() {
+                std::fs::copy(from.join(name), to.join(name)).expect("copy");
             }
         }
     }
@@ -6008,7 +6007,7 @@ mod tests {
         })
         .await;
         close(host).await;
-        copy_dir(&host_dir, &old_dir);
+        copy_database(&host_dir, &old_dir);
 
         let host = open().await;
         request(Arc::clone(&host), "h2").await.expect("h2");
@@ -6023,15 +6022,23 @@ mod tests {
         drop(work);
         close(host).await;
 
-        std::fs::remove_dir_all(&host_dir).expect("remove");
-        copy_dir(&old_dir, &host_dir);
+        copy_database(&old_dir, &host_dir);
         let host = open().await;
-        wait_until("Rocky refuses the host's writes", || async {
-            request(Arc::clone(&host), "h3")
-                .await
-                .is_err_and(|e| e.to_string().contains("older than what peers hold"))
+        // No write before pod 0 has told the host of h2: Rocky would take it.
+        wait_until("the host learns that it lacks its own write", || async {
+            host.rocky_status().await.is_ok_and(|status| {
+                status
+                    .blockers()
+                    .iter()
+                    .any(|b| matches!(b.kind, rocky_sdk::BlockerKind::StoreSuperseded { .. }))
+            })
         })
         .await;
+        let refused = request(Arc::clone(&host), "h3").await.expect_err("refused");
+        assert!(
+            refused.to_string().contains("older than what peers hold"),
+            "{refused}"
+        );
         // Reads still work: only the check can tell.
         assert!(every_request(&host).await.contains("h1"));
         let mut work = HostWork::new(Arc::clone(&host), "david-tp", HostT3::default());
