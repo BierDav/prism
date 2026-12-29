@@ -113,8 +113,9 @@ ClickHouse.
   permissions. It never grants itself `android.permission.health.*`
   (`Dpc.ownersToGrant`): only the owner does, per kind, in Health Connect. It
   asks for no write permission.
-- **Credentials:** the phone holds only its upload token. The two ClickHouse
-  passwords are the server's. Neither ClickHouse user can do the other's part,
+- **Credentials:** the phone holds only its upload token. The four
+  [private hosts](prism-api.md#private-connections) hold the two ClickHouse
+  passwords. Neither ClickHouse user can do the other's part,
   and existing ones (`agent`, `telemetry_reader`) have no access to `health`.
 - **The AI's access:** `health_reader` selects from eight views of daily,
   hourly, sleep and workout summaries. It can't read `health.records`, change
@@ -138,10 +139,11 @@ In this order; each step is off until the one before it is done.
    the users of `deploy/clickhouse/health-users.xml` to its users, with two new
    random passwords.
 2. **Gateway log:** the request log exporter drops requests with `PRIVATE_MARK`.
-3. **Server:** on the dev host that serves Prism's public address, the passwords
-   as `PRISM_HEALTH_WRITE_PASSWORD(_FILE)` and `PRISM_HEALTH_READ_PASSWORD(_FILE)`.
-   `/v1/health-data/records` goes into the public route, and this into Prism's
-   config:
+3. **Private hosts** — On each trusted host, set
+   `PRISM_HEALTH_WRITE_PASSWORD(_FILE)` and `PRISM_HEALTH_READ_PASSWORD(_FILE)`.
+   Serve `/v1/health-data/records` and `/mcp` over NetBird HTTPS. Use the same
+   caller lists on every host. The host that handles a request checks the
+   identity of the caller against these lists.
 
    ```json
    "health_data": {

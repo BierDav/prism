@@ -43,6 +43,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.health.connect.client.PermissionController
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import at.quickme.prism.assistant.PrismHosts
 import at.quickme.prism.ui.Health
 import at.quickme.prism.ui.PageTitle
 import at.quickme.prism.ui.Panel
@@ -104,7 +105,7 @@ private fun HealthDataScreen(onBack: () -> Unit) {
         HealthDataState(
             HealthExport.available(context),
             HealthExport.enabled(context),
-            HealthExport.destination(),
+            PrismHosts.destinations,
             HealthExport.kinds(context),
             HealthExport.history(context),
             (HealthExport.permissions(context) - granted).size,
@@ -159,8 +160,8 @@ internal fun HealthDataContent(
             item {
                 Panel {
                     Text(
-                        "Prism reads what you pick below from Health Connect, never writes to it, and sends it to your " +
-                            "Prism server (${s.destination}), which stores it in your own ClickHouse. The assistant can then " +
+                        "Prism only reads the Health Connect data you select. It sends it over NetBird to one of your " +
+                            "Prism hosts (${s.destination}) for storage in your ClickHouse database. The assistant can then " +
                             "answer questions from daily and hourly summaries.",
                         style = MaterialTheme.typography.bodyMedium,
                     )

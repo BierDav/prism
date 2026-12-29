@@ -5,7 +5,6 @@ package at.quickme.prism.recordings
 
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
 import android.text.format.Formatter
 import androidx.activity.ComponentActivity
@@ -76,7 +75,7 @@ private fun RecordingsScreen(onBack: () -> Unit) {
     val state = remember(changes) {
         RecordingsState(
             Recordings.Kind.entries.filter { Recordings.enabled(context, it) }.toSet(),
-            Uri.parse(PrismHosts.OWNER).host.orEmpty(),
+            PrismHosts.destinations,
             Recordings.status(context) ?: (Health.Off to "This device doesn't record"),
             Recordings.waiting(context).size,
             Recordings.size(context),
@@ -126,8 +125,8 @@ internal fun RecordingsContent(
             item {
                 Panel {
                     Text(
-                        "Prism keeps what you pick below as lossless 48 kHz audio, with what was understood, and sends it to your " +
-                            "Prism server (${s.destination}), which stores it in your own S3 archive.",
+                        "Prism sends the lossless 48 kHz audio and transcript over NetBird to one of your Prism hosts " +
+                            "(${s.destination}) for storage in your S3 archive.",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Text(

@@ -77,7 +77,7 @@ internal object Integrations {
         if (endpoint.token.isBlank()) {
             throw IllegalStateException("${endpoint.label} needs this phone's key (${endpoint.keyHint}).")
         }
-        // Health queries stay on the one host with access to the private database.
+        // Health queries always use the trusted mesh, even with a custom API origin.
         val url = if (endpoint.id == McpGateway.PRISM_UPSTREAM && method == "tools/call") {
             McpGateway.url(PrismHosts.forTool(endpoint.url.removeSuffix("/mcp"), tool))
         } else endpoint.url
@@ -150,7 +150,7 @@ internal object Integrations {
                 id = endpoint.id,
                 key = "${endpoint.url}\u0000${endpoint.token}",
                 label = endpoint.label,
-                // A fallback peer has no health tools. Never save its list under the owner's URL.
+                // Keep discovery results specific to the host that answered.
                 cacheable = { origin == endpoint.url },
                 fetch = {
                     if (endpoint.id == McpGateway.PRISM_UPSTREAM) {
