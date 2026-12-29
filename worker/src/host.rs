@@ -5945,6 +5945,102 @@ mod tests {
         partition_and_merge(true).await.nothing_lost();
     }
 
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).expect("mkdir");
+        for entry in std::fs::read_dir(from).expect("read dir") {
+            let entry = entry.expect("entry");
+            let target = to.join(entry.file_name());
+            if entry.file_type().expect("type").is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).expect("copy");
+            }
+        }
+    }
+
+    /// A host whose replica is older than what its peers hold of its writes
+    /// still reads and syncs, but every write is refused. demo-mm-east led
+    /// the mesh like that for three hours on 2026-12-29 with a healthy check
+    /// while an agent request waited.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_that_may_never_write_again_fails_its_check() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host_dir = dir.path().join("demo-tp");
+        let old_dir = dir.path().join("old");
+        let (a, b) = (loopback().await, loopback().await);
+        let pod0 = PrismClient::open_or_create(
+            dir.path().join("pod0").display().to_string(),
+            rocky_sdk::Network::Borrowed(a.transport()).into(),
+        )
+        .await
+        .expect("create");
+        let host = join_host(dir.path(), &pod0, "demo-tp", &b).await;
+        pod0.add_peers(vec![host.contact().await.expect("contact")])
+            .await
+            .expect("peers");
+        let close = |host: Arc<PrismClient>| async move {
+            Arc::try_unwrap(host)
+                .ok()
+                .expect("one holder")
+                .close()
+                .await
+                .expect("close");
+        };
+        let open = || async {
+            Arc::new(
+                open_replica(
+                    &host_dir.display().to_string(),
+                    rocky_sdk::Network::Borrowed(b.transport()),
+                    env(&[]),
+                )
+                .await
+                .expect("open"),
+            )
+        };
+        let now = chrono::Utc::now().timestamp();
+        let request = |host: Arc<PrismClient>, id: &'static str| async move {
+            host.request_agent(id, "do", "", "work", "", "", "demo-pixel", now)
+                .await
+        };
+        request(Arc::clone(&host), "h1").await.expect("h1");
+        wait_until("pod 0 has h1", || async {
+            every_request(&pod0).await.contains("h1")
+        })
+        .await;
+        close(host).await;
+        copy_dir(&host_dir, &old_dir);
+
+        let host = open().await;
+        request(Arc::clone(&host), "h2").await.expect("h2");
+        wait_until("pod 0 has h2", || async {
+            every_request(&pod0).await.contains("h2")
+        })
+        .await;
+        let mut work = HostWork::new(Arc::clone(&host), "demo-tp", HostT3::default());
+        work.data_dir = host_dir.clone();
+        let healthy = work.report_replica().await.expect("check");
+        assert_eq!(healthy.status, "ok", "{healthy:?}");
+        drop(work);
+        close(host).await;
+
+        std::fs::remove_dir_all(&host_dir).expect("remove");
+        copy_dir(&old_dir, &host_dir);
+        let host = open().await;
+        wait_until("Rocky refuses the host's writes", || async {
+            request(Arc::clone(&host), "h3")
+                .await
+                .is_err_and(|e| e.to_string().contains("older than what peers hold"))
+        })
+        .await;
+        // Reads still work: only the check can tell.
+        assert!(every_request(&host).await.contains("h1"));
+        let mut work = HostWork::new(Arc::clone(&host), "demo-tp", HostT3::default());
+        work.data_dir = host_dir.clone();
+        let check = work.report_replica().await.expect("check");
+        assert_eq!(check.status, "failed", "{check:?}");
+        assert!(check.summary.contains("new invitation"), "{check:?}");
+    }
+
     async fn partition_and_merge(compact_pod0: bool) -> Merge {
         let dir = tempfile::tempdir().expect("tempdir");
         let pod0_dir = dir.path().join("pod0").display().to_string();
