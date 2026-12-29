@@ -165,7 +165,7 @@ private fun headerMenu(store: PrismStore, popout: PopoutState, actions: PopoutAc
 private fun subtitle(host: String, store: PrismStore): String {
     val critical = if (store.criticalCount > 0) ", ${store.criticalCount} critical" else ""
     return when {
-        store.serverHealth == ServerHealth.UNAVAILABLE -> "$host · Prism server unreachable"
+        store.serverHealth == ServerHealth.UNAVAILABLE -> "$host · No Prism host reachable"
         !store.isConnected || store.serverHealth != ServerHealth.REACHABLE -> host
         store.alerts.isEmpty() -> "$host · all clear"
         else -> "$host · ${store.alerts.size} open$critical"
@@ -180,9 +180,9 @@ private fun ServerStatus(store: PrismStore) {
         Connection.Connecting -> colors.yellow to "Opening Prism's replica…"
         is Connection.Failed -> colors.orange to "Prism: ${connection.problem}"
         Connection.Connected -> when (store.serverHealth) {
-            ServerHealth.REACHABLE -> colors.green to "Prism server reachable; local replica open"
-            ServerHealth.CHECKING -> colors.yellow to "Checking Prism server; local replica open"
-            ServerHealth.UNAVAILABLE -> colors.orange to "Prism server unreachable; local data may be out of date"
+            ServerHealth.REACHABLE -> colors.green to "Connected to a Prism host"
+            ServerHealth.CHECKING -> colors.yellow to "Checking Prism hosts…"
+            ServerHealth.UNAVAILABLE -> colors.orange to "No Prism host reachable. Local data may be out of date."
         }
     }
     val updated = store.updatedAt?.let { "\nUpdated ${timeText(it)}" }.orEmpty()

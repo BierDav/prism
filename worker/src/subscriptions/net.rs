@@ -13,7 +13,7 @@ const MAX_REDIRECTS: usize = 5;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
-const USER_AGENT: &str = "Prism-Subscriptions/1 (+https://prism.quickme.at)";
+const USER_AGENT: &str = "Prism-Subscriptions/1 (+https://github.com/BierDav/prism)";
 
 /// The checked addresses of `url`'s host.
 async fn resolve(url: &reqwest::Url) -> Result<Vec<SocketAddr>, String> {

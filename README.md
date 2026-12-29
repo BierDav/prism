@@ -5,14 +5,14 @@
 Prism is the owner's companion for david-cluster-1: a macOS menu-bar app and
 an Android app that show the cluster's and the machines' alerts, start T3
 coding agents to fix them, and answer what agents ask, plus the
-workers behind them and the `prism` CLI machines report with.
+mesh of dev hosts and the `prism` CLI machines report with.
 
 | Path | What |
 |---|---|
 | `cli/` | The `prism` CLI (Rust): `prism run`/`report`/`ping` on every fleet host, `prism host [check]` on the dev hosts (the host's replica of Prism's database, which runs the requests addressed to it through its own T3, with or without the cluster; `docs/worker.md`, "prism host"), `register-t3*` on every T3 host, `prism pair`/`machines` on a dev host or in a worker pod (`docs/worker.md`); `packages.<system>.prism` |
-| `worker/` | The prism worker (Rust): Prism's server, a StatefulSet in the cluster serving `prism.quickme.at`, each pod a replica of Prism's Rocky database (`docs/worker.md`). `worker/Dockerfile` builds the image `ghcr.io/bierdav/prism-worker`, which also carries `prism` |
+| `worker/` | Rust implementation of `prism host`, the private API and mesh leader ([worker guide](docs/worker.md)) |
 | `rocky-prism/`, `rocky-prism-ffi/`, `uniffi-bindgen/` | Prism's Rocky schema and client API, shared by the worker and the apps, and the apps' bindings to it |
-| `deploy/` | The Kubernetes manifests Argo CD deploys (`apps/prism.yaml` in selfhosted-platform); CI pins the image here |
+| `deploy/` | Retired Kubernetes deployment and the worker image pin used by CI |
 | `docs/prism-api.md` | The contract between the workers and the apps |
 | `docs/placement.md` | Placement profiles moved to T3: what Prism still passes through, and the tables left for the schema 15 cleanup |
 | `docs/gmessages-bridge.md` | The contract between the phone and the Google Messages bridge (the owner's fork of mautrix-gmessages): the SIMs, SMS/MMS metadata and Messages' health on the relay, and what Prism does when the bridge loses the phone |
@@ -381,31 +381,21 @@ prism preview --machines --snapshot m.png   # the Machines tab with sample hosts
 prism preview --subscriptions --snapshot s.png  # the Subscriptions tab with sample subscriptions and notifications
 ```
 
-## The server
+## The host mesh
 
-The prism workers (`worker/`, [`docs/worker.md`](docs/worker.md)) receive
-Alertmanager webhooks and failure reports from machines, keep them with an ID
-each (`#12`), push a wake-up to the apps, and start T3 coding agents when the
-owner acts on them in an app: on the cluster's GitOps repository or on the
-machine itself. The apps open the agent's T3 thread themselves.
+Fleet runs `prism host` on each dev host. The apps sync their Rocky replicas
+over NetBird and write requests for a host or the elected leader to run.
+The leader sends wake-ups through the `prism-events` topic on ntfy.
+Alertmanager delivers its webhook directly to david-server over NetBird.
 
-Prism's state is one Rocky database: every worker, the phone and the Macs
-hold a full replica and sync it peer to peer over
-`wss://prism.quickme.at/rocky/<pod>`. The apps read their replica and ask for
-anything with a side effect by writing a request row, which the leading
-worker runs. The paths and objects the apps use are
-[`docs/prism-api.md`](docs/prism-api.md); pushes go to the ntfy topic
-`prism-events` on the relay (`ntfy.quickme.at`).
+See the [API contract](docs/prism-api.md) for private HTTP, phone uploads
+and what happens when a host is offline.
 
 For example, the nightly Homebrew update fails on david-mb. `prism run`
 reports the failure with the output's tail, and the phone shows it. You tap
 Fix, or write "update Xcode's command line tools first", and an agent works on
 david-mb; the app opens its thread in T3. The next successful run clears the
 event.
-
-In the cluster, three workers run as a StatefulSet on different nodes; any
-of them can fail without losing an alert. One holds the
-`prism-worker-leader` Lease and does the once-only work.
 
 ### What the owner can do
 
@@ -575,9 +565,8 @@ A machine that should only report events needs just a token.
 
 #### Events from machines
 
-Machines report check results to the workers at
-`https://prism-events.quickme.at/v1/` (the same workers as
-`prism.quickme.at`):
+The CLI tries the origins in `/etc/prism/client.json` in order. Dev hosts
+use loopback first. Other machines start with a host on NetBird.
 
 ```sh
 prism run brew-update -- /path/to/brew-update   # what scheduled jobs use

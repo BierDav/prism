@@ -26,6 +26,18 @@ import kotlinx.serialization.json.put
 
 class McpGatewayTest {
     @Test
+    fun fallbackToolListDoesNotHideRecoveredOwner() = runBlocking {
+        val cache = McpGateway.EndpointCache()
+        var calls = 0
+        val target = McpGateway.EndpointCache.Target("prism", "owner", "Prism", cacheable = { calls > 1 }) {
+            calls++
+            emptyList()
+        }
+        repeat(3) { cache.discover(listOf(target)) }
+        assertEquals(2, calls)
+    }
+
+    @Test
     fun requestsCarryTheStatelessRevisionsMeta() {
         val call = Json.parseToJsonElement(McpGateway.callTool(3, "google__search_gmail_messages", buildJsonObject { put("query", "from:alex") })).jsonObject
         assertEquals("tools/call", call["method"]!!.jsonPrimitive.content)

@@ -24,6 +24,8 @@ primitives:
     summary: Native Android client with a Rocky replica, live voice and dictation, questions, notifications, Click'n'Load for Ferry, and integrations through MCP.
     code:
       - android/
+      - android/src/at/quickme/prism/assistant/PrismHosts.kt
+      - android/res/xml/network_security_config.xml
       - buildSrc/
     docs:
       - android/prompts/README.md
@@ -131,7 +133,7 @@ primitives:
   - id: macos-app
     group: clients
     name: macOS app
-    summary: Kotlin/Native and Compose client for macOS (Rocky replica, notifications, Click'n'Load, captchas and browser downloads for Ferry).
+    summary: Kotlin/Native and Compose client for macOS (Rocky replica, mesh reachability, notifications, Click'n'Load, captchas and browser downloads for Ferry).
     code:
       - macos/
     docs:
@@ -410,7 +412,7 @@ primitives:
   - id: rocky-prism-ffi
     group: sync
     name: Rocky Prism FFI bindings
-    summary: UniFFI Rust-to-Kotlin bindings for the Android and macOS apps.
+    summary: UniFFI Rust-to-Kotlin bindings for the Android and macOS apps, including private host discovery for health and metrics.
     code:
       - rocky-prism-ffi/
       - uniffi-bindgen/

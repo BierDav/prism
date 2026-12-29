@@ -373,12 +373,14 @@ internal class ThreadTools(private val context: Context) {
             put("mode", mode)
             put("minutes", minutes)
         }
-        // Once more with the same watch ID if the answer was lost: Prism stores it once and sends it once.
+        // The HTTP replay cache is local to one host. Pin the ID and host together.
+        val base = PrismHosts.ready(Settings.prismUrl(context))
+        if (!current()) return "The owner interrupted this request."
         val answer = try {
-            directAnswer("POST", "/v1/live/watches", body, watchId)
+            directAnswer(base, "POST", "/v1/live/watches", body, watchId)
         } catch (e: HttpException) {
             if (e.status in 400..499) throw e
-            directAnswer("POST", "/v1/live/watches", body, watchId)
+            directAnswer(base, "POST", "/v1/live/watches", body, watchId)
         }
         val w = answer.second["watch"] as? JsonObject ?: return "Prism didn't confirm the watch."
         val heard = if (announce) "During a Live call, Live says briefly when it reports; otherwise it waits in the inbox." else "Updates will wait silently in the inbox."
@@ -428,14 +430,13 @@ internal class ThreadTools(private val context: Context) {
     }
 
     private suspend fun direct(method: String, path: String, body: JsonObject? = null, requestId: String? = null): JsonObject =
-        directAnswer(method, path, body, requestId).second
+        directAnswer(PrismHosts.ready(Settings.prismUrl(context)), method, path, body, requestId).second
 
-    /** Calls the Prism workers directly (T3 work needs them): the HTTP status and body. */
-    private suspend fun directAnswer(method: String, path: String, body: JsonObject? = null, requestId: String? = null): Pair<Int, JsonObject> {
+    /** Calls a reachable Prism host for T3 work: the HTTP status and body. */
+    private suspend fun directAnswer(base: String, method: String, path: String, body: JsonObject?, requestId: String?): Pair<Int, JsonObject> {
         val token = Settings.uploadToken(context)
         if (token.isBlank()) throw PrismError(401, "unauthorized", "The phone needs its Prism device token to reach T3 threads.")
-        val base = Settings.prismUrl(context).trimEnd('/').removeSuffix("/v1")
-        if (!base.startsWith("https://", ignoreCase = true)) throw PrismError(400, "invalid", "The Prism worker must use HTTPS.")
+        if (!base.startsWith("https://", ignoreCase = true)) throw PrismError(400, "invalid", "The Prism host must use HTTPS.")
         val headers = buildMap {
             put("Authorization", "Bearer $token")
             requestId?.let { put("Idempotency-Key", it) }

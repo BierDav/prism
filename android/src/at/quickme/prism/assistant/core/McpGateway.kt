@@ -197,6 +197,7 @@ object McpGateway {
             val id: String,
             val key: String,
             val label: String,
+            val cacheable: () -> Boolean = { true },
             val fetch: suspend () -> List<Tool>,
         )
 
@@ -288,7 +289,7 @@ object McpGateway {
             return try {
                 val tools = withTimeout(discoveryTimeoutMs) { target.fetch() }
                 if (generation.get() == gen) {
-                    slot.cached = CachedList(target.key, tools, clock())
+                    slot.cached = if (target.cacheable()) CachedList(target.key, tools, clock()) else null
                     slot.failed = null
                 }
                 Outcome.Hit(tools)

@@ -1,6 +1,6 @@
 //! `prism host` (`prism-worker host`): a dev host's resident part of the
 //! Prism mesh, so threads, questions and requests keep flowing while the
-//! cluster (prism.quickme.at and the worker pods) is down.
+//! cluster is down.
 //!
 //! - **Replica**: a Rocky replica of Prism's database, joined once with an
 //!   invitation (`PRISM_HOST_INVITATION(_FILE)`) like a worker pod, with a
@@ -24,7 +24,7 @@
 //!   the leader.
 //! - **HTTP API**: the same listeners serve the worker's API beside
 //!   `/health` (P10 step 3, [`crate::host_api`]): what machines, T3 and the
-//!   devices call on prism.quickme.at, and the admin routes on loopback
+//!   devices call over NetBird, and the admin routes on loopback
 //!   only.
 //! - **Requests**: agent requests and follow-ups addressed to this machine
 //!   are written already claimed as `host:<machine>` while it answers its
@@ -387,7 +387,7 @@ impl HostSettings {
         Ok(Self {
             data_dir: get("PRISM_HOST_DATA").unwrap_or_else(|| DEFAULT_DATA_DIR.into()),
             cluster_url: get("PRISM_HOST_CLUSTER_URL")
-                .unwrap_or_else(|| "https://prism.quickme.at".into())
+                .unwrap_or_default()
                 .trim_end_matches('/')
                 .to_string(),
             t3: HostT3 {
@@ -2955,6 +2955,14 @@ mod tests {
         let machine = [("PRISM_HOST_MACHINE", "david-mb")];
         let s = HostSettings::from_env(env(&machine), NB).expect("settings");
         assert_eq!(s.health_url, "http://100.64.0.9:7412/health");
+        assert!(s.cluster_url.is_empty());
+        assert!(
+            crate::android::ApkStore::from_env(env(&[("PRISM_HOST_APK_STORE", "relay")])).is_err()
+        );
+        assert_eq!(
+            crate::android::ApkStore::from_env(env(&machine)).unwrap(),
+            crate::android::ApkStore::Local
+        );
         assert_eq!(s.advertise, "tcp://100.64.0.9:7411");
         assert_eq!(s.bind.to_string(), "100.64.0.9:7411");
         assert_eq!(
