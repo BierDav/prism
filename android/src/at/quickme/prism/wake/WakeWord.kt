@@ -17,6 +17,8 @@ import android.content.pm.PackageManager
 import android.os.Process
 import android.provider.Settings
 import android.util.Log
+import at.quickme.prism.core.MIC_RATE
+import at.quickme.prism.core.MicShare
 import at.quickme.prism.watch.Watch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -54,7 +56,7 @@ object WakeWord {
      * last 10 seconds, which the assistant's dictation reads instead of
      * opening the mic itself, from where "Sarah" ended.
      */
-    val audio = at.quickme.prism.core.MicShare(16_000 * 10)
+    val audio = MicShare(MIC_RATE * 10)
 
     /** What the listening service is doing. */
     enum class Listening { Off, Starting, On }

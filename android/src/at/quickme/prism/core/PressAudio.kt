@@ -26,9 +26,6 @@ object PressAudio {
     /** How much audio from before speech was detected goes with the utterance (from the press on). */
     const val LEAD_MS = 2000
 
-    /** [ms] as 16 kHz samples, the positions of the shared recording (MicShare). */
-    fun samples(ms: Long, rate: Int = ClaudeSpeech.SAMPLE_RATE): Long = ms * rate / 1000
-
     /**
      * How far back from the press to start: [PRE_ROLL_MS], less any of it
      * in which Prism itself spoke ([sinceVoiceMs]: how long ago its voice
@@ -39,7 +36,7 @@ object PressAudio {
         if (sinceVoiceMs == null) PRE_ROLL_MS else (sinceVoiceMs - TAIL_MS).coerceIn(0L, PRE_ROLL_MS)
 
     /** Where in [share] a dictation pressed for now starts: [preRollMs] back, what of it is still kept. */
-    fun from(share: MicShare, preRollMs: Long = PRE_ROLL_MS): Long = share.back(samples(preRollMs))
+    fun from(share: MicShare, preRollMs: Long = PRE_ROLL_MS): Long = share.back(preRollMs * share.rate / 1000)
 }
 
 /**

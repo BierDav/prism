@@ -15,9 +15,10 @@ be expensive for audio.
 ## Decision
 
 The phone archives dictations and Live calls as 16-bit FLAC at 48 kHz. The
-owner's side comes from a second recorder. Next to Live it takes the microphone
-without Android's processing, next to dictation it takes dictation's own source.
-What dictation and Live listen to doesn't change. A Live recording has the microphone on the left and Prism on the right.
+microphone is recorded once at that rate for dictation and the wake word, which
+take 16 kHz of it. Only Live has a second recorder for the archive, without
+Android's processing, and what Live listens to doesn't change. A Live recording
+has the microphone on the left and Prism on the right.
 
 The Prism host accepts uploads from the configured phone. It writes the audio
 and a JSON description to private S3 storage, verifies the audio size before
@@ -31,13 +32,15 @@ deletes the pair after the host acknowledges that reference.
   a mixture is no longer the sum of its parts.
 - **Archiving what Live hears** saves the second recorder. Its echo and noise
   are already reduced, which is what a separation model is to learn.
-- **One raw recorder for everything** would replace the phone's echo
-  cancellation in calls and change what the wake word was tuned on.
+- **One raw recorder for Live too** would replace the phone's echo cancellation
+  with software of ours, and Live could take its own voice for an interruption.
+- **A second recorder next to dictation** was the first FLAC version. Its audio
+  had to be laid over dictation's afterwards, and it began later than the words.
 
 ## Consequences
 
 - The archive contains private speech, including nearby voices the microphone
-  picks up. The owner can stop capture in the Phone tab. Storage does not
+  picks up. The owner can stop capture on the Phone tab's page for it. Storage does not
   grant access to assistant tools or start any training.
 - An hour a day is estimated at 50 to 85 GB a year, and as much in the off-site
   mirror. Uploads wait for an unmetered network.
