@@ -160,7 +160,6 @@ internal object Recordings {
             ) file.delete()
         }
         val auth = "Authorization" to "Bearer ${Settings.uploadToken(c)}"
-        val base = PrismHosts.OWNER + "/v1/recordings"
         var problem = ""
         var later = false
         val network = c.getSystemService(ConnectivityManager::class.java)
@@ -168,6 +167,8 @@ internal object Recordings {
             // The job's network needn't be the one in use now.
             if (network.isActiveNetworkMetered) break
             try {
+                // Keep the audio and its description on one host for this attempt.
+                val base = PrismHosts.ready() + "/v1/recordings"
                 uploadRecording(described) { path, data, type ->
                     Http.requestBytes("PUT", "$base/$path", data, mapOf(auth, "Content-Type" to type), readMs = 75_000)
                 }

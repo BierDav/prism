@@ -17,11 +17,23 @@ class PrismHostsTest {
     }
 
     @Test
-    fun customOriginCannotMoveHealthQueries() = runBlocking {
-        val other = "https://demo-mb.netbird.cloud:7414"
-        assertEquals(PrismHosts.OWNER, PrismHosts.forTool(other, "health_query"))
-        assertEquals(PrismHosts.OWNER, PrismHosts.forTool(other, "health_overview"))
-        assertEquals(other, PrismHosts.forTool(other, "memory_search"))
+    fun uploadsAndHealthToolsFailOverOnlyWithinTheMesh() = runBlocking {
+        val custom = "https://example.test"
+        val backup = "https://demo-mb.netbird.cloud:7414"
+        val probe: suspend (String) -> String = { peer ->
+            when (peer) {
+                PrismHosts.OWNER -> throw IOException("restarting")
+                backup -> """{"ok":true}"""
+                else -> throw AssertionError("Unexpected peer $peer")
+            }
+        }
+        assertEquals(backup, PrismHosts.ready(probe = probe))
+        for (tool in listOf("health_query", "health_overview")) {
+            assertEquals(backup, PrismHosts.forTool(custom, tool, probe))
+            assertFailsWith<IOException> { PrismHosts.forTool(custom, tool) { """{"ok":false}""" } }
+        }
+        assertEquals(custom, PrismHosts.forTool(custom, "memory_search", probe))
+        assertEquals("demo-server, demo-mb, demo-mm-east, demo-tp", PrismHosts.destinations)
     }
 
     @Test

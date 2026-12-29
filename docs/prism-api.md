@@ -35,11 +35,13 @@ when present, then the configured peers on connection failure. The app's
 in parallel. The first ready host can also supply metrics.
 
 Android connects to the private HTTPS listeners on port 7414, trusting
-Fleet's CA for the four hostnames in `network_security_config.xml`. For
-thread requests, attachments, assistant telemetry and general MCP calls,
-`PrismHosts` probes readiness before sending a request. It never repeats
-a write on another host. Health uploads, health queries and recordings
-stay on demo-server. Uploads wait locally during a restart.
+Fleet's CA for the four hostnames in `network_security_config.xml`.
+`PrismHosts` probes readiness before sending a request. Health uploads,
+health queries and recordings always use this private list, even when the
+app has a custom API origin. The phone tries demo-server first, then
+demo-mb, demo-mm-east and demo-tp. It keeps both parts of a recording on
+one host per attempt. After a transient write failure, the upload job
+retries later with the same record IDs and can choose a different host.
 The A2UI catalog ID is a stable identifier and is never fetched.
 
 Change this contract only together with both apps. New fields may appear in any

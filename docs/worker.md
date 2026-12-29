@@ -2227,7 +2227,7 @@ Beyond the network settings above:
 | `PRISM_METRICS_PASSWORD(_FILE)` | Password of `metrics_user` (ClickHouse's `telemetry_reader`), for host metrics (PromQL, `metrics_url`). |
 | `PRISM_TEXT_GENERATION_KEY(_FILE)` | API key for OpenAI-compatible text generation (magic picks). |
 | `PRISM_TELEMETRY_PASSWORD(_FILE)` | The password for `telemetry_user` (default `prism_phone`). Used for phone metrics and assistant routing decisions (SQL at `placement_log_url`), and run records and workload records (`run_records_url`). |
-| `PRISM_HEALTH_WRITE_PASSWORD(_FILE)`, `PRISM_HEALTH_READ_PASSWORD(_FILE)` | The passwords of ClickHouse's `health_writer` and `health_reader` ([health-data.md](health-data.md)). Only on the host that serves the public address. |
+| `PRISM_HEALTH_WRITE_PASSWORD(_FILE)`, `PRISM_HEALTH_READ_PASSWORD(_FILE)` | The passwords of ClickHouse's `health_writer` and `health_reader` ([health-data.md](health-data.md)). On each trusted host that handles private health requests. |
 | `PRISM_ROCKY_STATUS_EVERY` | Seconds between the checks of Rocky's status (default 60; `0` turns them off; "Rocky's own status"). |
 | `PRISM_LEADER_LEASE` | The Lease's name (default `prism-worker-leader`). |
 | `PRISM_LEADER_NAMESPACE` | Its namespace (default: the pod's own). |
