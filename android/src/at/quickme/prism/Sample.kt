@@ -731,7 +731,7 @@ for (const day of plan.days) propose({ key: "alarm:" + day.date, title: "Get up"
         Health.Good to "Always on",
     )
 
-    /** The Phone tab's model fields: what the gateway lists. */
+    /** The models page's fields: what the gateway lists. */
     internal val MODELS = listOf(
         "claude-haiku-5-5", "claude-opus-5-5", "claude-opus-5-5(low)", "claude-sonnet-5-5",
         "copilot/gpt-4o-mini", "gemini-3-flash", "gemini-3-pro", "gpt-5.5",
