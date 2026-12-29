@@ -768,7 +768,16 @@ impl PrismClient {
     /// [`PrismError::InvalidInput`]; a retryable failure (`Busy`, a conflict)
     /// with [`PrismError::Unavailable`].
     pub async fn add_peers(&self, contacts: Vec<String>) -> Result<u32, PrismError> {
-        let own = serde_json::to_value(self.own_node().await?).map_err(storage_err)?;
+        let own = match self.own_node().await {
+            Ok(node) => serde_json::to_value(node).map_err(storage_err)?,
+            // A locked replica doesn't name its own node, but it has its saved
+            // peers: it stays open and syncs with them until they renew it.
+            Err(PrismError::Locked(message)) => {
+                eprintln!("prism: replica: {message}; keeping its saved peers");
+                return Ok(0);
+            }
+            Err(err) => return Err(err),
+        };
         let mut added = 0;
         for contact in &contacts {
             // An old app contact (`tcp://127.0.0.1:9`): the apps dial, and

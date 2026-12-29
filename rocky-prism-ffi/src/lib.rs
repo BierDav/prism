@@ -76,6 +76,7 @@ impl From<PrismError> for ReplicaError {
             | PrismError::OldReplica(m)
             | PrismError::JoinUnfinished(m)
             | PrismError::HistoryFull(m)
+            | PrismError::Locked(m)
             | PrismError::BrokenReplica(m) => Self::Storage(m),
         }
     }

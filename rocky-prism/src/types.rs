@@ -36,6 +36,12 @@ pub enum PrismError {
     /// gives up the lease ([`crate::PrismClient::leader_ready`]).
     #[error("storage full: {0}")]
     HistoryFull(String),
+    /// This device's access ran out or was withdrawn ([`is_locked`]). The
+    /// replica is intact and stays open, but refuses reads, writes and its
+    /// status until a sync with an admin device renews the access. Nothing
+    /// retries it at once, and nothing joins again because of it.
+    #[error("locked until the next sync with an admin device: {0}")]
+    Locked(String),
 }
 
 /// Whether Rocky says this replica is inconsistent for good, so it has to be
@@ -54,6 +60,16 @@ pub enum PrismError {
 /// share), `Rejected` (a peer's rejected message too) or on message text.
 pub fn is_broken_replica(kind: &rocky_sdk::ErrorKind) -> bool {
     matches!(kind, rocky_sdk::ErrorKind::ReplicaDiverged)
+}
+
+/// Whether Rocky keeps this replica locked until a sync renews the device's
+/// access. Unlike `ErrorKind::Removed` this passes by itself, so it is neither
+/// a removed device nor a broken replica.
+pub fn is_locked(kind: &rocky_sdk::ErrorKind) -> bool {
+    matches!(
+        kind,
+        rocky_sdk::ErrorKind::CredentialsExpired | rocky_sdk::ErrorKind::CredentialsWithdrawn
+    )
 }
 
 /// What [`PrismError::BrokenReplica`] says.
@@ -84,6 +100,8 @@ impl From<rocky_sdk::Error> for PrismError {
             PrismError::JoinUnfinished(err.to_string())
         } else if matches!(err.kind(), rocky_sdk::ErrorKind::HistoryFull) {
             PrismError::HistoryFull(err.to_string())
+        } else if is_locked(err.kind()) {
+            PrismError::Locked(err.to_string())
         } else if err.retryable() {
             PrismError::Unavailable(err.to_string())
         } else {
@@ -128,9 +146,28 @@ mod broken_replica_tests {
             ErrorKind::HistoryFull,
             ErrorKind::Quota,
             ErrorKind::Removed,
+            ErrorKind::CredentialsExpired,
+            ErrorKind::CredentialsWithdrawn,
             ErrorKind::Remote { retryable: false },
         ] {
             assert!(!super::is_broken_replica(&kind), "{kind:?}");
+        }
+    }
+
+    /// Expired or withdrawn access waits for a sync. A removed device and a
+    /// superseded store don't come back that way.
+    #[test]
+    fn only_a_device_that_renews_its_access_is_locked() {
+        assert!(super::is_locked(&ErrorKind::CredentialsExpired));
+        assert!(super::is_locked(&ErrorKind::CredentialsWithdrawn));
+        for kind in [
+            ErrorKind::Removed,
+            ErrorKind::StoreSuperseded,
+            ErrorKind::ReplicaDiverged,
+            ErrorKind::Storage,
+            ErrorKind::Busy,
+        ] {
+            assert!(!super::is_locked(&kind), "{kind:?}");
         }
     }
 }

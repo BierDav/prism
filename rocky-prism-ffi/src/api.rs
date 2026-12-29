@@ -188,6 +188,9 @@ impl From<PrismError> for ApiError {
             PrismError::HistoryFull(m) => Self::unavailable(format!(
                 "The replica's history is full; writes resume once an admin seals and it catches up. ({m})"
             )),
+            PrismError::Locked(m) => Self::unavailable(format!(
+                "This device's access ran out; it works again after a sync with one of the hosts. ({m})"
+            )),
         }
     }
 }
