@@ -28,6 +28,7 @@ native libraries and assets differ.
   still produce unsigned APKs for enrollment.
 
 The release job uploads the four signed APKs and `overdub-<versionCode>.tar.gz`
+(Overdub's manifests and the UniFFI bindings for [live previews](client-updates.md#two-agents-on-one-device))
 to the `android-updates` GitHub release before replacing `updates.json`.
 Unsigned APKs for enrollment stay on `android-latest`. A patch replaces
 `overdub-<versionCode>.ovd` for one native release. A separate signing job
@@ -68,6 +69,6 @@ python3 -I android/build.py --overdub --version-code 101
 overdub inspect android/build/overdub/patch/android/update.ovd
 ```
 
-The [Overdub CLI](https://github.com/BierDav/overdub/releases/tag/v0.1.0-beta.5)
+The [Overdub CLI](https://github.com/BierDav/overdub/releases/tag/v0.1.0-beta.6)
 must match `gradle/overdub.settings.gradle.kts`. Overdub is experimental.
 The signed release APK remains the recovery path.
