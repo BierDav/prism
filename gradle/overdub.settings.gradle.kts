@@ -7,8 +7,8 @@ import java.util.zip.ZipInputStream
 // Only stable versions go to Maven Central. The digest pins the plugin, the
 // compiler and the runtime. Keep the CLI in .github/overdub-cli.sh at the
 // same version, because updates and manifests share one format.
-val version = "0.1.0-beta.5"
-val digest = "c29bace18d7c4d63765118e61f6d826fd729168fdfd65722714b9ec497e685fb"
+val version = "0.1.0-beta.6"
+val digest = "165528463c7583969e2b941462817ca721076e61c2b858c54c7794eb3fb157ec"
 val repository = gradle.gradleUserHomeDir.resolve("caches/overdub/$digest")
 if (!repository.isDirectory) {
     check(!gradle.startParameter.isOffline) { "Run Gradle online once to cache Overdub $version" }

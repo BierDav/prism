@@ -2,16 +2,21 @@
 """Start Overdub for this checkout and register its public key with the installed Prism app."""
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
+import urllib.error
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,62}")
 LINK = re.compile(r"overdub://dev/([0-9a-f]{64})")
+UPDATES = "https://github.com/BierDav/prism/releases/download/android-updates"
 
 
 def register_android(key, name):
@@ -22,6 +27,33 @@ def register_android(key, name):
     )
     if "registered=true" not in result.stdout:
         raise RuntimeError("Prism declined registration. Check adb access and update Prism to a version with Dev servers.")
+
+
+def installed_release():
+    """The release of the installed app if CI kept it, so nothing has to be built to compare with."""
+    package = subprocess.run(
+        ["adb", "shell", "dumpsys", "package", "at.quickme.prism"],
+        text=True, stdout=subprocess.PIPE, timeout=20, check=True,
+    ).stdout
+    version = re.search(r"versionCode=(\d+)", package)
+    if not version:
+        raise RuntimeError("Prism is not installed on this device.")
+    release = version.group(1)
+    kept = ROOT / "android/overdub" / release
+    if (kept / "android.manifest").is_file():
+        return release
+    try:
+        with urllib.request.urlopen(f"{UPDATES}/overdub-{release}.tar.gz", timeout=60) as archive:
+            kept.parent.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=kept.parent) as staging:
+                with tarfile.open(fileobj=archive, mode="r|gz") as files:
+                    files.extractall(Path(staging) / release, filter="data")
+                os.rename(Path(staging) / release, kept)
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+        return None  # a local build, or CI has deleted it
+    return release
 
 
 def register_mac(key, name):
@@ -51,22 +83,37 @@ def main():
         os.environ["ANDROID_SERIAL"] = args.serial
     target = "macosArm64" if args.mac else "android"
     os.environ["ORG_GRADLE_PROJECT_prism.target"] = target
-    # Overdub needs a local reference build and a key per checkout, even when
-    # the app on the device came from CI. Never install over that app.
-    module = "macos" if args.mac else "android"
-    installed = ROOT / module / "build/overdub/installed"
-    if not (ROOT / ".gradle/overdub/dev.key").is_file() or not all(
-        (installed / f"{target}.{suffix}").is_file() for suffix in ("manifest", "libraries")
-    ):
-        task = ":macos:compileKotlinMacosArm64" if args.mac else ":android:compileAndroidMain"
-        subprocess.run([ROOT / "gradlew", task], check=True)
-
     tools = ROOT / "build" / "prism-dev"
-    cli = tools / "overdub-cli/bin/overdub"
+    if not args.mac:
+        # An update has only Kotlin. Gradle takes this empty library instead of building Rocky for Android.
+        natives = tools / "natives"
+        (natives / "arm64-v8a").mkdir(parents=True, exist_ok=True)
+        (natives / "arm64-v8a/librocky_prism_ffi.so").touch()
+        os.environ["PRISM_ANDROID_NATIVES_CACHE"] = str(natives)
+    release = None if args.mac else installed_release()
+    if release:
+        print(f"The device runs {release}. Changes are compared with it.", flush=True)
+        bindings = ROOT / "android/overdub" / release / "bindings"
+        if bindings.is_dir():  # Without them, Gradle builds Rocky for this computer.
+            os.environ["PRISM_UNIFFI_BINDINGS"] = str(bindings)
+    else:
+        # Overdub needs a local reference build and a key per checkout, even when
+        # the app on the device came from CI. Never install over that app.
+        module = "macos" if args.mac else "android"
+        installed = ROOT / module / "build/overdub/installed"
+        if not (ROOT / ".gradle/overdub/dev.key").is_file() or not all(
+            (installed / f"{target}.{suffix}").is_file() for suffix in ("manifest", "libraries")
+        ):
+            task = ":macos:compileKotlinMacosArm64" if args.mac else ":android:compileAndroidMain"
+            subprocess.run([ROOT / "gradlew", task], check=True)
+    fetch = ROOT / ".github/overdub-cli.sh"
+    pinned = tools / hashlib.sha256(fetch.read_bytes()).hexdigest()[:12]
+    cli = pinned / "overdub-cli/bin/overdub"
     if not cli.exists():
-        tools.mkdir(parents=True, exist_ok=True)
-        subprocess.run([ROOT / ".github/overdub-cli.sh"], cwd=tools, check=True)
-    with subprocess.Popen([cli, "dev", "--target", target], stdout=subprocess.PIPE, text=True) as server:
+        pinned.mkdir(parents=True, exist_ok=True)
+        subprocess.run([fetch], cwd=pinned, check=True)
+    command = [cli, "dev", "--target", target] + (["--release", release] if release else [])
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as server:
         try:
             registered = False
             for line in server.stdout:
