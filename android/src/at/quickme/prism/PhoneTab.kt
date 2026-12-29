@@ -109,6 +109,7 @@ fun PhoneTab(padding: PaddingValues, onOverdub: () -> Unit) {
         Hotspot::listen to Hotspot::unlisten,
     )
     var released by remember { mutableIntStateOf(0) }
+    val modelPicks by Settings.modelPicks.collectAsStateWithLifecycle()
     val recordingsChanged by Recordings.changes.collectAsStateWithLifecycle()
     val s = remember(changes, released) {
         if (Sample.on(context)) {
@@ -159,7 +160,9 @@ fun PhoneTab(padding: PaddingValues, onOverdub: () -> Unit) {
         onCheckUpdates = { Updater.checkSoon(context) },
         onOverdub = onOverdub,
         onShell = { Shell.openSetup(context) },
-        models = { ModelsSection() },
+        models = modelsStatus(if (Sample.on(context)) Sample.MODELS.first() else remember(modelPicks) { Settings.assistantModel(context) },
+            remember(modelPicks) { Settings.speechModel(context) }),
+        onModels = { context.startActivity(ModelsActivity.intent(context)) },
         wakeWord = if (wake) wakeWordStatus(wakeOn, wakeListening, wakeSilenced, wakeYielding, wakeProblem) else null,
         onWakeWord = { context.startActivity(WakeWordActivity.intent(context)) },
         appActions = if (AppActions.supported) appActionsStatus(context, appActionsChanged) else null,
@@ -211,8 +214,9 @@ internal fun PhoneContent(
     /** Opens Overdub's page: updates without a new APK. */
     onOverdub: () -> Unit,
     onRelease: () -> Unit,
-    /** The Assistant section (ModelsSection). */
-    models: @Composable () -> Unit = {},
+    /** The picked models' line (ModelsActivity). */
+    models: Pair<Health, String> = Health.Off to "",
+    onModels: () -> Unit = {},
     /** The wake word's line (wake/), null where it doesn't run (a TV, the watch). */
     wakeWord: Pair<Health, String>? = null,
     onWakeWord: () -> Unit = {},
@@ -266,7 +270,16 @@ internal fun PhoneContent(
                 }
             }
         }
-        item { models() }
+        item { SectionHeader("Assistant", Modifier.padding(start = 4.dp, top = 8.dp)) }
+        item {
+            Panel {
+                StatusRow(PrismIcons.Prism, "Models", models.second, models.first) {
+                    FilledTonalIconButton(onClick = onModels) {
+                        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Models settings")
+                    }
+                }
+            }
+        }
         if (wakeWord != null) {
             item {
                 Panel {

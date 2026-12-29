@@ -7,7 +7,8 @@
 // down while the user is still talking. The phone ends an utterance after a
 // moment of quiet, and the transcript is there about a third of a second
 // later. If a session breaks (the gateway lost it, a piece failed), the whole
-// utterance goes up in one request instead. The assistant (Voice.kt) takes
+// utterance goes up in one request instead. The owner can have Gemini write it
+// down (Settings.speechModel); that one request is Claude's then too. The assistant (Voice.kt) takes
 // one utterance.
 //
 // The recognizer is told the names the owner is likely to say: the contacts,
@@ -143,6 +144,8 @@ internal class ClaudeVoice(
         fun closed()
     }
 
+    /** What writes it down: [ClaudeSpeech.MODEL] or [ClaudeSpeech.GEMINI]. */
+    private val model = Settings.speechModel(context)
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var recording = false
     @Volatile private var cancelled = false
@@ -360,8 +363,8 @@ internal class ClaudeVoice(
         }
         live?.flush(force = true, final = true)
         uploads.execute {
+            val streamed = live?.result
             val result = try {
-                val streamed = live?.result
                 Result.success(streamed ?: transcribe(whole, language, keyterms()).also { if (live != null) Log.i(TAG, "voice session lost, sent the utterance whole") })
             } catch (e: Exception) {
                 Log.w(TAG, "transcription failed", e)
@@ -369,7 +372,7 @@ internal class ClaudeVoice(
             }
             // Also what couldn't be written down: that is the speech worth having.
             if (archive != null && !cancelled) {
-                Recordings.dictation(context, archive.toByteArray(), rate, info, language, result.getOrDefault(""), if (audio == null) "phone" else "watch", endedMs)
+                Recordings.dictation(context, archive.toByteArray(), rate, info, language, if (streamed != null) model else ClaudeSpeech.MODEL, result.getOrDefault(""), if (audio == null) "phone" else "watch", endedMs)
             }
             post {
                 pending--
@@ -415,7 +418,7 @@ internal class ClaudeVoice(
                     if (!broken) {
                         val terms = if (n == 0) keyterms() else emptyList()
                         // The last piece's answer is the final transcript; earlier pieces show what was heard so far.
-                        val text = send(ClaudeSpeech.piece(pcm, id, n, final, language, terms), timed = final)
+                        val text = send(ClaudeSpeech.piece(pcm, id, n, final, language, terms, model), timed = final)
                         if (final) result = text
                         else if (text.isNotBlank()) post { events.partial(text.trim()) }
                     }
@@ -441,11 +444,11 @@ internal class ClaudeVoice(
         }
     }
 
-    /** The utterance [pcm] written down in one request. */
+    /** The utterance [pcm] written down in one request, by Claude's dictation. */
     private fun transcribe(pcm: ByteArray, language: String, keyterms: List<String>): String =
         request(ClaudeSpeech.body(pcm, language, keyterms), null, timed = true).first
 
-    /** One request to the gateway's claude-voice: the answer's text and the gateway's sticky cookie, if it set one. */
+    /** One request to the gateway: the answer's text and the gateway's sticky cookie, if it set one. */
     private fun request(body: String, cookie: String?, timed: Boolean): Pair<String, String?> {
         val key = Settings.assistantApiKey(context)
         if (key.isEmpty()) throw IOException("No gateway key (assistant_api_key).")
@@ -463,7 +466,7 @@ internal class ClaudeVoice(
             val code = conn.responseCode
             if (code != 200) {
                 val why = conn.errorStream?.use { it.readBytes().decodeToString() }.orEmpty()
-                Log.w(TAG, "claude-voice answered HTTP $code: ${why.take(300)}")
+                Log.w(TAG, "speech to text answered HTTP $code: ${why.take(300)}")
                 throw IOException(if (code == 503) "No Claude account is free to write it down." else "Claude's dictation failed (HTTP $code).")
             }
             val sticky = conn.headerFields["Set-Cookie"]?.firstOrNull { it.startsWith("cliproxy=") }?.substringBefore(';')

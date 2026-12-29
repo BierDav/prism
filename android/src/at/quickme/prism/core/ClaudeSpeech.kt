@@ -13,6 +13,9 @@
 // of quiet, and the last piece's answer is the transcript. If a session
 // breaks, the whole utterance goes in one request (body).
 //
+// The gateway's Gemini Free plugin takes the same requests as the model GEMINI
+// (Settings.speechModel). It writes down nothing before the last piece.
+//
 // What's here has no Android: the request, the WAV it carries and the
 // endpointing.
 
@@ -30,6 +33,9 @@ import kotlin.math.sqrt
 object ClaudeSpeech {
     /** The gateway's model for Claude's dictation. */
     const val MODEL = "claude-voice"
+
+    /** Google's speech to text, on the owner's Gemini Free accounts. */
+    const val GEMINI = "gcp/gemini-transcribe-1"
 
     const val SAMPLE_RATE = 16_000
 

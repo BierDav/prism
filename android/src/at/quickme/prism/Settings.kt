@@ -21,7 +21,10 @@ import android.content.RestrictionsManager
 import android.content.SharedPreferences
 import android.os.Bundle
 import android.util.Log
+import at.quickme.prism.core.ClaudeSpeech
 import at.quickme.prism.netbird.Netbird
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 
 object Settings {
     /** Every setting, as in res/xml/app_restrictions.xml. */
@@ -219,14 +222,18 @@ object Settings {
     @JvmStatic
     fun ferryToken(c: Context): String = get(c, "ferry_token")
 
-    /** The models the owner picks on the phone (Phone tab, ModelsSection): for the assistant's turns, and for text and icons. */
+    /** The models the owner picks on the phone (Phone tab → Models): for the assistant's turns, for text and icons, and for what is dictated. */
     const val MODEL_ASSISTANT = "assistant"
     const val MODEL_TEXT = "text"
+    const val MODEL_SPEECH = "speech"
+
+    /** Counts the picks. */
+    val modelPicks = MutableStateFlow(0)
 
     private fun models(c: Context): SharedPreferences =
         c.applicationContext.getSharedPreferences("models", Context.MODE_PRIVATE)
 
-    /** The model the owner picked on the phone for [role] (MODEL_ASSISTANT, MODEL_TEXT); "" when none. */
+    /** The model the owner picked on the phone for [role]; "" when none. */
     @JvmStatic
     fun pickedModel(c: Context, role: String): String = models(c).getString(role, null)?.trim().orEmpty()
 
@@ -235,6 +242,7 @@ object Settings {
     fun pickModel(c: Context, role: String, model: String?) {
         val now = model?.trim().orEmpty()
         models(c).edit().apply { if (now.isEmpty()) remove(role) else putString(role, now) }.apply()
+        modelPicks.update { it + 1 }
     }
 
     /**
@@ -253,6 +261,9 @@ object Settings {
      */
     @JvmStatic
     fun textModel(c: Context): String = pickedModel(c, MODEL_TEXT)
+
+    /** The model that writes down what is dictated: Claude's dictation unless Gemini is picked on the phone. */
+    fun speechModel(c: Context): String = pickedModel(c, MODEL_SPEECH).ifEmpty { ClaudeSpeech.MODEL }
 
     /**
      * The model that cleans up what is said to the assistant (Dictation.kt),

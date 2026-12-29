@@ -65,6 +65,8 @@ internal fun cleanupChecks() {
     check(wav[24].toInt() and 0xff == 0x80 && wav[25].toInt() == 0x3e && wav[22].toInt() == 1 && wav[34].toInt() == 16, "16 kHz mono 16-bit")
     val speech = ClaudeSpeech.body(pcm, "de", listOf("Alexander Bergmann", " "))
     check(speech.contains("\"model\":\"claude-voice\"") && speech.contains("\"language\":\"de\"") && speech.contains("\"keyterms\":[\"Alexander Bergmann\"]"), "the transcription request")
+    val piece = ClaudeSpeech.piece(pcm, "s", 1, true, "de", emptyList(), ClaudeSpeech.GEMINI)
+    check(piece.contains("\"model\":\"gcp/gemini-transcribe-1\"") && piece.contains("\"final\":true"), "a piece goes to the model that is picked")
     check(speech.contains("\"type\":\"input_audio\"") && speech.contains("\"format\":\"wav\"") && speech.contains("\"data\":\"UklGR"), "the audio part")
     check(ClaudeSpeech.dbfs(ByteArray(3200)) == -90.0 && ClaudeSpeech.dbfs(ByteArray(3200) { if (it % 2 == 1) 0x40 else 0 }) > -10, "loudness")
     // Gemini's level: against a noise floor that starts at 75 (an RMS of 75 sits at -2..10 dB's 0 dB).
