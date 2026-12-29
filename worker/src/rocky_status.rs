@@ -88,7 +88,8 @@ pub fn own_drops(
 
 /// A replica that lost a compaction race or must start again from a seal
 /// (`LostCompaction`, `SealRebootstrap`: reads are refused until it syncs
-/// with an admin), one line each.
+/// with an admin), or that may never write again (`StoreSuperseded`: it
+/// still reads and syncs, so nothing else shows it), one line each.
 pub fn replica_blockers(status: &DatabaseStatus) -> Vec<String> {
     let mut out = Vec::new();
     for blocker in status.blockers() {
@@ -99,6 +100,9 @@ pub fn replica_blockers(status: &DatabaseStatus) -> Vec<String> {
             rocky_sdk::BlockerKind::LostCompaction => out.push(
                 "the replica lost a compaction race and must start again from a seal".into(),
             ),
+            rocky_sdk::BlockerKind::StoreSuperseded { held, reported } => out.push(format!(
+                "Rocky refuses every write of this replica: it held {held} of the {reported} positions its peers have from it; re-enroll it with a new invitation"
+            )),
             _ => {}
         }
     }

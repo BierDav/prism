@@ -2018,6 +2018,10 @@ replica, which may be the one refusing writes. It fails while:
   own): for an hour after it was first reported, after which the host
   acknowledges it in Rocky so its alert ends;
 - the replica lost a compaction race or waits for a seal rebootstrap;
+- the replica held less of its own writes than its peers do, as after a
+  restored backup or once after a restart from a seal: it reads and syncs,
+  but Rocky refuses every write until the host is re-enrolled with a new
+  invitation. If it leads the mesh, move the lead first ("Mesh leadership");
 - the host could not register in the mesh for 20 minutes, as when its
   replica waits on frames no peer fills in ("storage busy … pending frames
   (Dependencies)"): the others no longer address it requests. A replica that
