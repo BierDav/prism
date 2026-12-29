@@ -107,9 +107,10 @@ A partial upload can leave objects without a row.
 
 ## Deployment
 
-Follow the [schema rollout](worker.md#schema-changes). Configure the serving
-host with a private path-style S3 endpoint, a bucket and the names of devices
-allowed to upload. For example, the corresponding worker configuration is
+Follow the [schema rollout](worker.md#schema-changes). Configure each
+[private host](prism-api.md#private-connections) with the same private
+path-style S3 endpoint, bucket and list of devices allowed to upload.
+Here is a sample host configuration.
 
 ```json
 {
@@ -122,8 +123,10 @@ allowed to upload. For example, the corresponding worker configuration is
 ```
 
 Set `PRISM_RECORDINGS_S3_KEY_ID_FILE` and `PRISM_RECORDINGS_S3_SECRET_FILE`
-on that host. Give the identity read and write access to this bucket only.
-The phone never receives S3 credentials. Forward both PUT routes over HTTPS.
+on each host. Give the identity read and write access to this bucket only.
+The phone never receives S3 credentials. Forward both PUT routes over NetBird
+HTTPS. The phone chooses one ready host for both PUTs and can choose another
+when the job retries.
 The server rejects uploads if the device or storage is unconfigured.
 
 There is no automatic expiration. The owner's continuous off-site mirror

@@ -141,7 +141,7 @@ object Settings {
     @JvmStatic
     fun t3Url(c: Context): String = get(c, "t3_url")
 
-    /** General API origin. Health data and recordings always go to the owner host. */
+    /** General API origin. Health data and recordings always use the trusted private hosts. */
     @JvmStatic
     fun prismUrl(c: Context): String = PrismHosts.origin(get(c, "prism_url"))
 

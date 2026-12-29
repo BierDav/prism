@@ -1,8 +1,8 @@
 // The owner's health data on its way to their ClickHouse (docs/health-data.md).
 // Off until they switch it on in HealthDataActivity, and only the kinds they
 // picked and allowed in Health Connect. A job reads what changed every hour
-// and sends it to the Prism workers (POST /v1/health-data/records), which
-// hold the ClickHouse password; the phone sends its upload token.
+// and sends it to a private Prism host (POST /v1/health-data/records), which
+// holds the ClickHouse password. The phone sends its upload token.
 //
 // Nothing of a record is logged, kept on the phone or put in an error: the
 // progress is tokens, times and counts, and failures are named by what
@@ -18,7 +18,6 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.SharedPreferences
 import android.net.ConnectivityManager
-import android.net.Uri
 import androidx.core.content.edit
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.permission.HealthPermission
@@ -89,9 +88,6 @@ internal object HealthExport {
     fun available(c: Context): Boolean =
         !Watch.on(c) && HealthConnectClient.getSdkStatus(c) == HealthConnectClient.SDK_AVAILABLE
 
-    /** Where it goes, for the page that asks for the owner's consent. */
-    fun destination(): String = Uri.parse(PrismHosts.OWNER).host.orEmpty()
-
     /** What Health Connect must allow for the owner's choices. */
     fun permissions(c: Context): Set<String> = buildSet {
         kinds(c).forEach { add(it.permission) }
@@ -160,9 +156,11 @@ internal object HealthExport {
         if (!enabled(c) || !available(c)) return true
         val token = Settings.uploadToken(c)
         val granted = granted(c)
+        // A history sync can send hundreds of batches. Probe once and reselect after a failure.
+        var host: String? = null
         val sync = HealthSync(
             HealthConnectStore(HealthConnectClient.getOrCreate(c)),
-            { rows -> send(c, token, rows) },
+            { rows -> send(host ?: PrismHosts.ready().also { host = it }, token, rows) },
             { progress(c, it) },
             { kind, progress -> save(c, kind, progress) },
         )
@@ -187,6 +185,7 @@ internal object HealthExport {
                 } catch (e: SecurityException) {
                     "${kind.label}: not allowed in Health Connect"
                 } catch (e: IOException) {
+                    host = null
                     again = true
                     "Prism can't be reached, trying again"
                 } catch (e: Exception) {
@@ -200,9 +199,9 @@ internal object HealthExport {
         return !again
     }
 
-    private suspend fun send(c: Context, token: String, rows: JsonObject) {
+    private suspend fun send(host: String, token: String, rows: JsonObject) {
         try {
-            Http.request("POST", PrismHosts.OWNER + PATH, rows.toString(), mapOf("Authorization" to "Bearer $token"))
+            Http.request("POST", host + PATH, rows.toString(), mapOf("Authorization" to "Bearer $token"))
         } catch (e: HttpException) {
             // Only the status: these the owner has to settle, the rest passes.
             throw when (e.status) {

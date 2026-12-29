@@ -18,6 +18,8 @@ internal object PrismHosts {
         "https://david-tp.netbird.cloud:7414",
     )
 
+    val destinations = peers.joinToString { it.substringAfter("://").substringBefore('.') }
+
     fun isPrivate(url: String): Boolean = peers.any { url.startsWith("$it/") }
 
     // Older enrollments stored the default explicitly. No re-enrollment needed.
@@ -32,13 +34,14 @@ internal object PrismHosts {
     fun telemetry(configured: String): String =
         configured.takeUnless { it.isBlank() || retired(it) } ?: "https://telemetry.quickme.at/write"
 
-    suspend fun forTool(base: String, tool: String?): String =
-        if (tool == "health_query" || tool == "health_overview") OWNER else ready(base)
+    private suspend fun probeHost(peer: String) = Http.get("$peer/v1/health")
+
+    // A custom API origin must never receive health queries.
+    suspend fun forTool(base: String, tool: String?, probe: suspend (String) -> String = ::probeHost): String =
+        if (tool == "health_query" || tool == "health_overview") ready(probe = probe) else ready(base, probe)
 
     /** Select before sending any credentials or body. Never replay a write on a second host. */
-    suspend fun ready(base: String, probe: suspend (String) -> String = {
-        Http.get("$it/v1/health")
-    }): String {
+    suspend fun ready(base: String = OWNER, probe: suspend (String) -> String = ::probeHost): String {
         if (base != OWNER) return base
         for (peer in peers) {
             val ok = try {
