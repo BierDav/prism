@@ -5,5 +5,5 @@ plugins {
     id("com.android.kotlin.multiplatform.library") version "9.5.3" apply false
     id("com.android.application") version "9.5.3" apply false
     id("com.android.library") version "9.5.3" apply false
-    id("at.quickme.overdub") version "0.1.0-beta.5" apply false
+    id("at.quickme.overdub") version "0.1.0-beta.6" apply false
 }

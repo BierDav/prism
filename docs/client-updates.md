@@ -73,7 +73,11 @@ own pending update and rollback history.
 
 Release and debug builds both support live previews. Keep the signed app
 installed. In each checkout, start a server with access to the device.
-The launcher prepares Overdub's local reference build if needed.
+On Android the launcher downloads what CI kept of the installed version and
+compares the checkout with that, so neither the app nor Rocky is built first.
+After Prism updates itself on the device, start the launcher again. CI keeps
+the last two versions. For any other build, and on a Mac, the launcher
+prepares a local reference build.
 
 ```sh
 # In the first checkout
@@ -97,8 +101,7 @@ time. Take a snapshot before switching to keep a particular revision
 available while both agents continue editing.
 
 Overdub's [parallel scenes](https://github.com/BierDav/overdub/blob/ba6712425179193f8ac70ba80f86fa7c83b825eb/docs/agent-tools.md)
-run separate desktop fixtures. They landed after Prism's pinned beta.5.
-The picker controls the app on the device.
+run separate desktop fixtures. The picker controls the app on the device.
 
 On a Mac run `scripts/prism-dev.py --mac --name voice-tuning`. The installed
 app imports keys from the owner's private Prism application support directory.

@@ -36,6 +36,9 @@ private val isMac = System.getProperty("os.name").startsWith("Mac")
  * build of the same Rust sources: when both are there they are used and cargo doesn't run; otherwise the ones cargo
  * builds are put there too. Whoever sets it keys the directory by everything they are built from
  * (.github/workflows/android.yaml).
+ *
+ * With `PRISM_UNIFFI_BINDINGS` set (scripts/prism-dev.py), the Kotlin for Android comes from that directory and
+ * nothing else is written: a live preview runs against the library in the installed app, whatever the Rust here says.
  */
 fun generateBindings(
     workspace: String,
@@ -50,6 +53,11 @@ fun generateBindings(
     jvmResources: Path,
     defFile: Path,
 ) {
+    System.getenv("PRISM_UNIFFI_BINDINGS")?.takeIf { it.isNotBlank() }?.let(::Path)?.let { released ->
+        syncTree(released / "common", commonSources)
+        syncTree(released / "jvm", jvmSources)
+        return
+    }
     val root = Path(workspace)
     val dylibName = if (isMac) "lib$library.dylib" else "lib$library.so"
     // The Mac also needs the static library, so it always builds.
