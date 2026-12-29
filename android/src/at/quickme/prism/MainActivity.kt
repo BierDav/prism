@@ -21,10 +21,12 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -169,6 +171,10 @@ private fun Home(
     val subscriptions = remember { SubscriptionsState() }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    // Keyed: values saved in one composable share a key and come back by order, so after an
+    // Overdub reload [nav] could be handed one of these.
+    var isOwnerOpen by key("owner") { rememberSaveable { mutableStateOf(false) } }
+    val screens = key("screens") { rememberSaveableStateHolder() }
 
     LaunchedEffect(request) {
         when (request) {
@@ -176,6 +182,7 @@ private fun Home(
             is Route.AlertDetail -> nav.openAlert(request.id)
             null -> return@LaunchedEffect
         }
+        isOwnerOpen = false
         onRequestDone()
     }
 
@@ -203,27 +210,35 @@ private fun Home(
         }
     }
 
-    HomeScaffold(
-        nav, alerts, questions,
-        subscriptions = subscriptions,
-        snackbar = snackbar,
-        tabContent = { t, padding ->
-            val show: (String) -> Unit = { text -> scope.launch { snackbar.showSnackbar(text) } }
-            when (t) {
-                Tab.Alerts -> AlertsTab(
-                    alerts, padding, show, onOpen = nav::openAlert, selected = nav.alert,
-                    notifications = subscriptions.list,
-                    onDismiss = { ids -> scope.launch { subscriptions.dismiss(context, ids, show) } },
-                    onDecide = { approve, dismiss -> scope.launch { subscriptions.decide(context, approve, dismiss, show) } },
-                )
-                Tab.Machines -> {
-                    MachinesPoll(machines)
-                    MachinesTab(machines, padding)
+    // The page instead of the tabs, whose state waits (as in OverdubFrame). Not a Route:
+    // an Overdub update can't add an entry to Navigation 3.
+    if (isOwnerOpen) {
+        DeviceOwnerScreen(onBack = { isOwnerOpen = false })
+        return
+    }
+    screens.SaveableStateProvider("home") {
+        HomeScaffold(
+            nav, alerts, questions,
+            subscriptions = subscriptions,
+            snackbar = snackbar,
+            tabContent = { t, padding ->
+                val show: (String) -> Unit = { text -> scope.launch { snackbar.showSnackbar(text) } }
+                when (t) {
+                    Tab.Alerts -> AlertsTab(
+                        alerts, padding, show, onOpen = nav::openAlert, selected = nav.alert,
+                        notifications = subscriptions.list,
+                        onDismiss = { ids -> scope.launch { subscriptions.dismiss(context, ids, show) } },
+                        onDecide = { approve, dismiss -> scope.launch { subscriptions.decide(context, approve, dismiss, show) } },
+                    )
+                    Tab.Machines -> {
+                        MachinesPoll(machines)
+                        MachinesTab(machines, padding)
+                    }
+                    Tab.Subscriptions -> SubscriptionsTab(subscriptions, padding, show)
+                    Tab.Phone -> PhoneTab(padding, onOverdub, onOwner = { isOwnerOpen = true })
                 }
-                Tab.Subscriptions -> SubscriptionsTab(subscriptions, padding, show)
-                Tab.Phone -> PhoneTab(padding, onOverdub)
-            }
-        },
-        alertContent = { id -> AlertScreen(id, onBack = nav::back) },
-    )
+            },
+            alertContent = { id -> AlertScreen(id, onBack = nav::back) },
+        )
+    }
 }

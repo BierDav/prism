@@ -85,7 +85,7 @@ Steps:
      `manifests/cliproxy/admin-access.yaml` and in shizuku-bootstrap's
      config (the phone's address and its policies).
 7. Open Prism. Its replica opens and syncs (the Phone tab shows "replica
-   open"), and the main screen shows "Owner: Prism is the Device Owner". "Check for updates" says "up to date".
+   open"), and under Device it shows "Owner: Prism is the Device Owner".
 8. Shell access (`android/shizuku/README.md`), once; a reset phone no longer
    trusts the hosts' adb key, and until it is paired again
    `phone-adb status` says the phone has no transport:
@@ -173,6 +173,6 @@ sends its battery metrics to the phone.
 
 ## Giving the role up
 
-The main screen's "Release device owner…" ends the role for good. After
+"Release…" under Phone tab › Owner ends the role for good. After
 that, Prism is an ordinary app: updates need a tap, and it can be
 uninstalled. Only another enrollment brings the role back.

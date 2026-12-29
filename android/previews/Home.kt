@@ -88,7 +88,7 @@ private fun SampleTab(
         )
         Tab.Phone -> PhoneContent(
             padding, remember { Sample.phoneStatus("vps-falkenstein") }, "1.0 (1)",
-            onNetbird = {}, onCheckUpdates = {}, onOverdub = {}, onRelease = {},
+            onNetbird = {}, onOverdub = {}, onOwner = {},
             models = modelsStatus("claude-opus-5-5(low)", ClaudeSpeech.MODEL),
         )
     }
