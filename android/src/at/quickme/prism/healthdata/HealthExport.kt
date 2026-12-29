@@ -23,6 +23,7 @@ import androidx.core.content.edit
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.permission.HealthPermission
 import at.quickme.prism.Settings
+import at.quickme.prism.assistant.PrismHosts
 import at.quickme.prism.assistant.Http
 import at.quickme.prism.assistant.HttpException
 import at.quickme.prism.jobThread
@@ -89,7 +90,7 @@ internal object HealthExport {
         !Watch.on(c) && HealthConnectClient.getSdkStatus(c) == HealthConnectClient.SDK_AVAILABLE
 
     /** Where it goes, for the page that asks for the owner's consent. */
-    fun destination(c: Context): String = Uri.parse(Settings.prismUrl(c)).host.orEmpty()
+    fun destination(): String = Uri.parse(PrismHosts.OWNER).host.orEmpty()
 
     /** What Health Connect must allow for the owner's choices. */
     fun permissions(c: Context): Set<String> = buildSet {
@@ -201,7 +202,7 @@ internal object HealthExport {
 
     private suspend fun send(c: Context, token: String, rows: JsonObject) {
         try {
-            Http.request("POST", Settings.prismUrl(c).trimEnd('/') + PATH, rows.toString(), mapOf("Authorization" to "Bearer $token"))
+            Http.request("POST", PrismHosts.OWNER + PATH, rows.toString(), mapOf("Authorization" to "Bearer $token"))
         } catch (e: HttpException) {
             // Only the status: these the owner has to settle, the rest passes.
             throw when (e.status) {

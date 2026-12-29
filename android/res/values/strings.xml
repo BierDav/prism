@@ -6,8 +6,8 @@
     <string name="relay_token_about">This phone\'s access token on the relay</string>
     <string name="t3_url">T3 Code URL</string>
     <string name="t3_url_about">T3 Code\'s web app, for Open in T3</string>
-    <string name="prism_url">Prism update URL</string>
-    <string name="prism_url_about">Where the app updates from (default https://prism.quickme.at)</string>
+    <string name="prism_url">Prism API URL</string>
+    <string name="prism_url_about">Optional private HTTPS endpoint. By default Prism uses NetBird.</string>
     <string name="rocky_provisioning">Rocky provisioning</string>
     <string name="rocky_provisioning_about">This phone\'s provisioning for its replica of Prism\'s database (prism-device-v1:…)</string>
     <string name="rocky_peers">Rocky peers</string>
@@ -17,7 +17,7 @@
     <string name="watch_name">Watch name</string>
     <string name="watch_name_about">The paired watch\'s name for Prism: its questions\' device and its metrics (default david-watch)</string>
     <string name="telemetry_url">Telemetry URL</string>
-    <string name="telemetry_url_about">Prometheus remote write endpoint (default: the Prism URL + /v1/telemetry/write)</string>
+    <string name="telemetry_url_about">Prometheus remote write endpoint (default https://telemetry.quickme.at/write)</string>
     <string name="background_restricted">Apps restricted in the background</string>
     <string name="background_restricted_about">Package names (comma or line separated) that never run in the background; unset: com.google.android.gm,com.google.android.apps.weather</string>
     <string name="background_charging_only">Apps in the background only while charging</string>

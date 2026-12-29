@@ -1,10 +1,4 @@
-# Deployed by Argo CD (apps/prism.yaml in selfhosted-platform) into the
-# monitoring namespace: the prism workers (worker.yaml). The worker workflow
-# (.github/workflows/worker.yaml) pins the image below (name and digest). The
-# prism-config ConfigMap (endpoints, machines, devices, default model) lives
-# in selfhosted-platform's manifests/alerting; the prism-worker,
-# prism-events, prism-push, prism-alerts, prism-text-generation,
-# prism-telemetry and alerting-t3 Sealed Secrets in its manifests/secrets.
+# Retired deployment. CI still records the worker image digest here.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:

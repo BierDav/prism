@@ -40,6 +40,8 @@ object Http {
         }
     }
 
+    private val meshClient by lazy { client.config { followRedirects = false } }
+
     /** [method] on [url] with a JSON [body] and [headers]; the answer's text. */
     suspend fun request(
         method: String,
@@ -64,7 +66,8 @@ object Http {
         val contentTypeHeader = headers.entries.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }?.value
         val hasAccept = headers.keys.any { it.equals("Accept", ignoreCase = true) }
         val hasUserAgent = headers.keys.any { it.equals("User-Agent", ignoreCase = true) }
-        val response = client.request(url) {
+        val transport = if (PrismHosts.isPrivate(url)) meshClient else client
+        val response = transport.request(url) {
             this.method = HttpMethod.parse(method)
             timeout {
                 connectTimeoutMillis = connectMs.toLong()

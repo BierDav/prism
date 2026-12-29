@@ -52,7 +52,7 @@ data class PrismResponse(val status: Int, val body: String)
  * Prism's API (docs/prism-api.md). The apps get theirs from their replica
  * ([PrismReplica.client]), whose [transport] answers every call on the
  * device; with the default transport it calls a server at [base] (e.g.
- * https://prism.quickme.at, a trailing /v1 is dropped) with [token] as the
+ * http://127.0.0.1:7412, a trailing /v1 is dropped) with [token] as the
  * bearer token. Every call throws [PrismError].
  */
 class PrismClient(base: String, private val token: () -> String?, private val transport: PrismTransport) {
@@ -60,9 +60,13 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
 
     private val origin = base.trimEnd('/').removeSuffix("/v1")
 
-    /** GET /v1/health: the server is up. Never throws. */
-    suspend fun healthy(): Boolean = try {
-        decode(send("GET", "/v1/health", null, authorized = false), JsonObject.serializer())["ok"]
+    suspend fun healthy(): Boolean = checkHealth("/v1/health")
+
+    /** Ask the local replica whether any registered Prism host is ready. */
+    suspend fun meshReachable(): Boolean = checkHealth("/v1/mesh/health")
+
+    private suspend fun checkHealth(path: String): Boolean = try {
+        decode(send("GET", path, null, authorized = false), JsonObject.serializer())["ok"]
             ?.jsonPrimitive?.booleanOrNull == true
     } catch (e: CancellationException) {
         throw e

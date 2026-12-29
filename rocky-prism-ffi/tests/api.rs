@@ -635,6 +635,9 @@ async fn bad_requests_get_the_servers_errors() {
     assert_eq!(response.status, 400);
     let (status, body) = call(&replica, "GET", "/v1/health", None).await;
     assert_eq!((status, body), (200, json!({"ok": true})));
+    // The local API still answers when this device has no mesh peers.
+    let (status, body) = call(&replica, "GET", "/v1/mesh/health", None).await;
+    assert_eq!((status, body), (200, json!({"ok": false})));
     // T3 owns placement profiles now: the phone's placement API is gone.
     let (status, _) = call(&replica, "GET", "/v1/placement", None).await;
     assert_eq!(status, 404);

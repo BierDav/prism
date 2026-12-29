@@ -249,6 +249,9 @@ private suspend fun clientTests() {
     check(anonymous is PrismError && anonymous.unauthorized && sent.size == before) { "no token, no request: $anonymous" }
     answer = PrismResponse(200, """{"ok":true}""")
     check(client.healthy())
+    check(client.meshReachable() && sent.last().path == "/v1/mesh/health")
+    answer = PrismResponse(200, """{"ok":false}""")
+    check(!client.meshReachable())
 
     token = "prism_t"
     answer = PrismResponse(200, """{"model":{"model":"m"},"reasoning":null}""")

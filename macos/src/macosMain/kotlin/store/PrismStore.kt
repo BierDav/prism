@@ -25,11 +25,9 @@ import at.quickme.prism.mac.Notifications
 import at.quickme.prism.mac.PresenceMonitor
 import at.quickme.prism.mac.Problem
 import at.quickme.prism.mac.epochNow
-import at.quickme.prism.mac.http
 import at.quickme.prism.mac.log
 import at.quickme.prism.mac.mainScope
 import at.quickme.prism.mac.text
-import at.quickme.prism.mac.url
 import at.quickme.prism.shared.Agent
 import at.quickme.prism.shared.Alert
 import at.quickme.prism.shared.AlertGroup
@@ -48,7 +46,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.serialization.Serializable
 
 sealed interface Connection {
     data object NotConfigured : Connection
@@ -130,12 +127,6 @@ class PrismStore(private val config: Config) {
         Notifications.askPermission()
         if (isApp) {
             push = Push(config, this).also { it.start() }
-            mainScope.launch {
-                while (true) {
-                    checkServerHealth()
-                    delay(30_000)
-                }
-            }
         }
         // A backstop for lost pushes and syncs; the list is local.
         mainScope.launch {
@@ -167,9 +158,15 @@ class PrismStore(private val config: Config) {
         Files.makePrivateDirectory(Files.replica)
         val replica = PrismReplica.openProvisioned(Files.replica, provisioning, peers, clusterMachine)
         this.replica = replica
-        val client = replica.client(config.host, waitSeconds = 20, prismUrl = PRISM_URL)
+        val client = replica.client(config.host, waitSeconds = 20)
         this.client = client
         log("replica open, syncing with ${peers.size} peer(s)")
+        if (isApp) mainScope.launch {
+            while (true) {
+                checkServerHealth()
+                delay(30_000)
+            }
+        }
         if (isApp && config.host.isNotEmpty()) PresenceMonitor(client::reportPresence).start()
         refresh()
         replica.changes(SHOWN_TABLES).collect { refresh() }
@@ -190,23 +187,13 @@ class PrismStore(private val config: Config) {
         }
     }
 
-    @Serializable
-    private class Health(val ok: Boolean)
-
-    /**
-     * Probes the public API independently of the local replica and relay. It takes two failed probes
-     * to report an outage, because a network change is often shorter.
-     */
+    /** Two failed rounds avoid reporting a brief network change as an outage. */
     suspend fun checkServerHealth() {
-        if (!isStarted || isCheckingHealth) return
+        val current = client ?: return
+        if (isCheckingHealth) return
         isCheckingHealth = true
         val isReachable = try {
-            val answer = http("GET", url("$PRISM_URL/v1/health")!!, mapOf("Cache-Control" to "no-cache"), timeoutSeconds = 5)
-            answer.status == 200 && PrismClient.json.decodeFromString<Health>(answer.body.decodeToString()).ok
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            false
+            current.meshReachable()
         } finally {
             isCheckingHealth = false
         }
@@ -217,8 +204,8 @@ class PrismStore(private val config: Config) {
         } else if (serverHealth != ServerHealth.UNAVAILABLE && ++failedChecks >= 2) {
             serverHealth = ServerHealth.UNAVAILABLE
             Notifications.show(
-                id = OUTAGE, title = "Prism server unreachable", thread = "prism", hasSound = true,
-                body = "This Mac could not reach prism.quickme.at. New alerts may be late; this Mac sends fixes and agents to T3 directly.",
+                id = OUTAGE, title = "No Prism host reachable", thread = "prism", hasSound = true,
+                body = "This Mac could not reach any Prism host. New alerts may be late and requests will wait for a connection.",
             )
         }
     }
@@ -354,7 +341,6 @@ class PrismStore(private val config: Config) {
     }
 
     private companion object {
-        const val PRISM_URL = "https://prism.quickme.at"
         const val OUTAGE = "prism-server-unreachable"
 
         /** The replica's tables that the popout shows (rocky-prism's schema). */

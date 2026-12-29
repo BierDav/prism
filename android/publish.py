@@ -2,12 +2,12 @@
 """Publishes Prism for Android on the Prism server, where the phone updates
 itself and its settings from (docs/prism-api.md, "The Android app").
 
-  android-publish --url https://prism.quickme.at --token-file F
+  android-publish --url http://127.0.0.1:7412 --token-file F
                   [--apk UNSIGNED.apk --version-code N --version-name NAME
                    | --release URL | --dist DIR]
                   --keystore KS.p12 --keystore-password-file F
                   [--device NAME [--setting KEY=VALUE]... [--setting-file KEY=FILE]...]
-  android-publish --settings-only --url https://prism.quickme.at --token-file F
+  android-publish --settings-only --url http://127.0.0.1:7412 --token-file F
                   --device NAME [--setting KEY=VALUE]... [--setting-file KEY=FILE]...
 
 The APKs come from --apk, from a GitHub release CI published them to
