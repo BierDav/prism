@@ -8,7 +8,6 @@ import android.content.Intent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
@@ -19,13 +18,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExposedDropdownMenu
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -34,7 +31,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -99,7 +95,7 @@ internal fun hotspotStatus(c: Context): Pair<Health, String> = when {
 }
 
 @Composable
-fun PhoneTab(padding: PaddingValues, onOverdub: () -> Unit) {
+fun PhoneTab(padding: PaddingValues, onOverdub: () -> Unit, onOwner: () -> Unit) {
     val context = LocalContext.current
     val changes = rememberChanges(
         PrismPush::listen to PrismPush::unlisten,
@@ -108,10 +104,9 @@ fun PhoneTab(padding: PaddingValues, onOverdub: () -> Unit) {
         Shell::listen to Shell::unlisten,
         Hotspot::listen to Hotspot::unlisten,
     )
-    var released by remember { mutableIntStateOf(0) }
     val modelPicks by Settings.modelPicks.collectAsStateWithLifecycle()
     val recordingsChanged by Recordings.changes.collectAsStateWithLifecycle()
-    val s = remember(changes, released) {
+    val s = remember(changes) {
         if (Sample.on(context)) {
             Sample.phoneStatus("vps-falkenstein")
         } else {
@@ -157,8 +152,8 @@ fun PhoneTab(padding: PaddingValues, onOverdub: () -> Unit) {
         onEditExcludedApps = { editingExcludedApps = true },
         onNetbird = { context.startActivity(NetbirdActivity.intent(context)) },
         onHotspot = { context.startActivity(HotspotActivity.intent(context)) },
-        onCheckUpdates = { Updater.checkSoon(context) },
         onOverdub = onOverdub,
+        onOwner = onOwner,
         onShell = { Shell.openSetup(context) },
         models = modelsStatus(if (Sample.on(context)) Sample.MODELS.first() else remember(modelPicks) { Settings.assistantModel(context) },
             remember(modelPicks) { Settings.speechModel(context) }),
@@ -171,10 +166,6 @@ fun PhoneTab(padding: PaddingValues, onOverdub: () -> Unit) {
         onHealthData = { context.startActivity(HealthDataActivity.intent(context)) },
         recordings = if (Sample.on(context)) null else remember(recordingsChanged) { Recordings.status(context) },
         onRecordings = { context.startActivity(RecordingsActivity.intent(context)) },
-        onRelease = {
-            if (!Sample.on(context)) Dpc.release(context)
-            released++
-        },
     )
     if (editingExcludedApps) {
         ScreenExclusionsDialog(
@@ -210,10 +201,10 @@ internal fun PhoneContent(
     s: PhoneStatus,
     version: String,
     onNetbird: () -> Unit,
-    onCheckUpdates: () -> Unit,
     /** Opens Overdub's page: updates without a new APK. */
     onOverdub: () -> Unit,
-    onRelease: () -> Unit,
+    /** Opens the Device Owner page. */
+    onOwner: () -> Unit,
     /** The picked models' line (ModelsActivity). */
     models: Pair<Health, String> = Health.Off to "",
     onModels: () -> Unit = {},
@@ -234,7 +225,6 @@ internal fun PhoneContent(
     excludedAppsCount: Int = ScreenExclusions.DEFAULT_PACKAGES.size,
     onEditExcludedApps: (() -> Unit)? = null,
 ) {
-    var confirmRelease by remember { mutableStateOf(false) }
     LazyColumn(
         // Below the top bar, not under it: D-pad focus moves down from the bar's buttons
         // only into what lies wholly below them (the list counts as one block).
@@ -331,7 +321,11 @@ internal fun PhoneContent(
                     PrismIcons.ShieldLock, "Owner",
                     if (s.owner) "Prism is the Device Owner" else "Not the Device Owner: updates need a tap",
                     if (s.owner) Health.Good else Health.Off,
-                )
+                ) {
+                    FilledTonalIconButton(onClick = onOwner) {
+                        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Device Owner")
+                    }
+                }
                 if (onEditExcludedApps != null) {
                     StatusRow(
                         PrismIcons.ShieldLock, "Screen privacy",
@@ -352,28 +346,9 @@ internal fun PhoneContent(
                         Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Overdub")
                     }
                 }
-                Row(Modifier.padding(start = 60.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilledTonalButton(onClick = onCheckUpdates, shapes = ButtonDefaults.shapes()) {
-                        Text("Check for updates")
-                    }
-                    if (s.owner) {
-                        TextButton(onClick = { confirmRelease = true }, shapes = ButtonDefaults.shapes()) {
-                            Text("Release…", color = MaterialTheme.colorScheme.error)
-                        }
-                    }
-                }
                 Text("Version $version", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-    }
-    if (confirmRelease) {
-        ReleaseOwnerDialog(
-            onRelease = {
-                confirmRelease = false
-                onRelease()
-            },
-            onDismiss = { confirmRelease = false },
-        )
     }
 }
 
@@ -531,23 +506,3 @@ private fun netbirdSummary(s: PhoneStatus): String {
 
 /** A peer's NetBird name without the network's domain: david-server.netbird.cloud → david-server. */
 private fun peerName(fqdn: String): String = fqdn.substringBefore('.')
-
-/** Gives up the Device Owner role for good, after a clear warning. */
-@Composable
-private fun ReleaseOwnerDialog(onRelease: () -> Unit, onDismiss: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        icon = { Icon(PrismIcons.ShieldLock, null) },
-        title = { Text("Release device owner?") },
-        text = {
-            Text(
-                "Prism stops being this phone's Device Owner for good: updates then need a tap, and Prism can be " +
-                    "uninstalled. Only a factory reset and a new enrollment bring the role back.",
-            )
-        },
-        confirmButton = {
-            TextButton(onClick = onRelease) { Text("Release", color = MaterialTheme.colorScheme.error) }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
-}
