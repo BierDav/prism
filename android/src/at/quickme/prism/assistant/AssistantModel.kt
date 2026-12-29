@@ -1,5 +1,5 @@
 // The model the overlay's assistant asks (Harness's Gateway.model): the one
-// picked on the Phone tab (ModelsSection), else the published
+// picked on the Phone tab (ModelsActivity), else the published
 // assistant_model (Settings.assistantModel). Without one there is no model, and the
 // assistant doesn't run: it says so (Problems.NO_MODEL) instead of asking a
 // model nobody chose. (It once took the best model of a Prism placement

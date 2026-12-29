@@ -20,7 +20,6 @@ import androidx.core.content.edit
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.Http
 import at.quickme.prism.assistant.HttpException
-import at.quickme.prism.core.ClaudeSpeech
 import at.quickme.prism.core.MicInfo
 import at.quickme.prism.jobThread
 import at.quickme.prism.ui.Health
@@ -84,7 +83,7 @@ internal object Recordings {
      */
     fun dictation(
         c: Context, pcm: ByteArray, rate: Int, mic: MicInfo?,
-        language: String, text: String, source: String, endedMs: Long,
+        language: String, model: String, text: String, source: String, endedMs: Long,
     ) {
         if (pcm.size < 2) return
         val app = c.applicationContext
@@ -103,7 +102,7 @@ internal object Recordings {
                     kind = "dictation", source = source, startedMs = startedMs, durationMs = maxOf(1, samples.size * 1_000L / rate),
                     channels = listOf("owner"), sampleRate = rate,
                     capture = mic?.capture ?: "voice_recognition", input = mic?.input.orEmpty(), deviceRate = mic?.deviceRate ?: 0,
-                    language = language, model = ClaudeSpeech.MODEL,
+                    language = language, model = model,
                     said = if (text.isBlank()) emptyList() else listOf(SaidLine("owner", text.trim())),
                 ))
             } catch (e: Exception) {

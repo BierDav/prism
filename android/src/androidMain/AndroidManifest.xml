@@ -321,6 +321,13 @@
             </intent-filter>
         </activity-alias>
 
+        <!-- Which models write down, answer and draft. -->
+        <activity
+            android:name=".ModelsActivity"
+            android:exported="false"
+            android:label="Models"
+            android:launchMode="singleTop" />
+
         <!-- What becomes of dictations and Live conversations (recordings/). -->
         <activity
             android:name=".recordings.RecordingsActivity"
