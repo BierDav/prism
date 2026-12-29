@@ -180,7 +180,9 @@ with Prism the assistant, no model is loaded on the chip.
 ## No gap between the word and the dictation
 
 The service shares what it records (`WakeWord.audio`,
-`core/MicShare.kt`): it keeps the last 10 seconds of the mic in a ring, and
+`core/MicShare.kt`): it keeps the last 10 seconds of the mic in a ring, at
+48 kHz for the [recordings](recordings.md) (the model and the recognizer get
+16 kHz of it, `core/Narrow.kt`), and
 the assistant's dictation (`ClaudeVoice`, with the gateway's key) reads from
 that ring instead of opening the mic a second time. After "Sarah" the
 dictation starts where the word ended, so "Sarah, what's on today?" said

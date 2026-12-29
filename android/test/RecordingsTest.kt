@@ -3,11 +3,11 @@
 
 package at.quickme.prism
 
+import at.quickme.prism.core.Narrow
 import at.quickme.prism.recordings.FlacHeader
 import at.quickme.prism.recordings.RecordingInfo
 import at.quickme.prism.recordings.SaidLine
 import at.quickme.prism.recordings.SaidLines
-import at.quickme.prism.recordings.Spliced
 import at.quickme.prism.recordings.ToRate
 import at.quickme.prism.recordings.TwoTracks
 import at.quickme.prism.recordings.uploadRecording
@@ -20,13 +20,11 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
-import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -101,7 +99,9 @@ class RecordingsTest {
 
     @Test fun wideAudioIsTheSameToneAndNothingElse() {
         for ((from, hz) in listOf(16_000 to 440.0, 16_000 to 5_000.0, 24_000 to 8_000.0)) {
-            val off = off(tone(hz, 48_000, 500), ToRate.whole(tone(hz, from, 500), from, 48_000))
+            // It comes out 16 samples late.
+            val wide = ToRate(from, 48_000).of(tone(hz, from, 500) + ShortArray(16)).drop(16 * (48_000 / from)).toShortArray()
+            val off = off(tone(hz, 48_000, 500), wide)
             assertTrue(off < 0.01, "$from Hz, $hz: $off")
         }
         assertContentEquals(shortArrayOf(1, 2), ToRate(48_000, 48_000).of(shortArrayOf(1, 2)))
@@ -115,47 +115,20 @@ class RecordingsTest {
         assertEquals(ToRate(24_000, 48_000).of(pcm).toList(), joined)
     }
 
-    /** Something like speech: noise that swells and fades, at 48 kHz. */
-    private fun speech(ms: Int): ShortArray {
-        val random = Random(7)
-        var smooth = 0.0
-        return ShortArray(48 * ms) {
-            smooth += (random.nextDouble(-1.0, 1.0) - smooth) * 0.3
-            (smooth * 12_000 * (0.2 + abs(sin(it / 9_000.0)))).toInt().toShort()
+    @Test fun theRecognizerHearsTheSameSpeechAndNothingAboveIt() {
+        val narrow = Narrow()
+        // In pieces as the microphone gives them, 24 samples late.
+        fun of(hz: Double) = tone(hz, 48_000, 500).toList().chunked(2_400).flatMap { narrow.of(it.toShortArray()).toList() }.toShortArray()
+        for (hz in listOf(200.0, 3_000.0, 6_500.0)) {
+            val should = tone(hz, 16_000, 500)
+            val off = off(ShortArray(should.size) { if (it < 24) 0 else should[it - 24] }, of(hz))
+            assertTrue(off < 0.01, "$hz: $off")
         }
-    }
-
-    /** What a 16 kHz recorder has of it. */
-    private fun low(pcm: ShortArray) = ShortArray(pcm.size / 3) { ((pcm[it * 3] + pcm[it * 3 + 1] + pcm[it * 3 + 2]) / 3).toShort() }
-
-    @Test fun aDictationGetsTheRawMicrophoneFromWhereItBegan() {
-        val said = speech(4_000)
-        // The raw one began 700 ms late and ended 130 ms after it, at half the level.
-        val raw = ShortArray(said.size - 700 * 48) { (said[it + 700 * 48] / 2).toShort() }
-        val heard = low(said.copyOf(said.size - 130 * 48))
-        val both = Spliced.of(heard, raw)!!
-        assertEquals(heard.size * 3, both.samples.size)
-        assertEquals(700 * 48, both.rawFrom)
-        assertEquals(raw.take(100_000), both.samples.drop(both.rawFrom).take(100_000))
-        // Before it, what was recognized: nothing said is missing.
-        assertTrue(both.samples.take(both.rawFrom).any { abs(it.toInt()) > 1_000 })
-    }
-
-    @Test fun aRawMicrophoneThatBeganFirstIsCut() {
-        val said = speech(4_000)
-        val heard = low(said.copyOfRange(1_000 * 48, 3_900 * 48))
-        val both = Spliced.of(heard, said)!!
-        assertEquals(0, both.rawFrom)
-        assertEquals(said.slice(1_000 * 48 until 3_900 * 48), both.samples.toList())
-    }
-
-    @Test fun aSilencedOrShortRawMicrophoneIsNoUse() {
-        val said = speech(3_000)
-        assertNull(Spliced.of(low(said), ShortArray(said.size)))
-        assertNull(Spliced.of(low(said), said.copyOfRange(2_000 * 48, said.size)))
-        assertNull(Spliced.of(low(said), ShortArray(0)))
-        // Silenced for a moment only.
-        assertNull(Spliced.of(low(said), said.copyOf().also { it.fill(0, 48_000, 48_000 + 6_000) }))
+        // Otherwise it would come back as a tone of 6 or 1 kHz.
+        for (hz in listOf(10_000.0, 15_000.0)) assertTrue(of(hz).drop(100).all { abs(it.toInt()) < 20 }, "$hz")
+        val pcm = byteArrayOf(9, 9) + tone(500.0, 48_000, 10).flatMap { listOf(it.toByte(), (it.toInt() shr 8).toByte()) }
+        val bytes = Narrow().of(pcm, 2)
+        assertEquals(Narrow().of(tone(500.0, 48_000, 10)).toList(), List(bytes.size / 2) { ((bytes[it * 2].toInt() and 255) or (bytes[it * 2 + 1].toInt() shl 8)).toShort() })
     }
 
     @Test fun aFlacFileSaysHowLongItIs() {

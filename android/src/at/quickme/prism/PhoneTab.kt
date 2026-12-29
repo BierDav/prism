@@ -49,12 +49,12 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import at.quickme.prism.assistant.LiveCall
 import at.quickme.prism.assistant.ScreenPrivacy
 import at.quickme.prism.assistant.core.ScreenExclusions
 import at.quickme.prism.healthdata.HealthDataActivity
 import at.quickme.prism.healthdata.HealthExport
 import at.quickme.prism.recordings.Recordings
+import at.quickme.prism.recordings.RecordingsActivity
 import at.quickme.prism.netbird.Netbird
 import at.quickme.prism.shell.Shell
 import at.quickme.prism.assistant.AppActions
@@ -64,7 +64,6 @@ import at.quickme.prism.ui.listPadding
 import at.quickme.prism.ui.Panel
 import at.quickme.prism.ui.PrismIcons
 import at.quickme.prism.ui.SectionHeader
-import at.quickme.prism.ui.SettingToggle
 import at.quickme.prism.ui.StatusRow
 import at.quickme.prism.ui.rememberChanges
 import at.quickme.prism.wake.WakeWord
@@ -168,11 +167,7 @@ fun PhoneTab(padding: PaddingValues, onOverdub: () -> Unit) {
         healthData = if (Sample.on(context)) null else HealthExport.status(context),
         onHealthData = { context.startActivity(HealthDataActivity.intent(context)) },
         recordings = if (Sample.on(context)) null else remember(recordingsChanged) { Recordings.status(context) },
-        recordingsOn = remember(recordingsChanged) { Recordings.enabled(context) },
-        onRecordings = {
-            Recordings.setEnabled(context, it)
-            if (!it) LiveCall.current?.stopRecording()
-        },
+        onRecordings = { context.startActivity(RecordingsActivity.intent(context)) },
         onRelease = {
             if (!Sample.on(context)) Dpc.release(context)
             released++
@@ -229,8 +224,7 @@ internal fun PhoneContent(
     onHealthData: () -> Unit = {},
     /** What becomes of dictations and Live conversations (recordings/), null where nothing is recorded. */
     recordings: Pair<Health, String>? = null,
-    recordingsOn: Boolean = false,
-    onRecordings: (Boolean) -> Unit = {},
+    onRecordings: () -> Unit = {},
     onShell: () -> Unit = {},
     onHotspot: () -> Unit = {},
     excludedAppsCount: Int = ScreenExclusions.DEFAULT_PACKAGES.size,
@@ -307,7 +301,15 @@ internal fun PhoneContent(
             }
         }
         if (recordings != null) {
-            item { SettingToggle("Keep voice recordings", recordings.second, recordingsOn, onRecordings) }
+            item {
+                Panel {
+                    StatusRow(PrismIcons.Mic, "Voice recordings", recordings.second, recordings.first) {
+                        FilledTonalIconButton(onClick = onRecordings) {
+                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Voice recordings settings")
+                        }
+                    }
+                }
+            }
         }
         item { SectionHeader("Device", Modifier.padding(start = 4.dp, top = 8.dp)) }
         item {

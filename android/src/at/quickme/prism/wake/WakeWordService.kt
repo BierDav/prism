@@ -1,6 +1,6 @@
 // Listens for "Sarah" (WakeWord.kt, docs/wake-word.md): a microphone
 // foreground service (its ongoing notification, which the owner can turn
-// off, and Android's green dot) that reads 16 kHz mono from the microphone
+// off, and Android's green dot) that reads the microphone, as 16 kHz mono,
 // into the wake word's model (WakeModel.kt), on the phone only. A detection
 // opens Prism's assistant as a hold on Pixel Buds does
 // (PrismAssistantService.wake), hands-free: the overlay listens at once and
@@ -48,14 +48,17 @@ import at.quickme.prism.PrismAssistantService
 import at.quickme.prism.PrismAssistantSession
 import at.quickme.prism.R
 import at.quickme.prism.Speaker
+import at.quickme.prism.core.MIC_RATE
+import at.quickme.prism.core.Narrow
 import at.quickme.prism.core.WakeSpeech
-import at.quickme.prism.recordings.RawMic
+import at.quickme.prism.recordings.micInfo
 import kotlin.math.sqrt
 
 private const val TAG = "PrismWake"
 private const val ONGOING_ID = 0x3a7e
 private const val SAMPLE_RATE = 16_000
 private const val CHUNK = WakeFeatures.STEP // 80 ms, the model's step
+private const val HEARD = CHUNK * (MIC_RATE / SAMPLE_RATE) // as it is recorded
 
 /** After a detection, the next one counts only this much later (the word scores high for a few steps). */
 private const val COOLDOWN_MS = 2000L
@@ -127,13 +130,13 @@ class WakeWordService : Service() {
             return
         }
         val record = try {
-            val min = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            val min = AudioRecord.getMinBufferSize(MIC_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             AudioRecord(
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                SAMPLE_RATE,
+                MIC_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(min, CHUNK * 2 * 4),
+                maxOf(min, HEARD * 2 * 4),
             ).also { check(it.state == AudioRecord.STATE_INITIALIZED) { "the microphone didn't open" } }
         } catch (e: RuntimeException) {
             model.close()
@@ -144,9 +147,7 @@ class WakeWordService : Service() {
         val audioManager = getSystemService(AudioManager::class.java)
         val yielding = MicYield()
         fun others(configs: List<AudioRecordingConfiguration>) = configs.count {
-            it.clientAudioSessionId != record.audioSessionId && it.clientAudioSource in MicYield.MIC_SOURCES &&
-                // The dictation that reads from here records the raw microphone too.
-                !RawMic.isOwn(it.clientAudioSessionId)
+            it.clientAudioSessionId != record.audioSessionId && it.clientAudioSource in MicYield.MIC_SOURCES
         }
         val recordings = object : AudioManager.AudioRecordingCallback() {
             override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
@@ -155,7 +156,8 @@ class WakeWordService : Service() {
         }
         audioManager.registerAudioRecordingCallback(recordings, main)
         yielding.seen(others(audioManager.activeRecordingConfigurations), SystemClock.elapsedRealtime())
-        val pcm = ShortArray(CHUNK)
+        val pcm = ShortArray(HEARD)
+        var narrow = Narrow()
         var filled = 0
         val shared = WakeWord.audio
         // Steps the model made, and the first at which a detection counts again.
@@ -202,28 +204,29 @@ class WakeWordService : Service() {
                     recording = true
                     // Afresh: what it heard before the pause is no part of what comes.
                     model.reset()
+                    narrow = Narrow()
                     filled = 0
                     lastSound = SystemClock.elapsedRealtime()
                     shared.setLive(true)
                     live = true
                 }
-                val n = record.read(pcm, filled, CHUNK - filled)
+                val n = record.read(pcm, filled, HEARD - filled)
                 if (n < 0) {
                     fail("Microphone read failed ($n)")
                     return
                 }
                 filled += n
-                if (filled < CHUNK) continue
+                if (filled < HEARD) continue
                 filled = 0
                 var sum = 0.0
                 var zeros = true
-                for (i in 0 until CHUNK) {
-                    val s = pcm[i] / 32768f
-                    if (pcm[i].toInt() != 0) zeros = false
+                for (sample in pcm) {
+                    val s = sample / 32768f
+                    if (sample.toInt() != 0) zeros = false
                     sum += s * s
                 }
-                WakeWord.setLevel((sqrt(sum / CHUNK).toFloat() * 8f).coerceAtMost(1f))
-                shared.write(pcm, CHUNK)
+                WakeWord.setLevel((sqrt(sum / HEARD).toFloat() * 8f).coerceAtMost(1f))
+                shared.write(pcm)
                 val chunkEnd = shared.position
                 val now = SystemClock.elapsedRealtime()
                 if (!zeros) lastSound = now
@@ -234,6 +237,7 @@ class WakeWordService : Service() {
                 }
                 if (now - lastCheck > 1000) {
                     lastCheck = now
+                    shared.info = micInfo(record)
                     val silenced = record.activeRecordingConfiguration?.isClientSilenced == true || now - lastSound > SILENT_MS
                     WakeWord.setSilenced(silenced)
                     // Silence is no audio to share: the dictation opens the mic itself.
@@ -242,7 +246,7 @@ class WakeWordService : Service() {
                 }
                 // The model hears all that is recorded, so it knows the last
                 // seconds whenever a detection counts again.
-                val score = model.step(pcm) ?: continue
+                val score = model.step(narrow.of(pcm)) ?: continue
                 steps++
                 // The dictation reads (the word there is no call), or an
                 // answer is read aloud (its own "Sarah" neither).
