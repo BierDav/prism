@@ -166,6 +166,9 @@ jobs:
           test -s "$release/android.libraries"
           test -s "$release/shared/android.manifest"
           .github/android-inputs.sh > "$release/native.sha256"
+          # Live previews compile against these instead of building Rocky.
+          mkdir "$release/bindings"
+          cp -R shared/bindings/build/generated/rocky/{common,jvm} "$release/bindings"
           tar -czf "apk/overdub-$VERSION_CODE.tar.gz" -C "$release" .
 
       - uses: actions/upload-artifact@v4
