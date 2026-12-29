@@ -18,9 +18,9 @@
   },
   "aarch64-linux": {
     "programs": {
-      "hash": "sha256-K8opPskdkfo5Xg1PG74ggw41zQNwM4IpnqXyMZE1Kbo=",
-      "source": "lxixsidiw5nnyn84ymmv87mxac2ff4q5-source",
-      "url": "https://github.com/BierDav/prism/releases/download/host-programs/programs-aarch64-linux-2bca293ec91d91fa.tar.gz"
+      "hash": "sha256-xc2A5Ogkjea07s0Y99jSSvaG7iWnK1ulEcmeyJmAiR0=",
+      "source": "52v7r1mvj8c0fk644y1m70q2pkd0dn38-source",
+      "url": "https://github.com/BierDav/prism/releases/download/host-programs/programs-aarch64-linux-c5cd80e4e8248de6.tar.gz"
     }
   },
   "armv7l-linux": {
@@ -32,9 +32,9 @@
   },
   "x86_64-linux": {
     "programs": {
-      "hash": "sha256-bBwhyBvAPkp2gx6B35CAK7YQewOFhU2Wznd794OIdtQ=",
-      "source": "lxixsidiw5nnyn84ymmv87mxac2ff4q5-source",
-      "url": "https://github.com/BierDav/prism/releases/download/host-programs/programs-x86_64-linux-6c1c21c81bc03e4a.tar.gz"
+      "hash": "sha256-M7OhROXJf7NgTBquEI/Izwx+uot78pS845g2II6t9d4=",
+      "source": "52v7r1mvj8c0fk644y1m70q2pkd0dn38-source",
+      "url": "https://github.com/BierDav/prism/releases/download/host-programs/programs-x86_64-linux-33b3a144e5c97fb3.tar.gz"
     }
   }
 }
