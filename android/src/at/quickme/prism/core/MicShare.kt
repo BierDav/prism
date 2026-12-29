@@ -8,8 +8,11 @@
 // Whoever needs the mic for themselves (Google's recognizer, the dictation
 // when the ring isn't recording) holds it, and the recorder pauses meanwhile.
 //
-// What's here has no Android: 16 kHz mono 16-bit samples, positions counted
-// in samples since the recorder began.
+// It is recorded at 48 kHz, for the recordings (docs/recordings.md); who needs
+// 16 kHz makes it of that (Narrow.kt).
+//
+// What's here has no Android: mono 16-bit samples, positions counted in
+// samples since the recorder began.
 
 package at.quickme.prism.core
 
@@ -17,6 +20,9 @@ import java.io.Closeable
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+
+/** What the phone's microphone is recorded at. */
+const val MIC_RATE = 48_000
 
 /**
  * The last [capacity] samples written, each at its position: the count of
@@ -66,14 +72,20 @@ class PcmRing(val capacity: Int) {
     }
 }
 
-/** The mic's audio shared between its one recorder and any number of readers ([tap]). Thread-safe. */
-class MicShare(capacity: Int) {
+/** What Android really gave a recorder: the source it was tuned for, the rate the device records at, and which microphone. */
+data class MicInfo(val capture: String, val deviceRate: Int, val input: String)
+
+/** The mic's audio at [rate] Hz, shared between its one recorder and any number of readers ([tap]). Thread-safe. */
+class MicShare(capacity: Int, val rate: Int = MIC_RATE) {
     private val lock = ReentrantLock()
     private val changed = lock.newCondition()
     private val ring = PcmRing(capacity)
     private var live = false
     private var taps = 0
     private var holds = 0
+
+    /** The recorder's, once it is known. */
+    @Volatile var info: MicInfo? = null
 
     /**
      * The recorder records, and hears more than the silence Android gives
@@ -192,7 +204,7 @@ object WakeSpeech {
     const val LAG_MS = 350L
 
     /** Where "Sarah" ended in the shared recording, for a detection once the recording reached [heardAt]. */
-    fun wordEndAt(heardAt: Long, sampleRate: Int = ClaudeSpeech.SAMPLE_RATE): Long = heardAt - LAG_MS * sampleRate / 1000
+    fun wordEndAt(heardAt: Long, sampleRate: Int = MIC_RATE): Long = heardAt - LAG_MS * sampleRate / 1000
 
     /** "Sarah" as a recognizer may write it (as German "Sarah" is said too: Sara, Sahra, Zara), maybe after a greeting. */
     private val Word = Regex("""^\s*(?:(?:hey|hi|hallo|ok(?:ay)?)\s*[,.]?\s+)?(?:sarah?|sahra|zarah?)\b[\s,.!?:;…-]*""", RegexOption.IGNORE_CASE)

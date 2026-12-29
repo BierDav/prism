@@ -87,7 +87,7 @@ internal fun micShareChecks() {
     check(!share.held, "all given back")
 
     // --- Where "Sarah" ended ---
-    check(WakeSpeech.wordEndAt(160_000) == 160_000L - WakeSpeech.LAG_MS * 16, "the word's end: the detection less the model's lag")
+    check(WakeSpeech.wordEndAt(160_000) == 160_000L - WakeSpeech.LAG_MS * 48, "the word's end: the detection less the model's lag")
     check(WakeSpeech.LAG_MS in 300L..500L, "the lag covers where the model is surest of the word, rather early than late")
 
     // --- The word off what was said ---
@@ -102,7 +102,7 @@ internal fun micShareChecks() {
     check(WakeSpeech.withoutWord("Text Sarah that I'm late") == "Text Sarah that I'm late", "the word later on stays")
 
     // --- From the press ---
-    val pressRing = MicShare(16_000 * 10)
+    val pressRing = MicShare(16_000 * 10, rate = 16_000)
     pressRing.setLive(true)
     pressRing.write(ShortArray(16_000 * 2))
     check(PressAudio.from(pressRing) == 32_000L - 4_800L, "a press starts 300 ms back in the ring")

@@ -1,6 +1,7 @@
 // Speech to text with Claude's dictation, through the owner's gateway
 // (core/ClaudeSpeech.kt has the requests and the endpointing): the mic recorded
-// with AudioRecord at 16 kHz and each utterance streamed to the gateway's model
+// with AudioRecord at 48 kHz, brought to 16 kHz (core/Narrow.kt; the archive
+// gets all of it, docs/recordings.md) and each utterance streamed to the gateway's model
 // claude-voice as it is said, in pieces of a voice session, so Claude's
 // dictation (on whichever Claude subscription account is free) writes it
 // down while the user is still talking. The phone ends an utterance after a
@@ -39,10 +40,13 @@ import android.util.Log
 import at.quickme.prism.core.ClaudeSpeech
 import at.quickme.prism.core.Cleanup
 import at.quickme.prism.core.Lead
+import at.quickme.prism.core.MIC_RATE
+import at.quickme.prism.core.MicInfo
 import at.quickme.prism.core.MicShare
+import at.quickme.prism.core.Narrow
 import at.quickme.prism.core.PressAudio
-import at.quickme.prism.recordings.RawTake
 import at.quickme.prism.recordings.Recordings
+import at.quickme.prism.recordings.micInfo
 import at.quickme.prism.wake.WakeWord
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -60,12 +64,18 @@ import java.util.concurrent.atomic.AtomicInteger
 internal class ClaudeVoice(
     private val context: Context,
     private val events: Events,
-    /** Where the audio comes from (16 kHz mono 16-bit PCM): the phone's mic unless given. */
+    /** Where the audio comes from: the phone's mic unless given. */
     private val audio: (() -> Audio?)? = null,
 ) {
-    /** 16 kHz mono 16-bit PCM as it is said; [read] returns -1 once there is no more. */
+    /** Mono 16-bit PCM at [rate] Hz as it is said; [read] returns -1 once there is no more. */
     interface Audio : java.io.Closeable {
         fun read(buf: ByteArray, off: Int, len: Int): Int
+
+        /** A multiple of [ClaudeSpeech.SAMPLE_RATE]. */
+        val rate: Int get() = ClaudeSpeech.SAMPLE_RATE
+
+        /** What Android gave its recorder, when known. */
+        val info: MicInfo? get() = null
 
         /** The room's noise in dBFS, when known from before the audio starts (ClaudeSpeech.Endpointer). */
         val floor: Double get() = Double.NaN
@@ -73,6 +83,8 @@ internal class ClaudeVoice(
 
     /** The phone's mic, opened here: the wake word's recording pauses meanwhile ([hold]). */
     private class Mic(private val rec: AudioRecord, private val hold: java.io.Closeable) : Audio {
+        override val rate get() = MIC_RATE
+        override val info get() = micInfo(rec)
         override fun read(buf: ByteArray, off: Int, len: Int): Int = rec.read(buf, off, len).let { if (it < 0) -1 else it }
         override fun close() {
             try {
@@ -88,7 +100,12 @@ internal class ClaudeVoice(
      * The phone's mic as the wake word's service records it, and its noise
      * just before; or as the press's recorder ([recorder], closed with it) does.
      */
-    private class Shared(private val tap: MicShare.Tap, override val floor: Double, private val recorder: java.io.Closeable? = null) : Audio {
+    private class Shared(
+        private val share: MicShare, private val tap: MicShare.Tap, override val floor: Double, private val recorder: java.io.Closeable? = null,
+    ) : Audio {
+        override val rate get() = share.rate
+        override val info get() = share.info
+
         // The service writes every 100 ms: three seconds without audio, it stalled, and the audio ends.
         override fun read(buf: ByteArray, off: Int, len: Int): Int = tap.read(buf, off, len, waitMs = 3000).let { if (it == 0) -1 else it }
         override fun close() {
@@ -176,8 +193,8 @@ internal class ClaudeVoice(
             val tap = if (own.await(PRESS_WAIT_MS)) own.share.tap(0) else null
             if (tap != null) {
                 Log.i(LATENCY, "dictation takes the press's mic ${SystemClock.elapsedRealtime() - pressed.at}ms after the press, " +
-                    "${own.share.position * 1000 / ClaudeSpeech.SAMPLE_RATE}ms of audio kept")
-                return Shared(tap, Double.NaN, own)
+                    "${own.share.position * 1000 / own.share.rate}ms of audio kept")
+                return Shared(own.share, tap, Double.NaN, own)
             }
             own.close()
         }
@@ -189,17 +206,19 @@ internal class ClaudeVoice(
             // The audio may start mid-speech (after "Sarah", or the owner
             // talking as they pressed), which the endpointer would take for
             // the room: the room from the seconds before.
-            val floor = ClaudeSpeech.Endpointer.floorOf(share.copy(begin - FLOOR_SAMPLES, begin))
-            Log.i(TAG, "dictation from the wake word's recording, ${(share.position - begin) * 1000 / ClaudeSpeech.SAMPLE_RATE}ms back, room at ${if (floor.isNaN()) "?" else floor.toInt()} dBFS")
+            val before = share.copy(begin - FLOOR_MS * share.rate / 1000, begin)
+            // Whole samples of 16 kHz, 6 bytes each.
+            val floor = ClaudeSpeech.Endpointer.floorOf(Narrow().of(before, before.size % 6))
+            Log.i(TAG, "dictation from the wake word's recording, ${(share.position - begin) * 1000 / share.rate}ms back, room at ${if (floor.isNaN()) "?" else floor.toInt()} dBFS")
             if (pressed != null) Log.i(LATENCY, "dictation takes the ring ${SystemClock.elapsedRealtime() - pressed.at}ms after the press")
-            return Shared(tap, floor)
+            return Shared(share, tap, floor)
         }
         // Not two recordings of one mic: the wake word's pauses until this one closes.
         val hold = WakeWord.audio.hold()
-        val min = AudioRecord.getMinBufferSize(ClaudeSpeech.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val min = AudioRecord.getMinBufferSize(MIC_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val rec = try {
-            AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, ClaudeSpeech.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT, maxOf(min, ClaudeSpeech.FRAME_BYTES * 4))
+            AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, MIC_RATE, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, maxOf(min, MIC_RATE * 4 / 5))
         } catch (_: RuntimeException) {
             null
         }
@@ -221,7 +240,6 @@ internal class ClaudeVoice(
     }
 
     private fun record(language: String, from: Long?) {
-        val archive = Recordings.enabled(context)
         val frame = ClaudeSpeech.FRAME_BYTES
         val rec = (audio ?: { mic(from) })() ?: run {
             micEnded()
@@ -238,8 +256,6 @@ internal class ClaudeVoice(
                 emptyList()
             }
         }
-        // 48 kHz, only for the recording, and the phone's own: the watch sends 16 kHz.
-        val raw = if (archive && audio == null && Recordings.on(context)) RawTake(context) else null
         try {
             post { events.ready() }
             val endpointer = ClaudeSpeech.Endpointer(floor = rec.floor)
@@ -250,29 +266,39 @@ internal class ClaudeVoice(
             // The utterance being streamed as it is said.
             var live: Live? = null
             val buf = ByteArray(frame)
+            // As it was heard, and the same moments of it that are in [lead] and [utterance], for the archive.
+            val times = rec.rate / ClaudeSpeech.SAMPLE_RATE
+            val narrow = if (times > 1) Narrow(times) else null
+            val heard = ByteArray(frame * times)
+            val heardLead = Lead.ofMs()
+            val archive = if (Recordings.on(context, Recordings.Kind.DICTATION)) ByteArrayOutputStream() else null
             // The bars get Gemini's level (ClaudeSpeech.Level) every 50 ms, half a frame.
             val level = ClaudeSpeech.Level()
             val half = frame / 2
             while (recording && !cancelled) {
                 var n = 0
-                while (n < frame) {
-                    val r = rec.read(buf, n, (if (n < half) half else frame) - n)
+                while (n < heard.size) {
+                    val upTo = if (n < heard.size / 2) heard.size / 2 else heard.size
+                    val r = rec.read(heard, n, upTo - n)
                     // No more audio (the other device stopped, the mic failed): what was said still counts.
                     if (r < 0) recording = false
                     if (r <= 0) break
-                    val was = n
                     n += r
-                    if (was < half && n >= half) level.of(buf, 0, half).let { post { events.level(it) } }
+                    if (n < upTo) continue
+                    val at = upTo / times - half
+                    if (narrow == null) heard.copyInto(buf, at, at, upTo) else narrow.of(heard, at * times, upTo).copyInto(buf, at)
+                    level.of(buf, at, at + half).let { post { events.level(it) } }
                 }
-                if (n < frame) continue
-                level.of(buf, half, frame).let { post { events.level(it) } }
+                if (n < heard.size) continue
                 val chunk = buf.copyOf()
                 val db = ClaudeSpeech.dbfs(chunk)
                 if (endpointer.speaking) {
                     utterance.write(chunk)
                     live?.add(chunk)
+                    archive?.write(heard)
                 } else {
                     lead.add(chunk)
+                    if (archive != null) heardLead.add(heard.copyOf())
                 }
                 when (endpointer.feed(db)) {
                     ClaudeSpeech.Endpointer.Event.Speech -> {
@@ -281,11 +307,12 @@ internal class ClaudeVoice(
                             utterance.write(it)
                             started.add(it)
                         }
+                        heardLead.drain().forEach { archive?.write(it) }
                         live = started
                         post { events.speech() }
                     }
                     ClaudeSpeech.Endpointer.Event.End, ClaudeSpeech.Endpointer.Event.TooLong -> {
-                        end(live, utterance.toByteArray(), language, keyterms, archive, raw)
+                        end(live, utterance.toByteArray(), language, keyterms, archive, rec)
                         live = null
                         utterance.reset()
                         recording = false
@@ -295,10 +322,9 @@ internal class ClaudeVoice(
                 }
             }
             // Stopped mid-utterance: what was said still counts.
-            if (!cancelled && endpointer.speaking && utterance.size() > frame * 3) end(live, utterance.toByteArray(), language, keyterms, archive, raw)
+            if (!cancelled && endpointer.speaking && utterance.size() > frame * 3) end(live, utterance.toByteArray(), language, keyterms, archive, rec)
             else live?.abandon()
         } finally {
-            raw?.close()
             rec.close()
             micEnded()
         }
@@ -323,10 +349,11 @@ internal class ClaudeVoice(
      * transcript, or the whole of it in one request if the session broke.
      * After the ones before it.
      */
-    private fun end(live: Live?, whole: ByteArray, language: String, keyterms: () -> List<String>, archive: Boolean, raw: RawTake?) {
+    private fun end(live: Live?, whole: ByteArray, language: String, keyterms: () -> List<String>, archive: ByteArrayOutputStream?, rec: Audio) {
         val endedMs = System.currentTimeMillis()
-        // Now, as the utterance ends: the two are laid over each other from their ends.
-        val rawPcm = raw?.take() ?: ShortArray(0)
+        // While it still records.
+        val info = rec.info
+        val rate = rec.rate
         post {
             pending++
             events.writing()
@@ -341,8 +368,8 @@ internal class ClaudeVoice(
                 Result.failure(e)
             }
             // Also what couldn't be written down: that is the speech worth having.
-            if (archive && !cancelled) {
-                Recordings.dictation(context, whole, rawPcm, raw, language, result.getOrDefault(""), if (audio == null) "phone" else "watch", endedMs)
+            if (archive != null && !cancelled) {
+                Recordings.dictation(context, archive.toByteArray(), rate, info, language, result.getOrDefault(""), if (audio == null) "phone" else "watch", endedMs)
             }
             post {
                 pending--
@@ -455,7 +482,7 @@ internal class ClaudeVoice(
         private const val PRESS_WAIT_MS = 1000L
 
         /** How much of the shared recording before the dictation's start tells the room's noise: 3 s. */
-        private const val FLOOR_SAMPLES = ClaudeSpeech.SAMPLE_RATE * 3L
+        private const val FLOOR_MS = 3000L
 
         /** How often a piece of the utterance being said goes up. */
         private const val PIECE_MS = 300L

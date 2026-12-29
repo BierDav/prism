@@ -1,9 +1,10 @@
 # Voice recordings
 
-**Phone → Keep voice recordings** controls new dictations and Live calls.
-It defaults to on for a phone provisioned with the upload token. Switching it
-off closes the current Live file and stops capture. Switching it back on takes
-effect for the next call. Completed files already in the queue still upload.
+**Phone → Voice recordings** has a switch for dictations and one for Live
+calls, and shows what still waits on the phone. Both default to on for a phone
+provisioned with the upload token. Switching Live off closes the current file
+and stops capture. Switching it back on takes effect for the next call.
+Completed files already in the queue still upload.
 
 ## What's in a recording
 
@@ -23,17 +24,23 @@ description tells them apart.
 
 ### The microphone
 
-A second recorder at 48 kHz runs next to the one dictation or Live listens to
-and is used for nothing else ([RawMic](../android/src/at/quickme/prism/recordings/RawMic.kt)).
+**Dictation** and the recording share one recorder at 48 kHz, with Android's
+`VOICE_RECOGNITION` source. Android asks phones to leave noise suppression and
+automatic gain off for it. The recording has all of it, the recognizer gets it
+at 16 kHz ([Narrow](../android/src/at/quickme/prism/core/Narrow.kt)). So does
+the wake word, whose last seconds a dictation can start in
+([MicShare](../android/src/at/quickme/prism/core/MicShare.kt)). The watch sends
+its dictations at 16 kHz, and the file stays at that.
 
-- **Next to Live** it takes Android's `UNPROCESSED` source where the phone has
-  one. So the file has the echo of Prism's voice and the room's noise, which
-  Live itself doesn't get. Muting Live, a phone call and the end of the call
-  close it at once.
-- **Next to dictation** it takes `VOICE_RECOGNITION`, dictation's own source.
-  Both share one stream on a Pixel, so `UNPROCESSED` could change what
-  dictation hears. Android asks phones to leave noise suppression and automatic
-  gain off for this source.
+**Live** needs a second recorder for its recording
+([RawMic](../android/src/at/quickme/prism/recordings/RawMic.kt)). Its own takes
+`VOICE_COMMUNICATION`, from which Android has removed Prism's voice and the
+room's noise before Prism gets it, and nothing brings them back. The second one
+takes `UNPROCESSED` where the phone has it, else `VOICE_RECOGNITION`. Muting
+Live, a phone call and the end of the call close it at once. Where the phone
+doesn't give two recorders at once, or gives the second one silence, the file
+has what Live heard. Live starts a new part if it loses the second recorder
+mid-call, and after each mute.
 
 The description says what Android really gave, not what Prism asked for:
 
@@ -41,15 +48,12 @@ The description says what Android really gave, not what Prism asked for:
 |---|---|
 | `capture` | The source the owner's channel was tuned for: `unprocessed`, `voice_recognition`, `voice_call` (Live's own audio, with echo and noise reduced) or `other` |
 | `device_rate` | The rate Android recorded it at, if known. The file has nothing above half of it, for example with a Bluetooth headset |
-| `raw_from_ms` | The owner's channel is the second recorder's from here on. Before that it is what dictation or Live heard, brought to 48 kHz, because the second one opens later. Absent: all of it is |
+| `raw_from_ms` | Live only: the owner's channel is the second recorder's from here on. Before that it is what Live heard, because the second one opens later. Absent: all of it is |
 | `input` | `builtin`, `bluetooth`, `wired`, `usb` or `other` |
 | `sample_rate` | The file's rate |
 
-Where the phone doesn't give two recorders at once, or gives the second one
-silence, the file has what dictation or Live heard. A dictation then stays at
-16 kHz, as does one from the watch. Live starts a new part if it loses the second
-recorder mid-call, and after each mute. The two differ in level and tone, so cut the beginning
-before `raw_from_ms` off for training.
+Live's audio before `raw_from_ms` differs in level and tone, so cut it off for
+training. Dictations from the first days of FLAC can have a `raw_from_ms` too.
 
 ### Live's parts
 
@@ -74,8 +78,9 @@ is known. An hour of dictation is estimated at 140 to 175 MB, an hour of Live at
 
 The phone stages completed files under `noBackupFilesDir/recordings`. Renaming
 the description to `.json` makes the pair eligible for a job that waits for an
-unmetered network. New capture pauses when the queue reaches 2 GiB. An app crash can lose an
-unfinished part. Check the Phone tab for pending uploads and refusals.
+unmetered network. New capture pauses when the queue reaches 5 GB. An app crash can lose an
+unfinished part. Check the page for pending uploads and refusals. **Upload now** skips
+the wait after a failure, not the one for Wi-Fi.
 HTTP 413, or 400 for three days, leaves a `.json.refused` file and its audio
 on the device. The app can be newer than the host for a while, so a 400 is
 retried at first.

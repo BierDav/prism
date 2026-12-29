@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.util.Log
 import at.quickme.prism.assistant.LiveBacklog
 import at.quickme.prism.assistant.LiveChat
+import at.quickme.prism.core.MicInfo
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -24,9 +25,8 @@ internal class LiveTape private constructor(private val context: Context, privat
         val said = SaidLines()
         /** Where the raw microphone begins; null while there is none. */
         var rawFromMs: Long? = null
-        var capture = "voice_call"
-        var input = ""
-        var deviceRate = 0
+        /** What Android gave it. */
+        var info = MicInfo("voice_call", 0, "")
     }
 
     private val worker = Executors.newSingleThreadScheduledExecutor { Thread(it, "live-tape") }
@@ -91,7 +91,7 @@ internal class LiveTape private constructor(private val context: Context, privat
         val now = SystemClock.elapsedRealtime()
         synchronized(this) {
             if (!open || closed || failed) return
-            if (raw == null) raw = RawMic.start(context, besideCall = true) { samples, at -> raw(this, samples, at) }
+            if (raw == null) raw = RawMic.start(context) { samples, at -> raw(this, samples, at) }
         }
         val heard = pcm.copyOf(count)
         run {
@@ -115,9 +115,7 @@ internal class LiveTape private constructor(private val context: Context, privat
             val from = add(TwoTracks.OWNER, pcm, now) ?: return@run
             part?.let {
                 if (it.rawFromMs == null) it.rawFromMs = from
-                it.capture = mic.capture
-                it.input = mic.input
-                it.deviceRate = mic.deviceRate
+                it.info = mic.info ?: MicInfo("other", 0, "")
             }
         }
     }
@@ -191,7 +189,7 @@ internal class LiveTape private constructor(private val context: Context, privat
 
     private fun begin(now: Long): Part? {
         if (now < offUntil) return null
-        if (!Recordings.on(context)) {
+        if (!Recordings.on(context, Recordings.Kind.LIVE)) {
             offUntil = now + PAUSE_MS
             return null
         }
@@ -211,8 +209,8 @@ internal class LiveTape private constructor(private val context: Context, privat
             context, done.id,
             RecordingInfo(
                 kind = "live", source = "phone", startedMs = done.startedMs, durationMs = done.tracks.lengthMs,
-                channels = listOf("owner", "prism"), sampleRate = RATE, capture = done.capture, input = done.input,
-                deviceRate = done.deviceRate, rawFromMs = done.rawFromMs, model = model, conversationId = conversationId,
+                channels = listOf("owner", "prism"), sampleRate = RATE, capture = done.info.capture, input = done.info.input,
+                deviceRate = done.info.deviceRate, rawFromMs = done.rawFromMs, model = model, conversationId = conversationId,
                 callId = callId, part = parts++, said = done.said.all(),
             ),
         )
@@ -220,7 +218,7 @@ internal class LiveTape private constructor(private val context: Context, privat
 
     companion object {
         fun open(context: Context, conversationId: String): LiveTape? =
-            if (Recordings.available(context) && Recordings.enabled(context)) LiveTape(context, conversationId) else null
+            if (Recordings.available(context) && Recordings.enabled(context, Recordings.Kind.LIVE)) LiveTape(context, conversationId) else null
 
         const val RATE = RawMic.RATE
         private const val PART_MS = 5 * 60_000L
