@@ -12,8 +12,8 @@
 // (res/xml/device_admin.xml). Android also exempts a Device Owner from
 // background limits (starting its services, App Standby).
 //
-// A Device Owner can't be removed in Settings. "Release device owner" on the
-// main screen gives the role up (clearDeviceOwnerApp), after which Prism is an
+// A Device Owner can't be removed in Settings. "Release…" on the Device Owner
+// page (DeviceOwnerPage.kt) gives the role up (clearDeviceOwnerApp), after which Prism is an
 // ordinary app that can be uninstalled.
 
 package at.quickme.prism

@@ -16,6 +16,7 @@ import at.quickme.overdub.ui.OverdubState
 import at.quickme.overdub.ui.TemporaryPreferences
 import at.quickme.prism.AlertContent
 import at.quickme.prism.AppActionsContent
+import at.quickme.prism.DeviceOwnerContent
 import at.quickme.prism.HotspotContent
 import at.quickme.prism.HotspotState
 import at.quickme.prism.NetbirdContent
@@ -86,6 +87,16 @@ private fun NetbirdPreview() = Themed {
         onToggle = {}, onExitNode = {}, onResourceToggle = { _, _ -> }, onBack = {},
     )
 }
+
+/** The Device Owner page, with the role. */
+@ScreenPreviews
+@Composable
+private fun DeviceOwnerPreview() = Themed { DeviceOwnerContent(owner = true, onRelease = {}, onBack = {}) }
+
+/** … and without it. */
+@Preview(name = "not-owner", device = PHONE)
+@Composable
+private fun DeviceOwnerReleasedPreview() = Themed { DeviceOwnerContent(owner = false, onRelease = {}, onBack = {}) }
 
 /** The hotspot: Always on, two devices, and its network. */
 @ScreenPreviews
