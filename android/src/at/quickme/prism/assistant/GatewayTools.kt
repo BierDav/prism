@@ -3,7 +3,7 @@
 //   1. CLIProxyAPI's /mcp on the assistant's gateway (`assistant_url` +
 //      `assistant_api_key`): Gmail, Calendar and Contacts, the other mail
 //      accounts, Matrix, Google Home, Moodle, etc. (`<upstream>__<tool>`).
-//   2. Prism's own /mcp on the workers (`prism_url` + `upload_token`, optional):
+//   2. Prism's own /mcp on a NetBird host (`prism_url` + `upload_token`, optional):
 //      shared memory, subscriptions, notifications and thread status, exposed
 //      under `prism__<tool>`.
 //
@@ -77,11 +77,15 @@ internal object Integrations {
         if (endpoint.token.isBlank()) {
             throw IllegalStateException("${endpoint.label} needs this phone's key (${endpoint.keyHint}).")
         }
+        // Health queries stay on the one host with access to the private database.
+        val url = if (endpoint.id == McpGateway.PRISM_UPSTREAM && method == "tools/call") {
+            McpGateway.url(PrismHosts.forTool(endpoint.url.removeSuffix("/mcp"), tool))
+        } else endpoint.url
         return try {
             if (connectMs != null) {
                 Http.request(
                     "POST",
-                    endpoint.url,
+                    url,
                     body,
                     McpGateway.headers(endpoint.token, method, tool),
                     readMs = readMs,
@@ -91,7 +95,7 @@ internal object Integrations {
             } else {
                 Http.request(
                     "POST",
-                    endpoint.url,
+                    url,
                     body,
                     McpGateway.headers(endpoint.token, method, tool),
                     readMs = readMs,
@@ -141,11 +145,19 @@ internal object Integrations {
             throw IllegalStateException("The integrations gateway needs the assistant's key (assistant_api_key).")
         }
         val targets = configured.map { endpoint ->
+            var origin = endpoint.url
             McpGateway.EndpointCache.Target(
                 id = endpoint.id,
                 key = "${endpoint.url}\u0000${endpoint.token}",
                 label = endpoint.label,
-                fetch = { listFrom(endpoint) },
+                // A fallback peer has no health tools. Never save its list under the owner's URL.
+                cacheable = { origin == endpoint.url },
+                fetch = {
+                    if (endpoint.id == McpGateway.PRISM_UPSTREAM) {
+                        origin = McpGateway.url(PrismHosts.ready(endpoint.url.removeSuffix("/mcp")))
+                    }
+                    listFrom(endpoint.copy(url = origin))
+                },
             )
         }
         return toolCache.discover(targets) { msg -> Log.w(TAG, msg) }

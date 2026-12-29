@@ -21,6 +21,7 @@ import android.content.RestrictionsManager
 import android.content.SharedPreferences
 import android.os.Bundle
 import android.util.Log
+import at.quickme.prism.assistant.PrismHosts
 import at.quickme.prism.core.ClaudeSpeech
 import at.quickme.prism.netbird.Netbird
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -140,9 +141,9 @@ object Settings {
     @JvmStatic
     fun t3Url(c: Context): String = get(c, "t3_url")
 
-    /** The workers' public address, where the app updates from (GET /v1/android/release). */
+    /** General API origin. Health data and recordings always go to the owner host. */
     @JvmStatic
-    fun prismUrl(c: Context): String = get(c, "prism_url").ifEmpty { "https://prism.quickme.at" }
+    fun prismUrl(c: Context): String = PrismHosts.origin(get(c, "prism_url"))
 
     /** This phone's Rocky provisioning (`prism-device-v1:…`), which enrolls its replica (PrismApi). */
     @JvmStatic
@@ -170,13 +171,12 @@ object Settings {
     fun watchName(c: Context): String = get(c, "watch_name").ifEmpty { at.quickme.prism.watch.Watch.DEFAULT_NAME }
 
     /**
-     * Prometheus remote write for the phone metrics (android/METRICS.md): the
-     * workers, which pass it on to the cluster's telemetry. A telemetry_url
-     * set explicitly still wins, to point a test build elsewhere.
+     * Prometheus remote write goes straight to the private telemetry ingress.
+     * An explicit test destination still wins.
      */
     @JvmStatic
     fun telemetryUrl(c: Context): String =
-        get(c, "telemetry_url").ifEmpty { prismUrl(c).trimEnd('/') + "/v1/telemetry/write" }
+        PrismHosts.telemetry(get(c, "telemetry_url"))
 
     @JvmStatic
     fun telemetryUser(c: Context): String = get(c, "telemetry_user").ifEmpty { "prism_phone" }

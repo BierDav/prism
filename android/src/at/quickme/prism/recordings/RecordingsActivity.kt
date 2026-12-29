@@ -35,7 +35,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import at.quickme.prism.Settings
+import at.quickme.prism.assistant.PrismHosts
 import at.quickme.prism.assistant.LiveCall
 import at.quickme.prism.ui.Health
 import at.quickme.prism.ui.PageTitle
@@ -76,7 +76,7 @@ private fun RecordingsScreen(onBack: () -> Unit) {
     val state = remember(changes) {
         RecordingsState(
             Recordings.Kind.entries.filter { Recordings.enabled(context, it) }.toSet(),
-            Uri.parse(Settings.prismUrl(context)).host.orEmpty(),
+            Uri.parse(PrismHosts.OWNER).host.orEmpty(),
             Recordings.status(context) ?: (Health.Off to "This device doesn't record"),
             Recordings.waiting(context).size,
             Recordings.size(context),

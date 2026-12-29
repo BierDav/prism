@@ -24,15 +24,23 @@ of this contract on the device, from that replica
   the server did. While no worker is reachable it answers **`202`** with
   `"pending": true` after about 20 s, and the request stays queued: the
   leader runs it once the device syncs again. A retry with the same
-  `requestId` waits for the same request. When the device can't reach the
-  workers at all (the app passes their URL, `prismUrl`), it runs the
-  request in T3 itself and answers as the server would; if it can't either,
-  it answers `202` at once with the reason in `detail`
-  (docs/direct-fix.md).
+  `requestId` waits for the same request. See [request routing](direct-fix.md).
 
-Below, "the server" means the worker leading the cluster: it collects
-alerts and questions, starts and watches agents and pushes, and the device
-reads its results from the replica.
+## Private connections
+
+Fleet runs the API on loopback and on each host's NetBird address at port
+7412. Admin routes require loopback. Fleet clients try the local host first
+when present, then the configured peers on connection failure. The app's
+`GET /v1/mesh/health` checks the registered hosts' `/v1/health` endpoints
+in parallel. The first ready host can also supply metrics.
+
+Android connects to the private HTTPS listeners on port 7414, trusting
+Fleet's CA for the four hostnames in `network_security_config.xml`. For
+thread requests, attachments, assistant telemetry and general MCP calls,
+`PrismHosts` probes readiness before sending a request. It never repeats
+a write on another host. Health uploads, health queries and recordings
+stay on demo-server. Uploads wait locally during a restart.
+The A2UI catalog ID is a stable identifier and is never fetched.
 
 Change this contract only together with both apps. New fields may appear in any
 response at any time, so ignore fields you don't know. Removing or changing a
@@ -43,23 +51,19 @@ field needs a new version (`/v2`).
 | What | Where |
 | --- | --- |
 | API | On the device: `PrismReplica.client(device)` (`shared/`), no network call per request |
-| Sync | The replica dials the workers, `wss://prism.quickme.at/rocky/<pod>` (docs/worker.md) |
+| Sync | Rocky contacts on the hosts' NetBird addresses, TCP 7411 |
 | Push | ntfy topic `prism-events` on `https://ntfy.quickme.at`, read with your existing relay token; it wakes the app |
-| Identity | The device's Rocky invitation from pod 0 (`POST /v1/rocky/invite`, labelled with the device name), set by fleet |
-| Updates (Android) | `GET https://prism.quickme.at/v1/android/release(.apk)` from the workers, no token |
-| Phone metrics | `POST https://prism.quickme.at/v1/telemetry/write`, Prometheus remote write with the phone's telemetry basic auth |
+| Identity | Rocky invitation from the owner host, set by Fleet |
+| Updates (Android) | [GitHub Releases and Overdub](android-updates.md) |
+| Phone metrics | Prometheus remote write to `https://telemetry.quickme.at/write` over NetBird |
 | Open a thread on the Mac | `t3code://threads/<environmentId>/<threadId>` |
 | Open a thread on the phone | `t3code://threads/<environmentId>/<threadId>` in T3 Code's app, else `https://<host>.netbird.cloud:3774/<environmentId>/<threadId>` |
 
 ## Identity and enrollment
 
-There are no tokens and no sign-in. A device joins Prism with a **Rocky
-invitation** from pod 0 (`POST /v1/rocky/invite`), labelled with the device
-name (the Mac's fleet host name, or `demo-pixel` for the phone). The replica
-redeems it on its first open and reuses its directory after that. With it go
-the workers' `wss://` contacts, which the replica dials. Every device holds
-the whole database; there are no permissions inside it (docs/worker.md,
-"Enrollment from fleet").
+Each replica joins with a Rocky invitation and dials the seed contact.
+It discovers additional peers from registered hosts. HTTP uploads use
+separate credentials.
 
 | Device | Invitation | Peers | Where from |
 | --- | --- | --- | --- |
@@ -773,7 +777,7 @@ Scripts can also read with the owner's tools and propose actions, kept in
 
 Machines notify the owner the same way, without a subscription: `prism
 notify [--urgency U] [--url URL] <title> [body|-]` and `prism ring <title>
-[body]` on any fleet host (`POST https://prism-events.quickme.at/v1/notify`
+[body]` on any fleet host (`POST /v1/notify`
 with the machine's token, the event API, not part of this contract). Their
 notifications are SubscriptionEvents with no `subscriptionId` and the
 machine as `source`, pushed as `subscription.fired` with the machine in
@@ -906,10 +910,8 @@ questions, one per line.
 ## The Android app
 
 The phone's Prism is its own Device Owner (`android/src/.../Dpc.kt`;
-enrollment: `docs/android-enrollment.md`). It updates itself from the
-workers (`prism_url`, `https://prism.quickme.at`), and its settings from its
-replica, so no MDM is involved. The release download and the metrics push
-are the only HTTP calls the phone makes to Prism.
+enrollment in [Android enrollment](android-enrollment.md)). The phone reads
+settings from its replica. The publisher writes them to the host on loopback.
 
 **Publishers** are the machines listed in `android_publishers` in the
 workers' config. They authenticate with their machine event token (`prism token
@@ -1065,10 +1067,9 @@ after 15 minutes it is sent anyway (docs/worker.md, "Finished threads").
 
 ## Admin routes
 
-The apps never call these. The workers serve them on their internal edge
-port (8081) only, never through prism.quickme.at, to the admin token
-(derived from `PRISM_EVENT_KEY`; docs/worker.md, "HTTP on
-prism.quickme.at"). The root key in the body is the real gate:
+The apps never call these. A host accepts them on loopback only with an
+admin token derived from `PRISM_EVENT_KEY`. Owner operations also require
+the root key in the body.
 
 - `GET /v1/rocky/admins` → `{self: {person, node, admin, owner}, pending,
   stale, superseded}`: whether this worker is a Rocky admin, the persons (hex) of the
@@ -1096,11 +1097,8 @@ prism.quickme.at"). The root key in the body is the real gate:
   with `shared/`'s `PrismReplica.client` and `PrismClient`.
 - The leader that runs the requests and keeps the tables: `worker/`
   (docs/worker.md).
-- The workers: `worker/`, image `ghcr.io/bierdav/prism-worker`,
-  StatefulSet `prism-worker` in namespace `monitoring`, from selfhosted-platform
-  `apps/prism.yaml` (docs/worker.md).
+- Fleet runs `prism host` on dev hosts (docs/worker.md).
 - The `prism` command (`cli/`, Rust) is packages.<system>.prism in this
   flake, which fleet installs, and `/prism` in the worker image.
-- Fleet machines report with `prism run` to
-  `https://prism-events.quickme.at/v1/events` (public, per-machine tokens),
-  which the workers serve. That event API is not part of this contract.
+- Fleet machines report with `prism run` to `/v1/events` over loopback or
+  NetBird using per-machine tokens.

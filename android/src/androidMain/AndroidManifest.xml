@@ -161,6 +161,7 @@
         android:enableOnBackInvokedCallback="true"
         android:allowBackup="false"
         android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:dataExtractionRules="@xml/data_extraction_rules">
 
         <!-- On the watch: Wear OS's library, there only, and Prism needs no

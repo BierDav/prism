@@ -22,14 +22,13 @@ prism-ereader --config /var/local/prism/config.json
   "device": "demo-eb",
   "directory": "/var/local/prism/rocky",
   "provisioningFile": "/var/local/prism/provisioning",
-  "peers": ["rocky://peer/…"],
-  "prismUrl": "https://prism.quickme.at"
+  "peers": ["rocky://peer/…"]
 }
 ```
 
 It opens the replica as the Mac does (`open_provisioned_replica` with the
 invitation fleet minted, `traits/prism-host/invite.py --device demo-eb`,
-and the workers' contacts), dialling only, and answers each request with
+and the hosts' contacts), dialling only, and answers each request with
 `Replica.call` (rocky-prism-ffi), as device `demo-eb`. Until the replica
 opens (no network at boot, the first join) it answers `503` "Prism is
 starting" and tries again every 30 s. `listen` (default `127.0.0.1:7413`)

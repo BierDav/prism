@@ -18,6 +18,7 @@ import android.text.format.Formatter
 import android.util.Log
 import androidx.core.content.edit
 import at.quickme.prism.Settings
+import at.quickme.prism.assistant.PrismHosts
 import at.quickme.prism.assistant.Http
 import at.quickme.prism.assistant.HttpException
 import at.quickme.prism.core.MicInfo
@@ -159,7 +160,7 @@ internal object Recordings {
             ) file.delete()
         }
         val auth = "Authorization" to "Bearer ${Settings.uploadToken(c)}"
-        val base = Settings.prismUrl(c).trimEnd('/') + "/v1/recordings"
+        val base = PrismHosts.OWNER + "/v1/recordings"
         var problem = ""
         var later = false
         val network = c.getSystemService(ConnectivityManager::class.java)

@@ -5,14 +5,8 @@
 # a new provisioning (a new node, docs/worker.md): starting the same node
 # again from an empty volume can fork its own Rocky author log.
 #
-# Phones and Macs reach the workers at wss://prism.quickme.at/rocky/<pod>
-# (the Ingress below); any worker receiving that path admits the connection
-# when it is that pod and otherwise forwards it to
-# <pod>.prism-worker.monitoring.svc.cluster.local:7411, where the workers
-# also sync with each other. Every worker also answers Prism's HTTP API on
-# prism.quickme.at and prism-events.quickme.at (the Ingress below). One worker at a time holds the
-# prism-worker-leader Lease and does the once-only work (alert numbers,
-# pushes, requests, fix launches).
+# Historical worker deployment. Fleet now runs the mesh on NetBird.
+# Keep this manifest private even if used for an isolated test.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -185,8 +179,6 @@ spec:
               value: /tmp
             - name: SQLITE_TMPDIR
               value: /tmp
-            - name: PRISM_WORKER_PUBLIC_URL
-              value: wss://prism.quickme.at/rocky
             - name: PRISM_WORKER_PEER_DOMAIN
               value: prism-worker.monitoring.svc.cluster.local
             - name: PRISM_EVENT_KEY_FILE
@@ -198,7 +190,7 @@ spec:
             # ntfy's publish token (the leader's wake-up pushes).
             - name: PRISM_PUSH_TOKEN_FILE
               value: /secrets/push/PRISM_PUSH_TOKEN
-            # POST /alerts/cluster is public on prism.quickme.at: Alertmanager
+            # Alertmanager authenticates POST /alerts/cluster and
             # carries this token (selfhosted-platform's
             # manifests/secrets/prism-alerts.yaml).
             - name: PRISM_ALERTS_TOKEN_FILE
@@ -369,51 +361,3 @@ spec:
         resources:
           requests:
             storage: 1Gi
----
-# prism.quickme.at, all of it: the apps' Rocky links
-# (wss://prism.quickme.at/rocky/<pod>), the APK download, Alertmanager's
-# webhook (with its token), the phone's metrics push
-# (its telemetry credential) and the owner's admin routes
-# (admin token). prism-events.quickme.at, where machines report (`prism run`
-# with their event tokens), reaches the same workers. Rocky's link sessions
-# are long-lived WebSockets; the edge's websecure entry point already has no
-# read timeout (selfhosted-platform values/traefik.yaml). external-dns
-# publishes both hosts as CNAMEs of the edge pool; the wildcard certificate
-# covers them.
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: prism-worker-rocky
-  namespace: monitoring
-  annotations:
-    traefik.ingress.kubernetes.io/router.entrypoints: websecure
-spec:
-  ingressClassName: edge-traefik
-  rules:
-    - host: prism.quickme.at
-      http:
-        paths:
-          - path: /rocky
-            pathType: Prefix
-            backend:
-              service:
-                name: prism-worker-replication
-                port:
-                  number: 8080
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: prism-worker-http
-                port:
-                  number: 8080
-    - host: prism-events.quickme.at
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: prism-worker-http
-                port:
-                  number: 8080

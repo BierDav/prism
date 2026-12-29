@@ -1,0 +1,57 @@
+package at.quickme.prism.assistant
+
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+
+/** Private HTTPS listeners on the hosts trusted by network_security_config.xml. */
+internal object PrismHosts {
+    const val OWNER = "https://demo-server.netbird.cloud:7414"
+    private val peers = listOf(
+        OWNER,
+        "https://demo-mb.netbird.cloud:7414",
+        "https://demo-mm-east.netbird.cloud:7414",
+        "https://demo-tp.netbird.cloud:7414",
+    )
+
+    fun isPrivate(url: String): Boolean = peers.any { url.startsWith("$it/") }
+
+    // Older enrollments stored the default explicitly. No re-enrollment needed.
+    private fun retired(url: String) = listOf("https://prism.quickme.at", "https://prism-events.quickme.at").any {
+        url.equals(it, true) || url.startsWith("$it/", true)
+    }
+
+    fun origin(configured: String): String = configured.trimEnd('/').removeSuffix("/v1").takeUnless {
+        it.isBlank() || retired(it)
+    } ?: OWNER
+
+    fun telemetry(configured: String): String =
+        configured.takeUnless { it.isBlank() || retired(it) } ?: "https://telemetry.quickme.at/write"
+
+    suspend fun forTool(base: String, tool: String?): String =
+        if (tool == "health_query" || tool == "health_overview") OWNER else ready(base)
+
+    /** Select before sending any credentials or body. Never replay a write on a second host. */
+    suspend fun ready(base: String, probe: suspend (String) -> String = {
+        Http.get("$it/v1/health")
+    }): String {
+        if (base != OWNER) return base
+        for (peer in peers) {
+            val ok = try {
+                withTimeoutOrNull(1_500) {
+                    Json.parseToJsonElement(probe(peer)).jsonObject["ok"]?.jsonPrimitive?.booleanOrNull
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            if (ok == true) return peer
+        }
+        throw IOException("No Prism host is reachable over NetBird.")
+    }
+}

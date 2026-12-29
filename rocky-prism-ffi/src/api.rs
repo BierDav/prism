@@ -17,9 +17,8 @@
 //! a machine whose `prism host` is live to this device (it probes the host
 //! first when it has no answer from it yet) is written pre-claimed
 //! `host:<machine>`, and that host runs it with or without the cluster;
-//! anything else is written unclaimed for the leader. When the workers are
-//! unreachable (`prism_url`'s health check fails) and no host holds the
-//! request, `call` answers `202` at once with the reason: it waits for them.
+//! anything else is written unclaimed for the leader. If no host answers,
+//! the call returns 202 while that request waits for the mesh.
 
 use crate::{ReplicaError, now_unix, retrying};
 use rocky_prism::{
@@ -52,10 +51,8 @@ pub struct ApiRequest {
     /// `202` (pending).
     #[uniffi(default = 20)]
     pub wait_seconds: u32,
-    /// The workers' public URL (`https://prism.quickme.at`), whose health
-    /// decides whether a call waits for the request's outcome or answers
-    /// `202` at once (no worker or host runs it now); empty: always wait.
-    /// The device never runs a request itself.
+    /// Optional explicit API origin for standalone clients. The apps leave
+    /// this empty to use registered mesh hosts for liveness and metrics.
     #[uniffi(default = "")]
     pub prism_url: String,
 }
@@ -236,7 +233,7 @@ pub(crate) async fn call(client: Arc<PrismClient>, request: ApiRequest) -> ApiRe
         device: request.device.clone(),
         cluster_machine,
         wait: Duration::from_secs(u64::from(request.wait_seconds)),
-        prism_url: request.prism_url.trim_end_matches('/').to_string(),
+        prism_url: api_override(&request.prism_url).to_string(),
     };
     // A replica refuses reads and new rows of a table while it applies synced
     // changes to it (Rocky's `Incomplete`), which passes within moments. Every
@@ -462,7 +459,90 @@ fn agent_machine(agent: &AgentRow) -> &str {
     }
 }
 
-/// Whether the workers answer at `url` (`GET /v1/health`), remembered
+/// Existing e-reader configurations may still name the retired ingress.
+fn api_override(configured: &str) -> &str {
+    let origin = configured.trim().trim_end_matches('/');
+    match reqwest::Url::parse(origin)
+        .ok()
+        .as_ref()
+        .and_then(reqwest::Url::host_str)
+    {
+        Some("prism.quickme.at" | "prism-events.quickme.at") => "",
+        _ => origin,
+    }
+}
+
+/// Registrations are replicated data. Accept only the private listener,
+/// with no credentials, DNS, paths or query strings supplied by a peer.
+fn mesh_origin(health: &str, own: Option<std::net::Ipv4Addr>) -> Option<String> {
+    let addr: std::net::SocketAddrV4 = health
+        .strip_prefix("http://")?
+        .strip_suffix("/health")?
+        .parse()
+        .ok()?;
+    if addr.port() != rocky_prism::HOST_HEALTH_PORT
+        || !prism_worker::host::in_netbird_range(*addr.ip())
+    {
+        return None;
+    }
+    let ip = if Some(*addr.ip()) == own {
+        std::net::Ipv4Addr::LOCALHOST
+    } else {
+        *addr.ip()
+    };
+    Some(format!("http://{ip}:{}", addr.port()))
+}
+
+/// A slow or sleeping host must not hold up an answer from a healthy one.
+/// Dropping the JoinSet cancels the outstanding probes.
+fn probe_origins(origins: Vec<String>) -> tokio::task::JoinSet<Option<String>> {
+    static HTTP: std::sync::LazyLock<Option<reqwest::Client>> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(prism_worker::host::HOST_PROBE_TIMEOUT)
+            .build()
+            .ok()
+    });
+    let mut probes = tokio::task::JoinSet::new();
+    let Some(http) = HTTP.as_ref() else {
+        return probes;
+    };
+    for origin in origins {
+        probes.spawn(async move {
+            let response = http.get(format!("{origin}/v1/health")).send().await.ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let body: Value = serde_json::from_str(&response.text().await.ok()?).ok()?;
+            (body["ok"] == true).then_some(origin)
+        });
+    }
+    probes
+}
+
+async fn next_ready(probes: &mut tokio::task::JoinSet<Option<String>>) -> Option<String> {
+    while let Some(answer) = probes.join_next().await {
+        if let Ok(Some(origin)) = answer {
+            return Some(origin);
+        }
+    }
+    None
+}
+
+fn mesh_origins(hosts: &[rocky_prism::HostEntry]) -> Vec<String> {
+    let own = prism_worker::host::netbird_address();
+    hosts
+        .iter()
+        .filter_map(|host| mesh_origin(&host.health, own))
+        .collect()
+}
+
+async fn ready_origin(origins: Vec<String>) -> Option<String> {
+    next_ready(&mut probe_origins(origins)).await
+}
+
+/// Whether an explicitly configured origin answers at `url` (`GET /v1/health`), remembered
 /// briefly so a burst of actions checks once.
 async fn workers_reachable(url: &str) -> bool {
     if url.is_empty() {
@@ -511,6 +591,10 @@ impl Api {
         let method = request.method.to_uppercase();
         match (method.as_str(), s.as_slice()) {
             ("GET", ["v1", "health"]) => ok(json!({"ok": true})),
+            ("GET", ["v1", "mesh", "health"]) => {
+                let hosts = self.client.hosts().await?;
+                ok(json!({"ok": ready_origin(mesh_origins(&hosts)).await.is_some()}))
+            }
             ("GET", ["v1", "alerts"]) => self.alerts(query(&q, "state").unwrap_or("open")).await,
             ("GET", ["v1", "alerts", id]) => {
                 let row = self.alert_row(id).await?;
@@ -717,7 +801,18 @@ impl Api {
             .await?
             .and_then(|o| o.claimed_by)
             .is_some_and(|c| c.starts_with(rocky_prism::HOST_CLAIM_PREFIX));
-        if held_by_host || workers_reachable(&self.prism_url).await {
+        if held_by_host {
+            return Ok(None);
+        }
+        let reachable = if self.prism_url.is_empty() {
+            let hosts = self.client.hosts().await?;
+            // Before the first registration syncs, keep waiting for the
+            // outcome as an unconfigured replica always has.
+            hosts.is_empty() || ready_origin(mesh_origins(&hosts)).await.is_some()
+        } else {
+            workers_reachable(&self.prism_url).await
+        };
+        if reachable {
             return Ok(None);
         }
         Ok(Some(
@@ -1479,15 +1574,36 @@ impl Api {
     }
 
     async fn host_metrics(&self) -> Result<Reply, ApiError> {
-        let base = self.prism_url.trim_end_matches('/');
-        if base.is_empty() {
-            return Err(ApiError::unavailable(
-                "Host metrics require a Prism server URL.",
-            ));
+        if !self.prism_url.is_empty() {
+            return Self::metrics_from(&self.prism_url).await;
         }
+        let hosts = self.client.hosts().await?;
+        Self::mesh_metrics(mesh_origins(&hosts)).await
+    }
+
+    /// The fastest healthy replica may itself be unable to reach ClickHouse.
+    /// Keep the other probes until the read succeeds. Never fan out metrics queries.
+    async fn mesh_metrics(origins: Vec<String>) -> Result<Reply, ApiError> {
+        let mut probes = probe_origins(origins);
+        let mut last = Err(ApiError::unavailable(
+            "No Prism host is reachable for metrics.",
+        ));
+        while let Some(origin) = next_ready(&mut probes).await {
+            let result = Self::metrics_from(&origin).await;
+            if matches!(&result, Ok(reply) if reply.status < 500) {
+                return result;
+            }
+            last = result;
+        }
+        last
+    }
+
+    async fn metrics_from(base: &str) -> Result<Reply, ApiError> {
         static HTTP: std::sync::LazyLock<Option<reqwest::Client>> =
             std::sync::LazyLock::new(|| {
                 reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(Duration::from_secs(5))
                     .timeout(Duration::from_secs(20))
                     .build()
@@ -1960,6 +2076,102 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_device_settings_use_the_mesh() {
+        assert_eq!(api_override("https://prism.quickme.at/"), "");
+        assert_eq!(api_override("https://prism-events.quickme.at/v1"), "");
+        assert_eq!(
+            api_override("https://other.example/"),
+            "https://other.example"
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_retry_another_ready_peer_if_the_first_cannot_serve_them() {
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        let attempted = Arc::new(tokio::sync::Notify::new());
+        let mut origins = vec![];
+        for primary in [true, false] {
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            origins.push(format!("http://{}", socket.local_addr().unwrap()));
+            let signal = attempted.clone();
+            let wait = attempted.clone();
+            let app = Router::new()
+                .route(
+                    "/v1/health",
+                    get(move || {
+                        let wait = wait.clone();
+                        async move {
+                            if !primary {
+                                wait.notified().await;
+                            }
+                            Json(json!({"ok":true}))
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/machines/metrics",
+                    get(move || {
+                        let signal = signal.clone();
+                        async move {
+                            if primary {
+                                signal.notify_one();
+                                (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    Json(json!({"error":"not configured"})),
+                                )
+                            } else {
+                                (StatusCode::OK, Json(json!({"hosts":[]})))
+                            }
+                        }
+                    }),
+                );
+            tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        }
+        assert_eq!(Api::mesh_metrics(origins).await.unwrap().status, 200);
+    }
+
+    #[test]
+    fn only_a_registered_private_host_can_supply_the_api_origin() {
+        let own = "100.64.0.7".parse().ok();
+        assert_eq!(
+            mesh_origin("http://100.64.0.7:7412/health", own).as_deref(),
+            Some("http://127.0.0.1:7412")
+        );
+        assert_eq!(
+            mesh_origin("http://100.64.0.8:7412/health", own).as_deref(),
+            Some("http://100.64.0.8:7412")
+        );
+        for bad in [
+            "http://example.org:7412/health",
+            "http://127.0.0.1:7412/health",
+            "http://100.64.0.7:7777/health",
+            "http://100.64.0.7:7412/other",
+        ] {
+            assert_eq!(mesh_origin(bad, own), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_ready_host_keeps_the_mesh_online() {
+        use axum::{Json, Router, routing::get};
+        async fn serve(ready: bool) -> String {
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", socket.local_addr().unwrap());
+            let app = Router::new().route(
+                "/v1/health",
+                get(move || async move { Json(json!({"ok":ready})) }),
+            );
+            tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+            origin
+        }
+        let down = serve(false).await;
+        let up = serve(true).await;
+        assert_eq!(ready_origin(vec![down.clone(), up.clone()]).await, Some(up));
+        assert_eq!(ready_origin(vec![down]).await, None);
+        assert_eq!(ready_origin(vec![]).await, None);
+    }
 
     #[test]
     fn paths_split_into_decoded_segments_and_query() {

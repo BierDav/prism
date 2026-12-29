@@ -1,9 +1,8 @@
 # Prism MCP Server (`/mcp`)
 
-Prism exposes its personal infrastructure features as a native Model Context
-Protocol (MCP) server at `/mcp`, served by both `prism-worker` pods
-(`https://prism.quickme.at/mcp`) and every dev host's local `prism host` daemon
-(`http://127.0.0.1:7412/mcp`).
+Every dev host serves `/mcp` on loopback and NetBird port 7412. Agents use
+`http://127.0.0.1:7413/mcp`, which prefers the local host and falls back
+to peers on connection failure. The phone uses private HTTPS on port 7414.
 
 Implementation: [`worker/src/mcp.rs`](../worker/src/mcp.rs) (Live's `report`:
 [`worker/src/live_watch.rs`](../worker/src/live_watch.rs)), wired in

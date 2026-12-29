@@ -1,18 +1,11 @@
 # Phone metrics
 
-Prism on the phone pushes these as Prometheus remote write to the Prism
-workers, `https://prism.quickme.at/v1/telemetry/write` (setting `prism_url`
-plus the path; an explicit `telemetry_url` overrides it), with basic auth
-user `prism_phone` (`telemetry_user`) and `telemetry_password`. The worker
-checks that credential against its own copy and forwards the body unchanged
-to ClickHouse's remote write handler in the cluster
-(`worker/src/telemetry.rs`). They end up in ClickHouse
-`observability.metrics` next to the cluster's and the dev hosts'.
+The phone sends Prometheus remote write directly over NetBird to
+`https://telemetry.quickme.at/write` using `telemetry_user` (default
+`prism_phone`) and `telemetry_password`. Test builds can set `telemetry_url`.
+The hourly cadence while unplugged with the screen off lets tunnels idle.
 
-The phone used to push to `https://telemetry.quickme.at/write`, which is
-reachable only over NetBird. NetBird idles a peer after 15 minutes without
-data, so a push every 15 minutes kept the phone's tunnel active for good,
-and WireGuard's keepalives woke the modem every 25 s. Every series has `job="prism/phone"` and
+Every series has `job="prism/phone"` and
 `instance="<device name>"` (managed config `device_name`, default
 `demo-pixel`).
 
