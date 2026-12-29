@@ -44,11 +44,26 @@ object WiFiPolicy {
         else -> Learning.NONE
     }
 
-    /**
-     * Whether to ask the phone after [failures] probes in a row without working internet. Only on a
-     * network that should work or on another hotspot: an unknown network may be a captive portal that
-     * the owner is signing in to.
-     */
-    fun asksPhone(failures: Int, ssid: String?, reliable: Set<String>, kind: NetworkKind): Boolean =
-        failures >= 2 && !kind.isPhoneHotspot && (kind.isHotspot || ssid in reliable)
+    /** One automatic request per outage. A path update or a join timeout doesn't prove recovery. */
+    class Probes {
+        private var failedOn: String? = null
+        var asked = false
+            private set
+
+        fun worked() {
+            failedOn = null
+            asked = false
+        }
+
+        /** Two failures on a network that should work or another hotspot. An unknown network may be a captive portal. */
+        fun shouldAskAfterFailure(ssid: String, reliable: Set<String>, kind: NetworkKind, isJoining: Boolean): Boolean {
+            val repeated = failedOn == ssid
+            failedOn = ssid
+            // A request from the menu or after leaving a hotspot can already be in progress.
+            asked = isJoining || (repeated && asked)
+            if (!repeated || asked || kind.isPhoneHotspot || (!kind.isHotspot && ssid !in reliable)) return false
+            asked = true
+            return true
+        }
+    }
 }

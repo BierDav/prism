@@ -116,8 +116,7 @@ class WiFiSwitch(val networks: WiFiNetworks, private val hotspot: Hotspot) {
     /** Networks to leave alone until then. */
     private val skipped = mutableMapOf<String, Long>()
     private var releasesPausedUntil = 0L
-    private var failures = 0
-    private var failedOn: String? = null
+    private val probes = WiFiPolicy.Probes()
 
     fun start() {
         if (location != null) return
@@ -198,23 +197,18 @@ class WiFiSwitch(val networks: WiFiNetworks, private val hotspot: Hotspot) {
         val ssid = now.ssid
         // A network that changed during the probe gets the next one.
         if (isLeaving || !now.isOnWiFi || now.kind.isPhoneHotspot || ssid == null || ssid != before.ssid) return PROVE_INTERVAL
-        if (failedOn != ssid) {
-            failedOn = ssid
-            failures = 0
-        }
         if (works) {
-            failures = 0
+            probes.worked()
             skipped -= ssid
             if (!now.kind.isHotspot && networks.worked(ssid)) log("wifi: learned reliable network $ssid (working internet)")
             return PROVE_INTERVAL
         }
-        failures++
         if (ssid in networks.reliable && !isSkipped(ssid)) skip(ssid, "no working internet on it")
-        if (isJoining || !WiFiPolicy.asksPhone(failures, ssid, networks.reliable.keys, now.kind)) return REPROVE_INTERVAL
-        failures = 0
-        log("wifi: still no working internet on $ssid; asking the phone for its hotspot")
-        hotspot.ask()
-        return PROVE_INTERVAL
+        if (probes.shouldAskAfterFailure(ssid, networks.reliable.keys, now.kind, isJoining)) {
+            log("wifi: still no working internet on $ssid; asking the phone for its hotspot")
+            hotspot.ask()
+        }
+        return if (probes.asked) PROVE_INTERVAL else REPROVE_INTERVAL
     }
 
     private fun isSkipped(ssid: String): Boolean = (skipped[ssid] ?: 0) > epochNow()
@@ -388,6 +382,7 @@ class WiFiSwitch(val networks: WiFiNetworks, private val hotspot: Hotspot) {
         if (works && now.isOnWiFi && !now.kind.isHotspot) {
             val ssid = now.ssid ?: target
             log("wifi: on $ssid with working internet")
+            probes.worked()
             networks.worked(ssid)
             stay()
             if (releases) hotspot.releaseAfterLeaving(ssid)
