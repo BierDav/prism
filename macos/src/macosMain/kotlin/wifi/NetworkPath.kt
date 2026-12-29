@@ -14,9 +14,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
-import platform.Network.NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT
-import platform.Network.NW_PARAMETERS_DEFAULT_CONFIGURATION
-import platform.Network.NW_PARAMETERS_DISABLE_PROTOCOL
 import platform.Network.nw_connection_cancel
 import platform.Network.nw_connection_create
 import platform.Network.nw_connection_receive
@@ -28,9 +25,11 @@ import platform.Network.nw_connection_state_failed
 import platform.Network.nw_connection_state_ready
 import platform.Network.nw_connection_state_waiting
 import platform.Network.nw_connection_t
+import platform.Network.nw_content_context_create
 import platform.Network.nw_endpoint_create_host
 import platform.Network.nw_interface_type_wifi
-import platform.Network.nw_parameters_create_secure_tcp
+import platform.Network.nw_parameters_copy_default_protocol_stack
+import platform.Network.nw_parameters_create
 import platform.Network.nw_parameters_set_required_interface_type
 import platform.Network.nw_path_get_status
 import platform.Network.nw_path_is_expensive
@@ -41,6 +40,8 @@ import platform.Network.nw_path_monitor_set_queue
 import platform.Network.nw_path_monitor_set_update_handler
 import platform.Network.nw_path_monitor_start
 import platform.Network.nw_path_status_satisfied
+import platform.Network.nw_protocol_stack_set_transport_protocol
+import platform.Network.nw_tcp_create_options
 import platform.darwin.dispatch_data_apply
 import platform.darwin.dispatch_data_create
 import platform.darwin.dispatch_data_t
@@ -76,11 +77,23 @@ suspend fun hasInternetOverWiFi(): Boolean {
     return status.first().startsWith("HTTP/1.") && status.getOrNull(1) == "200" && "Success" in answer.substringAfter("\r\n\r\n", "")
 }
 
+/**
+ * Kotlin/Native wraps NW_PARAMETERS_DISABLE_PROTOCOL in another block, so Network.framework
+ * leaves TLS on. Build the plain TCP stack explicitly. The default message context is another
+ * sentinel that Kotlin/Native can't bridge, so create one for the request.
+ */
+internal class ProbeOptions {
+    val parameters = nw_parameters_create().also {
+        nw_protocol_stack_set_transport_protocol(nw_parameters_copy_default_protocol_stack(it), nw_tcp_create_options())
+        nw_parameters_set_required_interface_type(it, nw_interface_type_wifi)
+    }
+    val context = nw_content_context_create("probe")
+}
+
 /** All that [host] answers on port 80 until it closes the connection, or "" if it can't be reached. */
 private fun answerOverWiFi(host: String, request: String): Flow<String> = callbackFlow {
-    val parameters = nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL, NW_PARAMETERS_DEFAULT_CONFIGURATION)
-    nw_parameters_set_required_interface_type(parameters, nw_interface_type_wifi)
-    val connection = nw_connection_create(nw_endpoint_create_host(host, "80"), parameters)
+    val options = ProbeOptions()
+    val connection = nw_connection_create(nw_endpoint_create_host(host, "80"), options.parameters)
     var received = ByteArray(0)
 
     fun receive(connection: nw_connection_t) {
@@ -95,7 +108,7 @@ private fun answerOverWiFi(host: String, request: String): Flow<String> = callba
         when (state) {
             nw_connection_state_failed, nw_connection_state_waiting -> trySend("")
             nw_connection_state_ready ->
-                nw_connection_send(connection, request.encodeToByteArray().dispatched(), NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true) { error ->
+                nw_connection_send(connection, request.encodeToByteArray().dispatched(), options.context, true) { error ->
                     if (error == null) receive(connection) else trySend("")
                 }
         }

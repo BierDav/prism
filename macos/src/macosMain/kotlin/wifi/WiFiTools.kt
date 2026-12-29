@@ -9,6 +9,14 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import platform.Foundation.NSUserDefaults
+import platform.Network.nw_interface_type_wifi
+import platform.Network.nw_parameters_copy_default_protocol_stack
+import platform.Network.nw_parameters_get_required_interface_type
+import platform.Network.nw_protocol_copy_tcp_definition
+import platform.Network.nw_protocol_definition_is_equal
+import platform.Network.nw_protocol_options_copy_definition
+import platform.Network.nw_protocol_stack_copy_transport_protocol
+import platform.Network.nw_protocol_stack_iterate_application_protocols
 
 private fun yesNo(value: Boolean) = if (value) "yes" else "no"
 
@@ -42,6 +50,7 @@ object WiFiSelfTest {
     }
 
     fun run(): Boolean {
+        probe()
         decisions()
         lease()
         settings()
@@ -51,6 +60,18 @@ object WiFiSelfTest {
     private val phone = NetworkKind(isPhoneHotspot = true, isHotspot = true)
     private val otherHotspot = NetworkKind(isPhoneHotspot = false, isHotspot = true)
     private val plain = NetworkKind(isPhoneHotspot = false, isHotspot = false)
+
+    private fun probe() {
+        val options = ProbeOptions()
+        check("probe can create a message context", options.context != null)
+        check("probe uses Wi-Fi", nw_parameters_get_required_interface_type(options.parameters) == nw_interface_type_wifi)
+        val stack = nw_parameters_copy_default_protocol_stack(options.parameters)
+        val transport = nw_protocol_stack_copy_transport_protocol(stack)?.let { nw_protocol_options_copy_definition(it) }
+        check("probe uses TCP", transport != null && nw_protocol_definition_is_equal(transport, nw_protocol_copy_tcp_definition()))
+        var plainHTTP = true
+        nw_protocol_stack_iterate_application_protocols(stack) { plainHTTP = false }
+        check("probe sends plain HTTP on port 80", plainHTTP)
+    }
 
     private fun decisions() {
         val hotspots = listOf("Phone")
@@ -82,11 +103,20 @@ object WiFiSelfTest {
         check("removed stays removed", WiFiPolicy.learning("Gone", none, setOf("Gone"), none, true) == WiFiPolicy.Learning.NONE)
         check("hotspot never reliable", WiFiPolicy.learning("Phone", setOf("Phone"), none, hotspots, true) == WiFiPolicy.Learning.NONE)
 
-        check("broken reliable network", WiFiPolicy.asksPhone(2, "Home", setOf("Home"), plain))
-        check("one failure", !WiFiPolicy.asksPhone(1, "Home", setOf("Home"), plain))
-        check("unknown network (captive portal)", !WiFiPolicy.asksPhone(3, "Hotel", setOf("Home"), plain))
-        check("broken other hotspot", WiFiPolicy.asksPhone(2, "Other phone", none, otherHotspot))
-        check("the phone's own hotspot", !WiFiPolicy.asksPhone(5, "Phone", none, phone))
+        val probes = WiFiPolicy.Probes()
+        fun failed(ssid: String, kind: NetworkKind = plain, joining: Boolean = false) =
+            probes.shouldAskAfterFailure(ssid, reliable, kind, joining)
+        check("one failure", !failed("Home"))
+        check("broken reliable network", failed("Home"))
+        check("path updates during join", !failed("Home", joining = true) && !failed("Home", joining = true))
+        check("no repeat after join expires", (1..10).none { failed("Home") })
+        probes.worked()
+        check("new outage after recovery", !failed("Home") && failed("Home"))
+        check("new outage on another network", !failed("Office") && failed("Office"))
+        check("already joining after leaving a hotspot", !failed("Home", joining = true) && !failed("Home"))
+        check("unknown network (captive portal)", !failed("Hotel") && !failed("Hotel"))
+        check("broken other hotspot", !failed("Other phone", otherHotspot) && failed("Other phone", otherHotspot))
+        check("the phone's own hotspot", !failed("Phone", phone) && !failed("Phone", phone))
     }
 
     /** `ipconfig getpacket` on an Android hotspot (addresses left out). */
