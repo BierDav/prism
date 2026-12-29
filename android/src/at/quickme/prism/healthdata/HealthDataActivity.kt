@@ -104,7 +104,7 @@ private fun HealthDataScreen(onBack: () -> Unit) {
         HealthDataState(
             HealthExport.available(context),
             HealthExport.enabled(context),
-            HealthExport.destination(context),
+            HealthExport.destination(),
             HealthExport.kinds(context),
             HealthExport.history(context),
             (HealthExport.permissions(context) - granted).size,

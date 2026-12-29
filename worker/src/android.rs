@@ -34,8 +34,7 @@ pub enum ApkStore {
     /// or a `prism host` once every serving worker can fetch from hosts.
     #[default]
     Local,
-    /// A `prism host` during the rollout (`PRISM_HOST_APK_STORE`, default
-    /// `relay`): the upload goes on to the workers (`PRISM_HOST_CLUSTER_URL`)
+    /// An explicitly configured relay (`PRISM_HOST_APK_STORE=relay`): the upload goes on to the workers (`PRISM_HOST_CLUSTER_URL`)
     /// as it came, so `stored_on` names a pod. A worker older than the host
     /// relay resolves `stored_on` only as a pod and would answer a phone
     /// 404 for an APK stored on a host.
@@ -45,8 +44,16 @@ pub enum ApkStore {
 impl ApkStore {
     pub fn from_env(env: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         match env("PRISM_HOST_APK_STORE").as_deref().map(str::trim) {
-            None | Some("" | "relay") => Ok(Self::Relay),
-            Some("local") => Ok(Self::Local),
+            None | Some("" | "local") => Ok(Self::Local),
+            Some("relay")
+                if env("PRISM_HOST_CLUSTER_URL")
+                    .is_some_and(|url| !url.trim().trim_end_matches('/').is_empty()) =>
+            {
+                Ok(Self::Relay)
+            }
+            Some("relay") => {
+                Err("PRISM_HOST_APK_STORE=relay requires PRISM_HOST_CLUSTER_URL".into())
+            }
             Some(other) => Err(format!(
                 "PRISM_HOST_APK_STORE is relay or local, not {other:?}"
             )),

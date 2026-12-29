@@ -27,8 +27,7 @@ class PrismReplica private constructor(private val replica: Replica, private val
         /**
          * Opens (or creates) the replica in
          * [directory]. With [dial] it syncs by dialing the peers Rocky knows
-         * (the workers' `wss://prism.quickme.at/rocky/<pod>`); otherwise it
-         * stays on this device.
+         * over NetBird. Otherwise it stays on this device.
          */
         @Throws(Exception::class)
         suspend fun open(directory: String, dial: Boolean = false, clusterMachine: String = ""): PrismReplica =
@@ -62,10 +61,8 @@ class PrismReplica private constructor(private val replica: Replica, private val
      * `202` after [waitSeconds] while no worker is reachable (the action
      * stays queued and runs when one is).
      *
-     * With [prismUrl] (the workers' public URL), an action this device can't
-     * hand to the workers, because that URL doesn't answer, runs on this
-     * device instead: in T3 over NetBird, with the T3 sessions each T3 host
-     * registered for it (worker/src/direct.rs). Empty: always the workers.
+     * Leave [prismUrl] empty to probe registered hosts for pending actions
+     * and metrics. Standalone clients can supply a specific API origin.
      */
     fun client(device: String, waitSeconds: Int = 20, prismUrl: String = ""): PrismClient =
         PrismClient(ORIGIN, { device }, transport(device, waitSeconds, prismUrl))

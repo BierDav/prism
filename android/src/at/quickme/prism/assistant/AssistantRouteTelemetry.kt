@@ -101,7 +101,7 @@ internal object AssistantRouteTelemetry {
             try {
                 val password = Settings.telemetryPassword(app)
                 if (password.isBlank()) return@launch
-                val url = Settings.prismUrl(app).trimEnd('/') + "/v1/telemetry/assistant-routes"
+                val url = PrismHosts.ready(Settings.prismUrl(app)) + "/v1/telemetry/assistant-routes"
                 val response = client.post(url) {
                     basicAuth(Settings.telemetryUser(app), password)
                     contentType(ContentType.Application.Json)

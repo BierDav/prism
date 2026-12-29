@@ -1,13 +1,8 @@
 //! The phone's metrics (`POST /v1/telemetry/write`): Prometheus remote write
 //! that the workers pass on to the cluster's telemetry store.
 //!
-//! The phone used to push to telemetry.quickme.at, which is reachable only
-//! over NetBird. A push every 15 minutes kept its NetBird peer from ever going
-//! idle (NetBird idles a peer after 15 minutes without data), so WireGuard's
-//! keepalives woke the modem every 25 s. The phone already reaches the workers
-//! at prism.quickme.at, so it pushes here and the worker forwards the body
-//! unchanged to `telemetry_url` in its config (ClickHouse's remote write
-//! handler in the cluster).
+//! The phone sends to telemetry.quickme.at directly over NetBird. This route
+//! remains available for clients explicitly configured to use a host relay.
 //!
 //! The phone authenticates with the credential it already holds for
 //! telemetry, basic auth `telemetry_user` (default `prism_phone`) and the

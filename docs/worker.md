@@ -1,14 +1,9 @@
 # Prism worker: Prism on Rocky
 
-The **prism worker** (`worker/`, Rust) is Prism's server. It replaced the
-Go server and its Postgres database in phase 7. Every Prism device (the workers, the phone and the Macs)
-holds a full replica of one Rocky database and syncs it peer to peer with
-`rocky-tcp` over NetBird. There is no central database. The workers alone
-talk to the outside world. Placement (profiles, moves, delegate restarts)
-is T3's own (docs/placement.md).
-
-Postgres's data was dropped at the cutover: there was no migration. The
-workers started empty.
+Fleet runs the Rust host daemon on the dev hosts. Each has a Rocky replica.
+The elected leader coordinates work across hosts. References below to worker
+pods, Kubernetes leases and ingress describe the retired deployment.
+See the [private API](prism-api.md#private-connections) for client routing.
 
 ## Decisions
 
@@ -17,13 +12,13 @@ workers started empty.
 | Who decides placement | Each T3 server, from its own placement profiles (docs/placement.md). Prism passes a named profile through. |
 | Scaling | Workers scale horizontally: any number, each a full replica. |
 | Permissions | None inside the database. Every enrolled device can read and write everything. |
-| Outside HTTP | `prism.quickme.at`, served by every worker behind one Service. Alertmanager and T3 keep using it. |
+| HTTP | Loopback and NetBird. Alertmanager sends directly to demo-server. |
 | Notifications | ntfy stays as the wake-up path to the phone (see below). |
 | Enrollment | Automatic. Every device joins with an invitation from pod 0, which worker pods ask for themselves and fleet gets for the other devices; no QR codes or pairing codes. |
 | Dev hosts | Each runs `prism host`, a replica of its own that runs the requests addressed to it, with or without the cluster. |
 | Data from Postgres | Dropped. |
 | Frontends | Kotlin with Compose on Android and the Mac ([ADR 0012](decisions/0012-the-mac-app-is-kotlin-and-compose.md)). Both use the KMP `shared/` module for logic only. |
-| Transport | `rocky-tcp` over WebSockets through `prism.quickme.at`; plain TCP between workers in the cluster. Rocky encrypts and authenticates above both. |
+| Transport | Rocky over TCP on NetBird port 7411 |
 
 ## Pieces
 
@@ -724,7 +719,7 @@ GROUP BY branch
 ORDER BY branch_hits DESC;
 ```
 
-## HTTP on prism.quickme.at
+## Private HTTP
 
 The worker keeps the paths that outside callers use:
 
@@ -734,7 +729,7 @@ The worker keeps the paths that outside callers use:
   an invalid payload, which Alertmanager does not retry; 503 for a storage
   failure, which it does; 413 without a body or over 2 MiB). The Go server
   served it unauthenticated on a cluster-internal port. The worker serves it
-  on its one HTTP port, which `prism.quickme.at` routes in full, so the
+  over NetBird on demo-server. The
   cluster sets `PRISM_ALERTS_TOKEN(_FILE)` (the `prism-alerts` Sealed
   Secret), which the webhook carries as a bearer token (Alertmanager's
   `http_config.authorization.credentials_file`).
@@ -936,7 +931,7 @@ did the same: [rocky-v78-migration.md](rocky-v78-migration.md).
 ### Commands
 
 Invitations come from pod 0's admin route, with the admin token (derived from
-`PRISM_EVENT_KEY`, "HTTP on prism.quickme.at"):
+`PRISM_EVENT_KEY`, "Private HTTP"):
 
 ```sh
 # In pod 0: an invitation for a device, redeemable for 30 days.
@@ -1294,7 +1289,7 @@ in the `prism-root.key` of the replica that created the database), and only
 an admin replica can ask Rocky to do it. The worker serves two routes for this on its internal edge port (8081,
 `PRISM_WORKER_EDGE_BIND`), which no Service or ingress exposes (the job
 reaches it by the pod's name in the headless `prism-worker` Service), so the root key never
-passes through prism.quickme.at. They take the admin token, derived from
+leaves the host. They take the admin token, derived from
 `PRISM_EVENT_KEY`; the root key is the real gate.
 
 | Route | Does |
@@ -1361,7 +1356,7 @@ settings are environment variables:
 | `PRISM_HOST_NETBIRD_ADDRESS` | Override the detected NetBird IPv4 address for the default binds and advertised addresses. |
 | `PRISM_HOST_ADVERTISE` | The contact's address (default `tcp://<NetBird address>:<port>`, an address so no peer depends on NetBird's DNS). |
 | `PRISM_HOST_HEALTH_BIND` | HTTP API listeners, including `GET /health` (default: this host's NetBird address and `127.0.0.1`, port 7412). Accepts a comma-separated list. An explicit wildcard binds every interface, logs a warning, and always serves `/health` only. |
-| `PRISM_HOST_APK_STORE` | Where uploaded APKs are stored: `relay` (default during rollout, passes uploads to `PRISM_HOST_CLUSTER_URL` so `stored_on` names a worker pod) or `local` (stored on this host once every serving worker can relay from hosts). |
+| `PRISM_HOST_APK_STORE` | Defaults to `local`. A standalone relay also needs an explicit `PRISM_HOST_CLUSTER_URL`. Release devices update through GitHub. |
 | `PRISM_HOST_CONFIG` | The HTTP API settings file (default `/etc/prism/config.json`). Its `machines.<name>.prism_url` entries are the only addresses this host fetches other hosts' APKs from. |
 | `PRISM_EVENT_KEY(_FILE)` | The worker event key from fleet. Machine tokens and admin tokens work on both servers. |
 | `PRISM_HOST_MACHINE_TOKEN(_FILE)` | This host's own machine token (fleet's `token_file` in `/etc/prism/client.json`). Without the event key, the host accepts this exact token as itself on its machine, dev-host and memory routes. The Prism SDK on the host uses those routes, and every other token gets 401. A token issued for another machine name is ignored. A dev host never needs the event key, which can mint every machine's token. |
@@ -1450,7 +1445,7 @@ Why the order matters: an old worker cannot fetch an APK stored on a host
 Transient effects in the window between steps 1 and 3 are accepted.
 
 On port 7412 a host serves the machine and device routes listed under
-"HTTP on prism.quickme.at", including public APK
+"Private HTTP", including public APK
 downloads, phone settings updates and remote write. Its peers still get
 `{machine}` from `GET /health`. The app's `GET /v1/health` reflects replica
 readiness. The cluster still serves the `/rocky/<pod>` links,
@@ -2038,27 +2033,9 @@ promote it ("Admin promotion").
 
 ## Network
 
-Every device reaches the workers through `prism.quickme.at` over WebSockets
-(`rocky-tcp`'s `websocket` feature), on 443 behind Traefik's TLS. Phones
-and Macs only dial; no device needs NetBird for Prism.
-
-Rocky pins the node it dials, so one load-balanced URL can't stand for every
-worker. Each worker advertises its own path, `wss://prism.quickme.at/rocky/<pod>`.
-The workers run as a StatefulSet with a headless Service. Any worker
-receiving `/rocky/<pod>` either admits the connection (if it is that pod) or
-forwards the unwrapped byte stream to `<pod>.<headless>:7411`, the pod's
-plain `rocky-tcp` port inside the cluster. Workers sync with each other on
-those internal ports. Scaling out needs no manifest change beyond `replicas`.
-
-Traefik's idle timeout for this route must outlast Rocky's long-lived link
-sessions.
-
-The worker reads `PRISM_WORKER_NODE` (default `$HOSTNAME`, the pod name),
-`PRISM_WORKER_PUBLIC_URL` (e.g. `wss://prism.quickme.at/rocky`; it advertises
-`<url>/<node>`), `PRISM_WORKER_PEER_DOMAIN` (the headless Service's domain,
-for forwarding) and `PRISM_WORKER_BIND` (the plain rocky-tcp port, 7411).
-For enrollment it reads `PRISM_WORKER_PROVISIONING(_FILE)` and
-`PRISM_WORKER_PEERS(_FILE)` (see above).
+Devices dial the hosts' Rocky contacts on NetBird. The first contact is
+provisioned by Fleet. The replica learns additional contacts from host
+registrations. See [private connections](prism-api.md#private-connections).
 
 ## Fix threads
 

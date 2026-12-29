@@ -1,8 +1,8 @@
-use crate::t3_rpc::register_t3_client_session;
 use crate::authorize::{HttpRoutes, MachineIdentity, SurfacePermission as Permission};
 use crate::config::Config;
 use crate::health::Eligibility;
 use crate::rocky_route::{RockyRoute, rocky_upgrade};
+use crate::t3_rpc::register_t3_client_session;
 use axum::{
     Extension, Json, Router,
     body::Bytes,
@@ -144,7 +144,8 @@ impl AppState {
     }
 
     pub(crate) fn with_host_api(mut self, cluster_url: &str) -> Self {
-        self.host_cluster_url = Some(cluster_url.trim_end_matches('/').to_string());
+        let url = cluster_url.trim_end_matches('/');
+        self.host_cluster_url = (!url.is_empty()).then(|| url.to_string());
         self
     }
 

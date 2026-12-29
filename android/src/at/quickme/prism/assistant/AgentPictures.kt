@@ -83,13 +83,13 @@ internal object AgentPictures {
         if (token.isBlank()) return Staged(emptyList(), missing = true)
         val sources = ThreadFiles.fitting(files)
         val auth = "Bearer $token"
-        val base = Settings.prismUrl(app).trimEnd('/') + "/v1/agents/" + URLEncoder.encode(agentId, "UTF-8") + "/attachments"
+        val path = "/v1/agents/" + URLEncoder.encode(agentId, "UTF-8") + "/attachments"
         val staged = sources.mapIndexedNotNull { i, file ->
             try {
                 val bytes = withContext(Dispatchers.IO) { file.read() }
                 val answer = Http.requestBytes(
                     "POST",
-                    base + "?name=" + URLEncoder.encode(file.name, "UTF-8"),
+                    PrismHosts.ready(Settings.prismUrl(app)) + path + "?name=" + URLEncoder.encode(file.name, "UTF-8"),
                     bytes,
                     mapOf(
                         "Authorization" to auth,

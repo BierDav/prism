@@ -1,13 +1,8 @@
-# Devices route, the workers and hosts run
+# Devices route requests to hosts
 
-The workers are how Prism normally acts: a device writes a request row, and
-the leading worker runs it in T3 (docs/worker.md). A `prism host` runs the
-requests for its own machine, with or without the cluster. The phone and the
-Macs never launch T3 work themselves: when the workers are unreachable they
-only route a request, pre-claimed for a live host or unclaimed for the
-leader, and it runs once a host or the leader gets it. This page covers the
-devices' T3 sessions, which the T3 hosts still register, and how a device
-routes.
+The phone and Macs write each request into Rocky. A live host can claim it
+up front, otherwise the mesh leader routes it after sync. Only hosts launch
+work in T3.
 
 ## Pairing: automatic
 
@@ -81,13 +76,11 @@ starting and binds it to the thread once the start answers (Open in T3 then
 opens it). The chat stays the assistant's
 ([ADR 0007](decisions/0007-chat-stays-the-assistants.md)).
 
-Anything else is written unclaimed, for the leader, which routes it by the
-same rules or runs it itself. The device checks the workers' health first
-(`GET https://prism.quickme.at/v1/health`, remembered for 30 s when up,
-10 s when down): while they answer, or a host holds the request, the call
-waits for the outcome as before; while they don't and no host holds it,
-the call answers `202` at once with the reason and the request waits for
-the leader.
+For an unclaimed request the replica checks the registered hosts in parallel
+over NetBird. If none answers after registration has synced, the app returns
+`202` immediately. The request stays queued. A claimed request still waits
+for its host. The Mac warns after two failed rounds, normally 30 seconds apart,
+and clears the warning on the next success.
 
 A device never claims a request as `device:<name>` and never calls T3 to
 launch or answer anything. A `device:` claim an older app wrote
@@ -99,4 +92,4 @@ the attempt as `uncertain` and asks the owner whether to launch it, as for
 a launch whose outcome is unknown (docs/worker.md, "Launch records"). The
 record comes first because the claim overwrites who held the request.
 
-New alerts still reach the devices through the workers, who push them.
+New alerts sync through Rocky. The leader sends a wake-up through ntfy.

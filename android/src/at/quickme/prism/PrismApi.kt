@@ -2,14 +2,10 @@
 // and their errors are shared/'s PrismClient, answered by this phone's own
 // replica of Prism's Rocky database (PrismReplica, rocky-prism-ffi) instead
 // of a server. Reads come from the replica; an action is written there for
-// the worker leading the cluster, which runs it and syncs back the outcome.
+// a live host or the mesh leader to run.
 //
-// The replica is enrolled with the settings rocky_provisioning (this
-// phone's `prism-device-v1:` provisioning, minted by fleet with
-// `prism-worker provision demo-pixel`) and rocky_peers (the workers'
-// contacts, `prism-worker peer`, one per line); prism-phone-enroll writes
-// both. It syncs over wss://prism.quickme.at/rocky/<pod> on its own while it
-// is open; ntfy's push (PrismPush) wakes the app.
+// Fleet enrolls the phone with rocky_provisioning and rocky_peers. It dials
+// hosts over NetBird while open. A push from ntfy wakes the app.
 //
 // It is open only while something wants it, for battery life: while the
 // screen is on, while the phone charges, and for a while after a push or a
@@ -158,7 +154,7 @@ object PrismApi {
             401, "unauthorized",
             failure ?: "This phone has no Rocky provisioning yet (rocky_provisioning). Enroll it with prism-phone-enroll.",
         )
-        return replica.client(device, waitSeconds = waitSeconds, prismUrl = Settings.prismUrl(app))
+        return replica.client(device, waitSeconds = waitSeconds)
     }
 
     /**
@@ -253,7 +249,7 @@ object PrismApi {
         val replica = opened?.second ?: return null
         val app = c.applicationContext
         return withContext(Dispatchers.IO) {
-            replica.client(Settings.deviceName(app), waitSeconds = 20, prismUrl = Settings.prismUrl(app)).block()
+            replica.client(Settings.deviceName(app), waitSeconds = 20).block()
         }
     }
 
