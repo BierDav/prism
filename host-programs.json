@@ -1,9 +1,9 @@
 {
   "aarch64-darwin": {
     "app": {
-      "hash": "sha256-70j/65D21UyrF2eQBZ64lngqI551Wh9eo9OdS3bnBHI=",
+      "hash": "sha256-7rjGkmThJOA5I6H+7Oz59RytIy1zYZEBChFhpUc6JvQ=",
       "source": "52v7r1mvj8c0fk644y1m70q2pkd0dn38-source+pjcjlnd4qn7hxpkzywnf6ciav8cd80z9-source",
-      "url": "https://github.com/BierDav/prism/releases/download/host-programs/app-aarch64-darwin-ef48ffeb90f6d54c.tar.gz"
+      "url": "https://github.com/BierDav/prism/releases/download/host-programs/app-aarch64-darwin-eeb8c69264e124e0.tar.gz"
     },
     "framework": {
       "hash": "sha256-eYs3jV5bQF7mUEik3P+YvdWpwrn7DkTG1+QRoqVKeN0=",
@@ -11,9 +11,9 @@
       "url": "https://github.com/BierDav/prism/releases/download/host-programs/framework-aarch64-darwin-798b378d5e5b405e.tar.gz"
     },
     "programs": {
-      "hash": "sha256-lGsAQUZZxv/EQ3QknqeVdCiDH9dMDgKVDpCxj++XMro=",
+      "hash": "sha256-Ijr0RYNi7ix+w4iKhpMpIwWXNtlAZL1nygR5f6MgzKw=",
       "source": "52v7r1mvj8c0fk644y1m70q2pkd0dn38-source",
-      "url": "https://github.com/BierDav/prism/releases/download/host-programs/programs-aarch64-darwin-946b00414659c6ff.tar.gz"
+      "url": "https://github.com/BierDav/prism/releases/download/host-programs/programs-aarch64-darwin-223af4458362ee2c.tar.gz"
     }
   },
   "aarch64-linux": {
