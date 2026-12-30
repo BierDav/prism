@@ -246,7 +246,7 @@ pub async fn run_question_answers(
 /// T3's words for a request that is no longer pending (Go's `goneMessages`).
 const GONE_MESSAGES: [&str; 3] = ["was not found", "already answered", "no longer pending"];
 
-async fn close_question_with_push(
+pub(crate) async fn close_question_with_push(
     client: &PrismClient,
     pusher: &Pusher,
     q: &QuestionRow,
@@ -298,10 +298,8 @@ pub async fn process_question_answer(
             .await
             .map_err(|e| e.to_string());
     }
-    let input: serde_json::Map<String, Value> = serde_json::from_str(&req.answers_json)
-        .map_err(|_| "Answers are strings or lists of strings.".to_string())?;
-    let request: PendingRequest = serde_json::from_str(&q.payload).unwrap_or_default();
-    let answers = t3_answers(&request.questions, &input)?;
+    let input: serde_json::Map<String, Value> =
+        serde_json::from_str(&req.answers_json).map_err(|_| BAD_ANSWERS.to_string())?;
     let place = if !q.host.is_empty() {
         q.host.clone()
     } else if !q.client.is_empty() {
@@ -309,54 +307,105 @@ pub async fn process_question_answer(
     } else {
         "the cluster machine".into()
     };
-    let unavailable = |err: &crate::t3::T3Error| match err {
+    let payload = serde_json::from_str(&q.payload).unwrap_or_default();
+    let (source, via) = t3.thread_route(&q.host, &q.client, &q.via);
+    let answered = answer_in_t3(
+        t3,
+        source,
+        via,
+        &q.thread_id,
+        &q.question_id,
+        payload,
+        &input,
+    );
+    match answered.await {
+        Ok(()) => close_question_with_push(client, pusher, &q, "answered", now).await,
+        Err(NotAnswered::Gone) => {
+            close_question_with_push(client, pusher, &q, "closed", now).await?;
+            Err("Not found.".into())
+        }
+        Err(NotAnswered::Invalid(message)) => Err(message),
+        Err(NotAnswered::T3(err)) => Err(no_answer(&place, &err)),
+    }
+}
+
+pub(crate) const BAD_ANSWERS: &str = "Answers are strings or lists of strings.";
+
+/// Why a question's answer didn't get to T3.
+#[derive(Debug)]
+pub(crate) enum NotAnswered {
+    /// The answers don't fit the question.
+    Invalid(String),
+    /// It is no longer pending in T3.
+    Gone,
+    T3(crate::t3::T3Error),
+}
+
+/// What the owner reads when `place`'s T3 took no answer.
+pub(crate) fn no_answer(place: &str, err: &crate::t3::T3Error) -> String {
+    match err {
         crate::t3::T3Error::User {
             message,
             unavailable: true,
         } => message.clone(),
         _ => format!("T3 on {place} does not answer. Try again, or answer in T3."),
+    }
+}
+
+/// Answers `question_id` of a thread on the T3 `source` (through link
+/// `via`): the app's `input` becomes what T3 takes for the question
+/// (`payload`, as T3 reads it; null: read now), once T3 still lists it.
+pub(crate) async fn answer_in_t3(
+    t3: &T3Hub,
+    source: &str,
+    via: &str,
+    thread_id: &str,
+    question_id: &str,
+    payload: Value,
+    input: &serde_json::Map<String, Value>,
+) -> Result<(), NotAnswered> {
+    let ask = |mut args: Value| {
+        args["threadId"] = thread_id.into();
+        t3.call(source, via, "t3_pending_request", args)
     };
-    let (source, via) = t3.thread_route(&q.host, &q.client, &q.via);
-    let listed = t3
-        .call(
-            source,
-            via,
-            "t3_pending_request",
-            json!({"action": "list", "threadId": q.thread_id}),
-        )
+    let gone = |err: crate::t3::T3Error| match &err {
+        crate::t3::T3Error::Tool { code, message }
+            if code == crate::t3::THREAD_NOT_FOUND
+                || GONE_MESSAGES.iter().any(|m| message.contains(m)) =>
+        {
+            NotAnswered::Gone
+        }
+        _ => NotAnswered::T3(err),
+    };
+    // Answers that don't fit are refused before T3 is asked anything.
+    let mut answers = None;
+    if !payload.is_null() {
+        let known: PendingRequest = serde_json::from_value(payload).unwrap_or_default();
+        answers = Some(t3_answers(&known.questions, input).map_err(NotAnswered::Invalid)?);
+    }
+    let listed = ask(json!({"action": "list"}))
         .await
-        .map_err(|e| unavailable(&e))?;
+        .map_err(NotAnswered::T3)?;
     let listed: PendingListResp = serde_json::from_value(listed).unwrap_or(PendingListResp {
         request_ids: Vec::new(),
     });
-    if !listed.request_ids.contains(&q.question_id) {
-        close_question_with_push(client, pusher, &q, "closed", now).await?;
-        return Err("Not found.".into());
+    if !listed.request_ids.iter().any(|id| id == question_id) {
+        return Err(NotAnswered::Gone);
     }
-    if let Err(err) = t3
-        .call(
-            source,
-            via,
-            "t3_pending_request",
-            json!({
-                "action": "respond",
-                "threadId": q.thread_id,
-                "requestId": q.question_id,
-                "answers": answers,
-            }),
-        )
-        .await
-    {
-        if let crate::t3::T3Error::Tool { code, message } = &err
-            && (code == crate::t3::THREAD_NOT_FOUND
-                || GONE_MESSAGES.iter().any(|m| message.contains(m)))
-        {
-            close_question_with_push(client, pusher, &q, "closed", now).await?;
-            return Err("Not found.".into());
+    let answers = match answers {
+        Some(answers) => answers,
+        None => {
+            let read = ask(json!({"action": "read", "requestId": question_id}))
+                .await
+                .map_err(gone)?;
+            let read: PendingRequest = serde_json::from_value(read).unwrap_or_default();
+            t3_answers(&read.questions, input).map_err(NotAnswered::Invalid)?
         }
-        return Err(unavailable(&err));
-    }
-    close_question_with_push(client, pusher, &q, "answered", now).await
+    };
+    ask(json!({"action": "respond", "requestId": question_id, "answers": answers}))
+        .await
+        .map_err(gone)?;
+    Ok(())
 }
 
 #[derive(Default, Deserialize)]

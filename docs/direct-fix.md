@@ -1,5 +1,9 @@
 # Devices route requests to hosts
 
+T3 requests of a device with a token for the hosts don't take this way. They go
+to a host over HTTP ([Direct requests](prism-api.md#direct-requests)). This page
+is about alert fixes, and about devices without such a token.
+
 The phone and Macs write each request into Rocky. A live host can claim it
 up front, otherwise the mesh leader routes it after sync. Only hosts launch
 work in T3.

@@ -153,6 +153,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         prism_worker::host::NetbirdRoute::Node,
         Arc::new(|| chrono::Utc::now().timestamp()),
     ));
+    background.spawn(prism_worker::device_api::keep_saving(state.clone()));
     let edge_listener = TcpListener::bind(edge_bind).await?;
     let edge = prism_worker::admin::internal_router(state.clone());
     background.spawn(async move {

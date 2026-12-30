@@ -2129,6 +2129,7 @@ dependencies = [
  "rocky-prism",
  "rocky-sdk",
  "rocky-tcp",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",

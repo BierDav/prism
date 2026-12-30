@@ -112,13 +112,23 @@ async fn open_once(config: &Config) -> Result<Arc<Replica>, String> {
     if provisioning.is_empty() {
         return Err(format!("{} is empty", config.provisioning_file));
     }
-    rocky_prism_ffi::open_provisioned_replica(
+    let read = |file: &str| match file {
+        "" => Ok(String::new()),
+        file => std::fs::read_to_string(file).map_err(|err| format!("{file}: {err}")),
+    };
+    let (token, ca) = (read(&config.token_file)?, read(&config.ca_file)?);
+    let replica = rocky_prism_ffi::open_provisioned_replica(
         config.directory.clone(),
         provisioning.to_owned(),
         config.peers.clone(),
     )
     .await
-    .map_err(|err| err.to_string())
+    .map_err(|err| err.to_string())?;
+    replica
+        .use_hosts(config.hosts.clone(), token, ca)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(replica)
 }
 
 /// SIGTERM (Upstart's `stop`) or SIGINT.

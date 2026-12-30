@@ -18,6 +18,15 @@ pub struct Config {
     /// (`rocky_peers` in fleet).
     #[serde(default)]
     pub peers: Vec<String>,
+    /// The Prism hosts that run this device's T3 requests (origins, the
+    /// preferred one first), the file with its token there, and the PEM
+    /// file their TLS is checked against (empty: the public certificates).
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub token_file: String,
+    #[serde(default)]
+    pub ca_file: String,
     /// Where the API listens; loopback only.
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,

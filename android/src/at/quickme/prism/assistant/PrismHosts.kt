@@ -1,5 +1,6 @@
 package at.quickme.prism.assistant
 
+import at.quickme.prism.shared.PrismReplica
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
@@ -29,6 +30,9 @@ internal class PrismHosts(configured: String = "", private val ca: String = "") 
         .filter { it.isNotEmpty() }.distinct().toList()
         .takeIf { entries -> entries.all(listener::matches) }.orEmpty()
     val owner = peers.firstOrNull().orEmpty()
+
+    /** Has [replica] send this phone's T3 requests to these hosts, the preferred one first. */
+    suspend fun linkTo(replica: PrismReplica, token: String) = replica.useHosts(peers, token, ca)
 
     private val transport = lazy { Http.meshClient(ca) }
     fun client() = transport.value

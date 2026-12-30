@@ -32,13 +32,14 @@ use rocky_prism::{PrismError, T3SessionRow};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
 
 /// The phone gives a request 25 s. A busy replica, a machine that sleeps and
 /// the machines after it have to fit in it.
-const STORAGE_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const STORAGE_WAIT: Duration = Duration::from_secs(2);
 /// T3 tries each link for up to 3 s before it answers.
 const LINKS_WAIT: Duration = Duration::from_secs(5);
 /// For one machine, whatever ways lead to it.
@@ -66,6 +67,46 @@ const EXCERPT_END: usize = 450;
 
 /// The secret name this host's own T3 token goes by in [`Reach`]'s hubs.
 const LOCAL_SECRET: &str = "PRISM_HOST_T3_MCP";
+
+/// This process's copy of the paired sessions, for when its replica refuses
+/// reads. Only its user reads it: it holds T3 tokens, as the replica does.
+const SESSIONS_FILE: &str = "t3-sessions.json";
+
+/// The paired T3 sessions, as the replica has them, or as they were kept here
+/// when it doesn't answer.
+pub(crate) async fn paired_sessions(state: &AppState) -> Vec<T3SessionRow> {
+    let kept = state.data_dir.join(SESSIONS_FILE);
+    let why = match timeout(STORAGE_WAIT, state.client.list_t3_sessions()).await {
+        Ok(Ok(rows)) => {
+            keep_sessions(&kept, &rows);
+            return rows;
+        }
+        Ok(Err(err)) => err.to_string(),
+        Err(_) => "the replica didn't answer".into(),
+    };
+    let rows = kept_sessions(&kept);
+    eprintln!(
+        "prism-worker: reaching T3 with the {} paired sessions kept here: {why}",
+        rows.len()
+    );
+    rows
+}
+
+fn keep_sessions(file: &Path, rows: &[T3SessionRow]) {
+    if kept_sessions(file) == rows {
+        return;
+    }
+    if let Err(err) = crate::device_api::write_private(file, &json!(rows).to_string()) {
+        eprintln!("prism-worker: keeping the paired T3 sessions failed: {err}");
+    }
+}
+
+fn kept_sessions(file: &Path) -> Vec<T3SessionRow> {
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
 
 /// Where a thread runs, and the T3 (and its link) Prism calls for it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -120,6 +161,14 @@ impl IntoResponse for Unreached {
     }
 }
 
+/// What a machine's T3 answered, and the way it was asked.
+pub(crate) struct Answered {
+    pub host: String,
+    pub client: String,
+    pub via: String,
+    pub value: Value,
+}
+
 /// One machine, and the ways to its T3 (the T3 to call, the link to call it
 /// through), best first. None: a machine some T3 links, but not reachably.
 #[derive(Debug)]
@@ -152,19 +201,7 @@ impl Reach {
     /// ones. The paired sessions are in the replica; without it the local
     /// T3's links still reach the other machines.
     pub(crate) async fn of(state: &AppState) -> Self {
-        let mut sessions = match timeout(STORAGE_WAIT, state.client.list_t3_sessions()).await {
-            Ok(Ok(rows)) => rows,
-            Ok(Err(err)) => {
-                eprintln!("prism-worker: reaching T3 without the paired sessions: {err}");
-                Vec::new()
-            }
-            Err(_) => {
-                eprintln!(
-                    "prism-worker: reaching T3 without the paired sessions: the replica didn't answer"
-                );
-                Vec::new()
-            }
-        };
+        let mut sessions = paired_sessions(state).await;
         let mut cfg = (*state.cfg).clone();
         let mut secrets = Arc::clone(&state.secrets);
         let mut local = None;
@@ -290,6 +327,25 @@ impl Reach {
             failed("its T3s", "no answer in time");
             Asked::Silent
         })
+    }
+
+    /// Asks every machine's T3 at once; also the machines that didn't answer.
+    pub(crate) async fn ask_all(&self, tool: &str, args: &Value) -> (Vec<Answered>, Vec<String>) {
+        let machines = self.machines().await;
+        let answers = join_all(machines.iter().map(|m| self.ask(m, tool, args))).await;
+        let (mut answered, mut silent) = (Vec::new(), Vec::new());
+        for (machine, answer) in machines.into_iter().zip(answers) {
+            match answer {
+                Asked::Answer { client, via, value } => answered.push(Answered {
+                    host: machine.host,
+                    client,
+                    via,
+                    value,
+                }),
+                _ => silent.push(machine.host),
+            }
+        }
+        (answered, silent)
     }
 
     /// Reads the thread wherever it is: the first T3 that has it.

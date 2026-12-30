@@ -83,6 +83,16 @@ class PrismReplica private constructor(private val replica: Replica, private val
         PrismResponse(answer.status, answer.body)
     }
 
+    /**
+     * Has the Prism hosts at [hosts] (origins, the preferred one first) run this device's T3
+     * requests over HTTP with its [token]: new threads, messages, stops and answers.
+     * [ca] is the PEM certificate their TLS is checked against; empty: the public ones. A
+     * request no host can take now waits on this device and goes out by itself. Without
+     * [hosts] or [token] requests go through the replica.
+     */
+    @Throws(Exception::class)
+    suspend fun useHosts(hosts: List<String>, token: String, ca: String = "") = replica.useHosts(hosts, token, ca)
+
     private val json get() = PrismClient.json
 
     /** Closes the database and its network; later calls fail with `Closed`. */

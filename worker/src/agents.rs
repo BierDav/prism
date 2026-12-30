@@ -266,7 +266,7 @@ pub async fn run_agent_requests(
 
 /// The agent row of a launch, as its runner records it.
 #[allow(clippy::too_many_arguments)]
-fn launched_agent(
+pub(crate) fn launched_agent(
     req: &rocky_prism::AgentRequestRow,
     launch: &Launch,
     title: &str,
@@ -330,7 +330,12 @@ async fn finish_launched(
         )
         .await
         .map_err(|e| e.to_string())?;
-    let n = Notification {
+    let _ = pusher.deliver(client, &[started(&agent, now)], now).await;
+    Ok(Ran::Done)
+}
+
+pub(crate) fn started(agent: &AgentRow, now: i64) -> Notification {
+    Notification {
         kind: "agent.started".into(),
         key: format!("agent.started:{}", agent.thread_id),
         time: now,
@@ -340,9 +345,63 @@ async fn finish_launched(
         environment_id: agent.environment_id.clone(),
         thread_id: agent.thread_id.clone(),
         ..Notification::default()
+    }
+}
+
+/// An agent as the apps read it (`docs/prism-api.md`): its state and where
+/// its thread is.
+pub fn agent_view(a: &AgentRow, cluster_machine: &str) -> Value {
+    let state = match a.state.as_str() {
+        "done" => "stale",
+        "active" if a.question_pending => "waiting",
+        "active" => "running",
+        _ if matches!(
+            a.run_status.as_str(),
+            "failed" | "interrupted" | "cancelled" | "rolled_back"
+        ) =>
+        {
+            "failed"
+        }
+        _ => "finished",
     };
-    let _ = pusher.deliver(client, &[n], now).await;
-    Ok(Ran::Done)
+    let target = if a.target.is_empty() {
+        CLUSTER_TARGET
+    } else {
+        &a.target
+    };
+    let environment = match crate::threads::environment_from_link(&a.link) {
+        env if env.is_empty() => a.environment_id.clone(),
+        env => rocky_prism::percent_decode(&env),
+    };
+    let host = if !a.host.is_empty() {
+        a.host.as_str()
+    } else if !a.environment_id.is_empty() && target != CLUSTER_TARGET {
+        target
+    } else if !a.client.is_empty() {
+        a.client.as_str()
+    } else {
+        cluster_machine
+    };
+    json!({
+        "id": a.thread_id,
+        "task": a.kind,
+        "title": a.title,
+        "alertId": a.alert_id,
+        "target": target,
+        "state": state,
+        "runStatus": a.run_status,
+        "questionPending": a.question_pending,
+        "lastMessage": a.last_message,
+        "createdAt": if a.created_at == 0 { a.updated_at } else { a.created_at },
+        "updatedAt": a.updated_at,
+        "requestedBy": a.requested_by,
+        "t3": {
+            "environmentId": environment,
+            "threadId": a.thread_id,
+            "host": host,
+            "link": a.link,
+        },
+    })
 }
 
 /// Launches one claimed `agent_requests` row and finishes it: the
@@ -562,6 +621,19 @@ async fn plan_first(
     req: &rocky_prism::AgentRequestRow,
     placed: &Placed,
 ) -> Result<LaunchRecord, LaunchError> {
+    let model = request_model(client, req).await;
+    plan(t3, worker, now, req, placed, model.as_ref()).await
+}
+
+/// [`plan_first`] with the model it starts with ([`request_model`]).
+pub(crate) async fn plan(
+    t3: &T3Hub,
+    worker: &str,
+    now: i64,
+    req: &rocky_prism::AgentRequestRow,
+    placed: &Placed,
+    model: Option<&Value>,
+) -> Result<LaunchRecord, LaunchError> {
     let title = agent_title(req.request_text.trim(), &placed.machine);
     let prompt = if t3.target_is_dev_host(&placed.machine) {
         format!(
@@ -572,11 +644,8 @@ async fn plan_first(
     } else {
         format!("{LAUNCH_PROMPT_PREFIX}\n\n{}", req.request_text)
     };
-    let model = request_model(client, req).await;
     let key = crate::t3::agent_request_key(&req.requested_by, &req.request_id);
-    let mut first = t3
-        .plan_agent(placed, &title, &prompt, &key, model.as_ref())
-        .await?;
+    let mut first = t3.plan_agent(placed, &title, &prompt, &key, model).await?;
     first.table = "agent_requests".into();
     first.request_id = req.request_id.clone();
     first.runner = worker.to_string();
@@ -587,7 +656,10 @@ async fn plan_first(
 /// The model a request starts with. One that names none starts with the one
 /// the owner picked in the apps (`PUT /v1/settings/model`, the `model`
 /// setting).
-async fn request_model(client: &PrismClient, req: &rocky_prism::AgentRequestRow) -> Option<Value> {
+pub(crate) async fn request_model(
+    client: &PrismClient,
+    req: &rocky_prism::AgentRequestRow,
+) -> Option<Value> {
     let model_json = if req.model_json.is_empty() {
         client
             .get_setting(MODEL_SETTING)
@@ -615,9 +687,9 @@ async fn request_model(client: &PrismClient, req: &rocky_prism::AgentRequestRow)
 }
 
 /// A new request's machine and project, and the project it was asked for:
-/// checked, with an `auto` project picked by the workers' text generation and
-/// an `auto` machine by T3's Auto ([`pick_machine`]). None when it ended with
-/// an error.
+/// both as named, or picked for `auto`. None when that failed: the request
+/// is finished with the reason.
+#[allow(clippy::too_many_arguments)]
 async fn select_target(
     client: &PrismClient,
     cfg: &Config,
@@ -627,23 +699,48 @@ async fn select_target(
     now: i64,
     req: &rocky_prism::AgentRequestRow,
 ) -> Result<Option<(Placed, String)>, String> {
-    let fail = |err: String| async move {
-        client
+    // Only an `auto` request needs the projects.
+    let catalog = if [&req.project_id, &req.target]
+        .iter()
+        .any(|v| v.trim().eq_ignore_ascii_case(AUTO_CHOICE))
+    {
+        client.list_projects().await.map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
+    let model = request_model(client, req).await;
+    match place(client, cfg, t3, secrets, now, req, catalog, model.as_ref()).await {
+        Ok(placed) => Ok(Some(placed)),
+        Err(err) => client
             .finish_agent_request(&req.request_id, worker, now, "", "", &err)
             .await
             .map_err(|e| e.to_string())
-            .map(|()| None)
-    };
-    if let Err(err) = check_agent_request(req) {
-        return fail(err).await;
+            .map(|()| None),
     }
+}
+
+/// Where `req` starts and the project it was asked for, picked from
+/// `catalog` for `auto`. An error is for the owner: the request can't run
+/// as asked.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn place(
+    client: &PrismClient,
+    cfg: &Config,
+    t3: &T3Hub,
+    secrets: &Secrets,
+    now: i64,
+    req: &rocky_prism::AgentRequestRow,
+    mut catalog: Vec<ProjectRow>,
+    model: Option<&Value>,
+) -> Result<(Placed, String), String> {
+    check_agent_request(req)?;
     let mut target_name = req.target.trim().trim_start_matches('@').to_lowercase();
     if target_name.is_empty() {
         target_name = CLUSTER_TARGET.to_string();
     }
     let mut project_id = req.project_id.clone();
+    let all = catalog.clone();
     if project_id == AUTO_CHOICE {
-        let mut catalog = client.list_projects().await.map_err(|e| e.to_string())?;
         if target_name != AUTO_CHOICE {
             let machine = match target_name.as_str() {
                 CLUSTER_TARGET => cfg.cluster_machine.clone(),
@@ -655,15 +752,11 @@ async fn select_target(
                 rocky_prism::host_project(&p.project_id).is_none_or(|(host, _)| host == machine)
             });
         }
-        match pick_project(cfg, secrets, &catalog, &req.request_text).await {
-            Ok(picked) => project_id = picked,
-            Err(err) => return fail(err).await,
-        }
+        project_id = pick_project(cfg, secrets, &catalog, &req.request_text).await?;
     }
     let placed = if target_name == AUTO_CHOICE {
-        let model = request_model(client, req).await;
-        let (request, model) = (req.request_text.trim(), model.as_ref());
-        pick_machine(client, cfg, t3, &project_id, request, model, now).await
+        let request = req.request_text.trim();
+        pick_machine(client, cfg, t3, &all, &project_id, request, model, now).await
     } else {
         Placed {
             machine: target_name,
@@ -671,7 +764,7 @@ async fn select_target(
             ..Placed::default()
         }
     };
-    Ok(Some((placed, project_id)))
+    Ok((placed, project_id))
 }
 
 /// The agent a request names, on the machine its thread is on now (T3 may
@@ -867,22 +960,8 @@ async fn send_one_message(
     }
     if !attachments.is_empty() {
         if via.is_empty() {
-            let verified: Option<Vec<Value>> = event_key.and_then(|key| {
-                attachments
-                    .iter()
-                    .map(|a| {
-                        let raw_id =
-                            crate::auth::verify_attachment_ref(key, &agent.thread_id, &a.id)?;
-                        Some(json!({
-                            "type": a.t3_type(),
-                            "id": raw_id,
-                            "name": a.name,
-                            "mimeType": a.mime_type,
-                            "sizeBytes": a.size_bytes,
-                        }))
-                    })
-                    .collect()
-            });
+            let verified =
+                event_key.and_then(|key| verified_attachments(key, &agent.thread_id, &attachments));
             if let Some(refs) = verified {
                 match t3
                     .call(
@@ -935,12 +1014,39 @@ async fn send_one_message(
     finish_message(client, agent, now).await
 }
 
+/// `attachments` as T3 takes them: each signed reference checked against
+/// the thread it was staged for (`agent_attachments.rs`) and unwrapped.
+/// None when one isn't valid.
+pub(crate) fn verified_attachments(
+    key: &[u8],
+    thread_id: &str,
+    attachments: &[rocky_prism::MessageAttachment],
+) -> Option<Vec<Value>> {
+    attachments
+        .iter()
+        .map(|a| {
+            let raw_id = crate::auth::verify_attachment_ref(key, thread_id, &a.id)?;
+            Some(json!({
+                "type": a.t3_type(),
+                "id": raw_id,
+                "name": a.name,
+                "mimeType": a.mime_type,
+                "sizeBytes": a.size_bytes,
+            }))
+        })
+        .collect()
+}
+
 /// Appended to a follow-up whose pictures could not be attached.
-const ATTACHMENTS_MISSING: &str =
+pub(crate) const ATTACHMENTS_MISSING: &str =
     "\n\n(The owner's phone sent pictures with this message, but they could not be attached.)";
 
 /// The agent got a follow-up: it is active and checked at once.
-async fn finish_message(client: &PrismClient, mut agent: AgentRow, now: i64) -> Result<(), String> {
+pub(crate) async fn finish_message(
+    client: &PrismClient,
+    mut agent: AgentRow,
+    now: i64,
+) -> Result<(), String> {
     agent.state = "active".into();
     agent.updated_at = now;
     agent.next_check = now;
@@ -1136,57 +1242,14 @@ pub(crate) fn agent_host(agent: &AgentRow) -> &str {
     }
 }
 
-/// Whether any field shown to the apps changed on `agent`.
-fn agent_visible_changed(before: &AgentRow, after: &AgentRow) -> bool {
-    before.state != after.state
-        || before.run_status != after.run_status
-        || before.last_message != after.last_message
-        || before.reported_run != after.reported_run
-}
-
-async fn check_agent(
-    client: &PrismClient,
-    t3: &T3Hub,
-    session: Option<&rocky_prism::T3ClientSessionRow>,
-    agent: &mut AgentRow,
-    entry: &mut WatchEntry,
-    now: i64,
-) -> Result<(), String> {
-    let before = agent.clone();
-    let (source, via) = t3.thread_route(&agent.host, &agent.client, &agent.environment_id);
-    let raw = t3
-        .call(
-            source,
-            via,
-            "t3_thread_read",
-            json!({
-                "threadId": agent.thread_id,
-                "view": "activity",
-                "limit": 60,
-                "beforePosition": 1_i64 << 30,
-                "maxCharsPerItem": ACTIVITY_TEXT,
-                // The thread's latest run may have later ones queued behind it.
-                "runLimit": 50,
-            }),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut read: ThreadRead = serde_json::from_value(raw).map_err(|e| e.to_string())?;
-    let status = read.thread.status.as_str();
-    let stopped = matches!(status, "interrupted" | "cancelled");
-    // A turn that ended by itself before the move is reported first.
-    if let Some(moved) = &read.thread.moved_to
-        && (stopped
-            || !is_terminal_status(status)
-            || [agent.reported_run.as_str(), ""].contains(&read.thread.latest_run_id.as_str()))
-    {
-        follow(client, t3, agent, moved, now).await?;
-        agent.state = "done".into();
-        return Ok(());
-    }
-    read.items.sort_by_key(|i| i.position);
-
-    // Update replicated agent_activity table.
+/// The steps of a thread as the apps show them, oldest first, and those that
+/// published a page (`crate::html_embeds`). The prompt Prism launched it with
+/// is shown as the owner's request alone: `request`, or what the prompt says
+/// when that isn't known (None).
+fn activity_items(
+    read: &ThreadRead,
+    request: Option<&str>,
+) -> (Vec<ActivityItem>, std::collections::BTreeSet<String>) {
     let thread_start = read.earlier_position.is_none() && !read.has_more;
     let mut first_user = true;
     let mut activity = Vec::new();
@@ -1198,15 +1261,19 @@ async fn check_agent(
         let mut text = it.text.clone();
         let mut truncated = it.text_truncated;
         if it.kind == "user_message" {
-            let launch =
-                (thread_start && first_user) || text.trim_start().starts_with(LAUNCH_PROMPT_PREFIX);
+            let ours = text.trim_start().starts_with(LAUNCH_PROMPT_PREFIX);
+            let launch = ours || (thread_start && first_user && request.is_some());
             first_user = false;
             if launch {
-                if agent.request_text.is_empty() {
+                let said = match request {
+                    Some(request) => request.to_string(),
+                    None => launch_request(&text),
+                };
+                if said.is_empty() {
                     continue;
                 }
-                text = agent.request_text.clone();
-                truncated = false;
+                truncated &= request.is_none();
+                text = said;
             }
         }
         if crate::html_embeds::looks_like_html_render(&it.kind, &it.status, &it.text) {
@@ -1237,6 +1304,87 @@ async fn check_agent(
     if activity.len() > ACTIVITY_ITEMS {
         activity = activity.split_off(activity.len() - ACTIVITY_ITEMS);
     }
+    (activity, pages)
+}
+
+/// The owner's request in the prompt [`plan`] made of it.
+fn launch_request(prompt: &str) -> String {
+    let after = |mark: &str| prompt.split_once(mark).map(|(_, rest)| rest.trim());
+    after(crate::agent_status::MCP_PROMPT_NOTE)
+        .or_else(|| after("\n\n"))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// What [`activity_now`] asks T3 for.
+pub(crate) fn activity_args(thread_id: &str) -> Value {
+    json!({
+        "threadId": thread_id,
+        "view": "activity",
+        "limit": 60,
+        "beforePosition": 1_i64 << 30,
+        "maxCharsPerItem": ACTIVITY_TEXT,
+        // The thread's latest run may have later ones queued behind it.
+        "runLimit": 50,
+    })
+}
+
+/// A thread's status and steps from T3's answer to [`activity_args`].
+/// `request`: what the owner asked for, when Prism's agent is known.
+pub(crate) fn activity_now(
+    raw: Value,
+    request: Option<&str>,
+) -> Result<(String, Vec<ActivityItem>), String> {
+    let mut read: ThreadRead = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+    read.items.sort_by_key(|i| i.position);
+    let (items, _) = activity_items(&read, request);
+    Ok((read.thread.status, items))
+}
+
+/// Whether any field shown to the apps changed on `agent`.
+fn agent_visible_changed(before: &AgentRow, after: &AgentRow) -> bool {
+    before.state != after.state
+        || before.run_status != after.run_status
+        || before.last_message != after.last_message
+        || before.reported_run != after.reported_run
+}
+
+async fn check_agent(
+    client: &PrismClient,
+    t3: &T3Hub,
+    session: Option<&rocky_prism::T3ClientSessionRow>,
+    agent: &mut AgentRow,
+    entry: &mut WatchEntry,
+    now: i64,
+) -> Result<(), String> {
+    let before = agent.clone();
+    let (source, via) = t3.thread_route(&agent.host, &agent.client, &agent.environment_id);
+    let raw = t3
+        .call(
+            source,
+            via,
+            "t3_thread_read",
+            activity_args(&agent.thread_id),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut read: ThreadRead = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+    let status = read.thread.status.as_str();
+    let stopped = matches!(status, "interrupted" | "cancelled");
+    // A turn that ended by itself before the move is reported first.
+    if let Some(moved) = &read.thread.moved_to
+        && (stopped
+            || !is_terminal_status(status)
+            || [agent.reported_run.as_str(), ""].contains(&read.thread.latest_run_id.as_str()))
+    {
+        follow(client, t3, agent, moved, now).await?;
+        agent.state = "done".into();
+        return Ok(());
+    }
+    read.items.sort_by_key(|i| i.position);
+
+    // Update replicated agent_activity table.
+    let (mut activity, pages) = activity_items(&read, Some(&agent.request_text));
     // The pages the thread shows (html_render), each read from T3 once.
     entry
         .embeds

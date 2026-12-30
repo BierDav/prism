@@ -15,9 +15,13 @@ of this contract on the device, from that replica
   the cluster keeps current: alerts from Alertmanager and `prism run`, the
   agents it started and their latest steps, the questions waiting
   in every T3 it reaches, machines, metrics, projects.
-- **Actions** (`POST`, and `PUT` of the model settings) write a request row
-  into the replica (`alert_actions`, `agent_requests`, `agent_messages`,
-  `question_answers`, `settings`). The leader claims it,
+- **T3 requests** (starting a thread, messages, stops, answers) go to a
+  Prism host over HTTP, and so do the reads of what T3 runs now. Rocky keeps
+  what came of them. See [Direct requests](#direct-requests) and
+  [ADR 0014](decisions/0014-t3-requests-are-direct-calls.md). A device without
+  a token for the hosts writes them into the replica like the other actions.
+- **Other actions** (`POST`, and `PUT` of the model settings) write a request
+  row into the replica (`alert_actions`, `settings`). The leader claims it,
   runs it (asks T3, ends an alert) and records how it
   ended; `call` waits for that outcome to sync back and answers with it, as
   the server did. While no worker is reachable it answers **`202`** with
@@ -59,6 +63,60 @@ field needs a new version (`/v2`).
 | Open a thread on the Mac | `t3code://threads/<environmentId>/<threadId>` |
 | Open a thread on the phone | `t3code://threads/<environmentId>/<threadId>` in T3 Code's app, else `https://<host>.netbird.cloud:3774/<environmentId>/<threadId>` |
 
+## Direct requests
+
+`Replica.use_hosts` gives a device its hosts (origins, the preferred one
+first), its token there and the certificate their TLS is checked against. The
+phone takes them from `prism_hosts`, `upload_token` and `prism_ca`, a Mac from
+`/etc/prism/client.json`, which fleet writes for the `prism` CLI, and the
+e-reader from its config. The token goes only to `https://*.netbird.cloud`,
+loopback and NetBird addresses.
+
+These routes exist on the hosts (`worker/src/device_api.rs`,
+`worker/src/live_threads.rs`) with the same bodies as on the device. They take
+a configured device's token or a dev host's machine token:
+
+| Route | What the host does |
+| --- | --- |
+| `POST /v1/agents` | Starts the thread in T3 and answers with its agent |
+| `POST /v1/agents/{id}/messages` | Sends the message, to where the thread is now |
+| `POST /v1/agents/{id}/stop` | Stops the thread's run, if it has one |
+| `POST /v1/questions/{id}/answer` | Answers T3. The body names the `threadId` that asks |
+| `GET /v1/agents/{id}/activity` | The thread's status and steps, read from T3 now |
+| `GET /v1/threads/live?since=&wait=` | What T3 runs now, below |
+
+An error's `code` says whether the request may be sent again:
+
+| `code` | Meaning |
+| --- | --- |
+| `not_started` (503) | Nothing was done. The next host may be asked. |
+| `unknown` (504) | It may have been done. Only this host is asked again, with the same `requestId`. |
+| any other | Final |
+
+The device keeps each request in a file (`<replica>.outbox`) until it has a
+final answer. While no host can take it, or the answer is out, the call answers
+`202` with `"pending": true` and a `detail`, and the device tries again by
+itself, up to once a minute. The same `requestId` again gives that request's
+answer, for six days. A request no host took in six days ends as `expired`.
+
+The host keeps a launch in `<data>/device-requests/` before T3 gets it, and
+writes the agent to Rocky once the replica takes it. For when the replica
+refuses reads it also keeps the paired T3 sessions, in `<data>/t3-sessions.json`.
+
+### Live threads
+
+`GET /v1/threads/live` answers `{revision, threads, questions, ended, answered,
+unanswered}`: the rows of `running_threads` and `questions` as T3 has them now,
+the last turns that ended (`{id, status}`), and the machines that did and
+didn't answer. With `since` (a `revision`) and `wait` (at most 25 seconds) it
+answers as soon as something changed. The host asks T3 every 5 seconds, and only
+while a device waits.
+
+While a device's replica is open it follows one host. `GET /v1/threads`,
+`/v1/questions`, `/v1/agents` and an agent's activity then show T3's word for
+every machine that answered, and the replica's rows for the others. Changes
+reach the apps through the same stream as the replica's.
+
 ## Identity and enrollment
 
 Each replica joins with a Rocky invitation and dials the seed contact.
@@ -76,9 +134,9 @@ there is skipped.
 
 The device name is also who requested an action (`requestedBy`).
 
-There are no device tokens: a device's identity is its replica's
-provisioning. (The workers' `prism_` device tokens, `prism device-token`,
-are gone; nothing used them.)
+A device's identity in Rocky is its replica's provisioning. At the hosts it is
+its device token (`prism token --device <name>`, valid while `<name>` is in
+their config's `devices`), or a dev host's machine token for the Mac app.
 
 ## Conventions
 

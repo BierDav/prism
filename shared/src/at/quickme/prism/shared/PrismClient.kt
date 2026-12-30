@@ -554,6 +554,7 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
                     },
                 )
                 put("requestId", requestId)
+                if (question.threadId.isNotEmpty()) put("threadId", question.threadId)
             }
     }
 }

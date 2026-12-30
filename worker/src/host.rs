@@ -2668,6 +2668,7 @@ pub async fn main() -> Result<(), Failure> {
         apk_store,
     );
     let host_event_key = state.event_key.clone();
+    let device_requests = crate::device_api::keep_saving(state.clone());
     let (eligible_tx, eligible) = tokio::sync::watch::channel(crate::lease::Eligibility::Unknown);
     let mesh_health = leader.as_ref().map(|leader| leader.health.clone());
     let api_router = crate::host_api::host_router_with_mesh(
@@ -2690,6 +2691,7 @@ pub async fn main() -> Result<(), Failure> {
         probe_stop,
     ));
     let mut background = tokio::task::JoinSet::new();
+    background.spawn(device_requests);
     if let Some(every) = crate::rocky_status::interval(
         std::env::var(crate::rocky_status::EVERY_ENV)
             .ok()
