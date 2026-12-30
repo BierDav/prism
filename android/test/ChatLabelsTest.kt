@@ -25,7 +25,7 @@ fun chatLabelsChecks() {
     // The word.
     check(ChatLabels.cleanWord("Vienna-Lisbon") == "Vienna", "the first of hyphenated words")
     check(ChatLabels.cleanWord("DADJOKE") == "Dadjoke", "shouting is calmed")
-    check(ChatLabels.cleanWord("DavidMB") == "DavidMB", "a capital inside stays")
+    check(ChatLabels.cleanWord("DemoMB") == "DemoMB", "a capital inside stays")
     check(ChatLabels.cleanWord("6:15") == "6:15", "a time keeps its colon")
     check(ChatLabels.cleanWord("  graz ") == "Graz", "trimmed and capitalised")
     check(ChatLabels.cleanWord("Kaiserschmarrnpfanne") == "Kaiserschmar", "at most 12 characters")

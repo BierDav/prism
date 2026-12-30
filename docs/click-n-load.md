@@ -4,8 +4,8 @@ Link sites with a Click'n'Load button hand their links to JDownloader on the
 computer the browser runs on, on `http://127.0.0.1:9666`. On the owner's Macs
 (`macos/src/macosMain/kotlin/ferry/ClickNLoad.kt`) and phone (`android/src/at/quickme/prism/ClickNLoad.kt`,
 its answers in `core/ClickNLoadHttp.kt`) Prism answers there instead and
-gives the links to Ferry, the owner's downloader (https://ferry.quickme.at,
-example-cluster/ferry, README "Click'n'Load"), which adds them as a package
+gives the links to Ferry, the owner's downloader (https://ferry.example.org,
+demo-cluster-1/ferry, README "Click'n'Load"), which adds them as a package
 right away.
 
 ```
@@ -62,7 +62,7 @@ others (`android-publish --settings-only`, or enrollment over USB):
 
 | Setting | Value |
 |---|---|
-| `ferry_url` | Ferry's base URL, `https://ferry.quickme.at` |
+| `ferry_url` | Ferry's base URL, `https://ferry.example.org` |
 | `ferry_token` | Ferry's `API_TOKEN`, the same value as the Macs' token file |
 
 Without both, port 9666 stays closed; when they come or go, the listener
@@ -148,7 +148,7 @@ fleet's `fleet.prism.clickNLoad` (traits/prism/services/prism.nix) adds this to
 the app's configuration:
 
 ```json
-"ferry": { "url": "https://ferry.quickme.at", "tokenFile": "/run/secrets/prism-ferry-token" }
+"ferry": { "url": "https://ferry.example.org", "tokenFile": "/run/secrets/prism-ferry-token" }
 ```
 
 The token file is sops-nix's copy of fleet's `sops/prism/ferry.yaml`, which

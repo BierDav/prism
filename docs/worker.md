@@ -891,7 +891,7 @@ Rocky, and shows the notification from its replica. Without ntfy, alerts
 arrive only when the app happens to be running.
 
 The server and topic are `push.url` and `push.topic` in `PRISM_CONFIG`
-(default `https://ntfy.quickme.at`, `prism-events`), and the token is
+(no server by default, topic `prism-events`), and the token is
 `PRISM_PUSH_TOKEN`, read from the configured file or environment at delivery.
 A leading host without a token queues recent pushes. Events older than an
 hour expire without posting. Whoever leads, the push of an owner's open
@@ -1392,9 +1392,9 @@ connections, the key only).
 Each device in `PRISM_HOST_ADB_DEVICES` gets a keeper:
 
 ```json
-[{"name": "demo-pixel", "address": "100.64.1.76", "check": 1800},
- {"name": "demo-tv", "address": "100.64.1.140", "start": 5555, "check": 300},
- {"name": "demo-watch", "address": "100.64.1.76", "adbd": 5557, "shizuku": null,
+[{"name": "demo-pixel", "address": "100.64.1.16", "check": 1800},
+ {"name": "demo-tv", "address": "100.64.1.17", "start": 5555, "check": 300},
+ {"name": "demo-watch", "address": "100.64.1.16", "adbd": 5557, "shizuku": null,
   "pair": 5558, "abi": "armeabi-v7a", "retry_max": 3600}]
 ```
 
@@ -1470,16 +1470,17 @@ reachable from the dev hosts:
   "netbird_domain": "netbird.cloud",
   "t3_web_port": 3774,
   "machines": {
-    "demo-server": { "aliases": ["server"], "t3_url": "http://100.64.x.x:3773", "t3_token": "T3_TOKEN_DAVID_SERVER" },
-    "demo-mm-east": { "prism_url": "http://100.64.x.y:7412" }
+    "demo-server": { "aliases": ["server"], "t3_url": "http://100.64.0.10:3773", "t3_token": "T3_TOKEN_DEMO_SERVER" },
+    "demo-mm-east": { "prism_url": "http://100.64.0.11:7412" }
   },
-  "dev_hosts": { "demo-tp": "100.64.x.x" },
+  "dev_hosts": { "demo-tp": "100.64.0.10" },
   "android_publishers": ["github-actions", "demo-mm-east"],
   "devices": { "phone": { "key": "ssh-ed25519 ..." } },
-  "metrics_url": "https://clickhouse.quickme.at",
+  "push": { "url": "https://ntfy.example.org", "topic": "prism-events" },
+  "metrics_url": "https://clickhouse.example.org",
   "metrics_user": "prism",
-  "placement_log_url": "https://clickhouse.quickme.at",
-  "telemetry_url": "https://metrics.quickme.at/api/v1/write",
+  "placement_log_url": "https://clickhouse.example.org",
+  "telemetry_url": "https://metrics.example.org/api/v1/write",
   "telemetry_user": "prism"
 }
 ```
@@ -2146,8 +2147,8 @@ over requests.
 | Host config | Values |
 | --- | --- |
 | `alertmanager_url` | Worker's internal Alertmanager URL (alerts move to the cluster alerts API in a follow-up). |
-| `push.url`, `push.topic` | `https://ntfy.quickme.at` and `prism-events` (defaults). |
-| `text_generation.url`, `text_generation.model` | `https://ai.quickme.at/v1` and the model for project selection and for the texts of subscriptions (`write`, [automations.md](automations.md)). |
+| `push.url`, `push.topic` | Set the server URL to enable push. The topic defaults to `prism-events`. |
+| `text_generation.url`, `text_generation.model` | `https://ai.example.org/v1` and the model for project selection and for the texts of subscriptions (`write`, [automations.md](automations.md)). |
 | `metrics_url`, `metrics_user` | The host-reachable ClickHouse HTTP endpoints and `telemetry_reader`. |
 | `fork_kit_forks`, `ci_watch` | Arrays of `owner/repo` and `owner/repo/workflow.yaml` entries. Workers still accept `PRISM_FORK_KIT_FORKS` and `PRISM_CI_WATCH`. |
 | `secret_files` | Maps credential names to sops file paths. Supply `PRISM_PUSH_TOKEN`, `PRISM_TEXT_GENERATION_KEY`, `PRISM_METRICS_PASSWORD` and `PRISM_FORK_KIT_TOKEN`. |
@@ -2251,6 +2252,6 @@ Beyond the network settings above:
    `Replica.call` answers the API's paths on the device; the phone gets its
    provisioning from its settings, the Macs from their config. Only the APK
    download stays HTTP.
-7. Cut over `prism.quickme.at` and remove the Go server and Postgres (done:
+7. Cut over `prism.example.org` and remove the Go server and Postgres (done:
    a new root, every device provisioned again, the workers serve all of
-   `prism.quickme.at` and `prism-events.quickme.at`).
+   `prism.example.org` and `prism-events.example.org`).

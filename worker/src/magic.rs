@@ -280,7 +280,7 @@ mod tests {
         cfg.text_generation.model = "test-model".into();
         let secrets: Secrets = Arc::new(|_| Some("key".into()));
         let catalog = vec![ProjectRow {
-            project_id: "repo:gitea.quickme.at/david/prism".into(),
+            project_id: "repo:gitea.example.org/demo/prism".into(),
             name: "prism".into(),
             icon_json: String::new(),
             machines_json: r#"["demo-mb"]"#.into(),
@@ -293,8 +293,8 @@ mod tests {
     #[tokio::test]
     async fn picks_project_from_fake_llm() {
         assert_eq!(
-            pick_with_answer("repo:gitea.quickme.at/david/prism").await,
-            Ok("repo:gitea.quickme.at/david/prism".into())
+            pick_with_answer("repo:gitea.example.org/demo/prism").await,
+            Ok("repo:gitea.example.org/demo/prism".into())
         );
     }
 

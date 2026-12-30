@@ -42,21 +42,18 @@
     <restriction android:key="hotspot_key" android:restrictionType="string"
         android:title="@string/hotspot_key" android:description="@string/hotspot_key_about" />
     <restriction android:key="assistant_url" android:restrictionType="string"
-        android:title="@string/assistant_url" android:description="@string/assistant_url_about"
-        android:defaultValue="https://ai.quickme.at" />
+        android:title="@string/assistant_url" android:description="@string/assistant_url_about" />
     <restriction android:key="assistant_api_key" android:restrictionType="string"
         android:title="@string/assistant_api_key" android:description="@string/assistant_api_key_about" />
     <restriction android:key="assistant_model" android:restrictionType="string"
-        android:title="@string/assistant_model" android:description="@string/assistant_model_about"
-        android:defaultValue="agy-pro/gemini-4-neon" />
+        android:title="@string/assistant_model" android:description="@string/assistant_model_about" />
     <restriction android:key="exa_api_key" android:restrictionType="string"
         android:title="@string/exa_api_key" android:description="@string/exa_api_key_about" />
     <restriction android:key="dictation_model" android:restrictionType="string"
         android:title="@string/dictation_model" android:description="@string/dictation_model_about"
         android:defaultValue="copilot/gpt-4o-mini" />
     <restriction android:key="dictation_language" android:restrictionType="string"
-        android:title="@string/dictation_language" android:description="@string/dictation_language_about"
-        android:defaultValue="de" />
+        android:title="@string/dictation_language" android:description="@string/dictation_language_about" />
     <restriction android:key="call_mac" android:restrictionType="string"
         android:title="@string/call_mac" android:description="@string/call_mac_about" />
     <restriction android:key="adb_keys" android:restrictionType="string"
@@ -67,4 +64,14 @@
         android:title="@string/ferry_token" android:description="@string/ferry_token_about" />
     <restriction android:key="remote_buttons" android:restrictionType="string"
         android:title="@string/remote_buttons" android:description="@string/remote_buttons_about" />
+    <restriction android:key="prism_hosts" android:restrictionType="string"
+        android:title="@string/prism_hosts" android:description="@string/prism_hosts_about" />
+    <restriction android:key="prism_ca" android:restrictionType="string"
+        android:title="@string/prism_ca" android:description="@string/prism_ca_about" />
+    <restriction android:key="wake_hosts" android:restrictionType="string"
+        android:title="@string/wake_hosts" android:description="@string/wake_hosts_about" />
+    <restriction android:key="decision_url" android:restrictionType="string"
+        android:title="@string/decision_url" android:description="@string/decision_url_about" />
+    <restriction android:key="sentry_dsn" android:restrictionType="string"
+        android:title="@string/sentry_dsn" android:description="@string/sentry_dsn_about" />
 </restrictions>

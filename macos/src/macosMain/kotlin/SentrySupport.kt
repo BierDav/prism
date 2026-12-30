@@ -9,14 +9,12 @@ import sentry.SentryOptions
 import sentry.SentrySDK
 
 object SentrySupport {
-    private const val DSN = ""
-
-    /** Without tracing and logs, which our Sentry (selfhosted-platform, docs/sentry.md) doesn't process. */
     fun start() {
         val environment = NSProcessInfo.processInfo.environment
+        val dsn = (environment["SENTRY_DSN"] as? String)?.takeIf { it.isNotBlank() } ?: return
         val isDebug = environment["PRISM_SENTRY_DEBUG"] == "1"
         val options = SentryOptions()
-        options.setDsn(environment["SENTRY_DSN"] as? String ?: DSN)
+        options.setDsn(dsn)
         options.setEnvironment(environment["PRISM_SENTRY_ENV"] as? String ?: if (isDebug) "debug" else "production")
         options.setDebug(isDebug)
         // SentrySDK's functions are in a Swift extension, which cinterop leaves out.

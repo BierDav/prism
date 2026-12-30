@@ -145,6 +145,7 @@ object WatchSide : LinkEnd {
             "relay_url" to s.relayUrl.ifEmpty { null },
             "relay_token" to s.relayToken.ifEmpty { null },
             "prism_url" to s.prismUrl.ifEmpty { null },
+            "sentry_dsn" to s.sentryDsn.ifEmpty { null },
             "device_name" to s.deviceName.ifEmpty { null },
             "adb_keys" to s.adbKeys.ifEmpty { null },
         )

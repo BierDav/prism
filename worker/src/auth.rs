@@ -220,7 +220,7 @@ mod tests {
     /// `PRISM_EVENT_KEY_FILE=<file holding KEY and a newline> prism token demo-mb`.
     /// The same vector is in `cli/src/token.rs`: both sides must agree.
     const MACHINE_TOKEN: &str =
-        "demo-mb.09541051eb3665a385687eb787f165713a2adf8c88e9e75ff6e795e8b8faa4fc";
+        "demo-mb.60549aa894764d6c1accb13232fb5be83cb198904a8f4063bd333633716709f5";
 
     fn env(vars: &[(&str, String)]) -> impl Fn(&str) -> Option<String> + use<> {
         let vars: BTreeMap<String, String> = vars
@@ -309,7 +309,7 @@ mod tests {
             verify_device_upload_token(KEY.as_bytes(), ADMIN_TOKEN),
             None
         );
-        assert!(device_upload_token(KEY.as_bytes(), "David").is_err());
+        assert!(device_upload_token(KEY.as_bytes(), "Demo").is_err());
         assert!(device_upload_token(b"short", "demo-pixel").is_err());
     }
 

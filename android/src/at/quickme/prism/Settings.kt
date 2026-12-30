@@ -31,6 +31,7 @@ object Settings {
     /** Every setting, as in res/xml/app_restrictions.xml. */
     @JvmField
     val KEYS: List<String> = listOf(
+        "prism_hosts", "prism_ca", "wake_hosts", "decision_url", "sentry_dsn", "exa_api_key",
         "relay_url", "relay_token", "t3_url", "prism_url", "rocky_provisioning", "rocky_peers", "device_name",
         "telemetry_url", "telemetry_user", "telemetry_password", "upload_token", "netbird_setup_key", "netbird_management_url",
         "background_restricted", "background_charging_only", "activity_recognition_denied", "background_exempt", "hotspot_key",
@@ -129,7 +130,7 @@ object Settings {
     fun relayAllowed(url: String): Boolean =
         url.startsWith("https://") || url.startsWith("http://127.0.0.1:") || url.startsWith("http://localhost:")
 
-    /** The relay (ntfy) base URL, e.g. https://ntfy.quickme.at. */
+    /** The relay (ntfy) base URL, e.g. https://ntfy.example.org. */
     @JvmStatic
     fun relayUrl(c: Context): String = get(c, "relay_url")
 
@@ -143,7 +144,7 @@ object Settings {
 
     /** General API origin. Health data and recordings always use the trusted private hosts. */
     @JvmStatic
-    fun prismUrl(c: Context): String = PrismHosts.origin(get(c, "prism_url"))
+    fun prismUrl(c: Context): String = PrismHosts.current.origin(get(c, "prism_url"))
 
     /** This phone's Rocky provisioning (`prism-device-v1:…`), which enrolls its replica (PrismApi). */
     @JvmStatic
@@ -160,7 +161,7 @@ object Settings {
      */
     @JvmStatic
     fun deviceName(c: Context): String = get(c, "device_name").ifEmpty {
-        if (at.quickme.prism.watch.Watch.on(c)) at.quickme.prism.watch.Watch.DEFAULT_NAME else "demo-pixel"
+        if (at.quickme.prism.watch.Watch.on(c)) at.quickme.prism.watch.Watch.DEFAULT_NAME else "phone"
     }
 
     /**
@@ -176,7 +177,7 @@ object Settings {
      */
     @JvmStatic
     fun telemetryUrl(c: Context): String =
-        PrismHosts.telemetry(get(c, "telemetry_url"))
+        PrismHosts.current.telemetry(get(c, "telemetry_url"))
 
     @JvmStatic
     fun telemetryUser(c: Context): String = get(c, "telemetry_user").ifEmpty { "prism_phone" }
@@ -198,14 +199,14 @@ object Settings {
 
     /**
      * The assistant's model gateway (assistant/Harness.kt): an OpenAI-compatible
-     * chat completions API, by default the owner's (CLIProxyAPI).
+     * chat completions API.
      */
     @JvmStatic
-    fun assistantUrl(c: Context): String = get(c, "assistant_url").ifEmpty { "https://ai.quickme.at" }
+    fun assistantUrl(c: Context): String = get(c, "assistant_url")
 
     /** The gateway's API key; unset, the overlay starts T3 agents directly, without the assistant. */
     @JvmStatic
-    fun assistantApiKey(c: Context): String = get(c, "assistant_api_key")
+    fun assistantApiKey(c: Context): String = if (assistantUrl(c).isBlank()) "" else get(c, "assistant_api_key")
 
     /** Exa's API key for the assistant's web search (assistant/WebTools.kt); unset, Exa's free tier, which is rate limited. */
     @JvmStatic
@@ -213,7 +214,7 @@ object Settings {
 
     /**
      * Ferry, the owner's downloader, for Click'n'Load (ClickNLoad.kt,
-     * docs/click-n-load.md): its base URL, e.g. https://ferry.quickme.at, and
+     * docs/click-n-load.md): its base URL, e.g. https://ferry.example.org, and
      * its API token. Without both, port 9666 stays closed.
      */
     @JvmStatic
@@ -276,5 +277,5 @@ object Settings {
 
     /** The language Claude's dictation listens for (a tag such as "de"; German also takes English and mixed speech). */
     @JvmStatic
-    fun dictationLanguage(c: Context): String = get(c, "dictation_language").ifEmpty { "de" }
+    fun dictationLanguage(c: Context): String = get(c, "dictation_language").ifEmpty { java.util.Locale.getDefault().language.ifEmpty { "en" } }
 }

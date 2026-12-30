@@ -1,5 +1,5 @@
 // The owner's MCP gateway (CLIProxyAPI's /mcp on the assistant's gateway,
-// https://ai.quickme.at/mcp, with the same key, assistant_api_key): one
+// https://ai.example.org/mcp, with the same key, assistant_api_key): one
 // endpoint for the integrations the owner connects there (Google's Gmail,
 // Calendar and Contacts, the other mail accounts, Moodle, …), each tool named
 // `<upstream>__<tool>`. It speaks only the stateless MCP revision 2026-07-28:

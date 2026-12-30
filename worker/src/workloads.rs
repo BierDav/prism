@@ -1814,14 +1814,14 @@ mod tests {
     fn projects_name_their_repository() {
         let p = parse_projects(&json!({"projects": [
             {"id": "a", "title": "landing", "workspaceRoot": "/w/a",
-             "repositoryIdentity": {"canonicalKey": "gitea.quickme.at/cocozure/Landing"}},
+             "repositoryIdentity": {"canonicalKey": "gitea.example.org/example-team/Landing"}},
             {"id": "b", "title": "scratch", "workspaceRoot": "/w/b", "repositoryIdentity": null},
             {"id": "c", "title": "c", "repositoryIdentity": {"locator": {"remoteUrl": "git@github.com:BierDav/prism.git"}}}
         ]}));
         assert_eq!(
             p["a"],
             ProjectInfo {
-                repository: "gitea.quickme.at/cocozure/landing".into(),
+                repository: "gitea.example.org/example-team/landing".into(),
                 root: "/w/a".into()
             }
         );

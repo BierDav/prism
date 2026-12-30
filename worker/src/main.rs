@@ -71,7 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Err(format!("node name {node:?} is not a DNS label").into());
     }
     // Phones and Macs reach `<PRISM_WORKER_PUBLIC_URL>/<node>` (e.g.
-    // wss://prism.quickme.at/rocky/prism-worker-0); other workers are
+    // wss://prism.example.org/rocky/prism-worker-0); other workers are
     // `<node>.<PRISM_WORKER_PEER_DOMAIN>` on the plain rocky-tcp port.
     let advertise = std::env::var("PRISM_WORKER_ADVERTISE").ok().or_else(|| {
         std::env::var("PRISM_WORKER_PUBLIC_URL")

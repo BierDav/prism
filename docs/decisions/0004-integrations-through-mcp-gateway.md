@@ -7,7 +7,7 @@
 
 Prism had its own integrations with the owner's accounts:
 
-- **QuickMe:** a sign-in at auth.quickme.at, with the session refreshed by the leading worker. It handed out Gmail and Microsoft tokens from Logto's Secret Vault.
+- **QuickMe:** a sign-in at auth.example.org, with the session refreshed by the leading worker. It handed out Gmail and Microsoft tokens from Logto's Secret Vault.
 - **Mail:** IMAP, SMTP and JMAP accounts, used by the phone's mail tools, the SDK's `mail.search` and new-mail waits and subscriptions.
 - **Google Contacts:** read and written through the People API, by the worker (`prism contacts`) and by the phone.
 - **Moodle:** connected through the mobile app's sign-in, with its own assistant tools.
@@ -16,7 +16,7 @@ Prism had its own integrations with the owner's accounts:
 
 Each needed its own sign-in, token handling, settings and UI, and each was written again for every client.
 
-The owner's CLIProxyAPI gateway (https://ai.quickme.at) now serves an MCP gateway at `/mcp`. It brings together the MCP servers of the owner's accounts behind the same client API keys as inference:
+The owner's CLIProxyAPI gateway (https://ai.example.org) now serves an MCP gateway at `/mcp`. It brings together the MCP servers of the owner's accounts behind the same client API keys as inference:
 
 - Google Workspace: Gmail, Calendar and Contacts.
 - mailbox-mcp for the other mail accounts.

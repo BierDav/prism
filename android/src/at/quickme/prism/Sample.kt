@@ -273,7 +273,7 @@ object Sample {
         ),
         Alert(
             398, kind = "alert", name = "CertificateExpiresSoon", severity = "info", category = "Public websites",
-            summary = "The certificate of quickme.at expires in 14 days", startsAt = now() - 5 * 3600,
+            summary = "The certificate of example.org expires in 14 days", startsAt = now() - 5 * 3600,
         ),
     ).map { a ->
         a.copy(agents = (startedAgents.filter { it.alertId == a.id }.asReversed() + a.agents).map { it.withStopState() })
@@ -282,7 +282,7 @@ object Sample {
     private val models = listOf(
         ModelChoice("claude-alex", model = "claude-alex/claude-opus-5-5"),
         ModelChoice("claude-alex", model = "claude-alex/claude-sonnet-5-5"),
-        ModelChoice("codex-david", model = "codex-david/gpt-6.1-sol"),
+        ModelChoice("codex-demo", model = "codex-demo/gpt-6.1-sol"),
     )
     private var model = models[0]
     private var reasoning = ""
@@ -297,7 +297,7 @@ object Sample {
             "auto" -> "demo-mb"
             else -> target
         }
-        val default = "repo:gitea.quickme.at/example-cluster/" + if (target == "cluster") "selfhosted-platform" else "fleet"
+        val default = "repo:gitea.example.org/demo-cluster-1/" + if (target == "cluster") "selfhosted-platform" else "fleet"
         val projects = projects().projects.map { ProjectChoice(it.id, it.name, it.icon) }
         val profiles = listOf(ProfileChoice("coding", "Coding"), ProfileChoice("minor", "Minor"), ProfileChoice("review", "Review"))
         return AgentOptions(machine, models, models[2], projects, default, profiles, picked = "demo-mb".takeIf { target == "auto" })
@@ -305,10 +305,10 @@ object Sample {
 
     internal fun projects() = ProjectCatalog(
         listOf(
-            CatalogProject("repo:gitea.quickme.at/example-cluster/fleet", "fleet", machines = listOf("demo-server", "demo-mb"), repository = true),
+            CatalogProject("repo:gitea.example.org/demo-cluster-1/fleet", "fleet", machines = listOf("demo-server", "demo-mb"), repository = true),
             CatalogProject("host:demo-mb/notes", "notes", machines = listOf("demo-mb")),
             CatalogProject("repo:github.com/BierDav/prism", "prism", ProjectIcon("emoji", emoji = "🔷"), listOf("demo-mb"), true),
-            CatalogProject("repo:gitea.quickme.at/example-cluster/selfhosted-platform", "selfhosted-platform", machines = listOf("demo-server", "demo-mb"), repository = true),
+            CatalogProject("repo:gitea.example.org/demo-cluster-1/selfhosted-platform", "selfhosted-platform", machines = listOf("demo-server", "demo-mb"), repository = true),
             CatalogProject("", "Scratch folder"),
         ),
     )
@@ -389,11 +389,11 @@ object Sample {
         val now = now()
         return listOf(
             RunningThread(
-                "sample-t1", "sample-env", "demo-mb", "repo:gitea.quickme.at/david/prism", "prism",
+                "sample-t1", "sample-env", "demo-mb", "repo:gitea.example.org/demo/prism", "prism",
                 title = "Inbox groups alerts by host", status = "running", createdAt = now - 240, updatedAt = now - 5,
             ),
             RunningThread(
-                "sample-a1", "sample-env", "demo-server", "repo:gitea.quickme.at/david/fleet", "fleet",
+                "sample-a1", "sample-env", "demo-server", "repo:gitea.example.org/demo/fleet", "fleet",
                 projectIcon = ProjectIcon("emoji", emoji = "🛠️"),
                 title = "Fix #412 KubeNodeNotReady", status = "waiting", agentId = "a1", createdAt = now - 900, updatedAt = now - 140,
             ),
@@ -715,7 +715,7 @@ for (const day of plan.days) propose({ key: "alarm:" + day.date, title: "Get up"
 
     /** The Phone tab's status lines, with [exitNode] picked. */
     internal fun phoneStatus(exitNode: String?) = PhoneStatus(
-        Health.Good to "Connected, 7 peers · 100.64.1.165", true, null, true,
+        Health.Good to "Connected, 7 peers · 100.64.1.19", true, null, true,
         listOf(
             Netbird.ExitNode("home", "home", "demo-server.netbird.cloud", true, exitNode == "home"),
             Netbird.ExitNode("vps-falkenstein", "vps-falkenstein", "demo-vps.netbird.cloud", true, exitNode == "vps-falkenstein"),

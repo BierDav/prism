@@ -108,7 +108,7 @@ mod tests {
         // `PRISM_EVENT_KEY=… prism token demo-mb` from the Go server.
         assert_eq!(
             machine_token(KEY.as_bytes(), "demo-mb").as_deref(),
-            Ok("demo-mb.09541051eb3665a385687eb787f165713a2adf8c88e9e75ff6e795e8b8faa4fc")
+            Ok("demo-mb.60549aa894764d6c1accb13232fb5be83cb198904a8f4063bd333633716709f5")
         );
         // The same vector is in worker/src/auth.rs.
         assert_eq!(
@@ -120,8 +120,8 @@ mod tests {
             Err("the event key must be at least 32 bytes".into())
         );
         assert_eq!(
-            machine_token(KEY.as_bytes(), "David"),
-            Err("invalid machine name \"David\"".into())
+            machine_token(KEY.as_bytes(), "Demo"),
+            Err("invalid machine name \"Demo\"".into())
         );
     }
 

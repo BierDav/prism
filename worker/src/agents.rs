@@ -2397,7 +2397,7 @@ mod tests {
         request(
             "auto-repo",
             AUTO_CHOICE,
-            "repo:gitea.quickme.at/x/selfhosted-platform",
+            "repo:gitea.example.org/x/selfhosted-platform",
         )
         .await;
         for (id, target, project) in [
@@ -2406,7 +2406,7 @@ mod tests {
             (
                 "repo",
                 CLUSTER_TARGET,
-                "repo:gitea.quickme.at/x/selfhosted-platform",
+                "repo:gitea.example.org/x/selfhosted-platform",
             ),
             ("wrong-host", CLUSTER_TARGET, "host:demo-mb/project-on-mac"),
         ] {
@@ -2468,7 +2468,7 @@ mod tests {
         request(
             "auto-off",
             AUTO_CHOICE,
-            "repo:gitea.quickme.at/x/selfhosted-platform",
+            "repo:gitea.example.org/x/selfhosted-platform",
         )
         .await;
         run_agent_requests(

@@ -6,7 +6,8 @@ The owner's SMS and RCS reach Matrix through **mautrix-gmessages**, forked as
 over the Messages-for-web protocol. Google Messages stays untouched so RCS
 keeps working (a re-signed copy loses RCS; rooting fails Play Integrity).
 
-Prism supports the bridge from the phone:
+Set `background_exempt=com.google.android.apps.messaging` to keep Messages
+reachable. The exemption list is empty by default.
 
 1. **Keeps Google Messages reachable**: Doze allowlist, standby bucket
    `active`, power-restriction exemptions, and Device Owner protection against
@@ -34,7 +35,7 @@ part, tested on the JVM: `core/Gmessages.kt`, `android/test/GmessagesTest.kt`).
 
 ## Transport: ntfy topics
 
-On `https://ntfy.quickme.at`, as `prism-shell` (`android/shizuku/README.md`):
+On `https://ntfy.example.org`, as `prism-shell` (`android/shizuku/README.md`):
 
 | Topic | Written by | Read by |
 |---|---|---|

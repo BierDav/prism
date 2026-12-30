@@ -83,7 +83,7 @@ private fun A2uiWeatherPreview() = CardSurface(
 private fun A2uiCallPreview() = CardSurface(CallCard("Anna Berger", "+43 664 1234567", "Mobile"))
 
 @PartPreviews @Composable
-private fun A2uiMessagePreview() = CardSurface(MessageCard(MessageCard.MATRIX, "Team", "!team:quickme.at", "The deploy is at 16:00 today.", "\$e1", edited = true, at = AT))
+private fun A2uiMessagePreview() = CardSurface(MessageCard(MessageCard.MATRIX, "Team", "!team:example.org", "The deploy is at 16:00 today.", "\$e1", edited = true, at = AT))
 
 @PartPreviews @Composable
 private fun A2uiThreadPreview() = CardSurface(

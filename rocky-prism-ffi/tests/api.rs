@@ -289,7 +289,7 @@ async fn the_phone_reads_and_acts_through_its_replica() {
                 running("t-1", ("", ""), now() - 60, now()),
                 running(
                     "owner",
-                    ("repo:gitea.quickme.at/x/prism", "prism"),
+                    ("repo:gitea.example.org/x/prism", "prism"),
                     now() - 30,
                     now(),
                 ),
@@ -301,7 +301,7 @@ async fn the_phone_reads_and_acts_through_its_replica() {
         .expect("running threads");
     worker
         .save_project_icon(&ProjectIconRow {
-            project_id: "repo:gitea.quickme.at/x/prism".into(),
+            project_id: "repo:gitea.example.org/x/prism".into(),
             revision: "rev-1".into(),
             mime: "image/png".into(),
             data: "iVBORw0KGgo=".into(),
@@ -410,7 +410,7 @@ async fn the_phone_reads_and_acts_through_its_replica() {
     assert_eq!(threads["threads"][0]["project"], "prism");
     assert_eq!(
         threads["threads"][0]["projectId"],
-        "repo:gitea.quickme.at/x/prism"
+        "repo:gitea.example.org/x/prism"
     );
     assert_eq!(threads["threads"][0]["environmentId"], "env-mb");
     assert_eq!(threads["threads"][0]["host"], "demo-mb");
@@ -423,7 +423,7 @@ async fn the_phone_reads_and_acts_through_its_replica() {
     assert_eq!(threads["threads"][1]["projectFavicon"], "");
     let favicon = eventually(
         &on_phone,
-        "/v1/projects/repo%3Agitea.quickme.at%2Fx%2Fprism/favicon",
+        "/v1/projects/repo%3Agitea.example.org%2Fx%2Fprism/favicon",
         |b| b["revision"] == "rev-1",
     )
     .await;

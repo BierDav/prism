@@ -851,7 +851,7 @@ mod tests {
                         json!({
                             "id": "sp-1",
                             "name": "prism",
-                            "repoUrl": "https://gitea.quickme.at/david/prism.git",
+                            "repoUrl": "https://gitea.example.org/demo/prism.git",
                             "branch": "main",
                             "flakeRef": ".#default"
                         })

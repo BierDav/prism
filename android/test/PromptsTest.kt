@@ -88,9 +88,9 @@ class PromptsTest {
             listOf(AttachmentSummary("Photo 2026-12-18 07.57.40.jpg", "image/jpeg", ByteArray(0), size = 3_145_728)),
         ) + AssistantLevelCoordinator.earlierConversation(transcript)
         val rooms = listOf(
-            Matrix.Room("!papa:quickme.at", "Papa (WA)", direct = true) to listOf(
-                Matrix.Message("\$1", "@papa:quickme.at", "Papa", "Kommst du morgen?", 0),
-                Matrix.Message("\$2", "@owner:quickme.at", "David", "Weiß ich noch nicht", 0),
+            Matrix.Room("!papa:example.org", "Papa (WA)", direct = true) to listOf(
+                Matrix.Message("\$1", "@papa:example.org", "Papa", "Kommst du morgen?", 0),
+                Matrix.Message("\$2", "@owner:example.org", "Demo", "Weiß ich noch nicht", 0),
             ),
         )
         return linkedMapOf(
@@ -107,7 +107,7 @@ class PromptsTest {
                 "A message Level 1 sends itself (\"Schreib Papa, dass ich morgen komme\") is written by one tool-less call " +
                     "to the text model picked on the Phone tab (else dictation's), with the rooms Level 1 found and their " +
                     "last 8 messages. It answers with JSON only.",
-                "User message" to JevProtocol.messagePlan("Schreib Papa, dass ich morgen komme", rooms, "@owner:quickme.at"),
+                "User message" to JevProtocol.messagePlan("Schreib Papa, dass ich morgen komme", rooms, "@owner:example.org"),
             ),
             "level2/quick.md" to md(
                 "Level 2: Koog, the quick tier",

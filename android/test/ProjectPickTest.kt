@@ -16,7 +16,7 @@ import kotlin.test.assertTrue
 class ProjectPickTest {
     private val catalog = listOf(
         CatalogProject("", "Scratch"),
-        CatalogProject("repo:gitea.quickme.at/david/prism", "prism", machines = listOf("demo-mb", "demo-mm-east")),
+        CatalogProject("repo:gitea.example.org/demo/prism", "prism", machines = listOf("demo-mb", "demo-mm-east")),
         CatalogProject("host:demo-mb/a98f", "quay", machines = listOf("demo-mb")),
     )
 
@@ -24,7 +24,7 @@ class ProjectPickTest {
     fun thePromptListsEveryProjectButScratch() {
         assertEquals(
             "Projects (ID, name, machines):\n" +
-                "repo:gitea.quickme.at/david/prism\tprism\tdemo-mb, demo-mm-east\n" +
+                "repo:gitea.example.org/demo/prism\tprism\tdemo-mb, demo-mm-east\n" +
                 "host:demo-mb/a98f\tquay\tdemo-mb\n" +
                 "\nTask:\nfix the like button",
             ProjectPick.prompt(catalog, "fix the like button"),
@@ -38,7 +38,7 @@ class ProjectPickTest {
     fun theAnswerIsReadAsTheLeaderReadsIt() {
         assertEquals("host:demo-mb/a98f", ProjectPick.parse("host:demo-mb/a98f", catalog))
         assertEquals("host:demo-mb/a98f", ProjectPick.parse("`host:demo-mb/a98f`.", catalog))
-        assertEquals("repo:gitea.quickme.at/david/prism", ProjectPick.parse("The project is repo:gitea.quickme.at/david/prism", catalog))
+        assertEquals("repo:gitea.example.org/demo/prism", ProjectPick.parse("The project is repo:gitea.example.org/demo/prism", catalog))
         assertEquals("host:demo-mb/a98f", ProjectPick.parse("Quay.", catalog), "by its name")
         assertEquals("", ProjectPick.parse("none", catalog), "scratch")
         assertEquals("", ProjectPick.parse("None.", catalog))

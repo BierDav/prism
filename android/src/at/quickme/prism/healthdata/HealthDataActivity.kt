@@ -105,7 +105,7 @@ private fun HealthDataScreen(onBack: () -> Unit) {
         HealthDataState(
             HealthExport.available(context),
             HealthExport.enabled(context),
-            PrismHosts.destinations,
+            PrismHosts.current.destinations,
             HealthExport.kinds(context),
             HealthExport.history(context),
             (HealthExport.permissions(context) - granted).size,

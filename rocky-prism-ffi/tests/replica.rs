@@ -68,7 +68,7 @@ async fn running_space(client: &rocky_prism::PrismClient, id: &str, name: &str, 
             rocky_prism::spaces::NewSpace {
                 id: id.into(),
                 name: name.into(),
-                repo_url: "https://gitea.quickme.at/david/prism.git".into(),
+                repo_url: "https://gitea.example.org/demo/prism.git".into(),
                 branch: "main".into(),
                 host: host.into(),
                 work_path: String::new(),

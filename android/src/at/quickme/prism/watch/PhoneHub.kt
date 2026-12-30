@@ -193,6 +193,7 @@ object PhoneHub : LinkEnd {
                 relayUrl = Settings.relayUrl(app),
                 relayToken = Settings.relayToken(app),
                 prismUrl = Settings.prismUrl(app),
+                sentryDsn = Settings.value(app, "sentry_dsn"),
                 deviceName = Settings.watchName(app),
                 adbKeys = Settings.value(app, "adb_keys"),
             ),

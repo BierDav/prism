@@ -27,7 +27,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
  * says what it answered.
  *
  *   adb shell am start -n at.quickme.prism.liverecdemo/at.quickme.prism.assistant.RtcDemo \
- *       --es url https://ai.quickme.at --es key "$(cat key)"
+ *       --es url https://ai.example.org --es key "$(cat key)"
  *
  * Results go to logcat (tag PrismRtcDemo) and the screen.
  */

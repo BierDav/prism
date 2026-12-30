@@ -4,9 +4,7 @@
 // over NetBird: https://<host>.netbird.cloud:3774/<environment>/<thread>
 // (docs/prism-api.md, "Open the thread").
 //
-// Those servers present a certificate from fleet's private CA
-// (traits/agent-host/t3-https/ca.crt in fleet, copied to res/raw/t3_ca.crt),
-// which may sign *.netbird.cloud names only. The phone's trust store doesn't
+// For deployments with a private CA (prism_ca), the phone's trust store may not
 // have it, so this WebView checks such certificates itself: issued by that CA,
 // currently valid, and naming the host. Everything else gets the normal checks,
 // and nothing else is accepted.
@@ -101,7 +99,7 @@ class T3Activity : ComponentActivity() {
             val host = Uri.parse(error.url).host ?: return false
             if (!host.endsWith(".netbird.cloud")) return false
             return try {
-                val ca = c.resources.openRawResource(R.raw.t3_ca).use {
+                val ca = Settings.value(c, "prism_ca").byteInputStream().use {
                     CertificateFactory.getInstance("X.509").generateCertificate(it) as X509Certificate
                 }
                 if (leaf.issuerX500Principal != ca.subjectX500Principal) return false

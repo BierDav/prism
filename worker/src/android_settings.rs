@@ -29,12 +29,20 @@ const MAX_BODY: usize = 64 << 10;
 
 /// The settings the server may hand a phone: every key of the app's
 /// res/xml/app_restrictions.xml except how the phone reaches this server and
-/// NetBird's enrollment, which only enrollment over USB sets.
-const SETTING_KEYS: [&str; 21] = [
+/// NetBird enrollment, and the device's remote button mapping.
+const SETTING_KEYS: &[&str] = &[
     "relay_url",
     "relay_token",
     "t3_url",
     "device_name",
+    "prism_hosts",
+    "prism_ca",
+    "wake_hosts",
+    "decision_url",
+    "sentry_dsn",
+    "dictation_model",
+    "dictation_language",
+    "watch_name",
     "telemetry_url",
     "telemetry_user",
     "telemetry_password",
@@ -201,6 +209,14 @@ mod tests {
     #[test]
     fn the_assistant_settings_can_be_published() {
         for key in [
+            "prism_hosts",
+            "prism_ca",
+            "wake_hosts",
+            "decision_url",
+            "sentry_dsn",
+            "dictation_model",
+            "dictation_language",
+            "watch_name",
             "assistant_url",
             "assistant_api_key",
             "assistant_model",

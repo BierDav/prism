@@ -1977,7 +1977,7 @@ mod tests {
         assert_eq!(owner.title, "Title owner");
         assert_eq!(
             owner.project_id,
-            "repo:gitea.quickme.at/x/selfhosted-platform"
+            "repo:gitea.example.org/x/selfhosted-platform"
         );
         assert_eq!(owner.project_name, "selfhosted-platform");
         assert_eq!(owner.project_icon, "");
@@ -2078,7 +2078,7 @@ mod tests {
             expires_at: NOW + 3600,
         }];
         let platform = ProjectInfo {
-            id: "repo:gitea.quickme.at/x/selfhosted-platform".into(),
+            id: "repo:gitea.example.org/x/selfhosted-platform".into(),
             name: "selfhosted-platform".into(),
             workspace_root: "/srv/selfhosted-platform".into(),
             favicon_path: "/srv/selfhosted-platform/favicon.png".into(),

@@ -7,7 +7,7 @@
 
 After [ADR 0004](0004-integrations-through-mcp-gateway.md) moved the owner's
 accounts (Google Workspace, mail, Matrix, Moodle, Google Home) behind the
-CLIProxy MCP gateway (`https://ai.quickme.at/mcp`), `@prism/sdk` (`sdk/`)
+CLIProxy MCP gateway (`https://ai.example.org/mcp`), `@prism/sdk` (`sdk/`)
 carried significant duplication and operational weight:
 
 - A separate TypeScript/Bun package (`sdk/`) built by CI (`.github/workflows/sdk.yaml`) and deployed by fleet (`traits/prism-host/services/sdk.nix`), requiring Bun in `worker/Dockerfile`, `flake.nix`, and dev hosts.
@@ -27,7 +27,7 @@ and the Android phone assistant (`McpGateway.kt`) already speak MCP natively.
    - Outbound Matrix messaging uses CLIProxy's `matrix__*` MCP tools directly rather than a separate Prism approval queue.
 
 2. **Expose Prism's own capabilities via a Prism MCP server at `/mcp`.**
-   - Served by both `prism-worker` pods (`https://prism.quickme.at/mcp`) and `prism host` (`http://127.0.0.1:7412/mcp`) through `api_routes` (`worker/src/mcp.rs`, `SurfacePermission::Mcp`).
+   - Served by both `prism-worker` pods (`https://prism.example.org/mcp`) and `prism host` (`http://127.0.0.1:7412/mcp`) through `api_routes` (`worker/src/mcp.rs`, `SurfacePermission::Mcp`).
    - Supports both **MCP Streamable HTTP** (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, `DELETE /mcp`, `GET /mcp` → `405`) for dev-host harnesses and **stateless MCP `2026-07-28`** (direct `tools/list` / `tools/call` without `initialize`) for the Android phone assistant.
    - Exposes 12 tools covering Prism's unique capabilities (`docs/prism-mcp.md`):
      - Subscriptions: `subscriptions_list`, `subscriptions_test`, `subscriptions_save`, `subscriptions_delete`

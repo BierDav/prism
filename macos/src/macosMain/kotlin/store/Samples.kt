@@ -71,7 +71,7 @@ private class Samples(private val now: Long) {
         ),
         Alert(
             id = 37, alertname = "PublicProbeFailed", category = "Public websites", severity = "critical", startsAt = ago(9),
-            summary = "https://status.quickme.at answered 502 for 10 minutes.",
+            summary = "https://status.example.org answered 502 for 10 minutes.",
         ),
         Alert(
             id = 35, alertname = "BackupTooOld", category = "Backups", severity = "info", startsAt = ago(300),

@@ -1,14 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
-    <!-- Trust Fleet's private CA only for these NetBird peers. -->
-    <domain-config>
-        <domain>demo-server.netbird.cloud</domain>
-        <domain>demo-mb.netbird.cloud</domain>
-        <domain>demo-mm-east.netbird.cloud</domain>
-        <domain>demo-tp.netbird.cloud</domain>
-        <trust-anchors>
-            <certificates src="@raw/t3_ca" />
-        </trust-anchors>
-    </domain-config>
 </network-security-config>

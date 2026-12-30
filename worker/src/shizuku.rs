@@ -1401,9 +1401,9 @@ mod tests {
     #[test]
     fn devices_parse_with_defaults() {
         let devices = parse_devices(
-            r#"[{"name":"demo-pixel","address":"100.64.1.76"},
-                {"name":"demo-tv","address":"100.64.1.140","start":5555,"check":120},
-                {"name":"demo-watch","address":"100.64.1.76","adbd":5557,"shizuku":null,"pair":5558,"abi":"armeabi-v7a","retry_max":3600}]"#,
+            r#"[{"name":"demo-pixel","address":"100.64.1.16"},
+                {"name":"demo-tv","address":"100.64.1.17","start":5555,"check":120},
+                {"name":"demo-watch","address":"100.64.1.16","adbd":5557,"shizuku":null,"pair":5558,"abi":"armeabi-v7a","retry_max":3600}]"#,
         )
         .unwrap();
         assert_eq!(devices[0].shizuku, Some(15555));

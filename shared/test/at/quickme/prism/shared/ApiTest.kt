@@ -118,7 +118,7 @@ private fun objectTests() {
 
     val model = json.decodeFromString(
         ModelSettings.serializer(),
-        """{"model":{"instanceId":"codex","provider":"codex","model":"codex-david/gpt-6.1-sol"},
+        """{"model":{"instanceId":"codex","provider":"codex","model":"codex-demo/gpt-6.1-sol"},
             "reasoning":{"current":"","default":"medium","levels":["low","medium"]},
             "models":[{"instanceId":"codex","model":"a/x"},{"instanceId":"claude","model":"y"},{"instanceId":"codex","model":"z"}]}""",
     )

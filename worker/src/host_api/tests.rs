@@ -330,13 +330,13 @@ async fn the_host_reads_its_config_from_fleet_only() {
     let file = dir.path().join("config.json");
     std::fs::write(
         &file,
-        json!({"metrics_url": "https://clickhouse.quickme.at"}).to_string(),
+        json!({"metrics_url": "https://clickhouse.example.org"}).to_string(),
     )
     .expect("write");
     let vars = [("PRISM_HOST_CONFIG", file.display().to_string())];
     let (cfg, source) = host_config(env(&vars)).expect("file");
     assert_eq!(source, ConfigSource::File(file.display().to_string()));
-    assert_eq!(cfg.metrics_url, "https://clickhouse.quickme.at");
+    assert_eq!(cfg.metrics_url, "https://clickhouse.example.org");
     assert!(cfg.dev_hosts.is_empty() && cfg.android_publishers.is_empty());
     let vars = [("PRISM_HOST_CONFIG", "/nonexistent/config.json".to_string())];
     assert!(host_config(env(&vars)).is_err());

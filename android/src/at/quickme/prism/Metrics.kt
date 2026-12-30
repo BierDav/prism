@@ -1,10 +1,5 @@
 // Phone metrics for battery life (android/METRICS.md), pushed as Prometheus
-// remote write to the Prism workers (job="prism/phone"), which pass it on to
-// the cluster's telemetry (POST /v1/telemetry/write, worker/src/telemetry.rs).
-// Not to telemetry.quickme.at any more: that is reachable only over NetBird,
-// and a push every 15 minutes kept the phone's NetBird peer from ever idling
-// (NetBird idles one after 15 minutes without data), so WireGuard's
-// keepalives woke the modem every 25 s.
+// remote write to telemetry_url (job="prism/phone").
 //
 // Cheap on battery by design, with no alarms of its own:
 //  - Every 5 minutes, a reading of the battery (BatteryManager) is appended to
@@ -311,7 +306,7 @@ object Metrics {
         val watch = at.quickme.prism.watch.Watch.on(c)
         val password = Settings.telemetryPassword(c)
         if (!watch && password.isEmpty()) {
-            status = "not configured: enrollment sets telemetry_password"
+            status = "configure telemetry_url and telemetry_password"
             return true // nothing to retry
         }
         val prefs = c.getSharedPreferences("metrics", Context.MODE_PRIVATE)
@@ -415,7 +410,7 @@ object Metrics {
      */
     internal fun post(c: Context, body: ByteArray): MetricsResult {
         val password = Settings.telemetryPassword(c)
-        if (password.isEmpty()) return MetricsResult("not configured: enrollment sets telemetry_password")
+        if (password.isEmpty() || Settings.telemetryUrl(c).isBlank()) return MetricsResult("configure telemetry_url and telemetry_password")
         return try {
             val http = URL(Settings.telemetryUrl(c)).openConnection() as HttpURLConnection
             http.connectTimeout = 20_000

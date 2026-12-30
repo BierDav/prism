@@ -4,8 +4,8 @@
 // loop itself, so the overlay sees each step as it happens (Event: a line
 // while a tool runs, its card when it ran, the answer).
 //
-// The model is behind the owner's gateway (setting assistant_url, by default
-// https://ai.quickme.at: CLIProxyAPI, OpenAI's chat completions with tools
+// The model is behind the configured gateway (setting assistant_url,
+// an OpenAI-compatible endpoint for chat completions with tools
 // and image input), reached with Koog's OpenAI client on a custom base URL
 // over Ktor and OkHttp. Every request names this phone in X-Fleet-Host, as
 // fleet's agents name their host, so the gateway logs usage per device.

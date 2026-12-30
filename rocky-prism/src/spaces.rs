@@ -396,7 +396,7 @@ mod tests {
                 NewSpace {
                     id: "sp-1".into(),
                     name: "prism".into(),
-                    repo_url: "https://gitea.quickme.at/david/prism.git".into(),
+                    repo_url: "https://gitea.example.org/demo/prism.git".into(),
                     branch: "main".into(),
                     host: "demo-mb".into(),
                     work_path: String::new(),

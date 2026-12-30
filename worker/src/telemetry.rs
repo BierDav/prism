@@ -1,7 +1,7 @@
 //! The phone's metrics (`POST /v1/telemetry/write`): Prometheus remote write
 //! that the workers pass on to the cluster's telemetry store.
 //!
-//! The phone sends to telemetry.quickme.at directly over NetBird. This route
+//! The phone sends to telemetry.example.org directly over NetBird. This route
 //! remains available for clients explicitly configured to use a host relay.
 //!
 //! The phone authenticates with the credential it already holds for

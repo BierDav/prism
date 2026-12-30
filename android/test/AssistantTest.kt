@@ -130,7 +130,7 @@ internal fun assistantChecks() {
     // Matrix recipient matching: one joined room or an error, never a guess.
     val joined = listOf(
         Matrix.Room("!a1:x", "Anna"), Matrix.Room("!a2:x", "Anna"), Matrix.Room("!t:x", "Team Alpha"),
-        Matrix.Room("!t2:x", "Team Beta"), Matrix.Room("!h:x", "Herbert Muster", direct = true),
+        Matrix.Room("!t2:x", "Team Beta"), Matrix.Room("!h:x", "Robin Muster", direct = true),
     )
     fun refused(query: String, chats: List<Matrix.Room> = emptyList()) =
         runCatching { Matrix.recipient(joined, query, chats) }.exceptionOrNull() is IllegalArgumentException
@@ -142,7 +142,7 @@ internal fun assistantChecks() {
     check(Matrix.recipient(joined, "alpha").id == "!t:x", "part of one room's name")
     check(Matrix.recipient(joined, "Papa", listOf(joined[4])).id == "!h:x", "a contact's single chat")
     check(refused("Papa", listOf(joined[4], joined[2])), "a contact with two chats is ambiguous")
-    check(refused("Papa", listOf(Matrix.Room("!gone:x", "Herbert"))), "a contact chat the account left is not a destination")
+    check(refused("Papa", listOf(Matrix.Room("!gone:x", "Robin"))), "a contact chat the account left is not a destination")
     check(refused("nobody") && refused("  "), "no match and an empty recipient are refused")
 
     // --- Transcript ---

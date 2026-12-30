@@ -35,7 +35,7 @@ const USAGE: &str = r#"Usage:
   prism ring [--url URL] <title> [body|-]
       prism notify --urgency ring: ring the owner's phone.
   prism matrix-send-file <room-id> <path> [caption]
-      Send a local file as a Matrix attachment using CLIPROXY_CLIENT_KEY.
+      Send a local file as a Matrix attachment using CLIPROXY_MCP_URL and CLIPROXY_CLIENT_KEY.
       Prints the Matrix event ID on success.
   prism ping
       Check that the Prism server accepts this machine's token.

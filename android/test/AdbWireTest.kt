@@ -197,6 +197,11 @@ internal fun adbWireChecks() {
     val ec = KeyPairGenerator.getInstance("EC").apply { initialize(256) }.generateKeyPair()
     check(AdbKeys.describe(ec.public).startsWith("EC key sha256:"), "a non-RSA key is logged by SHA-256")
 
+    // Compare the displayed fingerprint with the wire bytes of this test's public key.
+    val wireKey = Base64.getDecoder().decode(line.substringBefore(' '))
+    val fingerprint = java.security.MessageDigest.getInstance("MD5").digest(wireKey)
+        .joinToString(":") { "%02X".format(it) }
+    check(keys.single().fingerprint == fingerprint, "fingerprint matches the encoded public key")
 
     // The endpoint's certificate.
     val (kp, cert) = AdbKeys.serverIdentity()
@@ -211,14 +216,14 @@ internal fun adbWireChecks() {
     check(serials.all { it[0] == 2.toByte() && it[1] == 9.toByte() && it[2] == 0.toByte() && it[3] < 0 }, "the serial is minimal DER, every time")
 
     // Where it listens: a NetBird address or the watch's loopback, never a wildcard or another network.
-    check(AdbAddress.listen("100.64.1.76")?.hostAddress == "100.64.1.76", "listens on a NetBird address")
+    check(AdbAddress.listen("100.64.1.16")?.hostAddress == "100.64.1.16", "listens on a NetBird address")
     check(AdbAddress.listen(AdbAddress.LOOPBACK)?.isLoopbackAddress == true, "listens on the watch's loopback")
-    val nowhere = listOf("", "0.0.0.0", "::", "::1", "localhost", "127.0.0.2", "192.168.1.5", "100.63.255.255", "100.128.0.1", "100.64.0.256", "100.64.1.76 ")
+    val nowhere = listOf("", "0.0.0.0", "::", "::1", "localhost", "127.0.0.2", "192.168.1.5", "100.63.255.255", "100.128.0.1", "100.64.0.256", "100.64.1.16 ")
     check(nowhere.all { AdbAddress.listen(it) == null }, "listens nowhere else: ${nowhere.filter { AdbAddress.listen(it) != null }}")
     // Who may connect there: each address only from its own side.
     val loopback = InetAddress.getByName("127.0.0.1")
-    val phone = InetAddress.getByName("100.64.1.76")
-    val host = InetAddress.getByName("100.64.1.233")
+    val phone = InetAddress.getByName("100.64.1.16")
+    val host = InetAddress.getByName("100.64.1.11")
     val wifi = InetAddress.getByName("192.168.1.7")
     check(AdbAddress.mayConnect(loopback, loopback) && AdbAddress.mayConnect(phone, host), "loopback from loopback, NetBird from NetBird")
     check(listOf(host, wifi).none { AdbAddress.mayConnect(loopback, it) }, "no other device on the watch's loopback")

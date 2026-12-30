@@ -88,7 +88,7 @@ sh -c 'l=/data/local/tmp/prism-start.lock; if ! mkdir "$l" 2>/dev/null; then if 
 
 ### Signal: relay topic `prism-shell`
 
-On `https://ntfy.quickme.at`, written only by the phone (its existing relay
+On `https://ntfy.example.org`, written only by the phone (its existing relay
 user, `relay_token`), read only by the user `shizuku-bootstrap`, whose token
 the dev hosts hold (fleet's `sops/prism-host/adb.yaml`).
 Body:
@@ -100,7 +100,7 @@ Body:
 
 | Field | Meaning |
 |---|---|
-| `phone` | the device's name (`device_name`, default `demo-pixel`); a host acts only for the devices fleet lists for it |
+| `phone` | the device's name (`device_name`, default `phone`); a host acts only for the devices fleet lists for it |
 | `state` | `down`: Prism has no server; `up`: the server handed Prism its binder; `pair`: pair the cluster's key (below) |
 | `reason` | `boot`, `updated`, `no-server` (no server within 20 s of Prism's start), `died`, `wifi` (joined a Wi-Fi network), `netbird` (NetBird connected), `port` (found or new wireless-debugging port), `front` (Prism came to the front), `keepalive`, `request` (the owner tapped "Ask the cluster now"); `started` with `up` |
 | `wifi` | the phone is on a Wi-Fi network (wireless debugging needs one) |
@@ -123,11 +123,9 @@ Body:
   the phone is offline.
 - **Wake** (for the cluster's nodes; the hosts open the tunnel themselves when
   they connect): just before every `down` (and its retries), Prism sends one UDP
-  datagram (5 bytes, port 9) to each cluster node: the A records of
-  `telemetry.quickme.at` that are NetBird addresses (100.64.0.0/10), unioned
-  with the fixed node list (`100.64.1.142`, `100.64.1.148`,
-  `100.64.1.29`, `100.64.1.46`, `100.64.1.210`) so
-  a node omitted from DNS is still woken. NetBird's
+  datagram (5 bytes, port 9) per NetBird address (100.64.0.0/10)
+  resolved from `wake_hosts`. List DNS names or literal addresses one
+  per line. No packets are sent with an empty list. NetBird's
   lazy connections wake an idle tunnel only from the sending side, so this
   brings the phone↔node tunnels up for the cluster's adb connection. Nothing
   is sent while `up`.

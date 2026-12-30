@@ -19,6 +19,11 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpMethod
 import io.ktor.http.content.ByteArrayContent
 import java.io.IOException
+import java.security.KeyStore
+import java.security.cert.CertificateFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
 
 /** An HTTP answer that wasn't 2xx: its [status] and what the server said. */
 class HttpException(val status: Int, message: String, val responseBody: String = "") : IOException(message)
@@ -40,7 +45,30 @@ object Http {
         }
     }
 
-    private val meshClient by lazy { client.config { followRedirects = false } }
+    /** The deployment CA applies only to exact mesh origins. Never follow a redirect with it. */
+    internal fun meshClient(ca: String) = HttpClient(OkHttp) {
+        expectSuccess = false
+        followRedirects = false
+        install(HttpTimeout)
+        engine {
+            config {
+                retryOnConnectionFailure(false)
+                followRedirects(false)
+                if (ca.isNotBlank()) {
+                    val certificate = ca.byteInputStream().use { CertificateFactory.getInstance("X.509").generateCertificate(it) }
+                    val trust = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+                        load(null, null)
+                        setCertificateEntry("mesh", certificate)
+                    }
+                    val manager = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                        init(trust)
+                    }.trustManagers.filterIsInstance<X509TrustManager>().single()
+                    val context = SSLContext.getInstance("TLS").apply { init(null, arrayOf(manager), null) }
+                    sslSocketFactory(context.socketFactory, manager)
+                }
+            }
+        }
+    }
 
     /** [method] on [url] with a JSON [body] and [headers]; the answer's text. */
     suspend fun request(
@@ -66,7 +94,9 @@ object Http {
         val contentTypeHeader = headers.entries.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }?.value
         val hasAccept = headers.keys.any { it.equals("Accept", ignoreCase = true) }
         val hasUserAgent = headers.keys.any { it.equals("User-Agent", ignoreCase = true) }
-        val transport = if (PrismHosts.isPrivate(url)) meshClient else client
+        if (url.startsWith("/")) throw IOException("No server URL configured.")
+        val hosts = PrismHosts.current
+        val transport = if (hosts.isPrivate(url)) hosts.client() else client
         val response = transport.request(url) {
             this.method = HttpMethod.parse(method)
             timeout {

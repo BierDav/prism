@@ -93,7 +93,7 @@ ssh demo-server
 new=$(nix build --no-link --print-out-paths "github:BierDav/prism/$merged#prism-worker")
 sudo systemctl stop prism-host
 sudo mv /var/lib/prism-host/replica /var/lib/prism-host/replica-v73-live
-sudo -u developer env PRISM_HOST_DATA=/var/lib/prism-host/replica "$new/bin/prism-worker" host create
+sudo -u prism-user env PRISM_HOST_DATA=/var/lib/prism-host/replica "$new/bin/prism-worker" host create
 ```
 
 The host's service still runs the old binary, which can't open a v74 replica,

@@ -36,7 +36,7 @@ fun interface MatrixGateway {
  * a room without reading them all again and keep what was read of their
  * members; [read] gets all rooms each time they were read; [chatsOf] a
  * contact's own chats among the rooms given, most fitting first, for a name no room has ("Papa":
- * the chat named "Herbert Muster").
+ * the chat named "Robin Muster").
  */
 class MatrixClient(
     private val gateway: MatrixGateway?,

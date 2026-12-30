@@ -157,12 +157,12 @@
 {"text": "Navigier mich nach Hause", "want": ["other"]}
 {"text": "Bring mich zum nächsten Billa", "want": ["other"]}
 {"text": "Drive me to Salzburg", "want": ["other"]}
-{"text": "Start directions to Campus", "want": ["other"]}
+{"text": "Start directions to Salzburg", "want": ["other"]}
 {"text": "Starte die Navigation nach Wien", "want": ["other"]}
 {"text": "Open Google Maps and navigate to the airport", "want": ["other"]}
 {"text": "Öffne Maps", "want": ["open_app"]}
 {"text": "Take me to the nearest petrol station", "want": ["other"]}
-{"text": "Route zur FH Campus", "want": ["other"]}
+{"text": "Route zur FH Salzburg", "want": ["other"]}
 {"text": "Start live mode.", "want": ["live_on"]}
 {"text": "Start live", "want": ["live_on"]}
 {"text": "Go live", "want": ["live_on"]}

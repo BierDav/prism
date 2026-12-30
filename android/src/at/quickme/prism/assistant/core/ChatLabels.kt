@@ -89,7 +89,7 @@ object ChatLabels {
         val first = raw.trim().split(Regex("[\\s\\-_/]+")).firstOrNull { it.isNotEmpty() }.orEmpty()
         val kept = first.filter { it.isLetterOrDigit() || it == ':' }.trim(':')
         if (kept.isEmpty()) return ""
-        // "DADJOKE" reads as shouting; a word with a capital inside (DavidMB) stays.
+        // "DADJOKE" reads as shouting; a word with a capital inside (DemoMB) stays.
         val cased = if (kept.length > 3 && kept.all { !it.isLetter() || it.isUpperCase() }) kept.lowercase() else kept
         return cased.replaceFirstChar { it.uppercaseChar() }.take(WORD_CHARS)
     }

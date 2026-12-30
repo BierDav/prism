@@ -112,7 +112,7 @@ private fun AssistantMessagesPreview() = Transcript(
         *ran("s1", Tools.SEND_SMS, MessageCard(MessageCard.SMS, "Anna Berger", "+436601234567", "I'll be there at 6", at = NOW)),
         Event.Answer("Sent."),
         Event.Said("Tell the team on Matrix the deploy is at 15:00, actually make it 16:00"),
-        *ran("m1", Tools.MATRIX_SEND, MessageCard(MessageCard.MATRIX, "Team", "!team:quickme.at", "The deploy is at 16:00 today.", "\$e1", edited = true, at = NOW)),
+        *ran("m1", Tools.MATRIX_SEND, MessageCard(MessageCard.MATRIX, "Team", "!team:example.org", "The deploy is at 16:00 today.", "\$e1", edited = true, at = NOW)),
         Event.Answer("Sent to *Team* and changed it to 16:00 in place."),
     ),
 )

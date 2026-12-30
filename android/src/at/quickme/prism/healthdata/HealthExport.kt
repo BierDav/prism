@@ -160,7 +160,7 @@ internal object HealthExport {
         var host: String? = null
         val sync = HealthSync(
             HealthConnectStore(HealthConnectClient.getOrCreate(c)),
-            { rows -> send(host ?: PrismHosts.ready().also { host = it }, token, rows) },
+            { rows -> send(host ?: PrismHosts.current.ready().also { host = it }, token, rows) },
             { progress(c, it) },
             { kind, progress -> save(c, kind, progress) },
         )

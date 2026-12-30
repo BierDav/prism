@@ -230,7 +230,7 @@ async fn phase3_tables_round_trip() {
 
     client
         .replace_projects(&[ProjectRow {
-            project_id: "repo:gitea.quickme.at/david/prism".into(),
+            project_id: "repo:gitea.example.org/demo/prism".into(),
             name: "prism".into(),
             icon_json: String::new(),
             machines_json: r#"["demo-mb"]"#.into(),

@@ -599,7 +599,7 @@ pub async fn get_rocky_admins(State(state): State<AppState>) -> Response {
 
 /// The routes served on the workers' internal edge port (8081), which no
 /// ingress exposes: the root holder's admin promotion, so the root key
-/// never travels through prism.quickme.at.
+/// never travels through prism.example.org.
 pub fn internal_router(state: AppState) -> axum::Router {
     HttpRoutes::new(state)
         .route(

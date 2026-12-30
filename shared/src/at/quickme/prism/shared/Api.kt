@@ -444,7 +444,7 @@ data class ModelChoice(
     val provider: String = "",
     val model: String = "",
 ) {
-    /** The model without its account or pool prefix ("gpt-6.1-sol" for "codex-david/gpt-6.1-sol"). */
+    /** The model without its account or pool prefix ("gpt-6.1-sol" for "codex-demo/gpt-6.1-sol"). */
     val shortName: String get() = model.substringAfterLast('/')
 }
 

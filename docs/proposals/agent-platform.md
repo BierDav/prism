@@ -124,7 +124,7 @@ Resilience
 ## Today (Prism `main` at 3c08968) and what that already covers
 
 - The workers, the phone and the Mac app each hold a full Rocky replica, but
-  devices sync only with the workers: they dial `wss://prism.quickme.at`
+  devices sync only with the workers: they dial `wss://prism.example.org`
   and list the workers as their peers (`docs/worker.md`, "Network";
   `rocky-prism/src/client.rs`, `add_peers`). A device can't be a Rocky node
   without a listening transport. So in a cluster outage the replicas are cut
@@ -204,7 +204,7 @@ The open questions below are settled here; the list stays for history.
 
 ```text
 Cluster (normal path; may be gone for days)
-  prism-worker x N   Rocky replicas, ingress prism.quickme.at, push, webhooks,
+  prism-worker x N   Rocky replicas, ingress prism.example.org, push, webhooks,
                      alerts; leader by Kubernetes Lease
   CLIProxy (HA)      the gateway, its PostgreSQL and refresh journal
   Gitea, ntfy, Rocky coordinator (not used by Prism)
@@ -298,7 +298,7 @@ and, on demo-server, holds the owner's device.
      key and the gateway headers; Codex (its CLI and T3's) uses its built-in
      OpenAI provider instead of the `cliproxy` one; T3's Claude and Codex
      instances list the plain model IDs (`claude-opus-5-5`, `gpt-6.2-sol`)
-     instead of the gateway's account IDs (`claude-david/...`). Instances
+     instead of the gateway's account IDs (`claude-demo/...`). Instances
      that only work through the gateway (Antigravity, OpenCode, GitHub
      models) stay as they are and fail until the cluster is back. The usage
      cards keep the cluster URL and its management key.
@@ -365,7 +365,7 @@ From `worker/src/*`, Prism's `deploy/` and selfhosted-platform's manifests
 | 12 | The owner's subscriptions (QuickJS scripts, `mail.search` over IMAP and JMAP), every 15 s. | `subscriptions/` | leader |
 | 13 | Publications: `POST/PUT/DELETE /v1/publications` (machine token, any pod); pushes and expiry (leader); `GET /traefik` on port 8081, which edge Traefik's HTTP provider polls every 5 s. | `publications.rs`; selfhosted-platform `values/traefik.yaml` | any pod, leader |
 | 14 | Publishing the devices' T3 config (`t3.config`) and trimming the profiles' padding once. | `direct.rs`, `leader.rs` | leader |
-| 15 | `prism.quickme.at` and `prism-events.quickme.at` (Ingress in `deploy/worker.yaml`): the apps' Rocky links (`/rocky/<pod>`, forwarded between pods); T3's placement sync and stream (`placementSource` in fleet's `agents/profiles/full.nix`); `/v1/events`, `/v1/ping`, `/v1/notify` for `prism run`, `report`, `notify` and `ring` on every fleet host (`/etc/prism/client.json`, trait `prism-client`); T3 session registrations; publications; the APK download (phone, TV `demo-tv`) and upload (demo-mm-east, `android/publish.py`); phone settings; the phone's metrics; health. | `http.rs`, `rocky_route.rs`, `android.rs`, `android_settings.rs`, `telemetry.rs` | any pod |
+| 15 | `prism.example.org` and `prism-events.example.org` (Ingress in `deploy/worker.yaml`): the apps' Rocky links (`/rocky/<pod>`, forwarded between pods); T3's placement sync and stream (`placementSource` in fleet's `agents/profiles/full.nix`); `/v1/events`, `/v1/ping`, `/v1/notify` for `prism run`, `report`, `notify` and `ring` on every fleet host (`/etc/prism/client.json`, trait `prism-client`); T3 session registrations; publications; the APK download (phone, TV `demo-tv`) and upload (demo-mm-east, `android/publish.py`); phone settings; the phone's metrics; health. | `http.rs`, `rocky_route.rs`, `android.rs`, `android_settings.rs`, `telemetry.rs` | any pod |
 | 16 | Admin routes for the admin token (derived from the event key `prism-events`): pair, machines, account limits, Rocky contact, invite, peers, members, unlink, link requests, and (PR #56) admins. Called through `kubectl exec` or a port-forward. | `admin.rs`, `pairing.rs` | any pod; invitations on pod 0 |
 | 17 | Enrollment and the owner: pod 0 created the database, holds the owner's person and the root phrase (`prism-root.key` on its volume), and issues every invitation; pods 1, 2 join it by themselves. | `provision.rs`, `admin.rs`; `docs/rocky-v72-migration.md` | pod 0 |
 | 18 | Rocky's status in the log (every 30 min in the cluster), and approving members' checkpoints that Rocky holds back (`UnlistedCheckpoint`). | `rocky_status.rs`, `rocky-prism/src/client.rs` | every pod; approvals on an admin |
@@ -384,23 +384,23 @@ run only by hand.
 | --- | --- | --- |
 | 1 | The mesh leader, chosen by probes and precedence, with a mark in Rocky written only when the leader changes (below). | Works. |
 | 2 | The mesh leader. | Works, for host checks. |
-| 3, 4 | **Pull.** The leader reads `GET /api/v2/alerts?active=true&silenced=false&inhibited=false` every 15 s from `alertmanager.quickme.at` (NetBird only), starts an episode for each new label set and ends the ones that are gone, with the guards `reconcile` has today (Alertmanager's uptime, the grace period). The webhook receiver goes; Alertmanager keeps one receiver without configs. | No cluster alerts: Alertmanager is gone. |
-| 5 | The leader posts to `https://ntfy.quickme.at` (already public) with the `prism-server` token from fleet. | Paused. The outbox posts what is less than an hour old once ntfy is back. |
+| 3, 4 | **Pull.** The leader reads `GET /api/v2/alerts?active=true&silenced=false&inhibited=false` every 15 s from `alertmanager.example.org` (NetBird only), starts an episode for each new label set and ends the ones that are gone, with the guards `reconcile` has today (Alertmanager's uptime, the grace period). The webhook receiver goes; Alertmanager keeps one receiver without configs. | No cluster alerts: Alertmanager is gone. |
+| 5 | The leader posts to `https://ntfy.example.org` (already public) with the `prism-server` token from fleet. | Paused. The outbox posts what is less than an hour old once ntfy is back. |
 | 6 | **Each host scans its own T3, always** (PR #56 does that only while the cluster is away). The leader no longer scans other hosts, so `alerting-t3` and the scan's use of `t3_sessions` end. | Works. |
 | 7 | **Pre-claimed by whoever writes the request.** PR #56 covers new agents, follow-ups and stops. Added: approval and question answers go to the host whose T3 holds them; an alert fix goes to the host that runs it today (the alert's `machine`, else `cluster_machine`; machines without T3 through an `ssh_runners` host). The leader keeps only `auto` and hands it on by rewriting the claim to `host:<machine>`. | Works. |
-| 8 | The leader, through `https://ai.quickme.at/v1` with fleet's gateway client key (`sops/agents.yaml`, already on the dev hosts), load from `clickhouse.quickme.at`. | Machine by load from the replica's last readings; project = that machine's configured workspace. |
-| 9 | The leader, through `ai.quickme.at`. | Paused. |
+| 8 | The leader, through `https://ai.example.org/v1` with fleet's gateway client key (`sops/agents.yaml`, already on the dev hosts), load from `clickhouse.example.org`. | Machine by load from the replica's last readings; project = that machine's configured workspace. |
+| 9 | The leader, through `ai.example.org`. | Paused. |
 | 10 | The leader; GitHub token from fleet. | Works (GitHub is outside). |
 | 11 | **Not a leader duty:** demo-server's host refreshes, named in the config (`quickme_refresher`). Moving it is a config change. | Paused: QuickMe (Logto) runs in the cluster. |
 | 12 | The leader. The script's `fetch` also refuses loopback and the host's LAN. | Works; QuickMe mail accounts wait. |
 | 13 | `prism publish` asks its own host (loopback). The leader pushes and expires. Every host answers `GET /traefik`; edge Traefik polls a Service `prism-hosts` in `edge` without a selector, whose EndpointSlice lists the dev hosts' NetBird addresses. A poll that hits a host that is down fails, and Traefik keeps its last routes until the next poll 5 s later. | No publications: the edge is in the cluster. |
 | 14 | The leader. | Works. |
-| 15 | **Removed.** Every `prism host` serves the HTTP API on its NetBird address (port 7412) and on loopback. On the dev hosts the CLI and T3 use loopback; the other fleet hosts (every one runs NetBird) list the dev hosts' NetBird URLs, and the CLI tries the next one when a connection fails. The phone and the Macs sync Rocky with the hosts' contacts (`tcp://<NetBird address>:7411`, addresses rather than names, so no device depends on NetBird's DNS). The phone and the TV download APKs from the hosts over NetBird; demo-mm-east uploads to its own host. The phone sends its metrics straight to `telemetry.quickme.at/write`, which already admits it. | Works. NetBird's control plane is api.netbird.io. |
+| 15 | **Removed.** Every `prism host` serves the HTTP API on its NetBird address (port 7412) and on loopback. On the dev hosts the CLI and T3 use loopback; the other fleet hosts (every one runs NetBird) list the dev hosts' NetBird URLs, and the CLI tries the next one when a connection fails. The phone and the Macs sync Rocky with the hosts' contacts (`tcp://<NetBird address>:7411`, addresses rather than names, so no device depends on NetBird's DNS). The phone and the TV download APKs from the hosts over NetBird; demo-mm-east uploads to its own host. The phone sends its metrics straight to `telemetry.example.org/write`, which already admits it. | Works. NetBird's control plane is api.netbird.io. |
 | 16 | On loopback only, on every host, for the same admin token. `prism pair`, `machines` and `account-limit` run on a dev host. | Works. |
 | 17 | **The owner's device moves to demo-server's `prism host`**, by `prism-worker link-owner` (approved on pod 0) and the swap pod 0 did in the v72 migration. The root phrase moves to fleet's `sops/prism-rocky.yaml` as `root-phrase`, readable by the owner's admin keys only; it replaces the obsolete v71 `root` there. The owner's person phrase (derived from the root, enough to sign invitations and links, not to make admins) goes to `sops/prism/owner.yaml`, readable by demo-server and the admins. Any admin host issues invitations (fleet asks demo-server's, which is always on); a joiner needs the issuer online only while it redeems. | Works. |
 | 18 | Every host logs its status and reports `prism-host-replica` (PR #56); admins approve checkpoints. | Works. |
 | 19 | Every host seals, and prunes itself under retention pressure (below). | Works. |
-| 20 | Each host writes its own placement decisions through `clickhouse.quickme.at`; the phone writes its metrics itself. | Lost while away; they are a log. |
+| 20 | Each host writes its own placement decisions through `clickhouse.example.org`; the phone writes its metrics itself. | Lost while away; they are a log. |
 | 21 | Each host's data directory, fetched from another host when missing (the existing peer fetch, with host URLs). | Works. |
 
 Secrets and config move to fleet's sops (P5):
@@ -426,8 +426,8 @@ New in the cluster: two NetBird-only hostnames (the pattern of
 `manifests/edge/netbird-hosts.yaml` with the dev hosts' `ipAllowList`) and
 the `prism-hosts` Service. Plain configuration, no Prism code.
 
-Public entry points without a Prism pod: `prism.quickme.at` and
-`prism-events.quickme.at` go. No webhook is left; Alertmanager is polled. A
+Public entry points without a Prism pod: `prism.example.org` and
+`prism-events.example.org` go. No webhook is left; Alertmanager is polled. A
 future webhook polls first; if one must push, it gets a NetBird-only
 Ingress to `prism-hosts`. Publication links keep working through the edge,
 which already sends their traffic to the publishing host over NetBird.
@@ -579,7 +579,7 @@ chosen without one.
    cluster and no central service sits in between. Replica plus NetBird listener
    on every dev host; requests addressed to a host are pre-claimed as
    `host:<machine>`; every pod and host is a Rocky admin. Verified by blocking
-   `prism.quickme.at` on two hosts: a request written on one runs on the
+   `prism.example.org` on two hosts: a request written on one runs on the
    other, and nothing runs twice. Status: Prism PR #56 squash-merged as 75303ed
    (local acceptance test passes; idle growth 0 bytes/hour on every
    replica); fleet rollout and the live acceptance test in progress. Slice 2b
@@ -599,8 +599,8 @@ chosen without one.
       token` derives on a dev host from fleet's event key passes `prism ping`
       against the workers, and the person the root phrase derives is the
       owner pod 0 names (`GET /v1/rocky/admins`).
-   2. **NetBird-only endpoints in the cluster.** `alertmanager.quickme.at`
-      (`/api/v2/alerts`, `/api/v2/status`) and `clickhouse.quickme.at` (SQL
+   2. **NetBird-only endpoints in the cluster.** `alertmanager.example.org`
+      (`/api/v2/alerts`, `/api/v2/status`) and `clickhouse.example.org` (SQL
       and PromQL) for the dev hosts' addresses. Verified from each dev host:
       the alert list, a PromQL and an SQL query as `telemetry_reader`, an
       insert as `prism_phone`; refused from the phone's address and from the
@@ -645,7 +645,7 @@ chosen without one.
       one; with one host stopped the routes stay.
    9. **APK, settings and telemetry.** Uploads go to demo-mm-east's host;
       the phone and the TV update from the hosts; the phone writes its
-      metrics to `telemetry.quickme.at`. Verified: a published release
+      metrics to `telemetry.example.org`. Verified: a published release
       reaches the phone and the TV; the phone's metrics arrive in
       ClickHouse.
    10. **The apps sync with the hosts.** The phone's `rocky_peers` and the
@@ -667,7 +667,7 @@ chosen without one.
        answers and requests, then the hosts back, measures the phone's growth
        and runs what it wrote. Then selfhosted-platform's
        `scripts/retire.sh` retires `prism` (the Ingress, so the DNS names
-       `prism.quickme.at` and `prism-events.quickme.at`, the volumes after the
+       `prism.example.org` and `prism-events.example.org`, the volumes after the
        grace period), the Sealed Secrets and `prism-config` go, the worker
        nodes are unlinked from Rocky, and Prism drops `deploy/`, the image
        workflow and the worker-only code (Kubernetes Lease, `/rocky/<pod>`

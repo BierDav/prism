@@ -89,7 +89,7 @@ internal object AgentPictures {
                 val bytes = withContext(Dispatchers.IO) { file.read() }
                 val answer = Http.requestBytes(
                     "POST",
-                    PrismHosts.ready(Settings.prismUrl(app)) + path + "?name=" + URLEncoder.encode(file.name, "UTF-8"),
+                    PrismHosts.current.ready(Settings.prismUrl(app)) + path + "?name=" + URLEncoder.encode(file.name, "UTF-8"),
                     bytes,
                     mapOf(
                         "Authorization" to auth,

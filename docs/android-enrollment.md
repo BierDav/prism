@@ -1,11 +1,46 @@
 # Enrolling the phone
 
-The owner's phone (`demo-pixel`) runs Prism as its **Device Owner**: there is
-no MDM and no second app. Prism uses the role only for itself (`android/src/…/Dpc.kt`).
-It grants its own runtime permissions, makes its NetBird the always-on VPN
-once (without lockdown), and installs its own updates without a tap. It sets
-no policies or restrictions. It can't wipe, lock or locate the phone, and the
-phone stays a normal personal phone.
+Use `android/enroll.py` to install and configure the app over USB.
+The examples call a private wrapper `prism-phone-enroll`. Use the script
+directly with your own signing and settings files. Run it with `--help`
+to see the options. Device Owner mode grants broad administrative
+permissions, including managing apps and the always-on VPN. Use
+`--no-owner` for an installation without taking that role.
+
+## Site settings
+
+Supply plain strings with `--setting NAME=VALUE` and use
+`--setting-file NAME=FILE` for secrets, multiline values and certificates.
+For example, to update an installed phone from a trusted host:
+
+```sh
+python3 android/enroll.py --settings-only \
+  --setting device_name=demo-pixel --setting watch_name=demo-watch \
+  --setting-file prism_hosts=private/hosts.txt \
+  --setting-file prism_ca=private/ca.crt
+```
+
+- `prism_hosts` lists private HTTPS origins, one per line, preferred host
+  first, e.g. `https://demo-server.netbird.cloud:7414`. Missing or
+  malformed lists disable private uploads and health queries. An optional
+  `prism_url` overrides only the general API.
+- `prism_ca` is the public PEM certificate of the CA for the mesh and T3
+  WebView. Omit it for system trust. Never distribute the private key.
+- `wake_hosts` lists DNS names and IP addresses, one per line. Only
+  NetBird addresses receive shell wake packets.
+- Set `assistant_url`, `assistant_api_key` and `assistant_model` together.
+  The optional `decision_url` points to the System One proxy origin.
+  Without it, requests needing classification fall through to the next tier.
+- Set `telemetry_url` and `telemetry_password` to send metrics. To enable
+  Sentry at next startup, set `sentry_dsn`. The phone shares it with its watch.
+- Device names default to `phone` and `watch`. Set them explicitly before
+  enrollment. App restriction and exemption lists default to empty.
+
+For an upgrade, deploy the worker first, publish these settings to the
+existing device name, then update the app. Preserve the device name in USB
+provisioning. Devices without a replica need a direct settings refresh.
+
+## Enrollment sources
 
 Where things come from:
 
@@ -23,8 +58,8 @@ demo-pixel`, a secret in sops) and `rocky_peers` the hosts' and/or workers'
 contacts (one per line). The phone only dials; no worker or host needs a
 contact for it (an old `127.0.0.1:9` entry in `PEERS` is skipped).
 
-Every value comes from fleet (`hosts/prism-phone.nix` and sops). None is ever
-on a command line, in logcat or in a file on the phone.
+Prism stores provisioned settings in private app preferences. Keep the
+configuration and secret files outside your public source tree.
 `docs/prism-api.md` ("The Android app") has the endpoints. For Prism MCP
 (`https://<host>.netbird.cloud:7414/mcp`, docs/prism-mcp.md) and staging assistant
 follow-up pictures on the workers, give the phone a per-device
@@ -50,7 +85,7 @@ Before you start:
   passed its publish job).
 - `sops/android-mdm/netbird-setup-key.yaml` (key `setup-key`) in fleet holds
   an **unused** one-time NetBird setup key that puts the peer in the
-  **Developers** group (the "Devs to David Server Nodes" policy connects it to
+  **Developers** group (the "Devs to Demo Server Nodes" policy connects it to
   the cluster nodes). In the NetBird dashboard, delete the phone's old peer.
 - The phone is on **Wi-Fi**. On mobile data, large packets can be dropped
   silently (seen on the owner's carrier: nothing above about 1,100 bytes), and

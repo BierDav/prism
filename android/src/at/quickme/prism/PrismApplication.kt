@@ -2,7 +2,9 @@ package at.quickme.prism
 
 import android.app.Activity
 import android.app.Application
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.os.Bundle
 import android.os.Handler
@@ -13,6 +15,7 @@ import at.quickme.overdub.app.OverdubApp
 import at.quickme.overdub.ui.AndroidPreferences
 import at.quickme.overdub.ui.OverdubState
 import at.quickme.overdub.ui.restartApp
+import at.quickme.prism.assistant.PrismHosts
 import at.quickme.prism.shared.OVERDUB_KEY
 import io.sentry.android.core.SentryAndroid
 import kotlinx.coroutines.runBlocking
@@ -33,6 +36,10 @@ class PrismApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        configureHosts()
+        registerReceiver(object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) = configureHosts()
+        }, Settings.changedFilter(), Context.RECEIVER_NOT_EXPORTED)
         if (updates.takesUpdates) startUpdates()
         initSentry()
     }
@@ -56,9 +63,14 @@ class PrismApplication : Application() {
         })
     }
 
+    private fun configureHosts() {
+        PrismHosts.configure(Settings.value(this, "prism_hosts"), Settings.value(this, "prism_ca"))
+    }
+
     private fun initSentry() {
+        val dsn = Settings.value(this, "sentry_dsn").ifEmpty { return }
         SentryAndroid.init(this) { options ->
-            options.dsn = SENTRY_DSN
+            options.dsn = dsn
             options.environment = if (isDebug) "debug" else "production"
             // No tracing or logs: our Sentry (selfhosted-platform, docs/sentry.md)
             // doesn't process them.
@@ -68,10 +80,5 @@ class PrismApplication : Application() {
             options.sessionReplay.sessionSampleRate = 0.0
             options.sessionReplay.onErrorSampleRate = 0.0
         }
-    }
-
-    companion object {
-        private const val SENTRY_DSN =
-            ""
     }
 }

@@ -8,13 +8,9 @@
 //    plugged in; restricted again when it's unplugged, and their background
 //    work stopped then (`am make-uid-idle`).
 //  - activity_recognition_denied: may not use activity recognition (app op
-//    and runtime permission ACTIVITY_RECOGNITION). Play services' activity
-//    detection runs for the apps that ask for it; Digital Wellbeing's
-//    requests set off wakeup alarms (NetworkLocationActivityDetection) all
-//    day for "walking" features the owner doesn't use.
+//    and runtime permission ACTIVITY_RECOGNITION).
 //  - background_exempt: kept reachable in the background whatever Android
-//    predicts (by default Google Messages, which the Google Messages bridge
-//    needs answering while it is not on screen; docs/gmessages-bridge.md):
+//    predicts (e.g. Google Messages for the bridge, docs/gmessages-bridge.md):
 //    on the Doze allowlist (`cmd deviceidle whitelist +`), RUN_ANY_IN_BACKGROUND
 //    and SYSTEM_EXEMPT_FROM_POWER_RESTRICTIONS allowed, standby bucket
 //    `active`, and, with Prism as the Device Owner, not to be force-stopped or
@@ -32,8 +28,7 @@
 //    -<pkg>` does). Other entries of the Device Owner's user-control list
 //    stay as they are.
 //
-// Package names, separated by commas or new lines; unset, the defaults below
-// apply ("" keeps no app restricted, or exempt). Anything that isn't a
+// Package names, separated by commas or new lines; unset lists are empty. Anything that isn't a
 // package name is ignored (the names reach a shell). Applied when the phone is plugged in
 // or unplugged (PushService), when the shell server attaches, with every
 // metrics push (MetricsJob), which also reports the result
@@ -59,22 +54,6 @@ import at.quickme.prism.shell.Shell
 object BackgroundPolicy {
     private const val TAG = "PrismBackground"
 
-    /**
-     * Unset background_restricted: mail is read on the laptop, and Google
-     * Weather's SessionWorker job ran for 45 s per hour and a quarter with
-     * the screen off; the forecast is fetched when it's opened.
-     */
-    const val DEFAULT_RESTRICTED = "com.google.android.gm,com.google.android.apps.weather"
-
-    /** Unset background_charging_only: WhatsApp only while open or charging. */
-    const val DEFAULT_CHARGING_ONLY = "com.whatsapp"
-
-    /** Unset activity_recognition_denied: Digital Wellbeing (see the header). */
-    const val DEFAULT_ACTIVITY_DENIED = "com.google.android.apps.wellbeing"
-
-    /** Unset background_exempt: Google Messages, for the Google Messages bridge (see the header). */
-    const val DEFAULT_EXEMPT = "com.google.android.apps.messaging"
-
     /** What was last applied (package -> allowed), so unchanged states cost no command. */
     private val applied = HashMap<String, Boolean>()
 
@@ -93,11 +72,11 @@ object BackgroundPolicy {
 
     /** The apps kept reachable in the background (background_exempt). */
     @JvmStatic
-    fun exempt(c: Context): List<String> = packages(c, "background_exempt", DEFAULT_EXEMPT)
+    fun exempt(c: Context): List<String> = packages(c, "background_exempt")
 
     /** A setting's package names; what isn't one (it would reach `sh -c`) is dropped with a warning. */
-    private fun packages(c: Context, key: String, default: String): List<String> {
-        val raw = if (Settings.source(c, key).isEmpty()) default else Settings.value(c, key)
+    private fun packages(c: Context, key: String): List<String> {
+        val raw = Settings.value(c, key)
         val bad = PackageNames.rejected(raw)
         if (bad.isNotEmpty()) Log.w(TAG, "$key: ignoring what isn't a package name: " + bad.joinToString { "\"" + it.take(60) + "\"" })
         return PackageNames.parse(raw)
@@ -136,14 +115,14 @@ object BackgroundPolicy {
     @Synchronized
     fun apply(c: Context, plugged: Boolean = plugged(c), force: Boolean = false): Map<String, Boolean> {
         val want = LinkedHashMap<String, Boolean>()
-        for (p in packages(c, "background_charging_only", DEFAULT_CHARGING_ONLY)) want[p] = plugged
-        for (p in packages(c, "background_restricted", DEFAULT_RESTRICTED)) want[p] = false
+        for (p in packages(c, "background_charging_only")) want[p] = plugged
+        for (p in packages(c, "background_restricted")) want[p] = false
         val exempt = exempt(c)
         for (p in exempt) want[p] = true
         userControlDisabled(c, exempt)
         // Without the shell nothing changes: report what was last applied.
         if (!Shell.available()) return HashMap(applied)
-        val denyWanted = packages(c, "activity_recognition_denied", DEFAULT_ACTIVITY_DENIED)
+        val denyWanted = packages(c, "activity_recognition_denied")
         // Nothing to set: no shell. The app ops can't be read without it, so
         // the exemptions are set again on a change, when the Doze allowlist
         // (readable here) lost one, and every EXEMPT_EVERY_MS.

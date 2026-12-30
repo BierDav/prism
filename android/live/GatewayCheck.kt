@@ -4,7 +4,7 @@
 // Not part of `./gradlew :shared:jvmTest :android:testAndroidHostTest` (it needs the network and a key, and Koog's
 // -jvm artifacts, where the app has the -android ones); run it by hand:
 //
-//   ASSISTANT_API_KEY=… kotlinc … && java … GatewayCheckKt
+//   kotlinc … && ASSISTANT_URL=… ASSISTANT_API_KEY=… ASSISTANT_MODEL=… java … GatewayCheckKt
 //
 // (classpath: Koog's -jvm artifacts and the app's JVM libraries at the
 // versions of ../../libs.versions.toml; see the comment at the end). It fails unless the model
@@ -69,7 +69,7 @@ private val tools = listOf(
 fun main(): Unit = runBlocking {
     val key = System.getenv("ASSISTANT_API_KEY") ?: error("set ASSISTANT_API_KEY")
     val harness = Harness(
-        Gateway(System.getenv("ASSISTANT_URL") ?: "https://ai.quickme.at", key, System.getenv("ASSISTANT_MODEL") ?: "agy-pro/gemini-4-neon", "gateway-check"),
+        Gateway(System.getenv("ASSISTANT_URL") ?: error("Set ASSISTANT_URL"), key, System.getenv("ASSISTANT_MODEL") ?: error("Set ASSISTANT_MODEL"), "gateway-check"),
         tools,
         systemPrompt = { SystemPrompt.build(SystemPrompt.Context("Tuesday, 24 November 2026, 18:15", "Europe/Vienna", "gateway-check", matrix = true)) },
     )

@@ -208,6 +208,7 @@ object Updater {
                 channels.getJSONObject(found)
             }
         } else {
+            if (prism.isEmpty()) return null
             getJson("$prism/v1/android/release?package=$channel") ?: return null
         }
         val code = r.getLong("versionCode")

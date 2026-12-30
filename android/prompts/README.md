@@ -11,6 +11,8 @@ After changing a prompt in the code, write the folder again and commit both:
 PRISM_WRITE_PROMPTS=1 ./gradlew :android:testAndroidHostTest --tests '*PromptsTest'
 ```
 
+Set `DECISION_URL` to your proxy origin before running the router evaluation.
+
 ## How a message is routed
 
 Each message the owner says or types (overlay, watch, buds) goes through up
@@ -28,8 +30,8 @@ the levels again.
    - **A smart-home request it reads itself** ("LED an", "Turn LED off and
      main light on", naming devices it knows): it switches them, without a
      model (`HomeRequest`).
-   - **Otherwise it asks System One** (TypeSafe's decision model, through
-     `decide.quickme.at`) one choice question: [`level1/router.json`](level1/router.json).
+   - **Otherwise it asks System One** (TypeSafe's decision model, when
+     `decision_url` is set) one choice question: [`level1/router.json`](level1/router.json).
      The `state` it reads is the owner's words, after the exchange just
      before them and with the number of photos or files sent with them:
      [`level1/state.json`](level1/state.json).

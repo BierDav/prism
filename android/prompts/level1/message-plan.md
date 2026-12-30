@@ -10,7 +10,7 @@ A message Level 1 sends itself ("Schreib Papa, dass ich morgen komme") is writte
 User request: Schreib Papa, dass ich morgen komme
 
 Candidate rooms and recent messages:
-- roomId: !papa:quickme.at | name: Papa (WA)
+- roomId: !papa:example.org | name: Papa (WA)
   Papa: Kommst du morgen?
   Me: Weiß ich noch nicht
 

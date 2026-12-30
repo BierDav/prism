@@ -77,7 +77,7 @@ import kotlinx.serialization.json.JsonObject
 
 object Gmessages {
     private const val TAG = "PrismGmessages"
-    const val PACKAGE = BackgroundPolicy.DEFAULT_EXEMPT
+    const val PACKAGE = "com.google.android.apps.messaging"
 
     /** Messages' exported provider that getType() reaches without reading anything (see the header). */
     private val WAKE_URI = Uri.parse("content://com.google.android.apps.messaging.shared.datamodel.provider.sharedstorage.SharedStorageProvider/prism")

@@ -309,7 +309,7 @@ mod tests {
         for good in ["prism-worker-0", "demo-pixel", "a", "demo-mb"] {
             assert!(is_valid_device_name(good), "{good}");
         }
-        for bad in ["", "-a", "a-", "David", "a_b", "a.b", &"a".repeat(64)] {
+        for bad in ["", "-a", "a-", "Demo", "a_b", "a.b", &"a".repeat(64)] {
             assert!(!is_valid_device_name(bad), "{bad}");
         }
     }

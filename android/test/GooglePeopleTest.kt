@@ -26,11 +26,11 @@ internal fun googlePeopleChecks() {
         {"connections": [
           {"resourceName": "people/c1", "etag": "e1",
            "metadata": {"sources": [{"type": "CONTACT", "id": "1", "etag": "s1"}]},
-           "names": [{"displayName": "Alexander Nikolaus"}],
-           "nicknames": [{"value": "Alex"}, {"value": "Alexander Nikolaus"}],
+           "names": [{"displayName": "Alexander Beispiel"}],
+           "nicknames": [{"value": "Alex"}, {"value": "Alexander Beispiel"}],
            "phoneNumbers": [{"value": "+43 660 1234567", "type": "mobile", "formattedType": "Mobile"}, {"value": "0660 1234567"}],
            "emailAddresses": [{"value": "alex@example.com"}]},
-          {"resourceName": "people/c2", "names": [{"displayName": "Christoph Beispiel"}],
+          {"resourceName": "people/c2", "names": [{"displayName": "Charlie Sample"}],
            "memberships": [{"contactGroupMembership": {"contactGroupResourceName": "contactGroups/starred"}}]},
           {"resourceName": "people/c3"}
         ], "nextPageToken": "p2"}
@@ -38,7 +38,7 @@ internal fun googlePeopleChecks() {
     val raw = Json.parseToJsonElement(body).jsonObject["connections"]!!.jsonArray.map { it.jsonObject }
 
     val people = GooglePeople.people(raw)
-    check(people.map { it.name } == listOf("Christoph Beispiel", "Alexander Nikolaus"), "starred first, nameless ones left out: ${people.map { it.name }}")
+    check(people.map { it.name } == listOf("Charlie Sample", "Alexander Beispiel"), "starred first, nameless ones left out: ${people.map { it.name }}")
     val alex = people[1]
     check(alex.resource == "c1" && alex.nicknames == listOf("Alex"), "its ID and nicknames, not its own name again: ${alex.nicknames}")
     check(alex.numbers.size == 1 && alex.numbers[0].label == "Mobile", "one number written two ways is one, with its kind: ${alex.numbers}")
@@ -56,7 +56,7 @@ internal fun googlePeopleChecks() {
     val add = GooglePeople.change(first, addNicknames = listOf("Xandi", "alex"))
     check(add?.fields == "nicknames", "adding a nickname changes the nicknames only")
     val nicks = add?.body?.get("nicknames")?.jsonArray?.map { it.jsonObject["value"]!!.jsonPrimitive.content }
-    check(nicks == listOf("Alex", "Alexander Nikolaus", "Xandi"), "added once, a name it had (any case) not again: $nicks")
+    check(nicks == listOf("Alex", "Alexander Beispiel", "Xandi"), "added once, a name it had (any case) not again: $nicks")
     check(
         GatewayContacts.update("c1", first, add!!).map { it.toString() } ==
             listOf("""{"action":"update","contact_id":"c1","nicknames":[{"value":"Xandi"}],"nicknames_mode":"merge"}"""),
@@ -96,10 +96,10 @@ internal fun googlePeopleChecks() {
 
     // --- The gateway's Google server (workspace-mcp's list_contacts text) ---
     val page = """
-        Contacts for owner@gmail.com (3 of 120):
+        Contacts for owner@example.com (3 of 120):
 
         Contact ID: c1
-        Name: Alexander Nikolaus
+        Name: Alexander Beispiel
         Nicknames: Alex, Xandi
         Phones:
           - +43 660 1234567 (Mobile)
@@ -108,7 +108,7 @@ internal fun googlePeopleChecks() {
         Organization: CTO at Example (Since 2020)
 
         Contact ID: c2
-        Name: Christoph Beispiel
+        Name: Charlie Sample
         Phone: +43 1 234 (work)
         Relations:
           - Anna (spouse)
@@ -124,7 +124,7 @@ internal fun googlePeopleChecks() {
     check(token == "p2" && read.size == 2, "a page's contacts (deleted ones left out) and the next one's token: ${read.size}, $token")
     val readPeople = GooglePeople.people(read)
     val a = readPeople.first { it.resource == "c1" }
-    check(a.name == "Alexander Nikolaus" && a.nicknames == listOf("Alex", "Xandi"), "name and nicknames read: ${a.nicknames}")
+    check(a.name == "Alexander Beispiel" && a.nicknames == listOf("Alex", "Xandi"), "name and nicknames read: ${a.nicknames}")
     check(a.numbers.size == 1 && a.numbers[0].number == "+43 660 1234567" && a.numbers[0].label == "Mobile", "a listed number, the same one twice once, with its kind: ${a.numbers}")
     check(a.emails == listOf("alex@example.com"), "its address without the kind")
     val k = readPeople.first { it.resource == "c2" }

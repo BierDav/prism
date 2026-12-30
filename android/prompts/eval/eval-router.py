@@ -20,12 +20,13 @@ the prompt alone.
 import argparse
 import concurrent.futures
 import json
+import os
 import pathlib
 import sys
 import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
-URL = "https://decide.quickme.at/v1/systemone"
+URL = os.environ.get("DECISION_URL", "").rstrip("/") + "/v1/systemone"
 
 
 def state(utterance: str, earlier: str = "", attachments: int = 0) -> str:
@@ -42,6 +43,8 @@ def state(utterance: str, earlier: str = "", attachments: int = 0) -> str:
 def ask(template: dict, case: dict) -> tuple[str, float]:
     body = dict(template)
     body["state"] = state(case["text"], case.get("earlier", ""), case.get("attachments", 0))
+    if URL.startswith("/"):
+        raise SystemExit("Set DECISION_URL to your decision proxy origin")
     req = urllib.request.Request(
         URL,
         data=json.dumps(body).encode(),

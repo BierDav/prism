@@ -1,15 +1,14 @@
 # Phone metrics
 
-The phone sends Prometheus remote write directly over NetBird to
-`https://telemetry.quickme.at/write` using `telemetry_user` (default
-`prism_phone`) and `telemetry_password`. Test builds can set `telemetry_url`.
+Set `telemetry_url` to your Prometheus remote write endpoint and supply
+`telemetry_user` (default `prism_phone`) and `telemetry_password`.
 The hourly cadence while unplugged with the screen off lets tunnels idle.
 
 Every series has `job="prism/phone"` and
 `instance="<device name>"` (managed config `device_name`, default
-`demo-pixel`).
+`phone`).
 
-**The watch** (`instance="demo-watch"`, the phone's `watch_name`) has the
+**The watch** (`instance="watch"`, the phone's `watch_name`) has the
 same series under the same names. The watch takes its readings and its
 batterystats itself (through its own shell server, which the cluster starts
 through the phone), but it has the phone push them with its own credentials

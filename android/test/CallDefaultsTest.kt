@@ -15,7 +15,7 @@ import kotlin.test.assertTrue
 
 class CallDefaultsTest {
     private val mum = Lookup.Person(
-        "Maria Lindner",
+        "Nora Test",
         listOf("Mama"),
         listOf(Lookup.Number("+43 664 5550100", "Work"), Lookup.Number("+436805550200", "Mobile")),
         id = 1,

@@ -6,7 +6,6 @@ use reqwest::{blocking::Client, redirect::Policy};
 use serde_json::{Value, json};
 use std::{fs::File, io::Read, path::Path, time::Duration};
 
-const GATEWAY: &str = "https://ai.quickme.at/mcp";
 const PROTOCOL: &str = "2026-07-28";
 const TOOL: &str = "matrix__send_file_bytes";
 // CLIProxy uses the Go MCP SDK's 4 MiB limit for the full JSON-RPC request.
@@ -28,7 +27,11 @@ pub fn send_command(args: &[String], env: Env) -> Result<String, String> {
             "matrix-send-file needs CLIPROXY_CLIENT_KEY or CLIPROXY_CLIENT_KEY_FILE".into(),
         );
     }
-    send_file(GATEWAY, key.trim(), room, Path::new(path), caption)
+    let gateway = env("CLIPROXY_MCP_URL").unwrap_or_default();
+    if gateway.trim().is_empty() {
+        return Err("matrix-send-file needs CLIPROXY_MCP_URL (including /mcp)".into());
+    }
+    send_file(gateway.trim(), key.trim(), room, Path::new(path), caption)
 }
 
 pub(super) fn send_file(

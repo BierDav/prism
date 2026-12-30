@@ -523,7 +523,7 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
         "t3_project_list" => json!({"projects": [{
             "id": "project-platform", "title": "selfhosted-platform",
             "workspaceRoot": "/srv/selfhosted-platform",
-            "repositoryIdentity": {"canonicalKey": "gitea.quickme.at/x/selfhosted-platform",
+            "repositoryIdentity": {"canonicalKey": "gitea.example.org/x/selfhosted-platform",
                 "locator": {"source": "git-remote", "remoteName": "origin"}}
         }]}),
         "t3_environment_links" => {

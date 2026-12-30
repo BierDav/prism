@@ -2,10 +2,26 @@
 
 # Prism
 
-Prism is the owner's companion for example-cluster: a macOS menu-bar app and
-an Android app that show the cluster's and the machines' alerts, start T3
-coding agents to fix them, and answer what agents ask, plus the
-mesh of dev hosts and the `prism` CLI machines report with.
+Prism connects Android and macOS clients to a mesh of development hosts.
+It shows alerts, starts T3 coding agents, and brings their questions back
+to your devices. Each enrolled client has a local Rocky replica.
+
+## Getting started
+
+Run `cargo test --locked -p prism-cli` to check the CLI without a deployment.
+Build both host programs with `cargo build --locked -p prism-cli -p prism-worker`.
+Put the binaries on your PATH, then run `prism help`.
+
+For a deployment, read the [worker guide](docs/worker.md) and
+[Android enrollment guide](docs/android-enrollment.md). Start with your own
+NetBird network and machine names. Keep the event key, device provisioning,
+tokens and site configuration in private storage. Every enrolled replica
+can read and write the shared data, so enroll only trusted devices.
+
+Fleet in these guides is an example of a private configuration repository.
+You can supply the same environment variables, JSON files and Android
+settings with your own deployment tools. Names beginning with `demo-` and
+addresses under `example.org` are examples.
 
 | Path | What |
 |---|---|
@@ -42,20 +58,22 @@ and the host you address from any device answers in place. Prism's
 replicated threads and requests carry the messages, so the hosts keep
 working while the cluster is down, with no central service in between.
 
-[fleet](https://gitea.quickme.at/example-cluster/fleet) deploys the CLI
-(trait `prism-client`) and the Mac app (trait `prism`) from this repository,
-pinned by commit (`prism` in its `flake.nix`). It also uploads the phone's
-settings to the Prism workers (`android-publish --settings-only`) and enrolls
-the phone (`phone-enroll`). The Android app itself doesn't go through fleet:
-CI publishes a signed Overdub update on each compatible push to `main` and
-a signed APK on incompatible pushes and every night ([Android updates](docs/android-updates.md)).
-When `main` changes `cli/`, `macos/`, `overdub-ui/`, `shared/`, `android/`, the cargo
-workspace or `flake.*`, the
-`fleet-prism` CronJob in `selfhosted-platform` bumps that pin automatically
-within five minutes, and every host then deploys `main` on its own. For a
-change to the cargo workspace, `macos/`, `overdub-ui/` or `shared/` it first waits until CI has tested
-and built it, as the hosts download that build (`host-programs.json`,
-`scripts/host-programs.py`).
+## Deployment settings
+
+- Configure `PRISM_HOST_MACHINE`, `PRISM_HOST_DATA` and `PRISM_HOST_CONFIG`
+  for each host. See [the worker guide](docs/worker.md) for the other
+  host settings and enrollment steps.
+- Configure `push.url` and `PRISM_PUSH_TOKEN_FILE` for ntfy. Use the same
+  `PRISM_TIMEZONE` on all hosts for new subscriptions. It defaults to UTC.
+- Use `android/enroll.py` for initial device configuration and
+  `android/publish.py --settings-only` for changes. The watch receives
+  settings through the paired phone.
+- Crash reporting is off unless you provide `SENTRY_DSN` to the macOS
+  app or `sentry_dsn` to Android. Restart the app after changing it.
+
+Release builds use the project's signed [client updates](docs/client-updates.md).
+Forks distributing their own builds need their own signing keys and release
+locations.
 
 ## The apps
 
@@ -310,7 +328,7 @@ the assistant.
   owner) opens Prism's assistant (`WatchAssist.kt`). It listens on the watch
   while Gemini's watch animation plays (`WatchGlow.kt`) and streams the mic
   to the phone, which writes it down as it does its own speech (Claude's
-  dictation in `dictation_language`, German by default; `WatchVoice.kt`).
+  dictation in `dictation_language`, the device language by default; `WatchVoice.kt`).
   The phone's assistant does the turn with all its tools, and the watch
   shows the answer as it comes.
 - **Battery:** the watch's battery readings and batterystats (through its
@@ -327,7 +345,7 @@ Enrolling it: `docs/android-enrollment.md`, "Enrolling the watch".
 
 **The Google Messages bridge.** The owner's SMS and RCS reach Matrix through
 mautrix-gmessages, which talks to the unmodified Google Messages on the
-phone. Prism keeps Messages reachable in the background (Doze allowlist,
+phone. When configured, Prism keeps Messages reachable in the background (Doze allowlist,
 power-restriction exemption and no force stop; `BackgroundPolicy.kt`,
 setting `background_exempt`), reports the SIMs, the metadata of every new
 SMS/MMS (never bodies, other parties' numbers only hashed) and Messages'
@@ -417,17 +435,14 @@ entry there with every new alert. An alert it does not know is in "Other".
 
 #### Agent prompts
 
-How to work for Prism lives in the `prism` skill in fleet
-(`agents/skills/prism/SKILL.md`), which fleet installs for Claude, Codex and
-OpenCode on every host. It covers the cluster and machine targets (where the
-thread runs: on the machine, or on an SSH runner), `ssh <user>@<host>`
-between hosts, how alerts end, and one section per task (`fix`, `do`,
-`investigate`, `instruction`, `alert`, `deploy`, `retire`). Prism's prompt only
+Install your own Prism agent instructions at
+`~/.agents/skills/prism/SKILL.md` on each host that runs T3. Describe
+which machines an agent can reach, the permitted actions for each task,
+how to investigate alerts, and how to report a result. Prism's prompt only
 names the task and target, tells the agent to read the skill file
 (`~/.agents/skills/prism/SKILL.md`; the skill loads only when invoked by
 name), and adds this run's facts: the owner's request, the machine's
-description and the alert with its ID, marked as untrusted data. Change agent
-behaviour in the skill, not here.
+description and the alert with its ID, marked as untrusted data. Use your private instructions to customize agent behavior.
 
 #### Agents
 
@@ -643,8 +658,8 @@ machine and shows on the Subscriptions tab's recent notifications.
 
 ### Push
 
-The leader posts each push once to `push.url` / `push.topic` (default
-`https://ntfy.quickme.at`, `prism-events`) with ntfy's JSON publishing and
+Set `push.url` to enable notifications. The leader uses `push.topic`
+(default `prism-events`) with ntfy's JSON publishing and
 the token `PRISM_PUSH_TOKEN(_FILE)` (the `prism-push` Sealed Secret; ntfy user
 `prism-server`, write-only on that topic). It is only a wake-up: the apps
 sync their replica and show what it holds. A push over an hour old, or
@@ -696,22 +711,10 @@ push to `main` that changes the cargo workspace (or the workflow):
    about two minutes after the push when the build cache is warm.
    The pin commit is pushed with the workflow's own token, so it builds nothing.
 
-Argo CD deploys `deploy/` into `monitoring` through `apps/prism.yaml` in
-selfhosted-platform. That repository also owns the `prism-config`
-ConfigMap, the `prism-worker`, `prism-events` (event key), `prism-alerts`,
-`alerting-t3` and `prism-push` Sealed Secrets,
-Alertmanager's webhook, the relay's ACL (`manifests/secrets/sudo-relay.yaml`)
-and the T3 credential renewal script (`scripts/setup-alerting-t3.py`).
-
-Every five minutes, the `fleet-prism` CronJob in selfhosted-platform
-(`manifests/bots/fleet-bump.yaml`) checks `main` for changes to what fleet
-builds (the CLI, the apps, `shared/`, the cargo workspace, `flake.*`;
-skipping `deploy/`-only image-pin commits), waits until CI has published the
-hosts' programs of that commit (`lib.hostProgramsReady`), which it does once the
-arm64 and x64 tests pass, runs `fleet`'s Nix checks and host evaluations, and
-pushes the updated `prism` input to `fleet`'s `main`.
-Every managed host then pulls and deploys `fleet` on its own schedule
-(`nixos-cluster-deploy` on NixOS, `fleet-deploy` on Macs).
+The Kubernetes files under `deploy/` describe a retired deployment.
+Keep any site-specific host aliases, webhook targets and secret resources
+in your own deployment repository. If you use the prebuilt host programs,
+wait for CI to update `host-programs.json` before pinning the new commit.
 
 ### Development
 

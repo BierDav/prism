@@ -46,7 +46,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Maximum JSON-RPC request body accepted on `/mcp`.
 pub(crate) const MAX_MCP_BODY_BYTES: usize = 256 << 10;
 
-pub(crate) const DEFAULT_TIMEZONE: &str = "Europe/Vienna";
+pub(crate) fn default_timezone() -> String {
+    std::env::var("PRISM_TIMEZONE")
+        .ok()
+        .filter(|zone| !zone.trim().is_empty())
+        .unwrap_or_else(|| "UTC".into())
+}
+
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
     "2024-11-05",
     "2025-03-26",
@@ -444,6 +450,7 @@ async fn tool_health(state: &AppState, name: &str, args: &Map<String, Value>) ->
 }
 
 fn tool_definitions(caller: &Caller) -> Vec<Value> {
+    let timezone = default_timezone();
     let mut tools = vec![
         json!({
             "name": "subscriptions_list",
@@ -479,7 +486,7 @@ fn tool_definitions(caller: &Caller) -> Vec<Value> {
                     },
                     "timezone": {
                         "type": "string",
-                        "description": format!("IANA timezone `time` works in (default '{DEFAULT_TIMEZONE}').")
+                        "description": format!("IANA timezone `time` works in (default '{timezone}').")
                     },
                     "now": {
                         "type": "integer",
@@ -523,7 +530,7 @@ fn tool_definitions(caller: &Caller) -> Vec<Value> {
                     },
                     "timezone": {
                         "type": "string",
-                        "description": format!("IANA timezone name, e.g. '{DEFAULT_TIMEZONE}' (default '{DEFAULT_TIMEZONE}').")
+                        "description": format!("IANA timezone name, e.g. '{timezone}' (default '{timezone}').")
                     },
                     "urgency": {
                         "type": "string",
@@ -1047,7 +1054,7 @@ async fn dry_run(state: &AppState, dry: DryRun, fixtures: Option<&Value>) -> Res
         state_json,
         now: dry.now,
         config: options.config,
-        timezone: timezone.unwrap_or_else(|| DEFAULT_TIMEZONE.into()),
+        timezone: timezone.unwrap_or_else(default_timezone),
         actions: actions::known(&existing),
         notified: actions::notified(&existing),
     };
@@ -1078,7 +1085,7 @@ async fn tool_subscriptions_save(
     };
     let timezone = match opt_str(args, "timezone") {
         Ok(Some(s)) if !s.trim().is_empty() => s.to_owned(),
-        Ok(_) => DEFAULT_TIMEZONE.to_owned(),
+        Ok(_) => default_timezone(),
         Err(e) => return ToolResult::err(e),
     };
     let urgency = match opt_str(args, "urgency") {
@@ -1925,7 +1932,7 @@ mod tests {
         let (is_err, payload) = tool_json(&b);
         assert!(!is_err, "{payload}");
         let sub_id = payload["subscription"]["id"].as_str().unwrap().to_owned();
-        assert_eq!(payload["subscription"]["timezone"], DEFAULT_TIMEZONE);
+        assert_eq!(payload["subscription"]["timezone"], default_timezone());
         assert_eq!(payload["replaced"], false);
 
         let (_, b) = post_mcp(

@@ -263,7 +263,7 @@ pub async fn run_tests(work: &LeaderWork) -> Result<(), String> {
                 first: state.is_empty() || state == "{}",
                 state_json: if state.is_empty() { "{}" } else { state }.to_string(),
                 now,
-                timezone: crate::mcp::DEFAULT_TIMEZONE.into(),
+                timezone: crate::mcp::default_timezone(),
                 ..Default::default()
             };
             let host = WorkerHost::new(Arc::clone(&work.cfg), Arc::clone(&work.secrets), &[]);

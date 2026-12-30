@@ -1,7 +1,6 @@
 # Prism API
 
-Prism is the owner's companion app for example-cluster: an Android app and a
-macOS menu-bar app (`android/` and `macos/` in this repository). This
+Prism has Android and macOS clients (`android/` and `macos/`). This
 document is the contract between the apps and **Prism's data**: the paths,
 the JSON and the errors the apps' shared client (`shared/`'s `PrismClient`)
 speaks.
@@ -34,12 +33,11 @@ when present, then the configured peers on connection failure. The app's
 `GET /v1/mesh/health` checks the registered hosts' `/v1/health` endpoints
 in parallel. The first ready host can also supply metrics.
 
-Android connects to the private HTTPS listeners on port 7414, trusting
-Fleet's CA for the four hostnames in `network_security_config.xml`.
-`PrismHosts` probes readiness before sending a request. Health uploads,
-health queries and recordings always use this private list, even when the
-app has a custom API origin. The phone tries demo-server first, then
-demo-mb, demo-mm-east and demo-tp. It keeps both parts of a recording on
+Android connects to the HTTPS listeners in `prism_hosts` on port 7414.
+If configured, `prism_ca` authenticates these listeners. `PrismHosts`
+probes them in order before dispatch. Health uploads, health queries and
+recordings require a private host even with a custom API origin.
+The phone keeps both parts of a recording on
 one host per attempt. After a transient write failure, the upload job
 retries later with the same record IDs and can choose a different host.
 The A2UI catalog ID is a stable identifier and is never fetched.
@@ -54,10 +52,10 @@ field needs a new version (`/v2`).
 | --- | --- |
 | API | On the device: `PrismReplica.client(device)` (`shared/`), no network call per request |
 | Sync | Rocky contacts on the hosts' NetBird addresses, TCP 7411 |
-| Push | ntfy topic `prism-events` on `https://ntfy.quickme.at`, read with your existing relay token; it wakes the app |
+| Push | ntfy topic `prism-events` on `relay_url`, read with your existing relay token; it wakes the app |
 | Identity | Rocky invitation from the owner host, set by Fleet |
 | Updates (Android) | [GitHub Releases and Overdub](android-updates.md) |
-| Phone metrics | Prometheus remote write to `https://telemetry.quickme.at/write` over NetBird |
+| Phone metrics | Prometheus remote write to `telemetry_url` over NetBird |
 | Open a thread on the Mac | `t3code://threads/<environmentId>/<threadId>` |
 | Open a thread on the phone | `t3code://threads/<environmentId>/<threadId>` in T3 Code's app, else `https://<host>.netbird.cloud:3774/<environmentId>/<threadId>` |
 
@@ -200,7 +198,7 @@ if the configured project is missing). Each project has an `id` and a
 colour name; without one, show the name's monogram); the empty ID means a
 scratch folder. A project with a git remote has the ID `repo:<canonical key>`, one without
 `host:<machine>/<its T3 ID>`; a repository's ID
-(`repo:gitea.quickme.at/owner/name`) is the same on every machine. The list
+(`repo:gitea.example.org/owner/name`) is the same on every machine. The list
 also has the repositories of every other T3 Prism reaches, marked
 `"clone": true`: starting an agent in one clones it from its remote next to
 the machine's own project (or most of its repositories) and registers it in
@@ -495,7 +493,7 @@ reports and inbox (`/v1/live/*`, `POST /v1/threads/{id}/reports`) are in
       "id": "mcp:launch:9e47…",
       "environmentId": "65bb4709-a12d-4923-9b69-89f7f77f0fc9",
       "host": "demo-mb",
-      "projectId": "repo:gitea.quickme.at/david/prism",
+      "projectId": "repo:gitea.example.org/demo/prism",
       "project": "prism",
       "projectIcon": null,
       "projectFavicon": "1f3a…",
@@ -723,9 +721,9 @@ metrics is left out.
 
 ```json
 {
-  "model": {"instanceId": "codex", "provider": "codex", "model": "codex-david/gpt-6.1-sol"},
+  "model": {"instanceId": "codex", "provider": "codex", "model": "codex-demo/gpt-6.1-sol"},
   "reasoning": {"current": "xhigh", "default": "medium", "levels": ["low", "medium", "high", "xhigh"]},
-  "models": [{"instanceId": "codex", "provider": "codex", "model": "codex-david/gpt-6.1-sol"}, …]
+  "models": [{"instanceId": "codex", "provider": "codex", "model": "codex-demo/gpt-6.1-sol"}, …]
 }
 ```
 
@@ -733,7 +731,7 @@ metrics is left out.
 `reasoning` is `null`: the model catalog came from the T3 hosts' placement
 reports, and T3 owns it now (docs/placement.md).
 
-- `PUT /v1/settings/model` `{"instanceId": "codex", "provider": "codex", "model": "codex-david/gpt-6.1-sol"}`
+- `PUT /v1/settings/model` `{"instanceId": "codex", "provider": "codex", "model": "codex-demo/gpt-6.1-sol"}`
   stores the model (the replica's `settings`, key `model`) that agent
   launches omitting `model` start with; `instanceId` and `model` are
   required. Alert fixes name no model or profile: T3 places them with its
@@ -854,7 +852,7 @@ state.sha = latest;
 
 ### Channel
 
-Push goes through the owner's relay: ntfy at `https://ntfy.quickme.at`, topic
+Push goes through the owner's relay: ntfy at `push.url`, topic
 **`prism-events`**.
 
 - The server publishes there as its own ntfy user (`prism-server`), which may
@@ -967,7 +965,7 @@ and fleet's publisher may change most of them later:
   leader pushes `app.settings` (with `"device"`) once per change. They may
   set every key except how the phone reaches Prism and NetBird's enrollment
   (`prism_url`, `rocky_provisioning`, `rocky_peers`, `netbird_setup_key`,
-  `netbird_management_url`).
+  `netbird_management_url`) and `remote_buttons`.
 - `GET /v1/android/settings` returns the calling device's own settings,
   `{"device", "settings", "updatedAt", "updatedBy"}`, or `404`. The phone
   asks its replica (`Replica.call`, for its `device_name`), so it needs no

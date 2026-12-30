@@ -62,7 +62,7 @@ allows its access: only the owner does, on their phone.
 | --- | --- | --- |
 | `subscriptions_list` | DevHost, Device | List all active subscriptions with status, schedule, last log/error, config and access, and the actions they proposed. |
 | `subscriptions_test` | DevHost, Device | Dry-run a script in the sandbox (`{script, state?, config?, timezone?, now?, fixtures?}`), or a saved subscription (`{id}`), without saving, sending or doing anything. Returns `{ok, notifications, actions, withdrawn, state, logs, error, durationMs}`. |
-| `subscriptions_save` | DevHost, Device | Create or update (when `id` is provided) a subscription (`title`, `description?`, `script`, `schedule` 5-field cron, `timezone?` default `Europe/Vienna`, `urgency?`, `enabled?`, `config?`, `access?`: what it asks to do without the owner's tap, never what is allowed). |
+| `subscriptions_save` | DevHost, Device | Create or update (when `id` is provided) a subscription (`title`, `description?`, `script`, `schedule` 5-field cron, `timezone?` default `PRISM_TIMEZONE` or `UTC`, `urgency?`, `enabled?`, `config?`, `access?`: what it asks to do without the owner's tap, never what is allowed). |
 | `subscriptions_delete` | DevHost, Device | Delete a subscription by `id`. |
 
 ### Notifications
@@ -131,7 +131,8 @@ session (`worker/src/memories.rs`, `rocky-prism/src/memories.rs`).
 ## Matrix attachments
 
 For a local file, run `prism matrix-send-file '<room-id>' '<path>'` on the
-machine that has the file. The command uses the host's `CLIPROXY_CLIENT_KEY`
+machine that has the file. Set `CLIPROXY_MCP_URL` to your full gateway URL
+including `/mcp`. The command uses the host's `CLIPROXY_CLIENT_KEY`
 (or `CLIPROXY_CLIENT_KEY_FILE`) to call `matrix__send_file_bytes` through the
 gateway and prints the Matrix event ID. The gateway's 4 MiB request limit
 leaves room for just under 3 MiB of file data after base64 and JSON encoding.

@@ -79,7 +79,7 @@ internal object Integrations {
         }
         // Health queries always use the trusted mesh, even with a custom API origin.
         val url = if (endpoint.id == McpGateway.PRISM_UPSTREAM && method == "tools/call") {
-            McpGateway.url(PrismHosts.forTool(endpoint.url.removeSuffix("/mcp"), tool))
+            McpGateway.url(PrismHosts.current.forTool(endpoint.url.removeSuffix("/mcp"), tool))
         } else endpoint.url
         return try {
             if (connectMs != null) {
@@ -154,7 +154,7 @@ internal object Integrations {
                 cacheable = { origin == endpoint.url },
                 fetch = {
                     if (endpoint.id == McpGateway.PRISM_UPSTREAM) {
-                        origin = McpGateway.url(PrismHosts.ready(endpoint.url.removeSuffix("/mcp")))
+                        origin = McpGateway.url(PrismHosts.current.ready(endpoint.url.removeSuffix("/mcp")))
                     }
                     listFrom(endpoint.copy(url = origin))
                 },

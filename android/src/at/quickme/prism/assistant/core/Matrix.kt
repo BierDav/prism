@@ -64,7 +64,7 @@ object Matrix {
         }.sortedBy { it.at }
     }
 
-    /** "@david:quickme.at" → "david". */
+    /** "@demo:example.org" → "demo". */
     fun localpart(userId: String): String = userId.removePrefix("@").substringBefore(':')
 
     /**

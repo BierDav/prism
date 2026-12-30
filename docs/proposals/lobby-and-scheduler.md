@@ -6,7 +6,7 @@
 >    - **Thread moves & load balancing:** Use upstream `pingdotgg/t3code` natively (no custom Rocky-backed move protocol, no learned scheduler for v1).
 >    - **Manual-only migration (`BierDav/t3code#37`):** Turning off a machine's Auto switch sets **Manual only** and automatically migrates server-tracked `autoPlaced` threads off that machine while leaving manually pinned threads put (no separate drain button).
 >    - **T3-native Placement Profiles:** Stored in each T3 server's local config file, editable across all machines via T3's "All environments" Settings, with local delegate auto-restart and `PeerLinks`-based cross-server cooldown/usage sharing — **Prism's placement WebSocket sync and Prism placement-profile UI/worker code are removed** once native profiles merge.
->    - **Auto-project routing (`decide.quickme.at`):** Lives directly inside `BierDav/t3code`, so `prism-worker` has zero T3 scheduling/routing code.
+>    - **Auto-project routing (`decide.example.org`):** Lives directly inside `BierDav/t3code`, so `prism-worker` has zero T3 scheduling/routing code.
 > 2. **Removed from v1 scope:**
 >    - Understudy / AgentJev-0.6B wiring.
 >    - Separate Rocky `thread_reports` / `thread_answers` tables (`PR #129` closed — T3's native transcript/API is sufficient).
@@ -45,11 +45,11 @@ transcripts.
    separate owner-interference and battery penalties.
 5. **Auto machine and auto project are T3's defaults.** T3's new-thread dialog
    defaults to machine `"auto"` and project `"auto"`. Project routing and
-   start-time workload/capability classification call `decide.quickme.at` (the
+   start-time workload/capability classification call `decide.example.org` (the
    cluster's NetBird-only TypeSafe System One proxy, also used for Level 1
    assistant routing in `android/src/at/quickme/prism/assistant/JevClient.kt`).
    Opening prompts, past prompts, routing examples and corrections may all be
-   sent to `decide.quickme.at`, and the proxy may keep logging full request
+   sent to `decide.example.org`, and the proxy may keep logging full request
    bodies.
 6. **Lean orchestrator capabilities.** `orchestrator_capabilities` returns only
    placement profiles; listing pinnable models becomes a separate explicit
@@ -416,8 +416,8 @@ Four paths trigger thread placement or moves:
 
 The scheduler combines four signals, reusing what Prism already collects:
 
-1. **Start-time classification (`decide.quickme.at`).** Before placing a new
-   thread, Prism asks `https://decide.quickme.at/v1/systemone` to classify the
+1. **Start-time classification (`decide.example.org`).** Before placing a new
+   thread, Prism asks `https://decide.example.org/v1/systemone` to classify the
    opening prompt (plus resolved project) into a coarse work class (`light`,
    `build-heavy`, `long-running`) **and** explicit capability hints
    (`needs_macos_xcode`, `needs_ios_simulator`, `needs_android_emulator`,
@@ -481,7 +481,7 @@ and **rebalancing**:
 - **Admission (new-thread placement):**
   - *Requirements:* Required capabilities are the union of (a) explicit
     caller/project requirements (e.g. `AGENTS.md` or detected repo manifests
-    such as `*.xcodeproj` / Android `module.yaml`), (b) `decide.quickme.at`
+    such as `*.xcodeproj` / Android `module.yaml`), (b) `decide.example.org`
     capability hints (`needs_macos_xcode`, `needs_ios_simulator`,
     `needs_android_emulator`, `needs_gpu`), and (c) any explicit OS/host pin.
   - *Hard constraints:* No host names, OS rules or fixed weights in code. A
@@ -536,7 +536,7 @@ and **rebalancing**:
 
 T3 gets an `"auto"` project option and makes it the default in its new-thread
 dialog, replacing the OpenAI-compatible `pick_project` in `worker/src/magic.rs`
-with `decide.quickme.at` backed by canonical project metadata in Rocky.
+with `decide.example.org` backed by canonical project metadata in Rocky.
 
 ### Canonical project identity
 
@@ -595,8 +595,8 @@ the scheduler can use the resolved project's history and capabilities:
 - **End-to-end deadline:** **4.0 s** total wall-clock budget from T3 calling
   `placement.resolveLaunch.v1` to returning `(decision_id, host, projectKey,
   projectId)`.
-  - Step 1 (auto project via `decide.quickme.at`): **2.0 s** timeout.
-  - Step 2 (workload + capability classification via `decide.quickme.at` +
+  - Step 1 (auto project via `decide.example.org`): **2.0 s** timeout.
+  - Step 2 (workload + capability classification via `decide.example.org` +
     leader scoring): **1.5 s** remaining budget (**2.0 s** when project is
     already fixed; in-memory scoring takes < 50 ms).
 - **Candidate byte budget:** Single `/v1/systemone` `choice` payload is capped
@@ -752,7 +752,7 @@ changes are always staged before writers and before flipping UI defaults.
      and `-32601` mixed-version fallback) before switching T3's UI default to
      `"auto"`.
    - *Prism:* wire admission (hard constraints, stale `/health` handling,
-     explicit capability hints via `decide.quickme.at`), then swap in the
+     explicit capability hints via `decide.example.org`), then swap in the
      learned Thompson-sampling scheduler fit from like workloads in
      `observability.prism_workloads`.
    - *T3 fork:* call `placement.resolveLaunch.v1` with `-32601`/offline local
@@ -763,7 +763,7 @@ changes are always staged before writers and before flipping UI defaults.
      capabilities; battery + active input avoids `demo-mb`; workload replay
      picks faster hosts on like workloads; every decision links via
      `decision_id` in ClickHouse and UI/logs.
-6. **Auto project with repository descriptions via `decide.quickme.at`.**
+6. **Auto project with repository descriptions via `decide.example.org`.**
    - *Schema & rollout order:* stage Rocky canonical project tables
      (`(repo_key, rel_project_root)` + `local:<uuid>`, freshness hash,
      examples, weighted corrections, host mapping expiry) and deploy the router
@@ -809,7 +809,7 @@ changes are always staged before writers and before flipping UI defaults.
   starting the thread" UI and asks the owner to pick the project there; every
   manual pick is recorded as a routing example so the router learns from it.
 - **Prompt data and proxy logging:** opening prompts, past prompts, routing
-  examples and corrections may all be sent to `decide.quickme.at`, and the
+  examples and corrections may all be sent to `decide.example.org`, and the
   NetBird-only proxy may keep logging full request bodies.
 - **Overriding an OS pin:** "Unpin and move anyway" clears the thread's OS pin
   permanently (heuristic detection does not re-pin it), until the owner
@@ -817,7 +817,7 @@ changes are always staged before writers and before flipping UI defaults.
 
 ## Open questions
 
-1. **Confidence threshold calibration for `decide.quickme.at` auto project.**
+1. **Confidence threshold calibration for `decide.example.org` auto project.**
    Slice 6 starts with a 20-candidate / 24 KB payload budget and a 2.0 s call
    timeout; the exact low-confidence cutoff that triggers `project_pick_required`
    will be tuned against live Slice 6 telemetry and replay logs.

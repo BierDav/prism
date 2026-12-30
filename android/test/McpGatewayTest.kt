@@ -65,9 +65,9 @@ class McpGatewayTest {
 
     @Test
     fun theEndpointIsNextToTheAssistantsApi() {
-        assertEquals("https://ai.quickme.at/mcp", McpGateway.url("https://ai.quickme.at"))
-        assertEquals("https://ai.quickme.at/mcp", McpGateway.url("https://ai.quickme.at/"))
-        assertEquals("https://ai.quickme.at/mcp", McpGateway.url("https://ai.quickme.at/v1"))
+        assertEquals("https://ai.example.org/mcp", McpGateway.url("https://ai.example.org"))
+        assertEquals("https://ai.example.org/mcp", McpGateway.url("https://ai.example.org/"))
+        assertEquals("https://ai.example.org/mcp", McpGateway.url("https://ai.example.org/v1"))
     }
 
     @Test
@@ -124,7 +124,7 @@ class McpGatewayTest {
 
     @Test
     fun prefixesMergesAndRoutesSecondaryMcpTools() {
-        assertEquals("https://prism.quickme.at/mcp", McpGateway.url("https://prism.quickme.at/"))
+        assertEquals("https://prism.example.org/mcp", McpGateway.url("https://prism.example.org/"))
         val prismRaw = listOf(
             McpGateway.Tool("memory_search", "Search shared cross-machine memory.", JsonObject(emptyMap())),
             McpGateway.Tool("prism__notify", "Prism notify.", JsonObject(emptyMap())),

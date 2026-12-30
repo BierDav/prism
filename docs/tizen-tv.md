@@ -1,10 +1,9 @@
 # Prism on the Samsung TV
 
-Example's Samsung TV in ExampleTown (GQ50Q64DAUXZG, Tizen 9.0, 32-bit ARM) is
-a Prism device for two things: it is a NetBird peer of the fleet
-(`example-tv`, fleet `hosts/example-tv`), and it offers its sdb (Tizen's adb) to the fleet over
-NetBird, so any dev host can `sdb connect` to it wherever it is. Like the
-Android TV in Linz (fleet `hosts/demo-tv`), it holds no replica.
+Prism runs a NetBird peer on a Samsung TV (Tizen 9.0, 32-bit ARM).
+Authorized development hosts can connect to its sdb service through
+NetBird. Like the Android TV client, it holds no replica. The examples
+use `demo-tizen` and `100.64.1.15`. Substitute your own peer name and address.
 
 | Piece | Where | What |
 | --- | --- | --- |
@@ -47,17 +46,17 @@ reaches NetBird on the TV, which hands it to `127.0.0.1:26101`, where sdbd
 takes it as coming from its host. No relay of Prism's own.
 
 ```sh
-sdb connect example-tv               # the fleet's sdb (its adb hosts) knows the name
-sdb connect 100.64.1.63:26101    # any sdb: it wants an IPv4 address, not a DNS name
-sdb devices                          # 100.64.1.63:26101  device  GQ50Q64DAUXZG
+sdb connect demo-tizen               # the fleet's sdb (its adb hosts) knows the name
+sdb connect 100.64.1.15:26101    # any sdb: it wants an IPv4 address, not a DNS name
+sdb devices                          # 100.64.1.15:26101  device  Samsung-TV
 ```
 
 - NetBird's policy **Developers to TV sdb** lets the Developers group (the
   dev hosts) in on TCP 26101 (sdb) and 7415 (the app's status), to the group
   TV.
 - One connection at a time, fleet-wide: sdbd resets a second. `sdb
-  disconnect 100.64.1.63:26101` when done, or the next host can't.
-- The LAN address (`192.0.2.31:26101`) no longer answers sdb, from any
+  disconnect 100.64.1.15:26101` when done, or the next host can't.
+- The LAN address (`192.168.1.20:26101`) no longer answers sdb, from any
   machine: the host IP is loopback.
 - What that opens: any process on the TV that connects to
   `127.0.0.1:26101` is the host too. Store apps are sandboxed but can open
@@ -90,7 +89,7 @@ service, `on-boot` and `auto-restart`) are one assembly; each ticks every
    `netbird up` again.
 4. **Status** in `status.txt`, served with the tails of `prism-tv.log` and
    `netbird.log` on `127.0.0.1:7415` (whichever app binds it):
-   `nc 100.64.1.63 7415` from a dev host.
+   `nc 100.64.1.15 7415` from a dev host.
 
 NetBird's environment (`tizen/src/Netbird.cs`): its state in the app's data
 directory (`NB_STATE_DIR`, `HOME`), netstack with local forwarding, no
@@ -104,20 +103,16 @@ too).
 
 ## Install
 
-Needs the owner's Samsung certificates: an author certificate (keep the same
-one for every build, or the TV refuses the update) and a **Partner**
-distributor certificate bound to the TV's DUID, as a Tizen CLI security
-profile (on demo-mb: profile `quay-partner`,
-`~/.config/quay-tizen-cert/`). And a one-off NetBird setup key, auto-group
-TV (the fleet's API token may not create setup keys).
+Create a Tizen CLI security profile with an author certificate (keep it
+for every update) and a Partner distributor certificate bound to the TV's
+DUID. Use your own profile name and a one-time NetBird setup key. The
+example assumes `sdb` and `tizen` are on your PATH.
 
 ```sh
 nix build .#prism-tizen
-python3 -I tizen/enroll.py --tpk result/Prism.tpk --profile quay-partner \
-  --tizen ~/.config/quay-tizen-cert/bin/tizen \
-  --sdb ~/.config/quay-tizen-cert/tizen-sdk/tools/sdb \
-  --target 100.64.1.63:26101 \
-  --hostname example-tv --setup-key-file <file with the key>   # first install only
+python3 -I tizen/enroll.py --tpk result/Prism.tpk --profile tv-partner \
+  --target 100.64.1.15:26101 \
+  --hostname demo-tizen --setup-key-file <file with the key>   # first install only
 ```
 
 An update is the same without `--hostname` and `--setup-key-file`;
@@ -125,9 +120,8 @@ An update is the same without `--hostname` and `--setup-key-file`;
 NetBird too, where the name is kept). The first
 install goes to the TV's LAN address while the Developer Mode host IP is
 still the installing machine; set it to 127.0.0.1 once the TV is on
-NetBird. The fleet's netbird-groups (on demo-server) puts the peer into the
-groups `hosts/example-tv` names, TV and homeExampleTown; the policies open sdb
-and the status port to the Developers through TV.
+NetBird. Put the TV in a group whose policy allows authorized developers
+to access sdb and the status port.
 
 ## Limits
 
@@ -138,7 +132,7 @@ and the status port to the Developers through TV.
 - **The restart can reset the host IP.** After that restart sdbd refused
   every connection, over NetBird and the LAN, until the Developer Mode host
   IP was set to 127.0.0.1 again. If `sdb connect` fails while
-  `nc 100.64.1.63 7415` answers, check the host IP on the TV first.
+  `nc 100.64.1.15 7415` answers, check the host IP on the TV first.
 - **Standby.** NetBird runs as long as the TV keeps its processes; a TV in
   deep standby is off the fleet, as it is off the LAN.
 - **Updates.** The TV runs the .NET 6 launcher and loads the Kotlin library

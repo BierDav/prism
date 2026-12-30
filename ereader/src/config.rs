@@ -68,8 +68,8 @@ mod tests {
         let config = Config::parse(
             r#"{"device": "demo-eb", "directory": "/var/local/prism/rocky",
                 "provisioningFile": "/var/local/prism/provisioning",
-                "peers": ["wss://prism.quickme.at/rocky/0"],
-                "prismUrl": "https://prism.quickme.at"}"#,
+                "peers": ["wss://prism.example.org/rocky/0"],
+                "prismUrl": "https://prism.example.org"}"#,
         )
         .unwrap();
         assert_eq!(config.device, "demo-eb");

@@ -177,15 +177,15 @@ class LocalIntentTest {
         val fenced = """
             ```json
             [
-              {"roomId": "!abc:quickme.at", "body": "Bin in 10 Minuten da!"},
-              {"roomId": "!def:quickme.at", "body": "Komme gleich."}
+              {"roomId": "!abc:example.org", "body": "Bin in 10 Minuten da!"},
+              {"roomId": "!def:example.org", "body": "Komme gleich."}
             ]
             ```
         """.trimIndent()
         val parsed = JevProtocol.parsePlannedMessages(fenced)
         assertEquals(2, parsed.size)
-        assertEquals(PlannedMessage("!abc:quickme.at", "Bin in 10 Minuten da!"), parsed[0])
-        assertEquals(PlannedMessage("!def:quickme.at", "Komme gleich."), parsed[1])
+        assertEquals(PlannedMessage("!abc:example.org", "Bin in 10 Minuten da!"), parsed[0])
+        assertEquals(PlannedMessage("!def:example.org", "Komme gleich."), parsed[1])
 
         // Ignores invalid room IDs or blank bodies
         val invalid = """[{"roomId": "not-a-room", "body": "hi"}, {"roomId": "!ok:x", "body": ""}]"""

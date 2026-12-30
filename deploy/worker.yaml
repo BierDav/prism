@@ -121,16 +121,8 @@ spec:
         app: prism-worker
     spec:
       serviceAccountName: prism-worker
-      # Cluster DNS can't resolve the NetBird names of the T3 hosts fix
-      # threads launch on and approvals are read from.
-      hostAliases:
-        - ip: "100.64.1.69"
-          hostnames: ["demo-tp.netbird.cloud"]
-        - ip: "100.64.1.189"
-          hostnames: ["demo-mm-east.netbird.cloud"]
-      # One worker per cluster node, edge-node-1 included: alerting must
-      # keep working, with two of three replicas, whichever Oracle node goes
-      # away. The cluster has no dev boxes among its nodes any more.
+      # Supply hostAliases in a site overlay if cluster DNS can't resolve mesh peers.
+      # Spread replicas over distinct cluster nodes.
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:

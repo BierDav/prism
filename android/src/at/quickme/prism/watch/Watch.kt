@@ -12,7 +12,7 @@
 //  - Tasks (PhoneTasks.kt): what the phone does for the watch, whether only it
 //    can or because it costs the watch's battery less. Answers to questions,
 //    which the phone hands to the workers as the watch's device
-//    (Settings.watchName, default demo-watch), an agent's latest steps, a
+//    (Settings.watchName, default watch), an agent's latest steps, a
 //    reply or a stop, metrics, the shell server's signal, the check for an
 //    update.
 //  - Live, while the owner waits at the watch: the assistant. The watch's
@@ -46,7 +46,7 @@ object Watch {
     fun on(c: Context): Boolean = c.packageManager.hasSystemFeature(PackageManager.FEATURE_WATCH)
 
     /** The watch's Prism device unless the phone's watch_name says otherwise. */
-    const val DEFAULT_NAME = "demo-watch"
+    const val DEFAULT_NAME = "watch"
 
     // --- Documents (PairSync.kt) ---
 
@@ -145,6 +145,7 @@ data class WatchSettings(
     val relayUrl: String = "",
     val relayToken: String = "",
     val prismUrl: String = "",
+    val sentryDsn: String = "",
     val deviceName: String = "",
     val adbKeys: String = "",
 )

@@ -210,7 +210,7 @@ mod tests {
                 .expect("open"),
         );
         let cfg = Config::parse(
-            r#"{"publish": {"machines": {"demo-mm": "100.64.1.233", "demo-server": "100.64.1.62"}}}"#,
+            r#"{"publish": {"machines": {"demo-mm": "100.64.1.11", "demo-server": "100.64.1.12"}}}"#,
         )
         .expect("config");
         let mut state = AppState::new(client, Some(KEY.to_vec()));

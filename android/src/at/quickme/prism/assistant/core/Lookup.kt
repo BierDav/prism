@@ -3,7 +3,7 @@
 // the phone's contacts (names and nicknames; "Papa" also as "Vater" or
 // "dad"), the Matrix rooms (a contact's own chats found by the phone number
 // in a bridged user's ID, @wa_4366412345678:…, or by its name in any order:
-// "Bergmann, Alexander"; end-to-end encrypted ones too, marked), and the T3
+// "Rosenfeld, Alexander"; end-to-end encrypted ones too, marked), and the T3
 // agents (running and waiting ones always, others by their title). The
 // model gets the hits ahead of the owner's words ([framed]) and sends to a
 // chat's room ID right away. No Android here (assistant/PhoneIndex.kt feeds
@@ -126,7 +126,7 @@ object Lookup {
 
     /**
      * Whether a heard word is a name's word: the same, one letter off for a
-     * longer name ("Stefanie", "Steffanie"), or sounding alike ("Meyerhofer",
+     * longer name ("Hanna", "Hannah"), or sounding alike ("Meyerhofer",
      * "Mayrhofer"; "Lucas", "Lukas").
      */
     private fun sameName(heard: String, name: String): Boolean {
@@ -229,7 +229,7 @@ object Lookup {
 
     private fun sms(room: Matrix.Room) = network(room).startsWith("Google Messages")
 
-    /** A name's words without accents: "Bergmann, Alexander" → [Bergmann, alexander], "Jürgen" → [jurgen]. */
+    /** A name's words without accents: "Rosenfeld, Alexander" → [rosenfeld, alexander], "Jürgen" → [jurgen]. */
     private fun plainWords(name: String): List<String> =
         words(java.text.Normalizer.normalize(name.replace("ß", "ss"), java.text.Normalizer.Form.NFD).replace(Regex("\\p{Mn}+"), ""))
 
@@ -239,8 +239,8 @@ object Lookup {
 
     /**
      * Whether a room's name names [p]: its name or a nickname, in any order
-     * and spelling of accents ("Bergmann, Alexander" for "Alexander
-     * Bergmann"); a full name (two words or
+     * and spelling of accents ("Rosenfeld, Alexander" for "Alexander
+     * Rosenfeld"); a full name (two words or
      * more) also with one word more in the room's (a middle name, "(FH)").
      */
     private fun names(p: Person, room: String): Boolean {

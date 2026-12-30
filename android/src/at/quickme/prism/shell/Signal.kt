@@ -10,7 +10,7 @@
 // binder. Nobody has to ask: it keeps asking until the server runs.
 //
 // With every "down", Prism first sends one UDP datagram through NetBird to
-// each cluster node (the A records of telemetry.quickme.at, NetBird addresses
+// each cluster node (the configured wake_hosts, NetBird addresses
 // only): NetBird's lazy connections wake an idle tunnel only from the side
 // that sends, so this opens the way for the cluster's adb connection.
 //
@@ -99,16 +99,6 @@ internal object Signal {
     private const val ALARM = "at.quickme.prism.shell.KEEPALIVE"
     private const val PREFS = "shell_signal"
     private const val AUTH_TIMEOUT_RESTORED = "auth_timeout_restored"
-
-    /** The cluster nodes, by their NetBird addresses (DNS plus the fixed list, as DNS may omit a node). */
-    private const val WAKE_HOST = "telemetry.quickme.at"
-    private val WAKE_FALLBACK = listOf(
-        "100.64.1.142",   // cloud-node-1
-        "100.64.1.148", // cloud-node-2
-        "100.64.1.29",   // cloud-node-3
-        "100.64.1.46",  // cloud-node-4
-        "100.64.1.210", // edge-node-1
-    )
 
     /** discard: nothing listens, the node drops it. */
     private const val WAKE_PORT = 9
@@ -442,7 +432,7 @@ internal object Signal {
             return true // nothing to retry until the relay is configured
         }
         // The cluster connects next, through NetBird, which the watch doesn't have.
-        if (m.state != "up" && !at.quickme.prism.watch.Watch.on(c)) wakeNodes()
+        if (m.state != "up" && !at.quickme.prism.watch.Watch.on(c)) wakeNodes(c)
         val url = base.trim().trimEnd('/') + "/" + TOPIC
         for (attempt in 0 until 3) {
             try {
@@ -470,21 +460,16 @@ internal object Signal {
     }
 
     /** One datagram to each cluster node through NetBird, so the tunnels to them are up. */
-    private fun wakeNodes() {
+    private fun wakeNodes(c: Context) {
         val nodes = LinkedHashSet<InetAddress>()
-        try {
-            InetAddress.getAllByName(WAKE_HOST).filterTo(nodes) { isNetbird(it) }
-        } catch (e: Exception) {
-            if (e !is IOException && e !is RuntimeException) throw e
-            // No DNS yet: the fixed addresses below still run.
-        }
-        for (ip in WAKE_FALLBACK) {
+        for (host in PrismSettings.value(c, "wake_hosts").lineSequence().map { it.trim() }.filter { it.isNotEmpty() }) {
             try {
-                nodes.add(InetAddress.getByName(ip)) // a literal: no lookup
-            } catch (e: IOException) {
-                // Can't happen for a literal.
+                InetAddress.getAllByName(host).filterTo(nodes) { isNetbird(it) }
+            } catch (_: IOException) {
+                // A later entry may supply a literal address while DNS is unavailable.
             }
         }
+        if (nodes.isEmpty()) return
         try {
             DatagramSocket().use { socket ->
                 val payload = "prism".toByteArray(Charsets.US_ASCII)

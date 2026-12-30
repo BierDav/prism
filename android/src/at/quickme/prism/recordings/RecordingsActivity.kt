@@ -75,7 +75,7 @@ private fun RecordingsScreen(onBack: () -> Unit) {
     val state = remember(changes) {
         RecordingsState(
             Recordings.Kind.entries.filter { Recordings.enabled(context, it) }.toSet(),
-            PrismHosts.destinations,
+            PrismHosts.current.destinations,
             Recordings.status(context) ?: (Health.Off to "This device doesn't record"),
             Recordings.waiting(context).size,
             Recordings.size(context),

@@ -92,7 +92,7 @@ fn env(vars: Vec<(&'static str, String)>) -> impl Fn(&str) -> Option<String> {
 }
 
 const KEY: &str = "prism-test-event-key-0123456789abcdef";
-const TOKEN: &str = "demo-mb.d6ed43973d8463ff02792f533d7462036fd62c2e8978a1eb5f6d1201ffff49f1";
+const TOKEN: &str = "demo-mb.60549aa894764d6c1accb13232fb5be83cb198904a8f4063bd333633716709f5";
 
 #[test]
 fn matrix_upload_passes_local_pdf_bytes_to_the_gateway() {
@@ -804,10 +804,7 @@ fn register_t3_devices_mints_only_what_is_missing_or_due() {
     let origin = format!("http://t3-host.invalid:{port}");
     let done =
         devices::register_devices(&prism, &t3, &format!("{origin}/"), NOW).expect("register");
-    assert_eq!(
-        done,
-        ["demo-pixel client", "demo-pixel mcp", "demo-mb mcp"]
-    );
+    assert_eq!(done, ["demo-pixel client", "demo-pixel mcp", "demo-mb mcp"]);
     let puts: Vec<Value> = seen
         .lock()
         .unwrap()

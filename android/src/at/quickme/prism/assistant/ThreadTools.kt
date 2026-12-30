@@ -374,7 +374,7 @@ internal class ThreadTools(private val context: Context) {
             put("minutes", minutes)
         }
         // The HTTP replay cache is local to one host. Pin the ID and host together.
-        val base = PrismHosts.ready(Settings.prismUrl(context))
+        val base = PrismHosts.current.ready(Settings.prismUrl(context))
         if (!current()) return "The owner interrupted this request."
         val answer = try {
             directAnswer(base, "POST", "/v1/live/watches", body, watchId)
@@ -430,7 +430,7 @@ internal class ThreadTools(private val context: Context) {
     }
 
     private suspend fun direct(method: String, path: String, body: JsonObject? = null, requestId: String? = null): JsonObject =
-        directAnswer(PrismHosts.ready(Settings.prismUrl(context)), method, path, body, requestId).second
+        directAnswer(PrismHosts.current.ready(Settings.prismUrl(context)), method, path, body, requestId).second
 
     /** Calls a reachable Prism host for T3 work: the HTTP status and body. */
     private suspend fun directAnswer(base: String, method: String, path: String, body: JsonObject?, requestId: String?): Pair<Int, JsonObject> {

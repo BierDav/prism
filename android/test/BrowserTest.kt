@@ -78,7 +78,7 @@ internal fun browserChecks() {
 
     // --- The page for the model ---
     val raw = """{"title":"Manage how you sign in to Microsoft","url":"https://account.live.com/names/Manage?uaid=x",""" +
-        """"text":"Account aliases\n\n\n\nEmail\nowner@outlook.com\nPrimary alias","elements":[""" +
+        """"text":"Account aliases\n\n\n\nEmail\nowner@example.org\nPrimary alias","elements":[""" +
         """{"ref":1,"kind":"link","name":"Add email","href":"https://account.live.com/AddAssocId?ru=x"},""" +
         """{"ref":2,"kind":"input","type":"email","name":"Email","placeholder":"someone@example.com","value":"a@b.c","state":["required","focused"]},""" +
         """{"ref":3,"kind":"input","type":"password","name":"Password","state":["filled"]},""" +
@@ -104,7 +104,7 @@ internal fun browserChecks() {
     check(formatted.startsWith("Page: Manage how you sign in to Microsoft\nURL: https://account.live.com/names/Manage?uaid=x\n"), "title and URL first")
     check("Note: A download was ignored (x.pdf)." in formatted, "notes are shown")
     check("Scrolled: at the top, more below" in formatted, "where it is scrolled")
-    check("Account aliases\n\nEmail\nowner@outlook.com" in formatted, "blank runs folded")
+    check("Account aliases\n\nEmail\nowner@example.org" in formatted, "blank runs folded")
     check("[3] input password \"Password\" (filled)" in formatted, "elements listed")
     check("… 2 more elements not listed" in formatted, "elements left out are counted")
     check("https://iframe.arkoselabs.com/x" in formatted && "token=1" !in formatted && "browser_show" in formatted, "foreign frames named, without their query")

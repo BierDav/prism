@@ -15,14 +15,14 @@ import platform.Foundation.NSURLComponents
 import platform.Foundation.NSURLQueryItem
 
 /**
- * @property url Ferry's base URL, https://ferry.quickme.at
+ * @property url Ferry's base URL, https://ferry.example.org
  * @property tokenFile the file with Ferry's API_TOKEN (fleet: sops/prism/ferry.yaml)
  */
 @Serializable
 data class FerryConfig(val url: String, val tokenFile: String)
 
 /**
- * Requests to Ferry, the owner's downloader (example-cluster/ferry), with its API token. Ferry
+ * Requests to Ferry, the owner's downloader (demo-cluster-1/ferry), with its API token. Ferry
  * can't reach this Mac, so Prism long-polls for what it needs a person for.
  */
 class FerryClient(private val config: FerryConfig) {

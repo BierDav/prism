@@ -269,7 +269,7 @@ async fn requests_for_a_registered_host_are_written_claimed_by_it() {
     };
     assert!(client.register_host(&entry, NOW).await.expect("register"));
     let bad = HostEntry {
-        machine: "David MB".into(),
+        machine: "Demo MB".into(),
         ..entry.clone()
     };
     assert!(client.register_host(&bad, NOW).await.is_err());

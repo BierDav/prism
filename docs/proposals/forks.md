@@ -73,7 +73,7 @@ base_file = ".custom-upstream-revision"
 sync   = ".github/workflows/sync-upstream.yml"
 gates  = ".github/workflows/custom-release.yml"
 artifact = { oci = "ghcr.io/bierdav/palpo" }     # upstream base read from the image label / release body
-deploy = [{ repo = "gitea:example-cluster/matrix", path = "score.yaml", bumper = "renovate" }]
+deploy = [{ repo = "gitea:demo-cluster-1/matrix", path = "score.yaml", bumper = "renovate" }]
 runbook = "docs/custom-fork.md"
 
 [[patch]]

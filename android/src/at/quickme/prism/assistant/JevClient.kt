@@ -21,13 +21,12 @@ import kotlinx.coroutines.CancellationException
 internal data class JevCall(val elapsedMs: Long, val response: JevResponse?)
 
 internal class JevClient(
-    private val baseUrl: String = DEFAULT_BASE_URL,
+    private val baseUrl: String,
     private val transport: suspend (url: String, body: String, headers: Map<String, String>) -> String = { url, body, headers ->
         Http.request("POST", url, body, headers)
     },
 ) {
-    @Suppress("UNUSED_PARAMETER")
-    constructor(c: Context) : this()
+    constructor(c: Context) : this(at.quickme.prism.Settings.value(c, "decision_url"))
 
     /**
      * Call 1 (router): sends the utterance as `state`, after [earlier] (the
@@ -38,6 +37,7 @@ internal class JevClient(
     suspend fun route(utterance: String, earlier: String = "", attachments: Int = 0, record: (JevCall) -> Unit): RouteDecision {
         val trimmed = utterance.trim()
         if (trimmed.isEmpty()) return RouteDecision.Fallback("empty_utterance")
+        if (baseUrl.isBlank()) return RouteDecision.Fallback("decision_url_unset")
         val state = JevProtocol.state(trimmed, earlier, attachments)
         return try {
             val response = ask(state, JevProtocol.ROUTER_QUESTIONS, record)
@@ -84,8 +84,6 @@ internal class JevClient(
         ask(JevProtocol.state(utterance, earlier), JevProtocol.DEVICE_SETTING_QUESTIONS, record)
 
     companion object {
-        /** The decision proxy, reachable only over NetBird. */
-        const val DEFAULT_BASE_URL = "https://decide.quickme.at"
         private const val TAG = "JevClient"
     }
 }

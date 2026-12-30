@@ -141,7 +141,7 @@ impl Pusher {
         notifications: &[Notification],
         now: i64,
     ) -> Result<usize, PushError> {
-        if notifications.is_empty() {
+        if notifications.is_empty() || (!self.deferred && self.url.is_empty()) {
             return Ok(0);
         }
         let _guard = self.delivery.lock().await;
@@ -213,7 +213,7 @@ impl Pusher {
         now: i64,
     ) -> Result<usize, PushError> {
         // Only the leader posts: a host's deferred pusher leaves the outbox.
-        if self.deferred {
+        if self.deferred || self.url.is_empty() {
             return Ok(0);
         }
         let _guard = self.delivery.lock().await;

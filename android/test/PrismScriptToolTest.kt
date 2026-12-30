@@ -98,7 +98,7 @@ class PrismScriptToolTest {
         val calls = PrismScriptRunner.parse(
             """
             [
-              {"call": "phone.call", "args": {"to": "Papa"}},
+              {"call": "phone.call", "args": {"to": "Sam"}},
               {"call": "home.control", "args": {"target": "kitchen", "action": "off"}}
             ]
             """.trimIndent(),
@@ -181,7 +181,7 @@ class PrismScriptToolTest {
         assertFalse(at.quickme.prism.assistant.guardedHome("mail__send_email"))
     }
 
-    /** A batch with several tool calls ("Termin morgen um 13 Uhr und schicke Papa eine E-Mail"). */
+    /** A batch of independent lookups and one call. */
     @Test
     fun prismRunBatchesLookupsWithOneProducerWhoseCardWins() = runBlocking<Unit> {
         fun tool(name: String, card: Card) = object : at.quickme.prism.assistant.AssistantTool(name, name) {
@@ -189,7 +189,7 @@ class PrismScriptToolTest {
         }
         val contacts = ContactsCard(emptyList())
         val events = EventsCard(emptyList())
-        val call = CallCard("Papa", "+12025550147")
+        val call = CallCard("Sam", "+12025550180")
         val run = at.quickme.prism.assistant.buildPrismRunTool(
             listOf(tool(Tools.FIND_CONTACTS, contacts), tool(Tools.CALENDAR, events), tool(Tools.CALL, call)),
         )
@@ -197,11 +197,11 @@ class PrismScriptToolTest {
             put("calls", kotlinx.serialization.json.JsonPrimitive(batch))
         })
 
-        val lookups = run.run(args("""[{"call":"contacts.find","args":{"query":"Papa"}},{"call":"calendar.events","args":{"days":2}}]"""))
+        val lookups = run.run(args("""[{"call":"contacts.find","args":{"query":"Sam"}},{"call":"calendar.events","args":{"days":2}}]"""))
         assertTrue("ran find_contacts" in lookups.text && "ran calendar_events" in lookups.text, lookups.text)
         assertEquals(contacts, lookups.card, "the first lookup's card when no producer ran")
 
-        val withCall = run.run(args("""[{"call":"contacts.find","args":{"query":"Papa"}},{"call":"phone.call","args":{}},{"call":"calendar.events"}]"""))
+        val withCall = run.run(args("""[{"call":"contacts.find","args":{"query":"Sam"}},{"call":"phone.call","args":{}},{"call":"calendar.events"}]"""))
         assertEquals(call, withCall.card, "the producer's card wins over the lookups'")
 
         assertFailsWith<ToolArgumentException> {

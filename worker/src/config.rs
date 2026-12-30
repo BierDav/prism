@@ -323,9 +323,6 @@ impl Config {
     }
 
     fn apply_defaults(&mut self) {
-        if self.push.url.is_empty() {
-            self.push.url = "https://ntfy.quickme.at".into();
-        }
         if self.push.topic.is_empty() {
             self.push.topic = "prism-events".into();
         }
@@ -500,7 +497,7 @@ mod tests {
                 "t3_workspace": "/srv/selfhosted-platform", "unknown_key": 1}"#,
         )
         .expect("config");
-        assert_eq!(c.push.url, "https://ntfy.quickme.at");
+        assert!(c.push.url.is_empty());
         assert_eq!(c.push.topic, "prism-events");
         assert_eq!(c.cluster_machine, "demo-server");
         assert_eq!(c.reconcile_grace_seconds, 180);
@@ -535,9 +532,9 @@ mod tests {
     fn the_retired_publish_block_loads_and_names_the_dev_hosts() {
         let legacy = Config::parse(
             r#"{"publish": {"machines": {"demo-mm": "100.64.0.10", "demo-server": "100.64.0.11"},
-                "domain": "quickme.at", "short_host": "quickme.at", "port_min": 47000, "port_max": 47099,
+                "domain": "example.org", "short_host": "example.org", "port_min": 47000, "port_max": 47099,
                 "max_seconds": 604800, "reserved": ["gitea"], "auth_url": "http://100.64.1.2:4180",
-                "sign_in_url": "https://auth.quickme.at/", "links": {"x": 1}}}"#,
+                "sign_in_url": "https://auth.example.org/", "links": {"x": 1}}}"#,
         )
         .expect("a config with the old publish block");
         assert_eq!(
@@ -548,8 +545,7 @@ mod tests {
         let without = Config::parse(r#"{"machines": {}}"#).expect("a config without publish");
         assert!(without.dev_hosts.is_empty());
 
-        let new =
-            Config::parse(r#"{"dev_hosts": {"demo-tp": "100.64.0.12"}}"#).expect("dev_hosts");
+        let new = Config::parse(r#"{"dev_hosts": {"demo-tp": "100.64.0.12"}}"#).expect("dev_hosts");
         assert_eq!(new.dev_hosts.keys().collect::<Vec<_>>(), ["demo-tp"]);
 
         // dev_hosts wins over a leftover publish block.

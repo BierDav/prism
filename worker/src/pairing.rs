@@ -699,13 +699,13 @@ mod tests {
                 "read-only",
             ),
             (
-                "@demo-mb http://192.168.0.36:3773/pair#token=one-use-code",
+                "@demo-mb http://192.168.1.11:3773/pair#token=one-use-code",
                 "",
                 "http://100.64.0.2:3773",
                 "full-access",
             ),
             (
-                "@mb http://192.168.0.36:3773/pair#token=one-use-code auto",
+                "@mb http://192.168.1.11:3773/pair#token=one-use-code auto",
                 "",
                 "http://100.64.0.2:3773",
                 "auto",
@@ -717,7 +717,7 @@ mod tests {
                 "full-access",
             ),
             (
-                "@new-machine http://192.168.0.36:3773/pair#token=one-use-code",
+                "@new-machine http://192.168.1.11:3773/pair#token=one-use-code",
                 "",
                 "http://new-machine.netbird.cloud:3773",
                 "full-access",
@@ -729,7 +729,7 @@ mod tests {
                 "full-access",
             ),
             (
-                "@mb http://192.168.0.36:3773/pair#token=one-use-code auto extra",
+                "@mb http://192.168.1.11:3773/pair#token=one-use-code auto extra",
                 "Usage",
                 "",
                 "",
