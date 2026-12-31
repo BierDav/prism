@@ -11,10 +11,10 @@
 //! **Live.** While the replica is open, [`HostLink::follow`] has a host tell it
 //! what T3 runs now (`worker/src/live_threads.rs`) and each change of it.
 //!
-//! **One host.** The file names the host before the request goes to it, and
-//! until that host says that it did nothing. So one that may have acted keeps
-//! the request, also when the app stops meanwhile: only that host can tell a
-//! repeat from a new request.
+//! **One host.** The file names the host before the request goes to it. When
+//! that try shows the host did nothing, the next one is asked; otherwise, also
+//! when the app stops meanwhile, the request stays with this host until its
+//! final answer: only it can tell a repeat from a new request.
 
 use crate::{ApiResponse, ReplicaError, now_unix};
 use prism_worker::live_threads::Live;
