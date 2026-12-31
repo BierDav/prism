@@ -98,11 +98,13 @@ fn invalid(message: impl Into<String>) -> Response {
     error(StatusCode::BAD_REQUEST, message, "invalid_chat")
 }
 
-/// Runs `query` with `body`, as the chats user; its answer's text.
+/// Runs `query` with `body`, as the chats user; its answer's text. `chat` is
+/// the one it is about.
 #[allow(clippy::result_large_err)]
 async fn run(
     state: &AppState,
     what: &str,
+    chat: Option<&str>,
     query: &[(&str, &str)],
     body: Vec<u8>,
 ) -> Result<String, Response> {
@@ -133,7 +135,7 @@ async fn run(
         ),
         Err(err) => failure(&err).to_string(),
     };
-    eprintln!("prism-worker: {what} a chat failed: {why}");
+    crate::log::line(chat, format!("prism-worker: {what} a chat failed: {why}"));
     Err(error(
         StatusCode::BAD_GATEWAY,
         "ClickHouse didn't take the request.",
@@ -143,7 +145,7 @@ async fn run(
 
 async fn insert(state: &AppState, what: &str, row: &Row<'_>) -> Response {
     let body = serde_json::to_vec(row).expect("a chat's row is JSON");
-    match run(state, what, &[("query", INSERT)], body).await {
+    match run(state, what, Some(row.chat_id), &[("query", INSERT)], body).await {
         Ok(_) => Json(json!({ "ok": true })).into_response(),
         Err(refused) => refused,
     }
@@ -211,6 +213,7 @@ pub(crate) async fn get_chats(State(state): State<AppState>) -> Response {
     let answer = match run(
         &state,
         "listing",
+        None,
         &[("wait_end_of_query", "1")],
         LIST.into(),
     )
@@ -229,7 +232,7 @@ pub(crate) async fn get_chats(State(state): State<AppState>) -> Response {
 /// `GET /v1/chats/{id}`: the chat as it was stored, 404 without one.
 pub(crate) async fn get_chat(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let query = [("wait_end_of_query", "1"), ("param_id", id.as_str())];
-    let answer = match run(&state, "reading", &query, READ.into()).await {
+    let answer = match run(&state, "reading", Some(&id), &query, READ.into()).await {
         Ok(answer) => answer,
         Err(refused) => return refused,
     };

@@ -407,7 +407,7 @@ internal class LocalActionExecutor(
             "POST",
             url,
             reqBody,
-            mapOf("Authorization" to "Bearer $apiKey"),
+            mapOf("Authorization" to "Bearer $apiKey") + chatHeader(Log.currentChat),
         )
         val content = extractCompletionContent(rawResp)
             ?: return LocalActionResult.Fallback("empty_completion")

@@ -84,12 +84,12 @@ object ChatLabeler {
             var label: ChatLabel? = null
             for (model in models(app)) {
                 label = try {
-                    ask(app, model, request, tools, others)
+                    ask(app, model, id, request, tools, others)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     // Never the exception's text: a gateway's error body can echo what it was sent.
-                    Log.w(TAG, "no label from $model (${(e as? HttpException)?.status?.let { "HTTP $it" } ?: e.javaClass.simpleName})")
+                    Log.w(TAG, "no label from $model (${(e as? HttpException)?.status?.let { "HTTP $it" } ?: e.javaClass.simpleName})", about = mapOf(Log.CHAT to id))
                     null
                 }
                 if (label != null) break
@@ -134,7 +134,7 @@ object ChatLabeler {
             .sortedByDescending { it.value }
             .mapNotNull { (id, _) -> labels[id]?.let { id to it } }
 
-    private suspend fun ask(c: Context, model: String, request: String, tools: List<String>, others: List<ChatLabel>): ChatLabel? {
+    private suspend fun ask(c: Context, model: String, id: String, request: String, tools: List<String>, others: List<ChatLabel>): ChatLabel? {
         val all = iconNames(c)
         val body = buildJsonObject {
             // A level picked with the model ("…(low)") is the gateway's; else low, which picked best.
@@ -158,7 +158,7 @@ object ChatLabeler {
                 mapOf(
                     "Authorization" to "Bearer " + Settings.assistantApiKey(c),
                     "X-Fleet-Host" to Settings.deviceName(c),
-                ),
+                ) + chatHeader(id),
             )
         } ?: return null
         val answer = json.parseToJsonElement(text).jsonObject["choices"]?.jsonArray?.firstOrNull()

@@ -485,7 +485,7 @@ pub async fn pair_argument(
         })
         .await
         .map_err(|err| err.to_string())?;
-    println!(
+    eprintln!(
         "prism-worker: paired with {machine} ({} access)",
         session.access
     );
@@ -638,7 +638,7 @@ pub async fn register_host_session(
         })
         .await
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
-    println!("prism-worker: {machine} registered the workers' T3 session ({access} access)");
+    eprintln!("prism-worker: {machine} registered the workers' T3 session ({access} access)");
     Ok(())
 }
 

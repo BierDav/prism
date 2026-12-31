@@ -83,7 +83,10 @@ pub async fn pick_machine(
                 placed.launch.append(&mut launch);
                 return placed;
             }
-            Err(err) => eprintln!("prism-worker: {machine}'s T3 picked no machine: {err}"),
+            Err(err) => eprintln!(
+                "prism-worker: {machine}'s T3 picked no machine: {}",
+                err.for_log()
+            ),
         }
     }
     project_machine(project_id)

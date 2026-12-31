@@ -52,7 +52,8 @@ didn't take it. None quotes a chat.
 
 ## From a chat to its logs
 
-Each line in Sentry about a chat has its ID as `chat.id`. In ClickHouse, as its
+Each line in Sentry about a chat has its ID as `chat.id`, the phone's and the
+hosts' ([logs.md](logs.md)). In ClickHouse, as its
 admin:
 
 ```sql

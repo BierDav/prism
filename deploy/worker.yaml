@@ -156,6 +156,9 @@ spec:
                   fieldPath: metadata.namespace
             - name: PRISM_WORKER_DATA
               value: /data/prism
+            # The log in Sentry too (docs/logs.md). It only lets one write.
+            - name: SENTRY_DSN
+              value: "https://d0c1575a119c3dc67f58427ce498da6a@sentry.quickme.at/80"
             # Each Rocky status read costs a replica waiting for a seal
             # rebootstrap tens of seconds of its one thread; at one a minute
             # pod 0 had no time left to sync with its peers.

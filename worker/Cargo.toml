@@ -41,9 +41,12 @@ url = "2"
 # features).
 rquickjs = { version = "0.15", optional = true }
 chrono-tz = { workspace = true, optional = true }
+sentry = { version = "0.49.6", default-features = false, features = ["logs", "panic"], optional = true }
 
 [features]
-default = ["scripts"]
+default = ["scripts", "sentry"]
+# The log in Sentry too (src/log.rs). Not in the apps' build.
+sentry = ["dep:sentry"]
 scripts = ["dep:rquickjs", "dep:chrono-tz"]
 
 [dev-dependencies]

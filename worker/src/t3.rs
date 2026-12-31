@@ -94,7 +94,7 @@ impl From<T3Error> for LaunchError {
         if err.is_refusal() {
             Self::Failed(err)
         } else {
-            Self::Pending(err.to_string())
+            Self::Pending(err.for_log())
         }
     }
 }
@@ -193,6 +193,16 @@ impl T3Error {
         Self::User {
             message: message.into(),
             unavailable: true,
+        }
+    }
+
+    /// This failure for the log: T3's messages may quote what it was asked.
+    pub fn for_log(&self) -> String {
+        match self {
+            Self::Tool { code, .. } if code.is_empty() => "T3's tool failed".into(),
+            Self::Tool { code, .. } => format!("T3 refused it ({code})"),
+            Self::Other(_) => "no usable answer".into(),
+            err => err.to_string(),
         }
     }
 
@@ -435,7 +445,11 @@ impl McpClient {
         if let Some(err) = reply.get("error").filter(|e| !e.is_null()) {
             return Err(T3Error::Tool {
                 code: err.get("code").map(Value::to_string).unwrap_or_default(),
-                message: err.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
+                message: err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
             });
         }
         Ok(reply.get("result").cloned().unwrap_or(Value::Null))

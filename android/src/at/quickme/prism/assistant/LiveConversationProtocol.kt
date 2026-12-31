@@ -11,6 +11,9 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
+/** Names a model request's chat to the gateway, whose record of the request keeps it (docs/logs.md). */
+const val CHAT_HEADER = "X-Conversation-Id"
+
 /** Messages on the gateway's Realtime WebSocket. Audio is mono, signed 16-bit PCM. */
 internal object LiveConversationProtocol {
     const val SAMPLE_RATE = 24_000

@@ -308,7 +308,7 @@ class AssistantSession(
         val tools = listOf(prismRunTool(delegates), statusTool()) + appTools(guard) + liveTools + browserTools(app) { context } +
             uiTools(MapCheck(app), { ref -> transcript.modelSurface(ref) }, { ref -> transcript.surface(ref)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
         val harness = Harness(
-            Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
+            Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app), id),
             tools = tools,
             systemPrompt = {
                 SystemPrompt.build(
@@ -527,7 +527,7 @@ class AssistantSession(
             ) + appTools(guard) + ThreadTools(app).chatTools { turn.conversation }
         }
         return Harness(
-            Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
+            Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app), turn.conversation),
             tools = tools,
             systemPrompt = {
                 val state = SystemPrompt.Context(
@@ -920,7 +920,7 @@ class AssistantSession(
             "POST",
             Settings.assistantUrl(app).trimEnd('/') + "/v1/chat/completions",
             body,
-            mapOf("Authorization" to "Bearer $key"),
+            mapOf("Authorization" to "Bearer $key") + chatHeader(Log.currentChat),
             readMs = readMs.toInt(),
         )
         return (((Json.parseToJsonElement(raw) as? JsonObject)?.get("choices") as? JsonArray)

@@ -1165,14 +1165,12 @@ impl WorkloadLog {
                 .await;
             match result {
                 Ok(resp) if resp.status().is_success() => {}
-                Ok(resp) => {
-                    let status = resp.status();
-                    let text = resp.text().await.unwrap_or_default();
-                    eprintln!(
-                        "prism-worker: writing {table} failed: {status}: {}",
-                        text.chars().take(200).collect::<String>()
-                    );
-                }
+                // Its text quotes the values it refuses.
+                Ok(resp) => eprintln!(
+                    "prism-worker: writing {table} failed: HTTP {}, ClickHouse code {}",
+                    resp.status().as_u16(),
+                    crate::clickhouse::exception_code(&resp)
+                ),
                 Err(err) => eprintln!("prism-worker: writing {table} failed: {err}"),
             }
         });

@@ -62,7 +62,9 @@ import at.quickme.prism.assistant.core.Transcript
 import at.quickme.prism.assistant.core.UiChange
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import io.ktor.client.plugins.defaultRequest
 import io.ktor.client.request.head
+import io.ktor.client.request.header
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
@@ -71,7 +73,16 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 
 /** Where the model is: the gateway's base URL, its key, the model, and this phone's name for X-Fleet-Host. */
-data class Gateway(val url: String, val apiKey: String, val model: String, val host: String)
+data class Gateway(
+    val url: String,
+    val apiKey: String,
+    val model: String,
+    val host: String,
+    /** The chat its requests are for ([CHAT_HEADER]). */
+    val chat: String = "",
+)
+
+fun chatHeader(chat: String?): Map<String, String> = if (chat.isNullOrEmpty()) emptyMap() else mapOf(CHAT_HEADER to chat)
 
 /**
  * What a tool did: [text] for the model, a [card] for the transcript (shown
@@ -136,7 +147,9 @@ class Harness(
                     baseUrl = gateway.url.trimEnd('/'),
                     timeoutConfig = ConnectionTimeoutConfig(requestTimeoutMillis = 180_000, socketTimeoutMillis = 180_000),
                 ),
-                httpClientFactory = KtorKoogHttpClient.Factory(http),
+                httpClientFactory = KtorKoogHttpClient.Factory(
+                    if (gateway.chat.isEmpty()) http else http.config { defaultRequest { header(CHAT_HEADER, gateway.chat) } },
+                ),
             ),
             RetryConfig(),
         ),

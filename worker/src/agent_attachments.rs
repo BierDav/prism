@@ -359,7 +359,10 @@ pub(crate) async fn upload(
                 .into_response()
         }
         Err(err) => {
-            eprintln!("prism-worker: staging an attachment for agent {id} on T3 failed: {err}");
+            eprintln!(
+                "prism-worker: staging an attachment for agent {id} on T3 failed: {}",
+                err.for_log()
+            );
             error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "T3 could not take the attachment. Try again later.",
