@@ -47,9 +47,14 @@ suspend fun replicaTests(directory: String) {
         e
     }
     check(missing?.status == 404 && missing.code == "not_found") { "missing alert: ${missing?.status} ${missing?.code}" }
-    // No worker leads: the start is queued, and answers with no thread yet.
-    val queued = api.startAgent("do", null, "update brew", PrismClient.requestId())
-    check(queued.id.isEmpty() && queued.state == "running") { "queued start: $queued" }
+    // A start goes to a host, never into the replica: with none set up it fails.
+    val unsent = try {
+        api.startAgent("do", null, "update brew", PrismClient.requestId())
+        null
+    } catch (e: PrismError) {
+        e
+    }
+    check(unsent?.status == 503 && unsent.code == "failed") { "a start with no host: ${unsent?.status} ${unsent?.code}" }
     val invalid = try {
         api.startAgent("paint", null, "x", PrismClient.requestId())
         null
