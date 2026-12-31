@@ -124,7 +124,12 @@ object ConversationStore {
         if (Sample.on(c)) Sample.chats().firstOrNull { it.id == id }?.let { return it }
         return files(c) {
             if (deleted(id)) throw PrismError(410, "gone", "This chat was deleted.")
-            read(id) ?: throw PrismError(404, "not_found", "This chat isn't on the phone.")
+            try {
+                read(id)
+            } catch (e: SerializationException) {
+                // Not passed on: its message quotes the chat.
+                throw PrismError(404, "unreadable", "This chat's file can't be read.")
+            } ?: throw PrismError(404, "not_found", "This chat isn't on the phone.")
         }
     }
 
@@ -136,7 +141,8 @@ object ConversationStore {
     private fun sendIn(app: Context, ms: Long) {
         // The watch has no chats of its own, and a phone needs its token.
         if (Sample.on(app) || Watch.on(app) || Settings.uploadToken(app).isEmpty()) return
-        val at = SystemClock.elapsedRealtime() + ms
+        // As delay counts: not while the phone sleeps.
+        val at = SystemClock.uptimeMillis() + ms
         if (next?.isActive == true && nextAt <= at) return
         next?.cancel()
         nextAt = at
@@ -237,5 +243,5 @@ object ConversationStore {
     private const val FIRST_RETRY_MS = 15_000L
     private const val LAST_RETRY_MS = 15 * 60_000L
     private val REFUSED = setOf(401, 403, 503)
-    private val UNSENDABLE = setOf(400, 404, 405, 413)
+    private val UNSENDABLE = setOf(400, 413)
 }

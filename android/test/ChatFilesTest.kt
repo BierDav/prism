@@ -77,8 +77,9 @@ class ChatFilesTest {
 
     @Test fun `only what is missing comes from there`() {
         files.save(chat("here", "mine"))
-        for (id in listOf("here", "missing")) files.restore(chat(id, "theirs").at(clock + 5))
-        assertEquals(mapOf("here" to "mine", "missing" to "theirs"), files.list().associate { it.id to it.title })
+        File(dir, "broken.chat").writeText("{")
+        for (id in listOf("here", "missing", "broken")) files.restore(chat(id, "theirs").at(clock + 5))
+        assertEquals(mapOf("here" to "mine", "missing" to "theirs", "broken" to "theirs"), files.list().associate { it.id to it.title })
         assertEquals(listOf("here"), unsent())
         assertFalse(files.restored)
         files.restored()

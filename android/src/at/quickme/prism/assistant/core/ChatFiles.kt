@@ -59,7 +59,7 @@ class ChatFiles(private val dir: File, private val now: () -> Long = System::cur
     /** Chat [id], null without one. An unreadable file throws and stays. */
     fun read(id: String): ConversationSnapshot? = file(id, CHAT).takeIf { it.exists() }?.let(::decode)
 
-    /** The version of [id] here, 0 without one. An unreadable file is set aside for the chat that replaces it, never deleted. */
+    /** The version of [id] here, 0 without one. An unreadable file is set aside for what replaces it, never deleted. */
     private fun newest(id: String): Long = try {
         read(id)?.version ?: 0
     } catch (e: SerializationException) {
@@ -97,15 +97,15 @@ class ChatFiles(private val dir: File, private val now: () -> Long = System::cur
     }
 
     /** The deletions ClickHouse doesn't know of. */
-    fun deletions(): List<String> = files(DELETED).map { it.readText() }
+    fun deletions(): List<String> = files(DELETED).map { it.readText() }.filter { it.isNotEmpty() }
 
     fun deletionSent(id: String) {
         replace(file(id, GONE), id)
         file(id, DELETED).delete()
     }
 
-    /** Whether [id] is missing here, and not because it was deleted. */
-    fun lacks(id: String): Boolean = !deleted(id) && !file(id, CHAT).exists()
+    /** Whether [id] is missing here or can't be read, and not because it was deleted. */
+    fun lacks(id: String): Boolean = !deleted(id) && newest(id) == 0L
 
     /** Keeps [chat], which came from ClickHouse, if it is still missing. */
     fun restore(chat: ConversationSnapshot) {
