@@ -1,8 +1,9 @@
 // The phone's side of Prism's API (docs/prism-api.md): the calls, their JSON
 // and their errors are shared/'s PrismClient, answered by this phone's own
 // replica of Prism's Rocky database (PrismReplica, rocky-prism-ffi) instead
-// of a server. Reads come from the replica; an action is written there for
-// a live host or the mesh leader to run.
+// of a server. Reads come from the replica; T3 requests go straight to a
+// Prism host (prism_hosts, upload_token), and other actions are written to
+// the replica for a live host or the mesh leader to run.
 //
 // Fleet enrolls the phone with rocky_provisioning and rocky_peers. It dials
 // hosts over NetBird while open. A push from ntfy wakes the app.
@@ -14,8 +15,8 @@
 // catches up. Always open, its sync kept the CPU from sleeping (on mobile
 // data it reconnected every half minute) and took most of the battery.
 //
-// No token and no sign-in: the replica's provisioning is this phone's
-// identity.
+// The replica's provisioning is this phone's identity in Rocky, its
+// upload_token the one at the hosts.
 //
 // In sample mode (Sample.on) the same client answers from Sample instead.
 
@@ -28,6 +29,8 @@ import android.os.BatteryManager
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import at.quickme.prism.assistant.PrismHosts
+import at.quickme.prism.rocky.ReplicaException
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
 import at.quickme.prism.shared.PrismReplica
@@ -167,7 +170,9 @@ object PrismApi {
         val provisioning = Settings.rockyProvisioning(app)
         if (provisioning.isEmpty()) return null
         val peers = PrismReplica.peers(Settings.rockyPeers(app))
-        val key = provisioning + "\n" + peers.joinToString("\n")
+        val hosts = PrismHosts.current
+        val token = Settings.uploadToken(app)
+        val key = listOf(provisioning, peers.joinToString("\n"), System.identityHashCode(hosts), token).joinToString("\n")
         opened?.takeIf { it.first == key }?.let { return it.second }
         return lock.withLock {
             opened?.takeIf { it.first == key }?.let { return@withLock it.second }
@@ -182,7 +187,13 @@ object PrismApi {
             }
             try {
                 withContext(Dispatchers.IO) {
-                    PrismReplica.openProvisioned(directory(app).path, provisioning, peers)
+                    PrismReplica.openProvisioned(directory(app).path, provisioning, peers).also {
+                        try {
+                            hosts.linkTo(it, token)
+                        } catch (e: ReplicaException) {
+                            Log.w(TAG, "no direct line to the hosts: " + e.message)
+                        }
+                    }
                 }.also {
                     opened = key to it
                     current.value = it

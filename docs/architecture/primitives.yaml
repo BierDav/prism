@@ -190,6 +190,19 @@ primitives:
     adrs:
       - docs/decisions/0001-vendor-agnostic-platform.md
 
+  - id: direct-t3-requests
+    group: runtime
+    name: Direct T3 requests and live threads
+    summary: Devices start, message, stop and answer T3 threads and follow what T3 runs over HTTP on a Prism host; requests wait on the device while no host answers, and the host writes the results to Rocky afterwards.
+    code:
+      - worker/src/device_api.rs
+      - worker/src/live_threads.rs
+      - rocky-prism-ffi/src/link.rs
+    docs:
+      - docs/prism-api.md
+    adrs:
+      - docs/decisions/0014-t3-requests-are-direct-calls.md
+
   - id: prism-worker
     group: runtime
     name: Prism worker (cluster)

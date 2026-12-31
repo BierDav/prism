@@ -595,7 +595,11 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
                         }),
                 );
             }
-            json!({"threads": threads})
+            let from = args["cursor"].as_u64().unwrap_or(0) as usize;
+            let limit = args["limit"].as_u64().unwrap_or(100) as usize;
+            let next = (from + limit < threads.len()).then_some(from + limit);
+            let page: Vec<Value> = threads.into_iter().skip(from).take(limit).collect();
+            json!({"threads": page, "nextCursor": next})
         }
         "t3_thread_read" if args["itemId"].is_string() => {
             let key = format!(

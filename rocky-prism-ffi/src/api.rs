@@ -20,7 +20,9 @@
 //! anything else is written unclaimed for the leader. If no host answers,
 //! the call returns 202 while that request waits for the mesh.
 
+use crate::link::{HostLink, Sent};
 use crate::{ReplicaError, now_unix, retrying};
+use prism_worker::live_threads::Live;
 use rocky_prism::{
     ACTION_FIX, ASSISTANT_DELETED, AgentRow, AlertActionRequest, AlertFilter, AlertView,
     AssistantConversationRow, AssistantEntry, PrismClient, PrismError, QuestionRow, RequestOutcome,
@@ -218,7 +220,11 @@ const BUSY: &str = "busy";
 const BUSY_RETRY_FOR: Duration = Duration::from_secs(6);
 
 /// Answers `request` from `client`'s replica.
-pub(crate) async fn call(client: Arc<PrismClient>, request: ApiRequest) -> ApiResponse {
+pub(crate) async fn call(
+    client: Arc<PrismClient>,
+    link: Option<Arc<HostLink>>,
+    request: ApiRequest,
+) -> ApiResponse {
     let cluster_machine = match request.cluster_machine.as_str() {
         "" => client
             .get_setting(CLUSTER_MACHINE_SETTING)
@@ -230,6 +236,7 @@ pub(crate) async fn call(client: Arc<PrismClient>, request: ApiRequest) -> ApiRe
     };
     let api = Api {
         client,
+        link,
         device: request.device.clone(),
         cluster_machine,
         wait: Duration::from_secs(u64::from(request.wait_seconds)),
@@ -260,6 +267,39 @@ pub(crate) async fn call(client: Arc<PrismClient>, request: ApiRequest) -> ApiRe
             body: json!({"error": e.message, "code": e.code}).to_string(),
         },
     }
+}
+
+/// Puts what T3 says of the agent's thread over what its row says.
+fn show_live(agent: &mut Value, live: &Live) {
+    let id = agent["id"].as_str().unwrap_or_default().to_string();
+    let asks = live.questions.iter().any(|q| q.thread_id == id);
+    if let Some(running) = live.threads.iter().find(|t| t.thread_id == id) {
+        agent["state"] = if asks { "waiting" } else { "running" }.into();
+        agent["runStatus"] = running.status.clone().into();
+        agent["questionPending"] = asks.into();
+    } else if matches!(agent["state"].as_str(), Some("running" | "waiting"))
+        && let Some(ended) = live.ended.iter().find(|e| e.id == id)
+    {
+        let failed = matches!(
+            ended.status.as_str(),
+            "failed" | "interrupted" | "cancelled"
+        );
+        agent["state"] = if failed { "failed" } else { "finished" }.into();
+        agent["runStatus"] = ended.status.clone().into();
+        agent["questionPending"] = false.into();
+    }
+}
+
+/// `id` as one segment of a path.
+pub(crate) fn segment(id: &str) -> String {
+    id.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// The path's segments (percent-decoded) and its query.
@@ -390,6 +430,8 @@ fn parse(json: &str) -> Value {
 
 struct Api {
     client: Arc<PrismClient>,
+    /// This device's direct line to the hosts, once the app set it.
+    link: Option<Arc<HostLink>>,
     device: String,
     cluster_machine: String,
     wait: Duration,
@@ -603,10 +645,7 @@ impl Api {
             ("POST", ["v1", "alerts", id, "fix"]) => self.fix_alert(id, &body).await,
             ("GET", ["v1", "agents"]) => self.agents(query(&q, "state").unwrap_or("active")).await,
             ("POST", ["v1", "agents"]) => self.start_agent(&body).await,
-            ("GET", ["v1", "agents", id]) => {
-                let agent = self.agent(id).await?;
-                ok(self.agent_view(&agent))
-            }
+            ("GET", ["v1", "agents", id]) => ok(self.shown_agent(id).await?),
             ("GET", ["v1", "agents", id, "activity"]) => self.activity(id).await,
             ("POST", ["v1", "agents", id, "messages"]) => self.message(id, &body).await,
             ("POST", ["v1", "agents", id, "stop"]) => self.stop(id, &body).await,
@@ -780,6 +819,60 @@ impl Api {
             return Err(ApiError::invalid("This device has no name."));
         }
         Ok(())
+    }
+
+    // --- Directly --------------------------------------------------------
+
+    /// Has a host do it now, over HTTP (`link.rs`): `Some` with the host's
+    /// answer, or with `pending` as a `202` while the request waits for a
+    /// host. None: this device has no direct line, or no host takes such
+    /// requests yet, and the request goes through the replica.
+    async fn direct(
+        &self,
+        path: String,
+        request_id: &str,
+        mut body: Value,
+        pending: Value,
+    ) -> Result<Option<Reply>, ApiError> {
+        let Some(link) = &self.link else {
+            return Ok(None);
+        };
+        body["requestId"] = request_id.into();
+        let answer = match link.post(&path, request_id, body, self.wait).await {
+            Sent::NotTaken => return Ok(None),
+            Sent::Waits(why) => {
+                let mut body = pending;
+                body["pending"] = true.into();
+                return Ok(Some(Reply {
+                    status: 202,
+                    body: detailed(body, &Some(why)),
+                }));
+            }
+            Sent::Answer(answer) => answer,
+        };
+        let body = parse(&answer.body);
+        if (200..300).contains(&answer.status) {
+            return Ok(Some(Reply {
+                status: answer.status,
+                body,
+            }));
+        }
+        let message = match str_field(&body, "error") {
+            text if text.is_empty() => format!("Prism answered HTTP {}.", answer.status),
+            text => text,
+        };
+        Err(ApiError {
+            status: answer.status,
+            code: match body["code"].as_str().unwrap_or_default() {
+                "invalid" => "invalid",
+                "not_found" => "not_found",
+                "refused" => "refused",
+                "expired" => "expired",
+                "conflict" => "conflict",
+                _ => "failed",
+            },
+            message,
+        })
     }
 
     // --- Who runs it -----------------------------------------------------
@@ -1023,55 +1116,17 @@ impl Api {
             .ok_or_else(ApiError::not_found)
     }
 
-    /// Go's `agentView`: an agent's state and where its thread is.
     fn agent_view(&self, a: &AgentRow) -> Value {
-        let state = match a.state.as_str() {
-            "done" => "stale",
-            "active" if a.question_pending => "waiting",
-            "active" => "running",
-            _ if matches!(
-                a.run_status.as_str(),
-                "failed" | "interrupted" | "cancelled" | "rolled_back"
-            ) =>
-            {
-                "failed"
-            }
-            _ => "finished",
-        };
-        let target = if a.target.is_empty() {
-            CLUSTER_TARGET
-        } else {
-            &a.target
-        };
-        let environment = link_environment(&a.link).unwrap_or_else(|| a.environment_id.clone());
-        let host = if !a.host.is_empty() {
-            a.host.clone()
-        } else if !a.environment_id.is_empty() && target != CLUSTER_TARGET {
-            target.to_string()
-        } else if !a.client.is_empty() {
-            a.client.clone()
-        } else {
-            self.cluster_machine.clone()
-        };
-        json!({
-            "id": a.thread_id,
-            "task": a.kind,
-            "title": a.title,
-            "alertId": a.alert_id,
-            "target": target,
-            "state": state,
-            "runStatus": a.run_status,
-            "questionPending": a.question_pending,
-            "lastMessage": a.last_message,
-            "createdAt": if a.created_at == 0 { a.updated_at } else { a.created_at },
-            "updatedAt": a.updated_at,
-            "requestedBy": a.requested_by,
-            "t3": {
-                "environmentId": environment,
-                "threadId": a.thread_id,
-                "host": host,
-                "link": a.link,
-            },
+        prism_worker::agents::agent_view(a, &self.cluster_machine)
+    }
+
+    /// A thread this replica has no agent of.
+    fn unknown_agent(&self, id: &str) -> Value {
+        self.agent_view(&AgentRow {
+            thread_id: id.into(),
+            state: "active".into(),
+            updated_at: now_unix(),
+            ..AgentRow::default()
         })
     }
 
@@ -1113,12 +1168,32 @@ impl Api {
             "all" => 0,
             _ => return Err(ApiError::invalid("state must be active, recent or all.")),
         };
-        let mut out = Vec::new();
-        for a in self.client.list_agents().await? {
-            if a.updated_at.max(a.created_at) < since {
+        let live = self.live().await;
+        let mut views: Vec<Value> = match self.client.list_agents().await {
+            Err(_) if self.link.is_some() => Vec::new(),
+            agents => agents?.iter().map(|a| self.agent_view(a)).collect(),
+        };
+        // Those the replica hasn't heard of yet. One that T3 moved is listed
+        // under its new ID.
+        for agent in self.link.as_ref().map(|l| l.started()).unwrap_or_default() {
+            let id = agent["id"].as_str().unwrap_or_default();
+            if views.iter().any(|v| v["id"] == id)
+                || matches!(self.client.get_agent(id).await, Ok(Some(_)))
+            {
                 continue;
             }
-            let v = self.agent_view(&a);
+            views.push(agent);
+        }
+        views.sort_by_key(|v| std::cmp::Reverse(v["createdAt"].as_i64()));
+        let mut out = Vec::new();
+        for mut v in views {
+            let at = |key: &str| v[key].as_i64().unwrap_or_default();
+            if at("updatedAt").max(at("createdAt")) < since {
+                continue;
+            }
+            if let Some(live) = &live {
+                show_live(&mut v, live);
+            }
             let s = v["state"].as_str().unwrap_or_default();
             if state == "active" && s != "running" && s != "waiting" {
                 continue;
@@ -1134,7 +1209,57 @@ impl Api {
         ok(json!({"agents": out}))
     }
 
+    /// The agent as a screen shows it: what T3 says now over what is known.
+    async fn shown_agent(&self, id: &str) -> Result<Value, ApiError> {
+        let mut view = match self.agent(id).await {
+            Ok(agent) => self.agent_view(&agent),
+            Err(err) => {
+                let started = self.link.as_ref().map(|l| l.started()).unwrap_or_default();
+                started.into_iter().find(|s| s["id"] == id).ok_or(err)?
+            }
+        };
+        if let Some(live) = self.live().await {
+            show_live(&mut view, &live);
+        }
+        Ok(view)
+    }
+
+    async fn live(&self) -> Option<Arc<Live>> {
+        self.link.as_ref()?.live().await
+    }
+
+    /// [`Api::activity`] from the thread's T3 now. The pages its steps show
+    /// and the status it published are the replica's.
+    async fn live_activity(&self, id: &str) -> Option<Value> {
+        let link = self.link.as_ref()?;
+        let agent = self.shown_agent(id).await.ok()?;
+        let steps = link.steps(&segment(id)).await?;
+        let mut items = steps["items"].as_array()?.clone();
+        let c = &self.client;
+        let kept = c.get_agent_activity(id).await.ok().flatten();
+        let kept = kept.map(|a| parse(&a.items_json)).unwrap_or_default();
+        for old in kept.as_array().into_iter().flatten() {
+            if old["embed"].is_object()
+                && let Some(item) = items.iter_mut().find(|i| i["id"] == old["id"])
+            {
+                item["embed"] = old["embed"].clone();
+            }
+        }
+        let mut out = json!({"agent": agent, "status": steps["status"], "items": items});
+        let surface = c.get_agent_status(id).await.ok().flatten();
+        if let Some(surface) = surface
+            .map(|s| parse(&s.surface_json))
+            .filter(Value::is_object)
+        {
+            out["statusSurface"] = surface;
+        }
+        Some(out)
+    }
+
     async fn activity(&self, id: &str) -> Result<Reply, ApiError> {
+        if let Some(activity) = self.live_activity(id).await {
+            return ok(activity);
+        }
         let agent = self.agent(id).await?;
         let id = agent.thread_id.as_str();
         let activity = self.client.get_agent_activity(id).await?;
@@ -1183,6 +1308,18 @@ impl Api {
             _ => String::new(),
         };
         let request_id = self.request_id(body, &format!("agent:{task}:{target}:{request}"))?;
+        let pending = json!({"agent": self.pending_agent(0)});
+        if let Some(reply) = self
+            .direct(
+                crate::link::START.into(),
+                &request_id,
+                body.clone(),
+                pending,
+            )
+            .await?
+        {
+            return Ok(reply);
+        }
         let c = &self.client;
         probe_host_for(c, rocky_prism::first_machine(&target, project)).await;
         retrying(|| {
@@ -1224,7 +1361,6 @@ impl Api {
     }
 
     async fn message(&self, id: &str, body: &Value) -> Result<Reply, ApiError> {
-        let agent = self.agent(id).await?;
         let text = str_field(body, "text");
         if text.trim().is_empty() {
             return Err(ApiError::invalid("Say what the agent should do."));
@@ -1237,6 +1373,23 @@ impl Api {
         let attachments = message_attachments(body)?;
         let request_id = self.request_id(body, &format!("message:{id}:{text}"))?;
         let c = &self.client;
+        if self.link.is_some() {
+            // The host needs no row of the agent to reach its thread.
+            let known = c.get_agent(id).await.ok().flatten();
+            let agent = known.map_or_else(|| self.unknown_agent(id), |a| self.agent_view(&a));
+            let mut direct = json!({"text": text.trim()});
+            if !attachments.is_empty() {
+                direct["attachments"] = json!(attachments);
+            }
+            let path = format!("/v1/threads/{}/messages", segment(id));
+            if let Some(reply) = self
+                .direct(path, &request_id, direct, json!({"agent": agent}))
+                .await?
+            {
+                return Ok(reply);
+            }
+        }
+        let agent = self.agent(id).await?;
         probe_host_for(c, agent_machine(&agent)).await;
         retrying(|| {
             c.request_agent_message_with(
@@ -1271,11 +1424,18 @@ impl Api {
     }
 
     async fn stop(&self, id: &str, body: &Value) -> Result<Reply, ApiError> {
+        let request_id = self.request_id(body, &format!("stop:{id}"))?;
+        let path = format!("/v1/threads/{}/stop", segment(id));
+        if let Some(reply) = self
+            .direct(path, &request_id, json!({}), json!({"ok": true}))
+            .await?
+        {
+            return Ok(reply);
+        }
         let agent = self.agent(id).await?;
         if agent.state != "active" {
             return ok(json!({"ok": true}));
         }
-        let request_id = self.request_id(body, &format!("stop:{id}"))?;
         let c = &self.client;
         probe_host_for(c, agent_machine(&agent)).await;
         retrying(|| c.request_agent_stop(&request_id, id, &self.device, now_unix())).await?;
@@ -1361,18 +1521,28 @@ impl Api {
     /// Every top-level T3 thread running on every host
     /// (rocky-prism's `running_threads`), newest first.
     async fn threads(&self) -> Result<Reply, ApiError> {
-        let rows = self.client.list_running_threads(now_unix()).await?;
-        let favicons: std::collections::BTreeMap<String, String> = self
-            .client
-            .list_project_icons()
-            .await?
+        let live = self.live().await;
+        let mut rows = match self.client.list_running_threads(now_unix()).await {
+            Err(_) if live.is_some() => Vec::new(),
+            rows => rows?,
+        };
+        if let Some(live) = &live {
+            rows.retain(|r| !live.answered.contains(&r.host));
+            rows.extend(live.threads.iter().cloned());
+            rows.sort_by(|a, b| (b.created_at, &a.thread_id).cmp(&(a.created_at, &b.thread_id)));
+        }
+        let icons = match self.client.list_project_icons().await {
+            Err(_) if live.is_some() => Vec::new(),
+            icons => icons?,
+        };
+        let favicons: std::collections::BTreeMap<String, String> = icons
             .into_iter()
             .filter(|i| !i.data.is_empty())
             .map(|i| (i.project_id, i.revision))
             .collect();
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
-            let agent = self.client.get_agent(&r.thread_id).await?.is_some();
+            let agent = matches!(self.client.get_agent(&r.thread_id).await, Ok(Some(_)));
             let icon = serde_json::from_str::<Value>(&r.project_icon)
                 .ok()
                 .filter(Value::is_object)
@@ -1440,7 +1610,7 @@ impl Api {
     // --- Questions ---------------------------------------------------------
 
     async fn question_view(&self, q: &QuestionRow) -> Result<Value, ApiError> {
-        let agent = self.client.get_agent(&q.thread_id).await?;
+        let agent = self.client.get_agent(&q.thread_id).await.ok().flatten();
         let (mut environment, mut host, mut title) =
             (q.environment_id.clone(), q.host.clone(), q.title.clone());
         let mut agent_id = String::new();
@@ -1501,7 +1671,16 @@ impl Api {
 
     async fn questions(&self) -> Result<Reply, ApiError> {
         let mut out = Vec::new();
-        let mut open = self.client.list_open_questions().await?;
+        let live = self.live().await;
+        let mut open = match self.client.list_open_questions().await {
+            Err(_) if live.is_some() => Vec::new(),
+            open => open?,
+        };
+        if let Some(live) = &live {
+            let own = |q: &QuestionRow| q.client == rocky_prism::PRISM_QUESTION_CLIENT;
+            open.retain(|q| own(q) || !live.answered.contains(&q.host));
+            open.extend(live.questions.iter().cloned());
+        }
         open.sort_by_key(|q| (q.created_at, q.question_id.clone()));
         for q in &open {
             out.push(self.question_view(q).await?);
@@ -1509,10 +1688,38 @@ impl Api {
         ok(json!({"questions": out}))
     }
 
+    /// The thread that asks question `id`: the app's word, else the replica's.
+    async fn asking(&self, id: &str, body: &Value) -> Option<String> {
+        let named = str_field(body, "threadId");
+        if !named.is_empty() {
+            return Some(named);
+        }
+        let question = self.client.get_open_question(id).await.ok().flatten()?;
+        Some(question.thread_id).filter(|thread| !thread.is_empty())
+    }
+
     async fn answer_question(&self, id: &str, body: &Value) -> Result<Reply, ApiError> {
         let answers = body.get("answers").cloned().unwrap_or(Value::Null);
         if answers.as_object().is_none_or(Map::is_empty) {
             return Err(ApiError::invalid("answers is required."));
+        }
+        // Prism's own questions are the replica's; every other one is T3's.
+        if self.link.is_some() && !id.starts_with(rocky_prism::RELAUNCH_QUESTION_PREFIX) {
+            let request_id = self.request_id(body, &format!("answer:{id}:{answers}"))?;
+            if let Some(thread) = self.asking(id, body).await {
+                let path = format!(
+                    "/v1/threads/{}/questions/{}/answer",
+                    segment(&thread),
+                    segment(id)
+                );
+                let direct = json!({"answers": answers});
+                if let Some(reply) = self
+                    .direct(path, &request_id, direct, json!({"ok": true}))
+                    .await?
+                {
+                    return Ok(reply);
+                }
+            }
         }
         let Some(question) = self.client.get_open_question(id).await? else {
             return Err(ApiError::not_found());

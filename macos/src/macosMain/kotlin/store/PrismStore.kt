@@ -19,6 +19,7 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import at.quickme.prism.mac.ClientConfig
 import at.quickme.prism.mac.Config
 import at.quickme.prism.mac.Files
 import at.quickme.prism.mac.Notifications
@@ -157,6 +158,10 @@ class PrismStore(private val config: Config) {
         if (provisioning.isEmpty()) throw Problem("No Rocky provisioning in $provisioningFile.")
         Files.makePrivateDirectory(Files.replica)
         val replica = PrismReplica.openProvisioned(Files.replica, provisioning, peers, clusterMachine)
+        attempt {
+            val hosts = ClientConfig.load()
+            replica.useHosts(hosts.urls, Files.text(hosts.tokenFile)?.trim().orEmpty())
+        }?.let { log("no direct line to the hosts: $it") }
         this.replica = replica
         val client = replica.client(config.host, waitSeconds = 20)
         this.client = client

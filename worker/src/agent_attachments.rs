@@ -204,9 +204,7 @@ pub(crate) async fn hub_for_thread(state: &AppState, host: &str, client: &str) -
         return T3Hub::new(Arc::new(cfg), secrets).local_only(machine.clone());
     }
     let hub = T3Hub::new(Arc::clone(&state.cfg), Arc::clone(&state.secrets));
-    if let Ok(sessions) = state.client.list_t3_sessions().await {
-        hub.load_paired_sessions(&sessions);
-    }
+    hub.load_paired_sessions(&crate::thread_reach::paired_sessions(state).await);
     hub
 }
 
@@ -281,10 +279,27 @@ pub(crate) async fn upload(
         );
     };
 
-    let agent = match state.client.get_agent(&id).await {
-        Ok(Some(agent)) => agent,
-        Ok(None) => return error(StatusCode::NOT_FOUND, "Agent not found.", "not_found"),
-        Err(_) => {
+    let stored = tokio::time::timeout(
+        crate::thread_reach::STORAGE_WAIT,
+        state.client.get_agent(&id),
+    )
+    .await;
+    let agent = match (stored, &caller) {
+        (Ok(Ok(Some(agent))), _) => agent,
+        // An agent the replica hasn't taken yet, or a replica that refuses
+        // reads: T3 says where the thread is.
+        (_, Caller::Device(_)) => match crate::thread_reach::route(&state, &id).await {
+            Ok((route, _)) => rocky_prism::AgentRow {
+                thread_id: id.clone(),
+                host: route.host,
+                client: route.client,
+                environment_id: route.via,
+                ..Default::default()
+            },
+            Err(why) => return why.into_response(),
+        },
+        (Ok(Ok(None)), _) => return error(StatusCode::NOT_FOUND, "Agent not found.", "not_found"),
+        _ => {
             return error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "The worker can't read its replica.",

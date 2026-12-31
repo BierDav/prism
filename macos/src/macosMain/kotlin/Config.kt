@@ -1,8 +1,11 @@
 package at.quickme.prism.mac
 
 import at.quickme.prism.mac.ferry.FerryConfig
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+
+private val json = Json { ignoreUnknownKeys = true }
 
 /**
  * Settings from fleet (traits/prism/services/prism.nix). Keys that this version doesn't know are
@@ -27,8 +30,6 @@ data class Config(
     val ferry: FerryConfig? = null,
 ) {
     companion object {
-        private val json = Json { ignoreUnknownKeys = true }
-
         fun load(path: String): Config = json.decodeFromString(Files.text(path) ?: throw Problem("cannot read $path"))
     }
 }
@@ -41,3 +42,16 @@ data class Config(
  */
 @Serializable
 data class RockyConfig(val provisioningFile: String, val peers: List<String>, val clusterMachine: String? = null)
+
+/**
+ * This Mac's settings of the `prism` CLI, which fleet writes: the Prism hosts it reaches over NetBird
+ * and its token there. The app sends its T3 requests to them.
+ */
+@Serializable
+data class ClientConfig(val urls: List<String> = emptyList(), @SerialName("token_file") val tokenFile: String = "") {
+    companion object {
+        private const val PATH = "/etc/prism/client.json"
+
+        fun load(): ClientConfig = Files.text(PATH)?.let { json.decodeFromString(it) } ?: ClientConfig()
+    }
+}

@@ -33,10 +33,12 @@ pub struct Placed {
 /// its apps. Any T3 with the project can say, so when the one the project
 /// was picked on is off, another that has a project of that name is asked.
 /// With no answer the agent starts where its project is, as picked.
+#[allow(clippy::too_many_arguments)]
 pub async fn pick_machine(
     client: &PrismClient,
     cfg: &Config,
     t3: &T3Hub,
+    catalog: &[ProjectRow],
     project_id: &str,
     request: &str,
     model: Option<&Value>,
@@ -50,7 +52,6 @@ pub async fn pick_machine(
             } else {
                 host
             };
-            let catalog = client.list_projects().await.unwrap_or_default();
             let name = catalog.iter().find(|p| p.project_id == project_id);
             let same = catalog.iter().filter(|p| {
                 p.project_id != project_id && name.is_some_and(|named| named.name == p.name)

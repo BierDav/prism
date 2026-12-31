@@ -60,6 +60,8 @@ pub struct AppState {
     pub local_t3: Option<(String, crate::host::HostT3)>,
     /// Per-caller rate limiter for `POST /v1/agents/{id}/attachments`.
     pub attachment_limiter: crate::agent_attachments::AttachmentRateLimiter,
+    pub(crate) device_requests: Arc<crate::device_api::DeviceRequests>,
+    pub(crate) live_threads: Arc<crate::live_threads::LiveThreads>,
 }
 
 pub type PeerHttp = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -85,6 +87,8 @@ impl AppState {
             metrics: None,
             local_t3: None,
             attachment_limiter: crate::agent_attachments::AttachmentRateLimiter::default(),
+            device_requests: Default::default(),
+            live_threads: Default::default(),
         }
     }
 
@@ -376,6 +380,36 @@ pub fn api_routes(state: AppState) -> Router {
             Permission::TelemetryWrite,
             post(crate::telemetry::post_write)
                 .layer(DefaultBodyLimit::max(crate::telemetry::MAX_BODY + 1)),
+        )
+        .route(
+            "/v1/threads/start",
+            Permission::Mcp,
+            post(crate::device_api::start_agent).layer(DefaultBodyLimit::max(64 << 10)),
+        )
+        .route(
+            "/v1/threads/live",
+            Permission::Mcp,
+            get(crate::live_threads::get_live),
+        )
+        .route(
+            "/v1/threads/{id}/activity",
+            Permission::Mcp,
+            get(crate::live_threads::get_activity),
+        )
+        .route(
+            "/v1/threads/{id}/messages",
+            Permission::Mcp,
+            post(crate::device_api::send_message).layer(DefaultBodyLimit::max(64 << 10)),
+        )
+        .route(
+            "/v1/threads/{id}/stop",
+            Permission::Mcp,
+            post(crate::device_api::stop_agent).layer(DefaultBodyLimit::max(4 << 10)),
+        )
+        .route(
+            "/v1/threads/{id}/questions/{question}/answer",
+            Permission::Mcp,
+            post(crate::device_api::answer_question).layer(DefaultBodyLimit::max(64 << 10)),
         )
         .route(
             "/v1/agents/{id}/attachments",

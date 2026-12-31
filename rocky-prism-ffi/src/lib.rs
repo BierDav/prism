@@ -18,6 +18,7 @@ use rocky_prism::space_threads::SpaceThreadView;
 use rocky_prism::spaces::SpaceRow;
 use rocky_prism::{PrismClient, PrismError};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
@@ -27,6 +28,7 @@ use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
 mod api;
+mod link;
 
 pub use api::{ApiRequest, ApiResponse};
 
@@ -183,6 +185,7 @@ fn space_overview_json(space: &SpaceRow, threads: &[SpaceThreadView]) -> serde_j
 /// [`device_attachment`]). Without it the replica stays local.
 #[uniffi::export]
 pub async fn open_replica(directory: String, dial: bool) -> Result<Arc<Replica>, ReplicaError> {
+    let outbox = outbox_of(&directory);
     on_runtime(async move {
         let attachment = match dial {
             true => Some(device_attachment().await?),
@@ -204,9 +207,17 @@ pub async fn open_replica(directory: String, dial: bool) -> Result<Arc<Replica>,
             client: RwLock::new(Some(Arc::new(client))),
             attachment,
             peer_sync: std::sync::Mutex::new(None),
+            outbox,
+            link: std::sync::Mutex::new(None),
         }))
     })
     .await
+}
+
+/// Where the requests to the hosts wait: beside the replica, not in it, so
+/// they survive a replica that is made anew.
+fn outbox_of(directory: &str) -> PathBuf {
+    PathBuf::from(format!("{}.outbox", directory.trim_end_matches('/')))
 }
 
 /// A phone's or a Mac's network: it only dials, the hosts' `tcp://` contacts
@@ -234,6 +245,7 @@ pub async fn open_provisioned_replica(
     provisioning: String,
     peers: Vec<String>,
 ) -> Result<Arc<Replica>, ReplicaError> {
+    let outbox = outbox_of(&directory);
     on_runtime(async move {
         let attachment = device_attachment().await?;
         let network = rocky_sdk::Network::Borrowed(attachment.transport());
@@ -258,6 +270,8 @@ pub async fn open_provisioned_replica(
                     client: RwLock::new(Some(client)),
                     attachment: Some(attachment),
                     peer_sync: std::sync::Mutex::new(Some(peer_sync)),
+                    outbox,
+                    link: std::sync::Mutex::new(None),
                 }))
             }
             Err(err) => {
@@ -275,10 +289,14 @@ pub struct Replica {
     client: RwLock<Option<Arc<PrismClient>>>,
     attachment: Option<rocky_tcp::Attachment>,
     peer_sync: std::sync::Mutex<Option<JoinHandle<()>>>,
+    outbox: PathBuf,
+    /// The direct line to the hosts, and the task that sends what waits.
+    link: std::sync::Mutex<Option<(Arc<link::HostLink>, JoinHandle<()>)>>,
 }
 
 impl Drop for Replica {
     fn drop(&mut self) {
+        self.set_link(None);
         if let Some(handle) = self
             .peer_sync
             .lock()
@@ -291,6 +309,24 @@ impl Drop for Replica {
 }
 
 impl Replica {
+    fn set_link(&self, link: Option<(Arc<link::HostLink>, JoinHandle<()>)>) {
+        let mut current = self
+            .link
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, sender)) = std::mem::replace(&mut *current, link) {
+            sender.abort();
+        }
+    }
+
+    fn link(&self) -> Option<Arc<link::HostLink>> {
+        self.link
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(link, _)| Arc::clone(link))
+    }
+
     async fn client(&self) -> Result<Arc<PrismClient>, ReplicaError> {
         self.client.read().await.clone().ok_or(ReplicaError::Closed)
     }
@@ -324,11 +360,37 @@ impl Replica {
 
 #[uniffi::export]
 impl Replica {
+    /// Has the Prism hosts at `hosts` (origins, the preferred one first) run
+    /// this device's T3 requests over HTTP, with its `token`; `ca` is the
+    /// PEM certificate their TLS is checked against (empty: the public
+    /// ones). Until then, and without hosts or a token, requests go through
+    /// the replica. What waited since the last time goes out now.
+    pub async fn use_hosts(
+        &self,
+        hosts: Vec<String>,
+        token: String,
+        ca: String,
+    ) -> Result<(), ReplicaError> {
+        if token.trim().is_empty() || hosts.iter().all(|h| h.trim().is_empty()) {
+            self.set_link(None);
+            return Ok(());
+        }
+        let token = token.trim().to_string();
+        let link = Arc::new(link::HostLink::new(hosts, token, &ca, self.outbox.clone())?);
+        let running = Arc::clone(&link);
+        let sender = RUNTIME.spawn(async move {
+            tokio::join!(Arc::clone(&running).run(), running.follow());
+        });
+        self.set_link(Some((link, sender)));
+        Ok(())
+    }
+
     /// Closes the database and the network. Calls still running finish first
     /// (up to five seconds); calls after this fail with `Closed`. (Not
     /// `close`: the Kotlin object's `close()` is AutoCloseable's, which frees
     /// the handle.)
     pub async fn shutdown(&self) -> Result<(), ReplicaError> {
+        self.set_link(None);
         if let Some(handle) = self
             .peer_sync
             .lock()
@@ -396,7 +458,8 @@ impl Replica {
                 };
             }
         };
-        on_runtime(async move { Ok(api::call(client, request).await) })
+        let link = self.link();
+        on_runtime(async move { Ok(api::call(client, link, request).await) })
             .await
             .unwrap_or_else(|err| ApiResponse {
                 status: 503,
@@ -406,23 +469,38 @@ impl Replica {
     }
 
     /// Watches the replica for changes to `tables` (every table when null),
-    /// whether this device wrote them or they arrived by sync.
+    /// whether this device wrote them or they arrived by sync. What a host
+    /// says T3 runs now counts as a change of the tables that hold the same.
     pub async fn changes(&self, tables: Option<Vec<String>>) -> Result<Arc<Changes>, ReplicaError> {
         let client = self.client().await?;
+        let watched: Vec<String> = LIVE_TABLES
+            .iter()
+            .map(|t| t.to_string())
+            .filter(|t| tables.as_ref().is_none_or(|tables| tables.contains(t)))
+            .collect();
+        let live = self
+            .link()
+            .filter(|_| !watched.is_empty())
+            .map(|link| (link.changes(), watched));
         on_runtime(async move {
             let events = client.observe(tables).await?;
             Ok(Arc::new(Changes {
-                events: Arc::new(tokio::sync::Mutex::new(events)),
+                events: Arc::new(tokio::sync::Mutex::new((events, live))),
             }))
         })
         .await
     }
 }
 
+/// The tables whose rows the hosts' live threads stand in for (`api.rs`).
+const LIVE_TABLES: [&str; 3] = ["running_threads", "questions", "agents"];
+
+type Live = Option<(tokio::sync::watch::Receiver<u64>, Vec<String>)>;
+
 /// A stream of the replica's changes (`Replica.changes`).
 #[derive(uniffi::Object)]
 pub struct Changes {
-    events: Arc<tokio::sync::Mutex<rocky_sdk::TableEvents>>,
+    events: Arc<tokio::sync::Mutex<(rocky_sdk::TableEvents, Live)>>,
 }
 
 #[uniffi::export]
@@ -432,13 +510,24 @@ impl Changes {
     pub async fn next(&self) -> Result<Vec<String>, ReplicaError> {
         let events = Arc::clone(&self.events);
         on_runtime(async move {
-            let change = events
-                .lock()
-                .await
-                .next()
-                .await
-                .map_err(|err| ReplicaError::Storage(err.to_string()))?;
-            Ok(change.tables)
+            let mut events = events.lock().await;
+            let (stored, live) = &mut *events;
+            let live = async {
+                if let Some((changed, tables)) = live
+                    && changed.changed().await.is_ok()
+                {
+                    return tables.clone();
+                }
+                // No direct line, or it was closed: only the replica changes.
+                std::future::pending().await
+            };
+            tokio::select! {
+                change = stored.next() => match change {
+                    Ok(change) => Ok(change.tables),
+                    Err(err) => Err(ReplicaError::Storage(err.to_string())),
+                },
+                tables = live => Ok(tables),
+            }
         })
         .await
     }

@@ -30,7 +30,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A thread T3 lists as active: running, about to, or waiting for an answer.
-const ACTIVE_STATUSES: [&str; 5] = ["preparing", "queued", "starting", "running", "waiting"];
+pub(crate) const ACTIVE_STATUSES: [&str; 5] =
+    ["preparing", "queued", "starting", "running", "waiting"];
 /// How a turn that is worth telling about ends.
 const ENDED_STATUSES: [&str; 3] = ["idle", "completed", "failed"];
 /// How many of the threads that ended last a scan looks at for turns it never
@@ -75,12 +76,19 @@ pub struct ListedThread {
     #[serde(default)]
     pub delegated_from: Option<Value>,
     #[serde(default, deserialize_with = "null_default")]
+    pub waiting_for_input: bool,
+    #[serde(default, deserialize_with = "null_default")]
     pub updated_at: String,
     #[serde(default, deserialize_with = "null_default")]
     pub created_at: String,
 }
 
 impl ListedThread {
+    /// It asks the owner something, as far as its T3 says.
+    pub(crate) fn asks(&self) -> bool {
+        self.waiting_for_input || self.status == "waiting"
+    }
+
     /// A thread of its own, which the owner started or an agent made as a
     /// new top-level thread, not a subagent or delegated work.
     pub(crate) fn top_level(&self) -> bool {
@@ -108,7 +116,7 @@ pub struct SourceThreads {
 }
 
 impl SourceThreads {
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         format!("{}\x00{}", self.client, self.via)
     }
 
@@ -534,10 +542,10 @@ pub(crate) struct ProjectInfo {
 }
 
 /// A T3's projects, per T3 project ID.
-type ProjectNames = BTreeMap<String, ProjectInfo>;
+pub(crate) type ProjectNames = BTreeMap<String, ProjectInfo>;
 
 /// [`ProjectNames`] of `src`'s T3; None when it doesn't answer.
-async fn project_names(t3: &T3Hub, src: &SourceThreads) -> Option<ProjectNames> {
+pub(crate) async fn project_names(t3: &T3Hub, src: &SourceThreads) -> Option<ProjectNames> {
     let mut out = ProjectNames::new();
     let mut cursor: Option<u64> = None;
     for _ in 0..10 {

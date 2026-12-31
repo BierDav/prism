@@ -88,6 +88,7 @@ pub fn host_state(
     let event_key = crate::auth::secret_from("PRISM_EVENT_KEY", &env).map(String::into_bytes);
     let mut state = AppState::new(client, event_key);
     state.host_token = host_token(machine, &env);
+    state.secrets = crate::auth::configured_secrets(&cfg, true);
     state
         .with_node(machine)
         .with_alerts_token(crate::auth::secret_from("PRISM_ALERTS_TOKEN", &env))
