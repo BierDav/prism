@@ -19,9 +19,9 @@ and `kubectl logs` either way.
 ## From a chat to its model requests
 
 The phone names the chat in each model request (`X-Conversation-Id`,
-`CHAT_HEADER` in `assistant/Harness.kt`), and the AI gateway's record of the
-request has it as `session_id`. So one ID finds the chat, its lines in Sentry
-and its requests:
+`CHAT_HEADER` in `assistant/LiveConversationProtocol.kt`), and the AI gateway's
+record of the request has it as `session_id`. So one ID finds the chat, its
+lines in Sentry and its requests:
 
 ```sql
 SELECT received_at, endpoint, model, status_code

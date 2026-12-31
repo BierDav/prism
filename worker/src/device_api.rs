@@ -372,7 +372,11 @@ async fn start(state: &AppState, by: String, body: StartBody) -> Answer {
             let launch = match plan(state, &hub, &entry.request, now).await {
                 Ok(launch) => launch,
                 Err(LaunchError::Failed(err)) => return Err(refuse(&file, entry, &err)),
-                Err(err) => return Err(Failure::not_started(err.to_string())),
+                Err(err) => {
+                    return Err(Failure::not_started(format!(
+                        "T3 couldn't plan the thread ({err}). Try again."
+                    )));
+                }
             };
             entry.launch = Some(launch.clone());
             write_first(&file, &entry)?;

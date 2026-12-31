@@ -82,9 +82,6 @@ data class Gateway(
     val chat: String = "",
 )
 
-/** Names a model request's chat to the gateway, whose record of the request keeps it (docs/logs.md). */
-const val CHAT_HEADER = "X-Conversation-Id"
-
 fun chatHeader(chat: String?): Map<String, String> = if (chat.isNullOrEmpty()) emptyMap() else mapOf(CHAT_HEADER to chat)
 
 /**

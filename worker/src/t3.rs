@@ -199,6 +199,7 @@ impl T3Error {
     /// This failure for the log: T3's messages may quote what it was asked.
     pub fn for_log(&self) -> String {
         match self {
+            Self::Tool { code, .. } if code.is_empty() => "T3's tool failed".into(),
             Self::Tool { code, .. } => format!("T3 refused it ({code})"),
             Self::Other(_) => "no usable answer".into(),
             err => err.to_string(),

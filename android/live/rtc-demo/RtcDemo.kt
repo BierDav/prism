@@ -80,7 +80,7 @@ class RtcDemo : Activity() {
             onGap = { gap, ended -> say(if (ended == null) "voice broke up: $gap" else "voice of the session: gaps=$ended $gap") },
         )
         return try {
-            rtc.connect(url, key, LiveConversationProtocol.liveSession(
+            rtc.connect(url, key, "rtc-demo", LiveConversationProtocol.liveSession(
                 "You are a test. Answer what you are asked in a few words.", emptyList()))
             val open = SystemClock.elapsedRealtime() - tap
             say("$asset: open $open ms after the tap")
