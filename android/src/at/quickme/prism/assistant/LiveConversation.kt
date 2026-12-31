@@ -292,9 +292,9 @@ internal class LiveConversation(
     private var waiting: Job? = null
     /**
      * Leaves only the owner's voice in what Live hears, from whichever
-     * recorder runs; null: not set up on this phone, or switched off.
+     * recorder runs; null: not set up on this phone, or switched off. From [start] on.
      */
-    private val voiceFilter = LiveVoiceFilter.open(context)
+    private var voiceFilter: LiveVoiceFilter? = null
     /** How much later than the microphone Live hears the owner. */
     private val filterDelayMs get() = if (voiceFilter?.filter?.works == true) VoiceFilter.DELAY_MS.toLong() else 0L
     /** Gemini Live's sounds (Earcons.kt). */
@@ -582,6 +582,7 @@ internal class LiveConversation(
     fun start(instructions: String, history: () -> List<Pair<String, String>>, saved: LiveSaved?, startMuted: Boolean) {
         // Ended before it began (a phone call is on): it said so already.
         if (ended) return
+        voiceFilter = LiveVoiceFilter.open(context)
         // Live's sound goes with what the owner sees: the field turned Live
         // with the tap, so its sound plays now, not once the session is up.
         // (end() plays the end, as the field turns back.)
@@ -1524,6 +1525,8 @@ internal class LiveConversation(
      * as soon as it has heard so (LiveRtc.record).
      */
     private fun stopListening() {
+        // The last words before the mute may have come out of the filter only since.
+        if (filterDelayMs > 0) midTurn = midTurn || backlog.owesWords()
         rtc?.mute(midTurn)
         recording?.cancel()
         stopHearing()
@@ -1575,7 +1578,7 @@ internal class LiveConversation(
                                     // gpt-realtime answers one alone ([sendBacklog]).
                                     val loud = pcmRms(frame, count)
                                     voiceFilter?.filter?.apply(frame, count)
-                                    backlog.add(frame, count, chime = onlyChime(frameStartedAt - filterDelayMs))
+                                    backlog.add(frame, count, chime = onlyChime(frameStartedAt))
                                     if ((!ready || rtc == null) && !muted) {
                                         audioLevel = loud
                                         level = (audioLevel / 32768f * 5f).coerceIn(0f, 1f)
@@ -1603,7 +1606,13 @@ internal class LiveConversation(
      * Whether the microphone may hear only Prism's own sound then (Live's
      * start, a mute or an unmute), with nothing the owner said waiting before it.
      */
-    private fun onlyChime(at: Long) = earcons.mayBeLoud(at) && !muteChimeOverWords && backlog.wordless()
+    private fun onlyChime(frameStartedAt: Long): Boolean {
+        val delay = filterDelayMs
+        val at = frameStartedAt - delay
+        // The filter still gives out what was said before the sound.
+        if (delay > 0 && at < muteChimeAt) return false
+        return earcons.mayBeLoud(at) && !muteChimeOverWords && backlog.wordless()
+    }
 
     /** The session is lost: what it may not have heard waits for the next one. */
     private fun unheard() {
@@ -2387,7 +2396,7 @@ internal class LiveConversation(
                                         val micLevel = if (frames.isEmpty() || muted) 0f else rms
                                         level = (micLevel / 32768f * 5f).coerceIn(0f, 1f)
                                         if (phase != Phase.Speaking) audioLevel = micLevel
-                                        val chime = frames.isNotEmpty() && onlyChime(frameStartedAt - filterDelayMs)
+                                        val chime = frames.isNotEmpty() && onlyChime(frameStartedAt)
                                         val filter = voiceFilter?.filter?.takeIf { it.works }
                                         for (heard in frames.ifEmpty { listOf(silence) }) {
                                             val samples = pcmShorts(heard, count)

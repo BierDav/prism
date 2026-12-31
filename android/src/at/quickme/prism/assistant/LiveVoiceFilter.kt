@@ -17,19 +17,22 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /** One conversation's [filter]; [close] once nothing records any more. */
 internal class LiveVoiceFilter private constructor(private val file: File) : AutoCloseable {
-    private val work = Executors.newSingleThreadExecutor {
+    // Closed, it drops what still comes.
+    private val work = ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, LinkedBlockingQueue(), {
         Thread({ Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO); it.run() }, "live-voice-filter")
-    }
+    }, ThreadPoolExecutor.DiscardPolicy())
     // [work] only.
     private var network: Network? = null
 
     val filter = VoiceFilter(object : VoiceNetwork {
         override fun run(wav: FloatArray): FloatArray = checkNotNull(network) { "not loaded" }.run(wav)
-    }, { task -> if (!work.isShutdown) work.execute(task) }) { why -> Log.w(TAG, "Live hears the microphone without the voice filter: $why") }
+    }, work::execute) { why -> Log.w(TAG, "Live hears the microphone without the voice filter: $why") }
 
     init {
         // Loading takes longer than one step: ahead of the first.
@@ -44,7 +47,6 @@ internal class LiveVoiceFilter private constructor(private val file: File) : Aut
     }
 
     override fun close() {
-        if (work.isShutdown) return
         work.execute { network?.close(); network = null }
         work.shutdown()
     }
