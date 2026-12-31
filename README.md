@@ -238,8 +238,8 @@ overlay stays: it follows the agent live,
 its words and steps, from its T3 thread (`AssistConversation.kt`,
 `GET /v1/agents/{id}/activity`), and what you send next goes to the same
 thread (`POST /v1/agents/{id}/messages`); + starts a new request. The
-assistant's conversations are kept in Prism's replica (`assistant_*`
-tables, so on every device and across reinstalls). Above the panel (or
+assistant's conversations are files on the phone with a copy in ClickHouse,
+which survives a reinstall ([docs/chats.md](docs/chats.md)). Above the panel (or
 the card) a strip shows every chat in use within a day, or whose T3 thread
 still works, as one Material Symbols icon and one word, the newest at the
 right, where the right thumb is (`assistant/RecentChats.kt`, ADR 0016; hold

@@ -1,4 +1,4 @@
-// The assistant's conversations as Rocky stores them (assistant/core/Conversations.kt):
+// The assistant's conversations as the phone stores them (assistant/core/Conversations.kt):
 // a transcript to rows and back, rows that always fit, titles, and the
 // history's messages fitted.
 //

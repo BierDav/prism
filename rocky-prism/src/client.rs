@@ -190,8 +190,6 @@ pub struct PrismClient {
     pub(crate) alerts_lock: tokio::sync::Mutex<()>,
     /// Serialises this process's machine event reports (`record_host_event`).
     pub(crate) events_lock: tokio::sync::Mutex<()>,
-    /// Serialises this process's writes of assistant conversations.
-    pub(crate) assistant_lock: tokio::sync::Mutex<()>,
     /// Serialises this process's memory writes (memories.rs), so the version
     /// a write checks is still the current one when it writes.
     pub(crate) memories_lock: tokio::sync::Mutex<()>,
@@ -601,7 +599,6 @@ impl PrismClient {
             db: Arc::new(crate::replica::Replica::new(db)),
             alerts_lock: tokio::sync::Mutex::new(()),
             events_lock: tokio::sync::Mutex::new(()),
-            assistant_lock: tokio::sync::Mutex::new(()),
             memories_lock: tokio::sync::Mutex::new(()),
             liveness: std::sync::Mutex::default(),
             launching: std::sync::Mutex::default(),

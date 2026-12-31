@@ -1,4 +1,4 @@
-// A conversation as Rocky stores it (rocky-prism/src/assistant.rs): one row
+// A conversation as the phone stores it (ChatFiles.kt): one row
 // per transcript entry and one per message of the model's history, each the
 // JSON the app reads back, at most ROW_BYTES. Images and files never get
 // here: an entry names what was attached, and the harness replaces them in
@@ -20,7 +20,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
 object Conversations {
-    /** The most one row's JSON holds, in UTF-8 bytes (rocky-prism's ASSISTANT_MAX_BODY_BYTES). */
+    /** The most one row's JSON holds, in UTF-8 bytes. */
     const val ROW_BYTES = 16 * 1024
 
     /** What a cut text ends with. */
