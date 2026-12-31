@@ -17,6 +17,7 @@ import android.app.assist.AssistStructure
 import at.quickme.prism.assistant.LiveCall
 import at.quickme.prism.assistant.ScreenPrivacy
 import at.quickme.prism.assistant.core.FullScreenGuard
+import at.quickme.prism.assistant.core.PowerHold
 import at.quickme.prism.assistant.core.ScreenContext
 import at.quickme.prism.watch.Watch
 import at.quickme.prism.watch.WatchAssistActivity
@@ -35,7 +36,7 @@ private const val FROM_LIVE = "at.quickme.prism.FROM_LIVE"
 
 /**
  * The overlay, already open, is asked to listen (again): "Sarah" said, the
- * power button held, the buds held. [chimed]: something else sounded the
+ * buds held. [chimed]: something else sounded the
  * mic opening (the buds). [from]: where in the wake word's shared recording
  * the dictation starts (core/MicShare.kt), null for now.
  */
@@ -192,7 +193,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     var fromWake = false
         private set
 
-    /** The power button was held: the overlay opens without listening. Held again over it, it listens ([relisten]). */
+    /** The power button was held: the overlay opens without listening. Held again over it, it mutes or unmutes Live ([PowerHold]). */
     var fromPower = false
         private set
 
@@ -202,7 +203,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
 
     /**
      * This invocation came while the overlay was open and in front (the
-     * power button held again): the overlay listens, and the screen it was
+     * power button held again): the screen it was
      * opened over stays its context; Android's new assist data and
      * screenshot would be of the overlay itself.
      */
@@ -346,10 +347,21 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
             visibleOverlay.close()
             return
         }
-        // Invoked again over the open overlay (the power button, the buds):
-        // it listens, as the mic button would have it.
-        val open = shownOverlay()
-        if (reinvoked && open != null) {
+        val open = shownOverlay().takeIf { reinvoked }
+        val power = invocation == INVOCATION_TYPE_POWER_BUTTON_LONG_PRESS
+        if (power) {
+            val live = LiveCall.current
+            when (PowerHold.of(shown = open != null, live = live != null, paused = live?.away != null)) {
+                PowerHold.SHOW -> Unit
+                PowerHold.TOGGLE_MUTE -> {
+                    live?.toggleMute()
+                    return
+                }
+                PowerHold.NOTHING -> return
+            }
+        }
+        // Invoked again over the open overlay (the buds): it listens, as the mic button would have it.
+        if (open != null) {
             if (args?.getBoolean(FROM_LIVE) == true) open.expand()
             else open.relisten(Relisten(chimed = args?.getBoolean(FROM_BUDS) == true, from = null))
             return
@@ -360,7 +372,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         fromWake = args?.getBoolean(FROM_WAKE) == true
         wakeFrom = args?.takeIf { fromWake && it.containsKey(WAKE_FROM) }?.getLong(WAKE_FROM)
         fromLive = args?.getBoolean(FROM_LIVE) == true
-        fromPower = invocation == INVOCATION_TYPE_POWER_BUTTON_LONG_PRESS
+        fromPower = power
         // The owner may talk as they press: what they say from now on is kept
         // for the dictation while the overlay opens (PressMic.kt). After
         // "Sarah" the dictation starts where the word ended instead. Not

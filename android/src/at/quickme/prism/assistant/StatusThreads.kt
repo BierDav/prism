@@ -1,5 +1,5 @@
-// The T3 threads whose live status each assistant chat shows (ADR 0007),
-// kept in the app's preferences across restarts (core/StatusThreads.kt's
+// The T3 threads whose live status the assistant's chats show (ADR 0007, and
+// ADR 0015 for how long the overlay goes on with them), kept in the app's preferences across restarts (core/StatusThreads.kt's
 // index) and readable as Compose state, so the chat's status pager follows
 // an attach or a dismissal at once. A deleted chat's go with it.
 
@@ -7,12 +7,16 @@ package at.quickme.prism.assistant
 
 import android.content.Context
 import androidx.compose.runtime.mutableIntStateOf
+import at.quickme.prism.assistant.core.Standing
 import at.quickme.prism.assistant.core.StatusThread
 import at.quickme.prism.assistant.core.StatusThreadIndex
 
 object StatusThreads {
     private const val PREFS = "assistant_status_threads"
-    private const val KEY = "chats"
+    private const val KEY = "followed"
+
+    /** Where versions before ADR 0015 kept it. */
+    private const val OLD_KEY = "chats"
 
     /** What older versions kept of the chats handed to a thread (ThreadChats): nothing reads it any more. */
     private const val RETIRED_PREFS = "assistant_threads"
@@ -27,14 +31,37 @@ object StatusThreads {
         return synchronized(this) { read(c).of(conversationId) }
     }
 
+    /** The threads the overlay follows on chat [conversationId]: its own and the other chats' that still matter. */
+    fun followed(c: Context, conversationId: String): List<StatusThread> {
+        changed.intValue
+        return synchronized(this) { read(c).followed(conversationId, System.currentTimeMillis() / 1000) }
+    }
+
+    /** Thread [id] was [read] while a screen shows it: how it stands, from how it stood; null: nothing new. */
+    fun note(c: Context, id: String, read: (Standing) -> Standing?) {
+        change(c) { it.note(id, System.currentTimeMillis() / 1000, read) }
+    }
+
+    /** T3 did [action] to thread [id] at the owner's word (organize_thread): what they put away goes from the chats at once. */
+    fun organized(c: Context, id: String, action: String) {
+        val standing = when (action) {
+            "settle", "archive" -> Standing.GONE
+            "snooze" -> Standing.SNOOZED
+            // The next read says how it stands.
+            "unsnooze", "unsettle", "unarchive" -> Standing.NEW
+            else -> return
+        }
+        note(c, id) { standing }
+    }
+
     /** Shows thread [id]'s ([title]'s) status in chat [conversationId]. Returns false when it was there already. */
     fun attach(c: Context, conversationId: String, id: String, title: String = ""): Boolean {
         if (ConversationStore.isDeleted(c, conversationId)) return false
         return change(c) { it.attach(conversationId, id, title) }
     }
 
-    /** No longer shows thread [id]'s status in chat [conversationId]. Returns false when it wasn't there. */
-    fun detach(c: Context, conversationId: String, id: String): Boolean = change(c) { it.detach(conversationId, id) }
+    /** No longer shows thread [id]'s status, in any chat. Returns false when none did. */
+    fun dismiss(c: Context, id: String): Boolean = change(c) { it.dismiss(id) }
 
     /** Chat [conversationId] was deleted. */
     fun forget(c: Context, conversationId: String) {
@@ -44,7 +71,7 @@ object StatusThreads {
     private fun change(c: Context, edit: (StatusThreadIndex) -> Boolean): Boolean {
         val done = synchronized(this) {
             val index = read(c)
-            edit(index).also { if (it) prefs(c).edit().putString(KEY, index.encode()).apply() }
+            edit(index).also { if (it) prefs(c).edit().putString(KEY, index.encode()).remove(OLD_KEY).apply() }
         }
         if (done) changed.intValue++
         return done
@@ -52,7 +79,9 @@ object StatusThreads {
 
     private fun read(c: Context): StatusThreadIndex = cached ?: run {
         c.applicationContext.getSharedPreferences(RETIRED_PREFS, Context.MODE_PRIVATE).edit().clear().apply()
-        StatusThreadIndex.decode(prefs(c).getString(KEY, null)).also { cached = it }
+        val prefs = prefs(c)
+        (if (prefs.contains(KEY)) StatusThreadIndex.decode(prefs.getString(KEY, null)) else StatusThreadIndex.upgrade(prefs.getString(OLD_KEY, null)))
+            .also { cached = it }
     }
 
     private fun prefs(c: Context) = c.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

@@ -41,6 +41,8 @@ object ThreadStatus {
         WAITING("Waiting for you"),
         DONE("Done"),
         FAILED("Failed"),
+        /** It asks or failed, as it was last read. */
+        ATTENTION("Needs you"),
         /** Neither Prism's agents nor T3's scans know it, after a while of asking. */
         MISSING("Not found"),
     }
@@ -71,6 +73,17 @@ object ThreadStatus {
             else -> ThreadLines.label(latest)
         }
         return Fallback(state(agent, asking), name, line)
+    }
+
+    /** The fallback until the first read of a thread that was read before, or while it can't be read: how it stood then. */
+    fun last(standing: Standing, title: String): Fallback? {
+        val state = when (standing) {
+            Standing.NEW -> return null
+            Standing.ATTENTION -> State.ATTENTION
+            Standing.WORKING -> State.WORKING
+            else -> State.DONE
+        }
+        return Fallback(state, title.trim().ifEmpty { "T3 thread" }, "")
     }
 
     /**

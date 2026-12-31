@@ -123,6 +123,11 @@ answered with "Starting Live." isn't in what the session gets of the chat
 (`core/LiveMode.kt`). One that the assistant answered, or that was dropped, is;
 if the session takes it up, `live_mode` tells it that Live is on already.
 
+Holding the power button over the open overlay mutes or unmutes Live too
+(`PowerHold` in `core/LiveMode.kt`). With the overlay hidden the hold only
+shows it. It does nothing without Live, or while Live is paused for a call or
+media.
+
 You can mute and unmute the microphone in words too: "Mute the microphone",
 "Mute Live". Level 1 leaves that to the assistant, which calls
 `set_microphone_mute` (`LiveCall.askMute`), as do Live's tasks and

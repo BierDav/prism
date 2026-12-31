@@ -2,6 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-12-21
+- **Changed by:** [ADR 0015](0015-the-overlay-follows-threads-across-chats.md): the overlay shows the attached threads of every chat
 - **Supersedes:** the one-way hand-off of an assistant chat to a T3 thread (the chat becoming the thread's chat)
 
 ## Context

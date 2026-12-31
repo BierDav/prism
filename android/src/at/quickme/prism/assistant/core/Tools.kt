@@ -46,6 +46,9 @@ object Tools {
     const val START_T3 = "start_t3_agent"
     const val ESCALATE_T3 = "escalate_to_t3"
     const val SHOW_STATUS = "show_thread_status"
+    const val ORGANIZE_THREAD = "organize_thread"
+    const val RENAME_THREAD = "rename_thread"
+    const val STOP_THREAD = "stop_thread"
     const val LIVE_MODE = "live_mode"
     const val MIC_MUTE = "set_microphone_mute"
     const val PRISM_RUN = "prism_run"
@@ -167,6 +170,9 @@ object Tools {
         "read_thread" to "Reading the T3 thread",
         "send_message" to "Sending to the T3 thread",
         "retry_thread" to "Retrying the T3 thread",
+        ORGANIZE_THREAD to "Organizing the T3 thread",
+        RENAME_THREAD to "Renaming the T3 thread",
+        STOP_THREAD to "Stopping the T3 thread",
         "watch_thread" to "Watching the T3 thread",
         "watch_all_threads" to "Setting updates for all threads",
         "list_watches" to "Looking at what is watched",

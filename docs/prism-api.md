@@ -81,6 +81,7 @@ host's machine token:
 | `POST /v1/threads/start` | Starts the thread in T3 and answers with its agent |
 | `POST /v1/threads/{id}/messages` | Sends the message, to where the thread is now |
 | `POST /v1/threads/{id}/stop` | Stops the thread's run, if it has one |
+| `POST /v1/threads/{id}/organize` | Snoozes, settles, pins, archives, renames the thread or marks it unread ("Organize a thread" below) |
 | `POST /v1/threads/{id}/questions/{question}/answer` | Answers the thread's question |
 | `GET /v1/threads/{id}/activity` | The thread's status and steps, read from T3 now |
 | `GET /v1/threads/live?since=&wait=` | What T3 runs now, below |
@@ -372,6 +373,7 @@ answers:
 | `items[].status` | `running`, `completed` or `failed`. |
 | `items[].title`, `items[].text` | Untrusted. Messages are Markdown, at most 4,000 characters; every other step's text is cut to 300. `truncated` says the text was cut. |
 | `items[].embed` | Optional, only on a step that showed a page with T3's `html_render` (a chart, a diagram, a mockup); left out on every other step and by workers before it. `{"title", "height", "state", "html"}`: `height` the frame height T3 was asked for in CSS pixels (80 to 2,000); `state` `ok` with `html` (untrusted, at most 64 KB), `too_large` (over 64 KB: point the owner to T3) or `unavailable` (the worker couldn't read it, or it is one of the thread's older pages: only the newest three carry their HTML). Show it sandboxed as T3 does: scripts may run, but no storage, files, app bridge or navigation (Android: assistant/HtmlPage.kt, core/PageSandbox.kt). |
+| `putAway` | How the owner put the thread away in T3: `snoozed`, `settled` or `archived`. Empty when they didn't. Left out when T3 wasn't asked now and the replica answers. |
 | `statusSurface` | Optional. The thread's own status, which it published via Prism MCP (`status_set`, docs/prism-mcp.md "Thread status") and can replace at any time: an A2UI v1.0 surface `{surfaceId, catalogId, components, dataModel}` in Prism's catalog, display-only (no actions). Left out while the thread has published none. Untrusted, like `items`. Android's overlay accepts display-only components (`Text`, `Icon`, `Row`, `Column`, `List`, `Card`, `Divider`, `Progress`, `Metric`, `Checklist`). It shows links as text, draws icons locally, and blocks network fetches and actions from the surface. Other components, including `Image` and `Tabs`, trigger the fallback with the state, title and latest line. |
 
 The prompt Prism launched the agent with is not shown: the thread's first
@@ -535,6 +537,28 @@ client session for that machine now. A preparation the thread has gone on
 without (a later message ran) isn't retried either. T3 keeps the run's ID, so
 the push of its failure carries the time in its key, and how the retried run
 ends is pushed too.
+
+### Organize a thread
+
+`POST /v1/threads/{id}/organize` takes `{"action": "…"}` and does what T3's own
+thread menu does (`t3_thread_organize`, `t3_thread_update`):
+
+| `action` | Also takes |
+| --- | --- |
+| `snooze` | `snoozedUntil`, an RFC 3339 time to come. Without it only the owner wakes the thread |
+| `unsnooze`, `settle`, `unsettle`, `pin`, `unpin`, `archive`, `unarchive`, `mark_unread` | |
+| `rename` | `title`, 1 to 200 characters |
+| `regenerate_title` | |
+
+It answers `200 {"ok": true, "title"}` once T3 has done it. `409 refused` carries
+T3's reason, for example that a running thread can't be settled. The host refuses
+to archive a thread whose turn runs, as T3's apps do. `504 unknown` means T3
+didn't confirm. Like the other direct requests it takes a device's or a dev
+host's token, and nothing waits for later: a request that found no host fails.
+
+`GET /v1/threads/search?state=snoozed|settled|archived&limit=` without `q` lists
+the threads put away so, newest change first, with `snoozedUntil`.
+A thread's `GET /v1/threads/{id}/activity` says the same in `putAway`.
 
 `GET /v1/threads/{id}/read?view=messages|changes&before=&limit=` reads one
 bounded page of a thread, found the same way, newest first, with

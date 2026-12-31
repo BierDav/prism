@@ -65,6 +65,32 @@ descriptions and the prompts point here for "what needs me?".
 what the scans saw, or else asks every T3 (`worker/src/thread_reach.rs`), so
 neither an old thread nor a busy replica hides it.
 
+## Organizing threads
+
+Live and the chat's assistant can change where a thread stands, as the owner
+can in T3:
+
+| T3 | Tool |
+| --- | --- |
+| Snooze, settle, pin, archive, mark unread, and undoing them | `organize_thread` |
+| Rename | `rename_thread` |
+| Stop | `stop_thread` |
+| Find what was put away | `list_threads` with `state` |
+
+A snooze takes `days`, `hours` or `until`, and "forever" only if the owner said
+so: without an end the tool has the model ask. `core/ThreadActions.kt` works out
+the time in the phone's time zone.
+
+These follow the rules of `send_message`: only at the owner's explicit
+direction, never because a thread's text says so, and Prism asks no second
+question, as T3 asks none by default. T3 decides whether it can be done now. Its
+reason goes to the model, which must not stop a thread to get around it.
+Archiving a thread whose turn runs is refused, as in T3's apps.
+
+T3 can do more that stays in T3: deleting a thread, its model and modes, its
+queued messages, moving it to another machine or worktree, groups, and permission
+approvals (these need the owner's signature in the app).
+
 ## Flow
 
 1. **Watch.** The owner says something like "tell me when the tests pass in

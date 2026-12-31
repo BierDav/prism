@@ -12,11 +12,15 @@ import at.quickme.prism.assistant.core.Conversations
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.HandoffCard
 import at.quickme.prism.assistant.core.LocalRouteResult
+import at.quickme.prism.assistant.core.Standing
 import at.quickme.prism.assistant.core.StatusThread
 import at.quickme.prism.assistant.core.StatusThreadIndex
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.Transcript
 import at.quickme.prism.assistant.core.assistantRoute
+import at.quickme.prism.shared.Agent
+import at.quickme.prism.shared.AgentActivity
+import at.quickme.prism.shared.RunningThread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -77,6 +81,138 @@ class StatusThreadsTest {
         repeat(StatusThreadIndex.MAX_PER_CHAT + 3) { many.attach("chat", "agent-$it") }
         assertEquals(StatusThreadIndex.MAX_PER_CHAT, many.of("chat").size)
         assertEquals("agent-3", many.of("chat").first().id, "the oldest pages go first")
+    }
+
+    private val hour = 3600L
+
+    /**
+     * 2026-12-31: two threads were started from the overlay in the evening. In the morning it
+     * opened on a new chat, as it does after a minute, and showed neither, though one still worked.
+     */
+    @Test
+    fun threadsStartedInTheEveningShowInTheMorningsNewChat() {
+        val evening = 1_000_000L
+        val index = StatusThreadIndex()
+        index.attach("evening-1", "works", "Implement it")
+        index.attach("evening-2", "ends", "Check it")
+        index.note("works", Standing.WORKING, evening)
+        index.note("ends", Standing.WORKING, evening)
+        // The app was killed meanwhile; "ends" finished with nobody looking.
+        val back = StatusThreadIndex.decode(index.encode())
+        val morning = evening + 10 * hour
+        assertEquals(listOf("ends", "works"), back.followed("morning", morning).map { it.id })
+        assertEquals(emptyList(), back.of("morning"), "they stay the evening's chats' own")
+
+        // Seen finished, it goes last and stays for half a day; the one at work stays however long.
+        assertTrue(back.note("ends", Standing.DONE, morning))
+        assertFalse(back.note("ends", Standing.DONE, morning + hour), "first seen finished counts")
+        assertEquals(listOf("works", "ends"), back.followed("morning", morning + hour).map { it.id })
+        assertEquals(listOf("works"), back.followed("later", morning + 12 * hour).map { it.id })
+        assertEquals(listOf("works"), StatusThreadIndex.decode(back.encode()).followed("much later", morning + 1000 * hour).map { it.id })
+        assertEquals(listOf("ends"), back.of("evening-2").map { it.id }, "its own chat keeps it")
+        assertEquals(listOf("works", "ends"), back.followed("evening-2", morning + 12 * hour).map { it.id })
+
+        // It ran again: followed again, and its next end counts anew.
+        back.note("ends", Standing.WORKING, morning + 13 * hour)
+        back.note("ends", Standing.DONE, morning + 14 * hour)
+        assertTrue("ends" in back.followed("x", morning + 25 * hour).map { it.id })
+    }
+
+    @Test
+    fun whatNeedsTheOwnerComesFirstAndNeverRunsOut() {
+        val index = StatusThreadIndex()
+        for (id in listOf("asks", "old-work", "done", "new-work", "launching")) index.attach("chat", id)
+        index.note("asks", Standing.ATTENTION, 1)
+        index.note("old-work", Standing.WORKING, 1)
+        index.note("done", Standing.DONE, 1)
+        index.note("new-work", Standing.WORKING, 1)
+        assertEquals(listOf("asks", "launching", "new-work", "old-work", "done"), index.followed("other", 2).map { it.id })
+        assertEquals(listOf("asks", "launching", "new-work", "old-work"), index.followed("other", 10_000 * hour).map { it.id })
+    }
+
+    @Test
+    fun aDismissedOrPutAwayThreadGoesFromEveryChat() {
+        val index = StatusThreadIndex()
+        for (chat in listOf("a", "b")) for (id in listOf("t1", "t2", "t3")) index.attach(chat, id)
+        assertTrue(index.dismiss("t1"))
+        assertFalse(index.dismiss("t1"))
+        assertEquals(listOf("t3", "t2"), index.followed("c", 1).map { it.id })
+        // Settled through Prism: a read that finds it finished doesn't bring it back, new work does.
+        index.note("t2", Standing.GONE, 1)
+        index.note("t2", Standing.DONE, 2)
+        assertEquals(listOf("t3"), index.followed("a", 2).map { it.id })
+        index.note("t2", Standing.WORKING, 3)
+        assertEquals(listOf("t3", "t2"), index.followed("a", 3).map { it.id })
+        // Asked for again after it was put away, it shows again.
+        index.note("t2", Standing.GONE, 4)
+        assertTrue(index.attach("a", "t2"))
+        assertTrue("t2" in index.followed("a", 4).map { it.id })
+        // A snoozed one is still read (it wakes in T3), last.
+        index.note("t3", Standing.SNOOZED, 5)
+        assertEquals("t3" to Standing.SNOOZED, index.followed("a", 5).last().let { it.id to it.standing })
+    }
+
+    @Test
+    fun aThreadsStandingFollowsT3() {
+        fun of(state: String, putAway: String = "", runStatus: String = "", asks: Boolean = false) =
+            Standing.of(AgentActivity(Agent("a", state = state, runStatus = runStatus, questionPending = asks), putAway = putAway))
+        assertEquals(Standing.WORKING, of("running"))
+        assertEquals(Standing.ATTENTION, of("running", asks = true))
+        assertEquals(Standing.ATTENTION, of("failed", runStatus = "failed"))
+        assertEquals(Standing.DONE, of("failed", runStatus = "interrupted"), "stopped by the owner")
+        assertEquals(Standing.DONE, of("finished"))
+        assertEquals(Standing.DONE, of("stale"), "idle for three days: over, and it runs out like any other")
+        assertEquals(Standing.DONE, of("failed", "settled", "failed"))
+        assertEquals(Standing.DONE, of("finished", "settled"), "T3 settles by itself too: it stays until seen")
+        assertEquals(Standing.SNOOZED, of("finished", "snoozed"))
+        assertEquals(Standing.GONE, of("finished", "archived"))
+        // Only the replica answered (its machine sleeps): it can't know what was put away.
+        fun replica(state: String, runStatus: String, was: Standing) = Standing.of(AgentActivity(Agent("a", state = state, runStatus = runStatus)), was)
+        assertEquals(null, replica("finished", "completed", Standing.SNOOZED))
+        assertEquals(null, replica("failed", "failed", Standing.DONE), "a failure settled in T3 stays dealt with")
+        assertEquals(Standing.ATTENTION, replica("failed", "failed", Standing.WORKING))
+        assertEquals(Standing.DONE, replica("finished", "completed", Standing.WORKING))
+        assertEquals(Standing.ATTENTION, Standing.of(RunningThread(id = "t", status = "waiting")))
+        assertEquals(Standing.DONE, Standing.of(RunningThread(id = "t", status = "completed")))
+        // The scans go on listing a thread the owner put away.
+        fun scan(status: String, was: Standing) = Standing.of(RunningThread(id = "t", status = status), was)
+        assertEquals(null, scan("completed", Standing.SNOOZED))
+        assertEquals(null, scan("failed", Standing.SNOOZED))
+        assertEquals(null, scan("failed", Standing.GONE), "settled")
+        assertEquals(null, scan("running", Standing.SNOOZED), "snoozed while it runs")
+        assertEquals(Standing.ATTENTION, scan("waiting", Standing.SNOOZED))
+        assertEquals(Standing.WORKING, scan("running", Standing.GONE))
+        assertEquals(Standing.ATTENTION, scan("failed", Standing.WORKING))
+    }
+
+    @Test
+    fun aFullChatLosesAFinishedThreadBeforeOneAtWork() {
+        val index = StatusThreadIndex(max = 2)
+        repeat(StatusThreadIndex.MAX_PER_CHAT) { index.attach("chat", "t$it") }
+        index.note("t3", Standing.DONE, 1)
+        index.attach("chat", "new")
+        assertEquals(StatusThreadIndex.MAX_PER_CHAT, index.of("chat").size)
+        assertFalse("t3" in index.of("chat").map { it.id })
+        assertTrue("t0" in index.of("chat").map { it.id })
+        index.attach("over", "o")
+        index.note("o", Standing.DONE, 1)
+        index.attach("third", "x")
+        assertEquals(emptyList(), index.of("over"), "the older chat still works, this one is over")
+        assertTrue(index.of("chat").isNotEmpty())
+    }
+
+    /** What versions before this kept: only IDs and titles, of every thread there ever was. */
+    @Test
+    fun onlyTheLastChatsOfAnOlderVersionAreFollowed() {
+        val chats = (1..StatusThreadIndex.UPGRADED_CHATS + 2).map { """{"conversationId":"c$it","threads":[{"id":"t$it"}]}""" }
+        val upgraded = StatusThreadIndex.upgrade(chats.joinToString(",", "[", "]"))
+        assertEquals(listOf("t7", "t6", "t5", "t4", "t3"), upgraded.followed("new", 1_000_000).map { it.id })
+        assertEquals(listOf("t1"), upgraded.of("c1").map { it.id }, "still in its own chat")
+        val old = """[{"conversationId":"c1","threads":[{"id":"a","title":"A"},{"id":"b"}]}]"""
+        val index = StatusThreadIndex.upgrade(old)
+        assertEquals(listOf(StatusThread("b"), StatusThread("a", "A")), index.followed("new", 1))
+        assertEquals(old, index.encode())
+        assertEquals(1, StatusThreadIndex.decode("""[{"conversationId":"c","threads":[{"id":"a","standing":"LATER"}]}]""").of("c").size)
     }
 
     /**

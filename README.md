@@ -208,8 +208,9 @@ Prism's composer over the live app: on a Pixel the screen squeezes in under
 the press and springs back (SystemUI's invocation effect, which Prism asks
 for as the Google app does), Gemini's edge glow plays once round the
 display (`EdgeGlow.kt`, its shader unchanged), and a swipe up on the
-overlay or Back takes it away. It opens without listening; the power button
-held again over it starts the voice input, as its mic does. A touch and hold on Pixel Buds brings it up
+overlay or Back takes it away. It opens without listening and leaves the
+microphone as it is; the power button held again over it mutes or unmutes Live,
+and does nothing without Live. A touch and hold on Pixel Buds brings it up
 too, in place of Gemini (`BudsAssistant.kt`, `docs/pixel-buds.md`), and so
 does saying "Sarah" with the wake word on (Phone tab › Wake word,
 `wake/`, `docs/wake-word.md`). The mic

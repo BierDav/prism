@@ -318,9 +318,15 @@ pub(crate) async fn get_activity(
         Ok((_, raw)) => raw,
         Err(why) => return why.into_response(),
     };
+    // How the owner put the thread away in T3, if they did.
+    let put_away = ["archived", "snoozed", "settled"]
+        .into_iter()
+        .find(|how| raw["thread"][how] == true)
+        .unwrap_or_default();
     match agents::activity_now(raw, agent.as_ref().map(|a| a.request_text.as_str())) {
         Ok((status, items)) => {
-            Json(json!({"id": id, "status": status, "items": items})).into_response()
+            Json(json!({"id": id, "status": status, "items": items, "putAway": put_away}))
+                .into_response()
         }
         Err(err) => {
             eprintln!("prism-worker: reading a thread's steps failed: {err}");

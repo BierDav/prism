@@ -1184,6 +1184,10 @@ impl Api {
             }
         }
         let mut out = json!({"agent": agent, "status": steps["status"], "items": items});
+        // Left out below, where only the replica answers: T3 wasn't asked.
+        if steps["putAway"].is_string() {
+            out["putAway"] = steps["putAway"].clone();
+        }
         let surface = c.get_agent_status(id).await.ok().flatten();
         if let Some(surface) = surface
             .map(|s| parse(&s.surface_json))

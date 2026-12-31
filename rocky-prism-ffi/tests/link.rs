@@ -370,7 +370,7 @@ async fn live_host(live: &Arc<Mutex<Value>>) -> String {
         .route(
             "/v1/threads/{id}/activity",
             get(|| async {
-                Json(json!({"status": "running", "items": [{"id": "1", "text": "Reading"}]}))
+                Json(json!({"status": "running", "putAway": "snoozed", "items": [{"id": "1", "text": "Reading"}]}))
             }),
         )
         .route(
@@ -445,6 +445,7 @@ async fn the_screens_show_what_t3_runs_now() {
     let activity = get_json(&phone, "/v1/agents/t1/activity").await;
     assert_eq!(activity["items"][0]["text"], "Reading");
     assert_eq!(activity["agent"]["title"], "Fix it");
+    assert_eq!(activity["putAway"], "snoozed");
 
     let changes = phone
         .changes(Some(vec!["questions".into(), "alerts".into()]))

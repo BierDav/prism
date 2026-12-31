@@ -542,7 +542,13 @@ pub(crate) struct SearchQuery {
     q: String,
     #[serde(default)]
     limit: Option<usize>,
+    /// Without a query: the threads put away so, instead of the open ones.
+    #[serde(default)]
+    state: String,
 }
+
+/// What a thread can be put away as, by `t3_thread_list`'s filters.
+const PUT_AWAY: [&str; 3] = ["snoozed", "settled", "archived"];
 
 /// A thread a search found.
 #[derive(Debug, Default)]
@@ -644,7 +650,7 @@ fn rank(whole: Vec<(String, Value)>, by_word: Vec<(String, String, Value)>) -> V
 /// threads with only some of them (`words` says which), after the full
 /// matches. `more` says that others match too, `unanswered` names the
 /// machines that weren't searched. Without a query, every open thread
-/// ([`open_threads`]).
+/// ([`open_threads`]), or with `state` those put away ([`put_away_threads`]).
 pub(crate) async fn search_threads(
     State(state): State<AppState>,
     device: Option<Extension<DeviceIdentity>>,
@@ -658,6 +664,17 @@ pub(crate) async fn search_threads(
         );
     }
     let query = q.q.trim();
+    if query.is_empty() && !q.state.is_empty() {
+        if !PUT_AWAY.contains(&q.state.as_str()) {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "state is snoozed, settled or archived.",
+                "invalid",
+            );
+        }
+        let limit = q.limit.unwrap_or(SEARCH_LIMIT).clamp(1, 50);
+        return put_away_threads(&Reach::of(&state).await, &q.state, limit).await;
+    }
     if query.is_empty() {
         return open_threads(&Reach::of(&state).await).await;
     }
@@ -890,6 +907,40 @@ async fn open_threads(reach: &Reach) -> Response {
         .collect();
     unanswered.sort();
     Json(json!({"threads": threads, "unanswered": unanswered})).into_response()
+}
+
+/// The threads the owner snoozed, settled or archived (`state`) on every
+/// machine, newest change first: to find one that no search or open listing
+/// has.
+async fn put_away_threads(reach: &Reach, state: &str, limit: usize) -> Response {
+    let mut args = json!({"allProjects": true, "includeSubagents": false, "limit": limit});
+    args[state] = json!(true);
+    let (answers, mut unanswered) = reach.ask_all("t3_thread_list", &args).await;
+    if answers.is_empty() {
+        return Unreached::Silent(unanswered).into_response();
+    }
+    let mut more = false;
+    let mut threads = Vec::new();
+    for answer in answers {
+        more |= !answer.value["nextCursor"].is_null();
+        let listed = answer.value["threads"].as_array().into_iter().flatten();
+        threads.extend(listed.filter(|t| t["movedTo"].is_null()).map(|t| {
+            json!({
+                "id": t["threadId"],
+                "environmentId": crate::threads::environment_from_link(&text(t, "link")),
+                "host": answer.host,
+                "title": t["title"],
+                "status": t["status"],
+                "updatedAt": t["updatedAt"],
+                "snoozedUntil": t["snoozedUntil"],
+            })
+        }));
+    }
+    threads.sort_by_key(|t| std::cmp::Reverse(text(t, "updatedAt")));
+    more |= threads.len() > limit;
+    threads.truncate(limit);
+    unanswered.sort();
+    Json(json!({"threads": threads, "more": more, "unanswered": unanswered})).into_response()
 }
 
 #[cfg(test)]
