@@ -600,6 +600,7 @@ async fn real_t3_organizes_a_thread_without_the_replica() {
     let in_days = |n| (chrono::Utc::now() + chrono::Duration::days(n)).to_rfc3339();
     for body in [
         json!({"action": "unsettle"}),
+        json!({"action": "regenerate_title"}),
         json!({"action": "rename", "title": "Prism organize test"}),
         json!({"action": "pin"}),
         json!({"action": "unpin"}),
