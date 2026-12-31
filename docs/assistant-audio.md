@@ -156,7 +156,8 @@ doesn't end it: the chat stays the assistant's
 ([ADR 0007](decisions/0007-chat-stays-the-assistants.md)). On Android 14 and later it
 is also a call in Telecom (`assistant/LiveTelecom.kt`), so headsets treat it
 as one: the Pixel Buds' tap mutes and unmutes it (docs/pixel-buds.md, "Tap
-to mute in Live"), and a car's or watch's hang up ends it.
+to mute in Live"), and a car's or watch's hang up ends it. While it is muted
+and quiet it is no call ("Voice typing while muted" below).
 With no headset connected, Telecom starts an audio call on the earpiece and a
 video call on the speaker, and on Android 17 its choice outranks
 `AudioManager.setCommunicationDevice`. Live's call is therefore a video call to
@@ -166,7 +167,8 @@ speaker, as long as the phone has only its own earpiece and speaker for calls.
 
 Muting stops the microphone, not Prism. The phone's microphone is free again,
 and Android's indicator goes, about a second after a mute on gpt-realtime. On
-GPT-Live it takes about 6 s: WebRTC sends the silence that ends your turn only
+GPT-Live it takes half a second more, or about 6 s if you had just said something:
+WebRTC sends the silence that ends your turn only
 while its recorder runs, though nothing the microphone hears is sent any more.
 An unmute turns it on again; what you say until it runs waits in memory, as it
 does before a session is up. Muted, Live keeps its session only
@@ -175,8 +177,21 @@ tool that gpt-realtime called). Once it has been quiet for 10 s it closes the
 session and every stream with it: GPT-Live's WebRTC connection or
 gpt-realtime's socket, the microphone, the camera. A session that drops while
 muted isn't replaced, unless something you said before the mute has yet to be
-heard or answered. A long mute costs no voice minutes or tokens. The call
-stays (notification, audio route).
+heard or answered. A long mute costs no voice minutes or tokens. Live's
+notification stays.
+
+**Voice typing while muted.** Gboard doesn't start dictation without the audio
+focus, and Telecom keeps that locked for as long as a call is up, also one on
+hold: the microphone key did nothing. So once a muted Live has let go of the
+microphone and said what it had to, it is no call to Android any more
+(`LiveConversation.idle`, `LiveCall.settle`), and an unmute makes it one again.
+Meanwhile Live holds the focus itself, so the music it paused stays paused, and
+lends it (`AssistFocus`): whoever asks for it for a moment gets it, and Android
+gives it back afterwards. Prism says nothing while it is lent; what tasks come
+to waits until it is back. An app that takes it for good, a player you start,
+doesn't end a muted Live, which makes way for it as ever ("Media from Live").
+The focus is asked for before the call ends, and Android grants it as the call
+lets go, so no player starts in between.
 
 Without a session, Prism speaks itself, with the microphone off
 (`assistant/LiveMuted.kt`). It uses the voice that reads the assistant's answers

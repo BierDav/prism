@@ -71,7 +71,8 @@ The Pixel Buds app's "Tap to mute and unmute" (Pixel Buds Pro 2: during a
 call, a single tap on either bud mutes or unmutes) works in Live too, because
 Live is a call Android knows (`assistant/LiveTelecom.kt`): a self-managed,
 transactional call in Telecom (Android 14 and later), added with androidx
-core-telecom and its local call silence extension, for as long as Live runs.
+core-telecom and its local call silence extension, for as long as Live
+listens or speaks ("While muted" below).
 Live's audio, notification and foreground service stay its own
 (`LiveConversation.kt`, `LiveCall.kt`); the call carries its state.
 
@@ -104,6 +105,16 @@ code):
 - Without a call (Live before this, MODE_IN_COMMUNICATION alone), the tap is
   LE Audio's media play/pause: it resumed the last player (Quay), whose audio
   focus ended Live.
+
+**While muted** and quiet, Live is no call, or Gboard couldn't take dictation
+(docs/assistant-audio.md, "Voice typing while muted"). The tap is then a media
+play/pause again. Android gives that key to the app that last made a sound and
+has a media session: Prism, whose mute sound was the last, with a session that
+exists only for this (`assistant/LiveTap.kt`). Its play unmutes Live, which is a
+call again. On an emulator with Android 17 the key arrives there
+(`adb shell cmd media_session dispatch play-pause`); with the buds themselves it
+is yet to be tried. If another app has made a sound since the mute, the key is
+that app's.
 
 The setting says it is limited to the Phone and Google Meet apps; dcservice
 has no allowlist for calls, only for apps that bind its SDK. While Live's

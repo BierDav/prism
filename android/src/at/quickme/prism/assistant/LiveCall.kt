@@ -64,6 +64,10 @@ internal object LiveCall {
     private var watch: Job? = null
     /** [current]'s call in Telecom; a new one each time Live is back from what it made way for. */
     private var telecom: LiveTelecom? = null
+    /** Runs until Telecom has let go of the call before [telecom]. */
+    private var leaving: Job? = null
+    /** While [current] is idle and so no call: the buds' tap. */
+    private var tap: LiveTap? = null
     /** Follows the media [current] made way for, in [following]. */
     private var handoff: MediaHandoff? = null
     private var following: Job? = null
@@ -298,6 +302,8 @@ internal object LiveCall {
                 if (current === conversation) {
                     telecom?.end()
                     telecom = null
+                    tap?.close()
+                    tap = null
                     current = null
                     conversationId = null
                     endedWith = error
@@ -342,7 +348,10 @@ internal object LiveCall {
         watch = watching
         conversation.start(instructions, { if (target.conversationId == id) target.liveHistory() else emptyList() }, saved, muted)
         if (current !== conversation) return conversation
-        if (conversation.away == null) joinTelecom(app, conversation) else followAgain(app, conversation, saved?.app)
+        if (conversation.away == null) {
+            settle(app, conversation)
+            heedOwner(app, conversation)
+        } else followAgain(app, conversation, saved?.app)
         // Once it is as it was: kept before, a second end of the process would find it unmuted and its tasks gone.
         val followed = scope + watching
         followed.launch {
@@ -352,6 +361,7 @@ internal object LiveCall {
                 keep(app, target, id, conversation, saved, now = true)
             }
         }
+        followed.launch { snapshotFlow { conversation.idle to conversation.away }.collect { settle(app, conversation) } }
         followed.launch { snapshotFlow { conversation.away to media }.collect { keep(app, target, id, conversation, saved) } }
         return conversation
     }
@@ -381,16 +391,34 @@ internal object LiveCall {
     private const val DEATH_WAIT_MS = 500L
     private const val CALL_POLL_MS = 1_000L
 
-    /** Live as a call Android knows: the Pixel Buds' tap mutes it, as it mutes a call (LiveTelecom.kt). */
-    private fun joinTelecom(app: Context, conversation: LiveConversation) {
-        telecom = LiveTelecom(app,
-            onMute = { muted -> if (current === conversation) conversation.mute(muted) },
-            onDisconnect = { if (current === conversation) conversation.end() },
-        ).also {
-            it.mute(conversation.muted)
-            it.start()
+    /**
+     * Live as a call Android knows, while it listens or speaks: the Pixel Buds'
+     * tap mutes it, as it mutes a call (LiveTelecom.kt). Muted and quiet it is
+     * none, so that other apps can have the audio, and Gboard its dictation;
+     * the tap then unmutes it as a media key. While it makes way, neither.
+     */
+    private fun settle(app: Context, conversation: LiveConversation) {
+        if (current !== conversation) return
+        val idle = conversation.idle && conversation.away == null
+        if (!idle) {
+            tap?.close()
+            tap = null
         }
-        heedOwner(app, conversation)
+        if (conversation.away != null) return // (Side.leaveTelecom)
+        if (idle) {
+            if (tap == null) tap = LiveTap(app) { if (current === conversation) conversation.mute(false) }
+            telecom?.let { leaving = scope.launch { it.finish() } }
+            telecom = null
+        } else if (telecom == null) {
+            telecom = LiveTelecom(app,
+                onMute = { muted -> if (current === conversation) conversation.mute(muted) },
+                onDisconnect = { if (current === conversation) conversation.end() },
+                after = leaving,
+            ).also {
+                it.mute(conversation.muted)
+                it.start()
+            }
+        }
     }
 
     /**
@@ -503,7 +531,15 @@ internal object LiveCall {
             heeding?.cancel()
             conversation.makeWay(away)
         }
-        override suspend fun leaveTelecom() { telecom?.finish() }
+        override suspend fun leaveTelecom() {
+            val call = telecom
+            telecom = null
+            call?.finish()
+            leaving?.join()
+            // Until Android counts Live's call no more, the line is busy: a phone call asked for now would
+            // be refused. ([telecom]: a Live that started meanwhile has its own.)
+            if (telecom == null) AudioContext.liveTelecomCall = false
+        }
         override fun began(byOwner: Boolean) = conversation.awayBegan(byOwner)
         override suspend fun resume(): Boolean {
             // (PhoneHandoff has just seen that the line is free.)
@@ -511,7 +547,8 @@ internal object LiveCall {
             if (!runs || conversation.away != away) return true
             if (!conversation.comeBack()) return false
             media = null
-            joinTelecom(app, conversation)
+            settle(app, conversation)
+            heedOwner(app, conversation)
             return true
         }
     }

@@ -120,6 +120,14 @@ internal class LiveConversation(
             tapeMic()
         }
     private var mutedState by mutableStateOf(false)
+    /**
+     * Muted, with the microphone off and nothing being said: Live is no call
+     * to Android then (LiveCall.settle), whose focus nobody else gets while
+     * it is up, and lends its own. So a keyboard can take dictation. Until
+     * the unmute, or until Live makes way.
+     */
+    var idle by mutableStateOf(false)
+        private set
     /** Just muted, Live still listens for [LAST_WORDS_MS]: the owner often mutes before the last word is quite out. */
     private var lastWords: Job? = null
     /** Whether what the microphone hears counts. */
@@ -128,6 +136,8 @@ internal class LiveConversation(
     private var muteChimeAt = 0L
     /** Whether the owner was speaking as it began, as far as is known by now: then it goes out with the words. */
     private var muteChimeOverWords = false
+    /** As it was muted, the owner had said something that Live may wait to hear more of. */
+    private var midTurn = false
     /**
      * Muted and quiet, Live has no session: no WebRTC or socket, no
      * microphone, no camera, so a long mute uses no voice minutes or tokens.
@@ -231,7 +241,7 @@ internal class LiveConversation(
     private val delegating: Boolean get() = tasks.any { !it.over }
     /** Results that found no session to go to: while parked, Prism says them itself, else the next session does. */
     private val replies: LiveReplies = LiveReplies(object : LiveReplies.Voice {
-        override val free get() = parked && muted && !held && !ended && announcing == null
+        override val free get() = parked && muted && !held && !ended && announcing == null && !AssistFocus.lent
         override fun say(text: String, next: List<String>, done: (Boolean) -> Unit) {
             phase = Phase.Speaking
             onKeep()
@@ -432,7 +442,8 @@ internal class LiveConversation(
         ended = ended,
         held = held,
         listening = phase == Phase.Listening,
-        ownerPending = speechActive || needsResponse || lines.ownerPending || liveSpeaker == true,
+        // (Whoever borrows the focus takes dictation, most likely.)
+        ownerPending = speechActive || needsResponse || lines.ownerPending || liveSpeaker == true || AssistFocus.lent,
         responding = responseRequested || responseActive,
         playing = playing?.isActive == true || playback != null || (rtc != null && phase == Phase.Speaking),
         toolRunning = toolCall?.isActive == true || delegating,
@@ -454,10 +465,12 @@ internal class LiveConversation(
 
     /** Muted, in the assistant's voice, else in Android's own; [next] is said after it. */
     private fun speakLocally(text: String, chime: Boolean, next: List<String> = emptyList(), done: (Boolean) -> Unit) {
-        if (ended || announcing != null || (!muted && !ttsReady)) {
+        if (ended || announcing != null || (!muted && !ttsReady) || AssistFocus.lent) {
             done(false)
             return
         }
+        // Another app may have taken it for good since the mute.
+        if (idle && !AssistFocus.held) askFocus()
         val id = "live-inbox-${SystemClock.elapsedRealtime()}"
         announcing = done
         announcingId = id
@@ -573,6 +586,7 @@ internal class LiveConversation(
             end(NO_GATEWAY)
             return
         }
+        idle = startMuted && !paused
         if (!paused && !takeFocus()) return
         this.instructions = instructions
         this.history = history
@@ -603,7 +617,6 @@ internal class LiveConversation(
             unansweredMuted = open
             // No session and no microphone until the owner unmutes.
             muted = true
-            startCommunicationAudio(output = false)
             begun()
             park()
             parkWhenQuiet()
@@ -1245,9 +1258,30 @@ internal class LiveConversation(
 
     // As a call in Telecom (LiveTelecom), the call's own focus replaces
     // Live's, and nothing else gets focus while it lasts.
-    private fun askFocus(forGood: Boolean = false) = AssistFocus.take(context, forLiveCall = true, forGood = forGood) {
-        if (AudioContext.liveTelecomCall) log("audio focus went to Live's call")
-        else end("Live stopped when another app took audio focus.")
+    private fun askFocus(forGood: Boolean = false) =
+        AssistFocus.take(context, forLiveCall = true, forGood = forGood, lend = if (idle) ::focusLent else null) {
+            when {
+                // Media the owner plays, most likely: Live makes way for that (LiveCall.heedOwner).
+                idle -> {
+                    log("another app took the audio focus while muted")
+                    stopAnnouncement()
+                }
+                AudioContext.liveTelecomCall -> log("audio focus went to Live's call")
+                else -> end("Live stopped when another app took audio focus.")
+            }
+        }
+
+    /** While [idle]: another app borrows the audio focus ([out]), or gives it back. Prism says nothing meanwhile. */
+    private fun focusLent(out: Boolean) {
+        log("audio focus " + if (out) "lent while muted" else "back")
+        if (out) {
+            stopAnnouncement()
+            // A session would say what a task comes to right into it.
+            if (!parked && started && quiet() && allArrived()) park()
+        } else {
+            active()
+            replies.resume()
+        }
     }
 
     /**
@@ -1259,6 +1293,7 @@ internal class LiveConversation(
         if (ended || this.away != null) return
         log("paused for $away muted=$muted parked=$parked")
         this.away = away
+        idle = false
         ownersMedia = false
         // First: a send that fails below then can't open the microphone again (connectionLost).
         held = true
@@ -1309,14 +1344,18 @@ internal class LiveConversation(
     fun comeBack(): Boolean {
         val from = away
         if (ended || from == null) return true
+        idle = muted
         // The media it takes the focus from stays paused, also once Live is over.
-        if (!askFocus(forGood = from == Away.Media)) return false
+        if (!askFocus(forGood = from == Away.Media)) {
+            idle = false
+            return false
+        }
         log("back after $from muted=$muted")
         away = null
         held = false
         phase = Phase.Listening
         active()
-        startCommunicationAudio(output = false)
+        if (!muted) startCommunicationAudio(output = false)
         if (muted) {
             phase = resting()
             // What a task came to ("couldn't call") is said muted too.
@@ -1386,11 +1425,17 @@ internal class LiveConversation(
     fun mute(on: Boolean) {
         if (ended || on == muted) return
         muteChimeOverWords = listens && (speechActive || backlog.speaking())
+        midTurn = muteChimeOverWords || lines.ownerPending || backlog.owesWords()
         muted = on
         muteSetAt = SystemClock.elapsedRealtime()
         log("muted=$on parked=$parked")
         // For after the phone call or the media (comeBack): now nothing listens, and a sound would go into it.
         if (away != null) return
+        if (!on && idle) {
+            idle = false
+            if (!takeFocus()) return
+            startCommunicationAudio(output = false)
+        }
         // Unmuted, the microphone is the owner's: Prism's own voice stops, and what
         // it had yet to say is the session's (an update of a watched thread stays unread).
         if (!on) stopAnnouncement()
@@ -1471,7 +1516,7 @@ internal class LiveConversation(
      * as soon as it has heard so (LiveRtc.record).
      */
     private fun stopListening() {
-        rtc?.mute()
+        rtc?.mute(midTurn)
         recording?.cancel()
         stopHearing()
         // What was said counts, also when the session isn't up yet.
@@ -1629,6 +1674,7 @@ internal class LiveConversation(
     private fun parkWhenQuiet() {
         parking?.cancel()
         parking = scope.launch {
+            if (!idle) launch { idleWhenQuiet() }
             while (muted && !ended) {
                 val quietFor = SystemClock.elapsedRealtime() - lastActivityMs
                 if (quietFor >= BACKLOG_WAIT_MS && (backlog.size > 0 || unanswered)) {
@@ -1642,6 +1688,17 @@ internal class LiveConversation(
                 delay(if (parked) PARK_AFTER_MS else (PARK_AFTER_MS - quietFor).coerceIn(250L, PARK_AFTER_MS))
             }
         }
+    }
+
+    /** Muted, and the microphone is off, and Live has said all it had to: [idle] from then on. */
+    private suspend fun idleWhenQuiet() {
+        while (rtc?.recording == true || recording?.isCompleted == false || hearingJob != null || !quiet()) delay(IDLE_CHECK_MS)
+        if (held) return
+        log("idle while muted parked=$parked")
+        idle = true
+        // Before the call lets go of it (LiveCall.settle): no player gets it in between.
+        askFocus()
+        if (parked) releaseCommunicationAudio()
     }
 
     /** Nothing under way that the session is needed for: no reply, no line still being written down. Tasks go on without it. */
@@ -1705,7 +1762,8 @@ internal class LiveConversation(
         ws?.close(1000, null)
         ready = false
         backlog.clear()
-        stopOutput()
+        // Prism's own voice needs no call's route.
+        if (idle) releaseCommunicationAudio() else stopOutput()
         lines.flush(all = true)
         level = 0f
         audioLevel = 0f
@@ -2077,7 +2135,10 @@ internal class LiveConversation(
 
     /** The call's audio mode and route; with [output], this app's own speaker too (WebRTC plays GPT-Live itself). */
     private fun startCommunicationAudio(output: Boolean = true) {
-        if (communicationMode) return
+        if (communicationMode) {
+            if (output) startOutput()
+            return
+        }
         communicationMode = true
         AudioContext.liveCommunication = true
         routing.post {
@@ -2644,6 +2705,7 @@ internal class LiveConversation(
         private const val MUTE_CHIME_MS = 1_500L
         /** How long a muted conversation stays connected with nothing going on before it parks (closes its session). */
         const val PARK_AFTER_MS = 10_000L
+        private const val IDLE_CHECK_MS = 100L
         /** How long what was said before muting again waits for a session. */
         private const val BACKLOG_WAIT_MS = 60_000L
         /** 0.5 s. */

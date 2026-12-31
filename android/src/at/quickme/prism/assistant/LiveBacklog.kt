@@ -140,6 +140,10 @@ internal class LiveBacklog(seconds: Int = MAX_SECONDS) {
         return now.count { it > quiet } >= MIN_SOUNDS
     }
 
+    /** Whether Live isn't done with something the owner said: it got it, or it waits. */
+    @Synchronized
+    fun owesWords(): Boolean = words(levels(maxOf(from, chimed), to)) || words(levels(from, chimeFrom))
+
     private fun words(levels: List<Float>): Boolean {
         if (levels.size < MIN_SOUNDS) return false
         val quiet = quiet(levels)
@@ -320,13 +324,15 @@ internal class LiveCatchUp(
     private val backlog: LiveBacklog,
     /** WebRTC's microphone runs: whoever filled the backlog can stop, then sets [live]. */
     private val onFirst: () -> Unit,
-    /** Muted, and Live has heard the silence too. */
+    /** Muted, and Live has heard the silence too ([ending]). */
     private val onDone: () -> Unit,
 ) {
     /** Whether the microphone is on (not muted). */
     @Volatile var open = false
     /** Whether WebRTC's microphone is the one that fills the backlog now. */
     @Volatile var live = false
+    /** How much silence ends the turn, in frames: less when no turn is under way. */
+    @Volatile var ending = TURN_END
     private val speedUp = LiveSpeedUp(backlog)
     private val slice = ShortArray(LiveSpeedUp.SLICE)
     private var begun = false
@@ -358,7 +364,7 @@ internal class LiveCatchUp(
                 backlog.add(slice)
                 backlog.skip(slice.size)
                 direct = false
-                if (++quiet == TURN_END) onDone()
+                if (++quiet == ending) onDone()
             }
             // Caught up but for a few ms: the microphone itself from here.
             backlog.pass(LiveSpeedUp.WINDOW) -> {
@@ -404,5 +410,7 @@ internal class LiveCatchUp(
     companion object {
         /** 5 s of 10 ms frames. */
         const val TURN_END = 500
+        /** Half a second: nothing was said that Live could still wait for the end of. */
+        const val NO_TURN = 50
     }
 }

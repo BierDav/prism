@@ -337,4 +337,32 @@ class LiveBacklogTest {
         catchUp.sends(tone(400, 0.5, at = 48_000))
         assertTrue(done)
     }
+
+    @Test
+    fun with_no_turn_under_way_the_microphone_is_free_half_a_second_after_the_last_words() {
+        var done = 0
+        val catchUp = LiveCatchUp(LiveBacklog(), onFirst = {}, onDone = { done++ })
+        catchUp.ending = LiveCatchUp.NO_TURN
+        assertTrue(catchUp.sends(tone(400, 0.49, at = 48_000)).all { it == 0f })
+        assertEquals(0, done)
+        catchUp.sends(tone(400, 5.0, at = 48_000))
+        assertEquals(1, done)
+    }
+
+    @Test
+    fun live_is_owed_the_end_of_what_was_said_until_it_is_done_with_it() {
+        val backlog = LiveBacklog()
+        backlog.add(room(3.0))
+        assertFalse(backlog.owesWords(), "only the room")
+        backlog.add(tone(500, 0.8), chime = true)
+        backlog.add(room(0.5))
+        assertFalse(backlog.owesWords(), "Prism's own sound")
+        backlog.add(tone(200, 0.6))
+        backlog.skip(backlog.size)
+        // Sent, but Live hasn't answered it yet.
+        assertTrue(backlog.owesWords())
+        backlog.forget(unsure = 0)
+        backlog.add(room(1.0))
+        assertFalse(backlog.owesWords())
+    }
 }
