@@ -120,7 +120,7 @@ private fun ToggledCardPreview() = Part {
     at.quickme.prism.GeminiColors {
         Box(Modifier.background(BottomSheetDefaults.ScrimColor).padding(12.dp)) {
             AssistantTranscript(
-                t, running = false, agent = null, onNew = {}, onAction = null, modifier = Modifier.fillMaxWidth(),
+                t, running = false, statuses = emptyList(), onNew = {}, onAction = null, modifier = Modifier.fillMaxWidth(),
             )
         }
     }
