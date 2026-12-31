@@ -287,9 +287,9 @@ impl Phone {
 }
 
 /// Round 3, decision A: the phone never runs a request itself. With the
-/// workers unreachable and no `prism host` for the machine, a fix and a
-/// new agent are each written unclaimed for the leader and answered `202` at once; nothing
-/// reaches T3 from the phone, sessions or not.
+/// workers unreachable and no `prism host` for the machine, a fix is written
+/// unclaimed for the leader and answered `202` at once; nothing reaches T3
+/// from the phone, sessions or not.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_the_workers_the_phone_never_launches_and_leaves_it_to_the_leader() {
     let phone = phone(true).await;
@@ -313,16 +313,6 @@ async fn without_the_workers_the_phone_never_launches_and_leaves_it_to_the_leade
             .contains("unreachable"),
         "{body}"
     );
-    let (status, body) = phone
-        .call(
-            &down,
-            "POST",
-            "/v1/agents",
-            json!({"task": "do", "request": "clean up", "requestId": "do-1"}),
-            20,
-        )
-        .await;
-    assert_eq!(status, 202, "{body}");
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "no wait for the unreachable workers"
@@ -341,12 +331,6 @@ async fn without_the_workers_the_phone_never_launches_and_leaves_it_to_the_leade
         .expect("read")
         .expect("fix");
     assert_eq!(fix.claimed_by, None);
-    let agent = client
-        .request_outcome(rocky_prism::RequestTable::AgentRequests, "do-1")
-        .await
-        .expect("read")
-        .expect("agent");
-    assert_eq!(agent.claimed_by, None);
     client.close().await.expect("close");
 }
 
@@ -373,55 +357,34 @@ async fn slow_workers_are_waited_for_and_never_replaced_by_the_phone() {
 }
 
 /// Re-review 4 (and nit 8): with the cluster down and nothing probed yet (a
-/// cold cache, a fresh phone for each case), the phone probes the host a
-/// fix or a question answer goes to before it writes it, so each is written pre-claimed for that live host, which reads only
-/// its own claims.
+/// cold cache), the phone probes the host a
+/// fix goes to before it writes it, so it is written pre-claimed for that
+/// live host, which reads only its own claims.
 #[tokio::test(flavor = "multi_thread")]
-async fn with_the_cluster_down_a_cold_phone_hands_fixes_and_answers_to_the_live_host() {
+async fn with_the_cluster_down_a_cold_phone_hands_a_fix_to_the_live_host() {
     let down = nobody().await;
-    for case in ["fix", "question"] {
-        let phone = phone_with_host(false, Some(host_health("demo-server").await)).await;
-        let (status, body) = match case {
-            "fix" => {
-                phone
-                    .call(
-                        &down,
-                        "POST",
-                        "/v1/alerts/1/fix",
-                        json!({"requestId": "fix-cold"}),
-                        0,
-                    )
-                    .await
-            }
-            _ => {
-                phone
-                    .call(
-                        &down,
-                        "POST",
-                        "/v1/questions/q1/answer",
-                        json!({"answers": {"Disk": "sda"}, "requestId": "answer-cold"}),
-                        0,
-                    )
-                    .await
-            }
-        };
-        assert_eq!(status, 202, "{case}: {body}");
-        assert!(phone.t3.launches.lock().expect("launches").is_empty());
-        phone.replica.shutdown().await.expect("shutdown");
-        let client = PrismClient::open_or_create(phone.dir.path().display().to_string(), None)
-            .await
-            .expect("open");
-        let table = match case {
-            "fix" => rocky_prism::RequestTable::AlertActions,
-            _ => rocky_prism::RequestTable::QuestionAnswers,
-        };
-        let held = client
-            .held_requests(table, "host:demo-server")
-            .await
-            .expect("held");
-        assert_eq!(held.len(), 1, "{case}");
-        client.close().await.expect("close");
-    }
+    let phone = phone_with_host(false, Some(host_health("demo-server").await)).await;
+    let (status, body) = phone
+        .call(
+            &down,
+            "POST",
+            "/v1/alerts/1/fix",
+            json!({"requestId": "fix-cold"}),
+            0,
+        )
+        .await;
+    assert_eq!(status, 202, "{body}");
+    assert!(phone.t3.launches.lock().expect("launches").is_empty());
+    phone.replica.shutdown().await.expect("shutdown");
+    let client = PrismClient::open_or_create(phone.dir.path().display().to_string(), None)
+        .await
+        .expect("open");
+    let held = client
+        .held_requests(rocky_prism::RequestTable::AlertActions, "host:demo-server")
+        .await
+        .expect("held");
+    assert_eq!(held.len(), 1);
+    client.close().await.expect("close");
 }
 
 /// A server that takes connections and never answers.

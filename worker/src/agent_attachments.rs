@@ -8,15 +8,15 @@
 //! that says it is an image must have that image's magic bytes. The worker
 //! uploads it to the T3 the agent's thread runs on
 //! (`t3_attachment_prepare_upload`, then the bytes to its signed upload path)
-//! using the same `thread_route` as `send_one_message` (picking
+//! using the same `thread_route` as the message (picking
 //! `local_machine` on `prism host`), and answers
 //! `201 {"attachment": {id, name, mimeType, sizeBytes, type}}` where `id` is
 //! a worker-signed reference binding the T3 attachment ID to `agent_id`.
 //!
-//! The file never goes into Rocky: the follow-up (`agent_messages`, through
-//! the replica) carries only that signed reference
-//! (`rocky_prism::MessageAttachment` in `settings`), and `send_one_message`
-//! (`agents.rs`) verifies the HMAC against `agent_id` before unwrapping and
+//! The file never goes into Rocky: the follow-up
+//! (`POST /v1/threads/{id}/messages`) carries only that signed reference
+//! (`rocky_prism::MessageAttachment`), and `send_attached`
+//! (`device_api.rs`) verifies the HMAC against `agent_id` before unwrapping and
 //! forwarding the raw ID to `t3_thread_send_attachments`.
 //!
 //! Authorization ([`SurfacePermission::DeviceUpload`]) accepts a per-device

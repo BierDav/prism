@@ -816,9 +816,6 @@ impl T3Hub {
     /// arguments with `prompt` as the message (its marker is added per
     /// attempt, [`T3Hub::launch_recorded`]). `key` is the first attempt's
     /// `clientRequestId`. The caller fills in the request and the runner.
-    ///
-    /// A machine T3's Auto picked is that T3 itself, which only its own host
-    /// may reach: nothing is asked of it.
     pub async fn plan_agent(
         &self,
         placed: &Placed,
@@ -828,14 +825,7 @@ impl T3Hub {
         model: Option<&Value>,
     ) -> Result<LaunchRecord, LaunchError> {
         let (target_name, project_id) = (placed.machine.as_str(), placed.project_id.as_str());
-        let target = if placed.auto {
-            Target {
-                name: target_name.into(),
-                client: target_name.into(),
-                host: target_name.into(),
-                ..Target::default()
-            }
-        } else if target_name == CLUSTER_TARGET || target_name.is_empty() {
+        let target = if target_name == CLUSTER_TARGET || target_name.is_empty() {
             Target {
                 name: CLUSTER_TARGET.into(),
                 client: self.cfg.cluster_machine.clone(),

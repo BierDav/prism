@@ -28,7 +28,7 @@ prism-ereader --config /var/local/prism/config.json
 
 With `hosts` (origins, the preferred one first), `tokenFile` and, for a private
 certificate, `caFile`, its T3 requests go straight to a Prism host
-([prism-api.md](prism-api.md#direct-requests)).
+([prism-api.md](prism-api.md#direct-requests)). Without them they are refused.
 
 It opens the replica as the Mac does (`open_provisioned_replica` with the
 invitation fleet minted, `traits/prism-host/invite.py --device demo-eb`,

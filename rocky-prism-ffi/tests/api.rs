@@ -3,7 +3,7 @@
 //! through sync. A task on the worker's replica stands in for the leader.
 
 use rocky_prism::{
-    AGENT_STOP, AgentRow, AlertActionOutcome, MachineRow, PrismClient, ProjectIconRow, QuestionRow,
+    AgentRow, AlertActionOutcome, MachineRow, PrismClient, ProjectIconRow, QuestionRow,
     RunningThreadRow,
 };
 use rocky_prism_ffi::{ApiRequest, Replica, open_provisioned_replica};
@@ -128,80 +128,6 @@ async fn lead(worker: Arc<PrismClient>, running: Arc<AtomicBool>, seen: Seen) {
                 .await
                 .expect("finish");
         }
-        for r in worker
-            .claimable_agent_requests(t - 300)
-            .await
-            .expect("starts")
-        {
-            if !worker
-                .claim_agent_request(&r.request_id, WORKER, t, t - 300)
-                .await
-                .expect("claim")
-            {
-                continue;
-            }
-            note("agent_requests", &r.request_id, r.model_json.clone());
-            worker
-                .save_agent(&agent("t-new", 0, "active"))
-                .await
-                .expect("save");
-            worker
-                .finish_agent_request(
-                    &r.request_id,
-                    WORKER,
-                    t,
-                    "t-new",
-                    "https://app.t3.codes/threads/env-1/t-new",
-                    "",
-                )
-                .await
-                .expect("finish");
-        }
-        for m in worker
-            .claimable_agent_messages(t - 300)
-            .await
-            .expect("messages")
-        {
-            if !worker
-                .claim_agent_message(&m.request_id, WORKER, t, t - 300)
-                .await
-                .expect("claim")
-            {
-                continue;
-            }
-            note(
-                "agent_messages",
-                &m.request_id,
-                format!("{}:{}", m.kind, m.text),
-            );
-            let error = if m.kind == AGENT_STOP {
-                ""
-            } else {
-                "T3 could not send this to the agent. Try again later."
-            };
-            worker
-                .finish_agent_message(&m.request_id, WORKER, t, error)
-                .await
-                .expect("finish");
-        }
-        for q in worker
-            .claimable_question_answers(t - 300)
-            .await
-            .expect("answers")
-        {
-            if !worker
-                .claim_question_answer(&q.request_id, WORKER, t, t - 300)
-                .await
-                .expect("claim")
-            {
-                continue;
-            }
-            note("question_answers", &q.request_id, q.answers_json.clone());
-            worker
-                .finish_question_answer(&q.request_id, WORKER, t, "")
-                .await
-                .expect("finish");
-        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -312,11 +238,7 @@ async fn the_phone_reads_and_acts_through_its_replica() {
     let published = json!({"device": "demo-pixel", "settings": {"relay_token": "r", "t3_url": null},
         "updatedAt": now(), "updatedBy": "demo-mm"});
     worker
-        .set_setting(
-            "android.settings.demo-pixel",
-            &published.to_string(),
-            now(),
-        )
+        .set_setting("android.settings.demo-pixel", &published.to_string(), now())
         .await
         .expect("phone settings");
     worker
@@ -438,15 +360,12 @@ async fn the_phone_reads_and_acts_through_its_replica() {
     .await;
     assert_eq!(settings, published);
 
-    // Without a leader, an action stays queued and answers 202.
+    // Without a leader, a fix stays queued and answers 202.
     let (status, body) = call_waiting(
         &on_phone,
         "POST",
-        "/v1/agents",
-        Some(
-            json!({"task": "do", "request": "update brew", "requestId": "start-1",
-                    "model": {"instanceId": "placement", "model": "coding"}}),
-        ),
+        "/v1/alerts/1/fix",
+        Some(json!({"requestId": "fix-1"})),
         0,
     )
     .await;
@@ -461,7 +380,7 @@ async fn the_phone_reads_and_acts_through_its_replica() {
         Arc::clone(&seen),
     ));
 
-    // The same request ID again: the queued start, now answered.
+    // T3 requests take a host's direct line, which this phone has none of.
     let (status, body) = call(
         &on_phone,
         "POST",
@@ -469,38 +388,9 @@ async fn the_phone_reads_and_acts_through_its_replica() {
         Some(json!({"task": "do", "request": "update brew", "requestId": "start-1"})),
     )
     .await;
-    assert_eq!(status, 201, "{body}");
-    assert_eq!(body["agent"]["id"], "t-new");
+    assert_eq!((status, &body["code"]), (503, &json!("failed")), "{body}");
 
-    let (status, body) = call(
-        &on_phone,
-        "POST",
-        "/v1/agents/t-1/stop",
-        Some(json!({"requestId": "stop-1"})),
-    )
-    .await;
-    assert_eq!((status, &body), (200, &json!({"ok": true})));
-
-    let (status, body) = call(
-        &on_phone,
-        "POST",
-        "/v1/agents/t-1/messages",
-        Some(json!({"text": "and the casks", "requestId": "msg-1"})),
-    )
-    .await;
-    // The leader ran it and T3 failed: final, so not "unavailable".
-    assert_eq!(status, 503, "{body}");
-    assert_eq!(body["code"], "failed");
-
-    let (status, body) = call(
-        &on_phone,
-        "POST",
-        "/v1/questions/q-1/answer",
-        Some(json!({"answers": {"color": ["Red"]}, "requestId": "ans-1"})),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-
+    // The same request ID again: the queued fix, now answered.
     let (status, body) = call(
         &on_phone,
         "POST",
@@ -536,25 +426,8 @@ async fn the_phone_reads_and_acts_through_its_replica() {
     running.store(false, Ordering::SeqCst);
     leader.await.expect("leader");
     let seen = seen.lock().expect("seen").clone();
-    let detail = |table: &str, id: &str| {
-        seen.iter()
-            .find(|(t, i, _)| t == table && i == id)
-            .map(|(_, _, d)| d.clone())
-            .unwrap_or_else(|| panic!("the leader never saw {table} {id}: {seen:?}"))
-    };
-    assert_eq!(
-        detail("agent_requests", "start-1"),
-        r#"{"instanceId":"placement","model":"coding"}"#
-    );
-    assert_eq!(detail("agent_messages", "stop-1"), "stop:");
-    assert_eq!(detail("agent_messages", "msg-1"), "message:and the casks");
-    assert_eq!(detail("question_answers", "ans-1"), r#"{"color":["Red"]}"#);
-    assert_eq!(
-        seen.iter()
-            .filter(|(t, _, _)| t == "agent_requests")
-            .count(),
-        1
-    );
+    assert_eq!(seen.len(), 1, "the fix, once: {seen:?}");
+    assert_eq!(seen[0].1, "fix-1");
 
     on_phone.shutdown().await.expect("shutdown phone");
     Arc::try_unwrap(worker)
@@ -590,13 +463,6 @@ async fn bad_requests_get_the_servers_errors() {
             Some(json!({"task": "do", "request": " "})),
             400,
             "invalid",
-        ),
-        (
-            "POST",
-            "/v1/agents/t-9/messages",
-            Some(json!({"text": "hi"})),
-            404,
-            "not_found",
         ),
         (
             "POST",

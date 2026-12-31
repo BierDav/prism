@@ -223,19 +223,39 @@ async fn a_final_error_is_the_apps_to_show() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_host_without_the_routes_leaves_the_request_to_the_replica() {
+async fn a_host_without_the_routes_leaves_the_request_waiting() {
     let dir = tempfile::tempdir().unwrap();
-    let (host, origin) = Host::start(&[(404, Value::Null)]).await;
-    let phone = phone(&dir, &[&origin]).await;
-    let (status, body) = post(&phone, "/v1/agents", work(), 1).await;
+    let (old, a) = Host::start(&[(404, Value::Null)]).await;
+    let first = phone(&dir, &[&a]).await;
+    let (status, body) = post(&first, "/v1/agents", work(), 20).await;
     assert_eq!((status, &body["pending"]), (202, &json!(true)));
-    assert_eq!(host.asked().len(), 1);
+    assert_eq!(old.asked().len(), 1);
+    first.shutdown().await.unwrap();
 
-    // The host is updated: the replica has the request, so it gets it never.
-    *host.answers.lock().unwrap() = vec![started()];
-    let (status, _) = post(&phone, "/v1/agents", work(), 1).await;
+    let (new, b) = Host::start(&[started()]).await;
+    let _second = phone(&dir, &[&a, &b]).await;
+    until("a host that takes it gets it", || new.asked().len() == 1).await;
+}
+
+/// The app before this one gave a request to the replica: a host never gets
+/// it as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_an_older_app_gave_to_the_replica_stays_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let phone = phone(&dir, &["http://127.0.0.1:1"]).await;
+    assert_eq!(post(&phone, "/v1/agents", work(), 5).await.0, 202);
+    phone.shutdown().await.unwrap();
+    let mut files = std::fs::read_dir(dir.path().join("rocky.outbox")).unwrap();
+    let file = files.next().unwrap().unwrap().path();
+    let mut kept: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    kept["in_replica"] = true.into();
+    std::fs::write(&file, kept.to_string()).unwrap();
+
+    let (host, origin) = Host::start(&[started()]).await;
+    let updated = self::phone(&dir, &[&origin]).await;
+    assert_eq!(post(&updated, "/v1/agents", work(), 5).await.0, 409);
     tokio::time::sleep(Duration::from_secs(4)).await;
-    assert_eq!((status, host.asked().len()), (202, 1), "not started twice");
+    assert!(host.asked().is_empty());
 }
 
 /// A host's stuck replica is no reason to wait: T3 does the work.

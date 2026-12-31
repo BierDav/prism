@@ -191,7 +191,7 @@ fn attachment_ref_mac(key: &[u8], agent_id: &str, attachment_id: &str) -> Option
 }
 
 /// Signs a staged T3 `attachment_id` for a specific `agent_id` (`<id>.<sig>`)
-/// so `send_one_message` only forwards references staged by Prism for that agent.
+/// so `send_attached` only forwards references staged by Prism for that agent.
 pub fn sign_attachment_ref(key: &[u8], agent_id: &str, attachment_id: &str) -> Option<String> {
     let mac = attachment_ref_mac(key, agent_id, attachment_id)?;
     let sig = hex::encode(mac.finalize().into_bytes());

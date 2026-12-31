@@ -1,10 +1,10 @@
 # Devices route requests to hosts
 
-T3 requests of a device with a token for the hosts don't take this way. They go
-to a host over HTTP ([Direct requests](prism-api.md#direct-requests)). This page
-is about alert fixes, and about devices without such a token.
+T3 requests don't take this way. They go to a host over HTTP
+([Direct requests](prism-api.md#direct-requests)). This page is about alert
+fixes.
 
-The phone and Macs write each request into Rocky. A live host can claim it
+The phone and Macs write each fix into Rocky. A live host can claim it
 up front, otherwise the mesh leader routes it after sync. Only hosts launch
 work in T3.
 
@@ -21,7 +21,7 @@ device's sessions:
 | Kind | What it is | Used for |
 | --- | --- | --- |
 | `client` | `t3 auth session issue`, orchestration read and operate, 30 days | T3's client API |
-| `mcp` | full-access MCP session, 30 days, from T3's MCP OAuth with a pairing code the host mints with a five-minute `access:write` session | Fix, Do…, follow-ups, stop, question answers |
+| `mcp` | full-access MCP session, 30 days, from T3's MCP OAuth with a pairing code the host mints with a five-minute `access:write` session | Fix |
 
 The devices are `devices` in the workers' config (demo-pixel, demo-mb,
 demo-mm). `GET /v1/t3/device-sessions` tells the host when each
@@ -41,13 +41,10 @@ the devices' public keys), without the workers' T3 URLs and credentials.
 
 ## How a device routes a request
 
-`Replica.call` (`rocky-prism-ffi/src/api.rs`) writes every request row
-itself. A request for a dev host that runs `prism host` is written already
-claimed `host:<machine>` when that host is live to the device: its
-`/health` (port 7412 on its NetBird address) answered and says it runs that
-kind of request (docs/worker.md, "prism host"). That covers a new agent for
-that host (unless its project is `auto`), a follow-up or stop for an agent
-on it, a question answer for its T3 and a fix whose execution host it is. The device probes those hosts before it
+`Replica.call` (`rocky-prism-ffi/src/api.rs`) writes the request row
+itself. A fix whose execution host is live to the device is written already
+claimed `host:<machine>`: its `/health` (port 7412 on its NetBird address)
+answered and says it runs fixes (docs/worker.md, "prism host"). The device probes those hosts before it
 writes, all at once and bounded to 2 seconds, so a cold probe cache during a
 cluster outage still finds a live host. The host acknowledges the request as
 it picks it up and runs it; its outcome reaches the device by sync. The
@@ -57,22 +54,15 @@ observe), so neither waits for a poll.
 
 ### A new thread from the assistant: the phone picks its project
 
-The leader picks an `auto` project with a model call (`pick_project` in
-`worker/src/magic.rs`), and an `auto` request goes through the leader before
-its host gets it: a second sync hop, the leader's tick and the call. So the
-Android assistant picks a new thread's project itself before it writes the
-request (`android/src/at/quickme/prism/assistant/core/ProjectPick.kt`): the
+A host picks an `auto` project with a model call (`pick_project` in
+`worker/src/magic.rs`). The Android assistant picks a new thread's project
+itself before it asks a host
+(`android/src/at/quickme/prism/assistant/core/ProjectPick.kt`): the
 same prompt over the project catalog in its replica and the same reading of
 the answer, through its own assistant gateway with the phone's text model
-(else dictation's, a fast one), for at most 2 seconds. A project on one
-machine (`host:<machine>/<id>`) sends target `auto` to that machine first
-(`first_machine` in `rocky-prism/src/hosts.rs`): the request is written
-pre-claimed for its live host, which asks its T3 where Auto starts the
-thread and hands the request on when that is another machine
-([worker.md](worker.md), "The machine of an `auto` agent"). A repository
-project or scratch still goes to the leader, which asks T3 the same (without
-a model call); so does `auto` when the phone's pick fails or takes too
-long. The picked project is kept on the thread's card in the
+(else dictation's, a fast one), for at most 2 seconds. The host then asks T3
+where Auto starts the thread ([worker.md](worker.md), "The machine of an
+`auto` agent"). The picked project is kept on the thread's card in the
 chat, so a retried start sends the same request.
 
 While the request runs, the chat already shows the thread's card as

@@ -8,15 +8,6 @@ use rocky_prism::{Advance, LaunchRecord, LaunchState, PrismClient, RequestTable}
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-/// What running a request came to.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Ran {
-    /// It finished (or was handed on).
-    Done,
-    /// It stays pending and is tried again later ([`Retries`]).
-    Waiting(String),
-}
-
 /// What the record of a request says to do now.
 #[derive(Debug)]
 pub enum Prior {
@@ -174,11 +165,6 @@ pub async fn hand_over(
     holder: &str,
     now: i64,
 ) -> Result<(), String> {
-    let table = if first.table == "alert_actions" {
-        RequestTable::AlertActions
-    } else {
-        RequestTable::AgentRequests
-    };
     let planned = LaunchRecord {
         state: LaunchState::Unsent,
         attempt: 0,
@@ -198,7 +184,12 @@ pub async fn hand_over(
         planned.table, planned.request_id, planned.host
     );
     client
-        .hand_over(table, &planned.request_id, holder, &planned.host)
+        .hand_over(
+            RequestTable::AlertActions,
+            &planned.request_id,
+            holder,
+            &planned.host,
+        )
         .await
         .map_err(|e| e.to_string())
 }

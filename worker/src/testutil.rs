@@ -368,7 +368,14 @@ impl FakeMilestones {
 
     /// T3 restarted: nothing kept, a new epoch.
     pub fn restart(&mut self) {
-        self.epoch = format!("{}x", if self.epoch.is_empty() { "e1" } else { &self.epoch });
+        self.epoch = format!(
+            "{}x",
+            if self.epoch.is_empty() {
+                "e1"
+            } else {
+                &self.epoch
+            }
+        );
         self.seq = 0;
         self.kept.clear();
     }
@@ -474,7 +481,10 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
             return Json(json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "Method not found"}})).into_response();
         }
         if headers.get("mcp-method").and_then(|v| v.to_str().ok()) != Some("events/poll")
-            || headers.get("mcp-protocol-version").and_then(|v| v.to_str().ok()) != Some("2026-07-28")
+            || headers
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok())
+                != Some("2026-07-28")
         {
             return StatusCode::BAD_REQUEST.into_response();
         }
@@ -786,4 +796,39 @@ fn tool_error(text: &str) -> Response {
     Json(json!({"jsonrpc": "2.0", "id": 1, "result":
         {"isError": true, "content": [{"type": "text", "text": text}]}}))
     .into_response()
+}
+
+/// A fix that `machine`'s host holds, of an alert of its own.
+pub async fn held_fix(client: &rocky_prism::PrismClient, id: &str, machine: &str, now: i64) {
+    unheld_fix(client, id, machine, now).await;
+    let table = rocky_prism::RequestTable::AlertActions;
+    let held = client.handoff_unclaimed(table, id, machine).await;
+    held.expect("hand off");
+}
+
+/// A fix of an alert of its own about `machine`.
+pub async fn unheld_fix(client: &rocky_prism::PrismClient, id: &str, machine: &str, now: i64) {
+    let firing = json!({"status": "firing", "alerts": [{
+        "labels": {"alertname": id, "severity": "critical", "machine": machine},
+        "annotations": {"summary": "It fired"},
+        "startsAt": "2026-11-21T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+    }]});
+    let firing = firing.to_string();
+    let fired = client.record_alert_webhook(firing.as_bytes(), now).await;
+    fired.expect("fire");
+    let open = client.list_alerts(rocky_prism::AlertFilter::Open).await;
+    let open = open.expect("alerts");
+    let alert = open.iter().find(|a| a.name == id).expect("the alert");
+    let request = rocky_prism::AlertActionRequest {
+        request_id: id.into(),
+        alert: alert.key.clone(),
+        kind: rocky_prism::ACTION_FIX.into(),
+        instruction: String::new(),
+        requested_by: "demo-pixel".into(),
+    };
+    client
+        .request_alert_action(request, now)
+        .await
+        .expect("fix");
 }

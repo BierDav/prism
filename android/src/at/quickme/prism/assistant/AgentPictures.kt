@@ -5,7 +5,7 @@
 // (`POST /v1/agents/{id}/attachments`, with this device's upload token),
 // which stage it on the thread's T3 (an `image` T3 shows, or a `file`) and
 // answer a worker-signed attachment reference; the follow-up
-// (PrismClient.sendToAgent, through the replica) carries only those signed
+// (PrismClient.sendToAgent, to a host as well) carries only those signed
 // references, so no file goes into Rocky. A file that doesn't get there (no
 // token, the thread behind another T3's link, T3 refusing it, over 50 MB)
 // leaves the thread a note that it is missing.

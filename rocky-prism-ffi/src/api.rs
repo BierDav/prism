@@ -5,15 +5,16 @@
 //! the Go server answered with, so the apps keep their client, their models
 //! and their sample mode, and only swap the transport.
 //!
-//! Reads come from the replica. Each action writes a request row (an alert
-//! action, an agent start, message or stop, a question answer), which
+//! Reads come from the replica, and what T3 runs now from a host. What the
+//! owner asks of T3 (start a thread, a message, a stop, an answer) goes to a
+//! host over HTTP (`link.rs`). An alert's fix writes a request row, which
 //! the worker leading the cluster claims and runs; `call` then waits up
 //! to `wait_seconds` for its outcome to replicate back and answers with it,
 //! like the server did. While the leader is unreachable (offline, no worker
 //! leading) it answers `202` with `"pending": true` and the row stays queued:
 //! the leader runs it once it syncs.
 //!
-//! This device never runs a request itself: it only routes it. A request for
+//! This device never runs a fix itself: it only routes it. One for
 //! a machine whose `prism host` is live to this device (it probes the host
 //! first when it has no answer from it yet) is written pre-claimed
 //! `host:<machine>`, and that host runs it with or without the cluster;
@@ -79,12 +80,7 @@ const MAX_MESSAGE_ATTACHMENTS: usize = 10;
 const MAX_REQUEST_ID_BYTES: usize = 200;
 const POLL: Duration = Duration::from_millis(200);
 /// The tables the outcome of a request the API writes syncs back in.
-const REQUEST_TABLES: [&str; 4] = [
-    "agent_requests",
-    "agent_messages",
-    "alert_actions",
-    "question_answers",
-];
+const REQUEST_TABLES: [&str; 1] = ["alert_actions"];
 /// How long a health check's answer holds: reachable, and unreachable.
 const REACHABLE_FOR: Duration = Duration::from_secs(30);
 const UNREACHABLE_FOR: Duration = Duration::from_secs(10);
@@ -442,23 +438,9 @@ struct Api {
 static HEALTH: std::sync::Mutex<Option<(String, std::time::Instant, bool)>> =
     std::sync::Mutex::new(None);
 
-/// Probes the `prism host` a request for `target` would go to, when this
-/// device can't tell yet whether it is up, so the request is written
-/// pre-claimed for a live host (`rocky_prism::hosts`). One probe of at most
-/// `prism_worker::host::HOST_PROBE_TIMEOUT` (two seconds, name lookup
-/// included; every prober uses it), and only for a registered host running
-/// requests; nothing is written.
-async fn probe_host_for(client: &PrismClient, target: &str) {
-    static HTTP: std::sync::LazyLock<Option<reqwest::Client>> =
-        std::sync::LazyLock::new(|| prism_worker::host::probe_client().ok());
-    if let Some(http) = HTTP.as_ref() {
-        prism_worker::host::probe_target(client, http, target, now_unix()).await;
-    }
-}
-
-/// Probes the hosts a fix of `row` may run on ([`probe_host_for`]'s probe,
-/// all at once) until one can take it: the writer pre-claims it for the
-/// least busy one live to it.
+/// Probes the hosts a fix of `row` may run on, all at once and for at most
+/// `prism_worker::host::HOST_PROBE_TIMEOUT`, until one can take it: the
+/// writer pre-claims it for the least busy one live to it.
 async fn probe_fix_hosts(
     client: &PrismClient,
     row: &rocky_prism::AlertRow,
@@ -468,36 +450,6 @@ async fn probe_fix_hosts(
     match HTTP.as_ref() {
         Some(http) => prism_worker::host::probe_fix_hosts(client, http, row, now_unix()).await,
         None => Ok(()),
-    }
-}
-
-/// Probes the hosts an answer may go to ([`probe_host_for`]'s probe, all at
-/// once): the writer pre-claims it only for one live to it.
-async fn probe_hosts(client: &PrismClient, hosts: &[rocky_prism::HostEntry]) {
-    static HTTP: std::sync::LazyLock<Option<reqwest::Client>> =
-        std::sync::LazyLock::new(|| prism_worker::host::probe_client().ok());
-    if let Some(http) = HTTP.as_ref() {
-        prism_worker::host::probe_hosts_now(client, http, hosts, now_unix()).await;
-    }
-}
-
-/// The registered host of `machine`, if any.
-async fn host_of(client: &PrismClient, machine: &str) -> Vec<rocky_prism::HostEntry> {
-    client
-        .host_for_target(machine)
-        .await
-        .ok()
-        .flatten()
-        .into_iter()
-        .collect()
-}
-
-/// The machine whose T3 runs an agent, as follow-ups are addressed.
-fn agent_machine(agent: &AgentRow) -> &str {
-    if agent.client.is_empty() {
-        &agent.target
-    } else {
-        &agent.client
     }
 }
 
@@ -823,39 +775,40 @@ impl Api {
 
     // --- Directly --------------------------------------------------------
 
-    /// Has a host do it now, over HTTP (`link.rs`): `Some` with the host's
-    /// answer, or with `pending` as a `202` while the request waits for a
-    /// host. None: this device has no direct line, or no host takes such
-    /// requests yet, and the request goes through the replica.
+    /// Has a host do it now, over HTTP (`link.rs`): the host's answer, or
+    /// `pending` as a `202` while the request waits for a host.
     async fn direct(
         &self,
         path: String,
         request_id: &str,
         mut body: Value,
         pending: Value,
-    ) -> Result<Option<Reply>, ApiError> {
+    ) -> Result<Reply, ApiError> {
         let Some(link) = &self.link else {
-            return Ok(None);
+            return Err(ApiError {
+                status: 503,
+                code: "failed",
+                message: "This device isn't set up to reach a Prism host.".into(),
+            });
         };
         body["requestId"] = request_id.into();
         let answer = match link.post(&path, request_id, body, self.wait).await {
-            Sent::NotTaken => return Ok(None),
             Sent::Waits(why) => {
                 let mut body = pending;
                 body["pending"] = true.into();
-                return Ok(Some(Reply {
+                return Ok(Reply {
                     status: 202,
                     body: detailed(body, &Some(why)),
-                }));
+                });
             }
             Sent::Answer(answer) => answer,
         };
         let body = parse(&answer.body);
         if (200..300).contains(&answer.status) {
-            return Ok(Some(Reply {
+            return Ok(Reply {
                 status: answer.status,
                 body,
-            }));
+            });
         }
         let message = match str_field(&body, "error") {
             text if text.is_empty() => format!("Prism answered HTTP {}.", answer.status),
@@ -911,21 +864,6 @@ impl Api {
         Ok(Some(
             "Prism is unreachable; the request waits for it.".into(),
         ))
-    }
-
-    /// Waits for a request's outcome, unless nobody runs it now.
-    async fn idempotent_finished(
-        &self,
-        table: RequestTable,
-        id: &str,
-        unreachable: Option<String>,
-    ) -> Result<Option<RequestOutcome>, ApiError> {
-        if unreachable.is_some() {
-            return Ok(None);
-        }
-        let c = &self.client;
-        self.finished_within(self.wait, || c.request_outcome(table, id))
-            .await
     }
 
     // --- Waiting for the leader -----------------------------------------
@@ -1300,64 +1238,15 @@ impl Api {
             ));
         }
         let target = str_field(body, "target");
-        let project = body["projectId"]
-            .as_str()
-            .unwrap_or(prism_worker::magic::DEFAULT_PROJECT);
-        let model = match body.get("model") {
-            Some(m) if m.is_object() => m.to_string(),
-            _ => String::new(),
-        };
         let request_id = self.request_id(body, &format!("agent:{task}:{target}:{request}"))?;
         let pending = json!({"agent": self.pending_agent(0)});
-        if let Some(reply) = self
-            .direct(
-                crate::link::START.into(),
-                &request_id,
-                body.clone(),
-                pending,
-            )
-            .await?
-        {
-            return Ok(reply);
-        }
-        let c = &self.client;
-        probe_host_for(c, rocky_prism::first_machine(&target, project)).await;
-        retrying(|| {
-            c.request_agent(
-                &request_id,
-                &task,
-                &target,
-                &request,
-                &model,
-                project,
-                &self.device,
-                now_unix(),
-            )
-        })
-        .await?;
-        let unreachable = self
-            .unless_reachable(RequestTable::AgentRequests, &request_id)
-            .await?;
-        Ok(
-            match self
-                .finished_within(self.wait_for(&unreachable), || {
-                    c.request_outcome(RequestTable::AgentRequests, &request_id)
-                })
-                .await?
-            {
-                Some(o) => Reply {
-                    status: 201,
-                    body: json!({"agent": self.started_agent(&o, 0).await?}),
-                },
-                None => Reply {
-                    status: 202,
-                    body: detailed(
-                        json!({"agent": self.pending_agent(0), "pending": true}),
-                        &unreachable,
-                    ),
-                },
-            },
+        self.direct(
+            crate::link::START.into(),
+            &request_id,
+            body.clone(),
+            pending,
         )
+        .await
     }
 
     async fn message(&self, id: &str, body: &Value) -> Result<Reply, ApiError> {
@@ -1372,93 +1261,23 @@ impl Api {
         }
         let attachments = message_attachments(body)?;
         let request_id = self.request_id(body, &format!("message:{id}:{text}"))?;
-        let c = &self.client;
-        if self.link.is_some() {
-            // The host needs no row of the agent to reach its thread.
-            let known = c.get_agent(id).await.ok().flatten();
-            let agent = known.map_or_else(|| self.unknown_agent(id), |a| self.agent_view(&a));
-            let mut direct = json!({"text": text.trim()});
-            if !attachments.is_empty() {
-                direct["attachments"] = json!(attachments);
-            }
-            let path = format!("/v1/threads/{}/messages", segment(id));
-            if let Some(reply) = self
-                .direct(path, &request_id, direct, json!({"agent": agent}))
-                .await?
-            {
-                return Ok(reply);
-            }
+        // The host needs no row of the agent to reach its thread.
+        let known = self.client.get_agent(id).await.ok().flatten();
+        let agent = known.map_or_else(|| self.unknown_agent(id), |a| self.agent_view(&a));
+        let mut direct = json!({"text": text.trim()});
+        if !attachments.is_empty() {
+            direct["attachments"] = json!(attachments);
         }
-        let agent = self.agent(id).await?;
-        probe_host_for(c, agent_machine(&agent)).await;
-        retrying(|| {
-            c.request_agent_message_with(
-                &request_id,
-                id,
-                text.trim(),
-                &attachments,
-                &self.device,
-                now_unix(),
-            )
-        })
-        .await?;
-        let unreachable = self
-            .unless_reachable(RequestTable::AgentMessages, &request_id)
-            .await?;
-        let done = self
-            .finished_within(self.wait_for(&unreachable), || {
-                c.request_outcome(RequestTable::AgentMessages, &request_id)
-            })
-            .await?;
-        let agent = self.agent_view(&self.agent(id).await?);
-        Ok(match done {
-            Some(_) => Reply {
-                status: 200,
-                body: json!({"agent": agent}),
-            },
-            None => Reply {
-                status: 202,
-                body: detailed(json!({"agent": agent, "pending": true}), &unreachable),
-            },
-        })
+        let path = format!("/v1/threads/{}/messages", segment(id));
+        self.direct(path, &request_id, direct, json!({"agent": agent}))
+            .await
     }
 
     async fn stop(&self, id: &str, body: &Value) -> Result<Reply, ApiError> {
         let request_id = self.request_id(body, &format!("stop:{id}"))?;
         let path = format!("/v1/threads/{}/stop", segment(id));
-        if let Some(reply) = self
-            .direct(path, &request_id, json!({}), json!({"ok": true}))
-            .await?
-        {
-            return Ok(reply);
-        }
-        let agent = self.agent(id).await?;
-        if agent.state != "active" {
-            return ok(json!({"ok": true}));
-        }
-        let c = &self.client;
-        probe_host_for(c, agent_machine(&agent)).await;
-        retrying(|| c.request_agent_stop(&request_id, id, &self.device, now_unix())).await?;
-        let unreachable = self
-            .unless_reachable(RequestTable::AgentMessages, &request_id)
-            .await?;
-        let done = self
-            .idempotent_finished(
-                RequestTable::AgentMessages,
-                &request_id,
-                unreachable.clone(),
-            )
-            .await?;
-        Ok(match done {
-            Some(_) => Reply {
-                status: 200,
-                body: json!({"ok": true}),
-            },
-            None => Reply {
-                status: 202,
-                body: detailed(json!({"ok": true, "pending": true}), &unreachable),
-            },
-        })
+        self.direct(path, &request_id, json!({}), json!({"ok": true}))
+            .await
     }
 
     /// What the agent screen offers for `target`: its machine and projects,
@@ -1703,59 +1522,32 @@ impl Api {
         if answers.as_object().is_none_or(Map::is_empty) {
             return Err(ApiError::invalid("answers is required."));
         }
-        // Prism's own questions are the replica's; every other one is T3's.
-        if self.link.is_some() && !id.starts_with(rocky_prism::RELAUNCH_QUESTION_PREFIX) {
-            let request_id = self.request_id(body, &format!("answer:{id}:{answers}"))?;
-            if let Some(thread) = self.asking(id, body).await {
-                let path = format!(
-                    "/v1/threads/{}/questions/{}/answer",
-                    segment(&thread),
-                    segment(id)
-                );
-                let direct = json!({"answers": answers});
-                if let Some(reply) = self
-                    .direct(path, &request_id, direct, json!({"ok": true}))
-                    .await?
-                {
-                    return Ok(reply);
-                }
-            }
-        }
-        let Some(question) = self.client.get_open_question(id).await? else {
-            return Err(ApiError::not_found());
-        };
         // Prism's own "launch again?" question: the answer is a replica
-        // write the runner holding the request acts on, no T3 involved.
+        // write the runner holding the fix acts on, no T3 involved.
         if let Some(answer) = rocky_prism::relaunch_answer(id, &answers.to_string()) {
+            if self.client.get_open_question(id).await?.is_none() {
+                return Err(ApiError::not_found());
+            }
             let yes = answer.map_err(ApiError::invalid)?;
             self.client.answer_relaunch(id, yes, now_unix()).await?;
             return Ok(done_or_pending(true));
         }
         let request_id = self.request_id(body, &format!("answer:{id}:{answers}"))?;
-        let c = &self.client;
-        let machine = if question.host.is_empty() {
-            &question.client
-        } else {
-            &question.host
+        let Some(thread) = self.asking(id, body).await else {
+            return Err(ApiError::not_found());
         };
-        probe_hosts(c, &host_of(c, machine).await).await;
-        let text = answers.to_string();
-        retrying(|| c.request_question_answer(&request_id, id, &text, &self.device, now_unix()))
-            .await?;
-        let unreachable = self
-            .unless_reachable(RequestTable::QuestionAnswers, &request_id)
-            .await?;
-        let done = self
-            .idempotent_finished(
-                RequestTable::QuestionAnswers,
-                &request_id,
-                unreachable.clone(),
-            )
-            .await?;
-        Ok(pending_detail(
-            done_or_pending(done.is_some()),
-            &unreachable,
-        ))
+        let path = format!(
+            "/v1/threads/{}/questions/{}/answer",
+            segment(&thread),
+            segment(id)
+        );
+        self.direct(
+            path,
+            &request_id,
+            json!({"answers": answers}),
+            json!({"ok": true}),
+        )
+        .await
     }
 
     // --- Machines -----------------------------------------------------------
@@ -2004,13 +1796,6 @@ fn detailed(mut body: Value, unreachable: &Option<String>) -> Value {
         map.insert("detail".into(), json!(why));
     }
     body
-}
-
-fn pending_detail(reply: Reply, unreachable: &Option<String>) -> Reply {
-    Reply {
-        body: detailed(reply.body, unreachable),
-        ..reply
-    }
 }
 
 /// A conversation as the API shows it.
@@ -2457,17 +2242,6 @@ mod tests {
         ] {
             assert_eq!(message_attachments(&bad).unwrap_err().status, 400, "{bad}");
         }
-    }
-
-    #[test]
-    fn an_auto_agent_on_a_machines_project_goes_to_that_machine_first() {
-        use rocky_prism::first_machine;
-        assert_eq!(first_machine("auto", "host:demo-mb/p1"), "demo-mb");
-        assert_eq!(first_machine("@Auto", "host:demo-mb/p1"), "demo-mb");
-        assert_eq!(first_machine("auto", "auto"), "auto");
-        assert_eq!(first_machine("auto", "repo:gitea/x"), "auto");
-        assert_eq!(first_machine("auto", ""), "auto");
-        assert_eq!(first_machine("demo-tp", "host:demo-mb/p1"), "demo-tp");
     }
 
     #[test]

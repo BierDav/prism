@@ -81,19 +81,6 @@ pub struct QuestionRow {
     pub updated_at: i64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct QuestionAnswerRow {
-    pub request_id: String,
-    pub question_id: String,
-    pub answers_json: String,
-    pub requested_by: String,
-    pub requested_at: i64,
-    pub claimed_by: Option<String>,
-    pub claimed_at: Option<i64>,
-    pub done_at: Option<i64>,
-    pub error: String,
-}
-
 // ---------------------------------------------------------------------------
 // Agents, requests, messages, activity
 // ---------------------------------------------------------------------------
@@ -161,6 +148,7 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A new agent, as a device asks a host for it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentRequestRow {
     pub request_id: String,
@@ -171,27 +159,6 @@ pub struct AgentRequestRow {
     pub project_id: String,
     pub requested_by: String,
     pub requested_at: i64,
-    pub claimed_by: Option<String>,
-    pub claimed_at: Option<i64>,
-    pub done_at: Option<i64>,
-    pub thread_id: String,
-    pub link: String,
-    pub error: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct AgentMessageRow {
-    pub request_id: String,
-    pub agent_id: String,
-    /// [`AGENT_MESSAGE`] or [`AGENT_STOP`].
-    pub kind: String,
-    pub text: String,
-    pub requested_by: String,
-    pub requested_at: i64,
-    pub claimed_by: Option<String>,
-    pub claimed_at: Option<i64>,
-    pub done_at: Option<i64>,
-    pub error: String,
 }
 
 /// A file a follow-up sends with its text, as the owner attached it (a
@@ -251,23 +218,6 @@ impl MessageAttachment {
     }
 }
 
-/// Prefix of the `settings` key holding a follow-up's staged attachment references.
-pub const MESSAGE_ATTACHMENTS_PREFIX: &str = "agent.message.attachments.";
-
-/// What a follow-up's attachment row holds once its references expired
-/// unsent ([`PrismClient::prune_message_attachments`]).
-pub const MESSAGE_ATTACHMENTS_EXPIRED: &str = "expired";
-
-/// The `settings` key of follow-up `request_id`'s attachments.
-pub fn message_attachments_key(request_id: &str) -> String {
-    format!("{MESSAGE_ATTACHMENTS_PREFIX}{request_id}")
-}
-
-/// An `agent_messages` row that sends its text to the agent.
-pub const AGENT_MESSAGE: &str = "message";
-/// An `agent_messages` row that stops the agent's run.
-pub const AGENT_STOP: &str = "stop";
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallRequestRow {
     pub request_id: String,
@@ -293,18 +243,12 @@ pub struct RequestOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestTable {
     AlertActions,
-    QuestionAnswers,
-    AgentRequests,
-    AgentMessages,
 }
 
 impl RequestTable {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::AlertActions => "alert_actions",
-            Self::QuestionAnswers => "question_answers",
-            Self::AgentRequests => "agent_requests",
-            Self::AgentMessages => "agent_messages",
         }
     }
 }
@@ -497,6 +441,64 @@ impl PrismClient {
         Ok(())
     }
 
+    /// Ends the thread requests an older app wrote here: T3 requests are
+    /// direct calls now, so nobody runs these rows. The app that waits for
+    /// one shows `error`. Returns how many it ended.
+    pub async fn end_stored_thread_requests(
+        &self,
+        error: &str,
+        now: i64,
+    ) -> Result<u64, PrismError> {
+        const END: &str = "SET done_at = ?1, error = ?2 WHERE done_at IS NULL";
+        let error = error.to_string();
+        let _guard = self.alerts_lock.lock().await;
+        let mut open = false;
+        for left in [
+            "agent_requests WHERE done_at IS NULL",
+            "agent_messages WHERE done_at IS NULL",
+            "question_answers WHERE done_at IS NULL",
+            "settings WHERE key LIKE 'agent.message.attachments.%'",
+        ] {
+            let mut rows = self
+                .db
+                .query(&format!("SELECT 1 FROM {left} LIMIT 1"), params![])
+                .await
+                .map_err(storage_err)?;
+            open |= rows.next().await.map_err(storage_err)?.is_some();
+        }
+        // A tick with none of them writes nothing.
+        if !open {
+            return Ok(0);
+        }
+        self.db
+            .write(async move |tx| {
+                let mut ended = 0;
+                for table in ["agent_requests", "agent_messages", "question_answers"] {
+                    ended += tx
+                        .execute(
+                            &format!("UPDATE {table} {END}"),
+                            params![now, error.clone()],
+                        )
+                        .await?;
+                }
+                // What Prism asked about such a request, and its files.
+                tx.execute(
+                    "UPDATE questions SET state = 'closed', updated_at = ? \
+                     WHERE state = 'open' AND question_id LIKE 'prism.relaunch.agent_requests.%'",
+                    params![now],
+                )
+                .await?;
+                tx.execute(
+                    "DELETE FROM settings WHERE key LIKE 'agent.message.attachments.%'",
+                    params![],
+                )
+                .await?;
+                Ok::<_, rocky_sdk::Error>(ended)
+            })
+            .await
+            .map_err(storage_err)
+    }
+
     /// How the device request `request_id` in `table` ended, or `None`
     /// while it has not replicated here (or was pruned).
     pub async fn request_outcome(
@@ -504,15 +506,11 @@ impl PrismClient {
         table: RequestTable,
         request_id: &str,
     ) -> Result<Option<RequestOutcome>, PrismError> {
-        let thread = match table {
-            RequestTable::AgentRequests | RequestTable::AlertActions => "thread_id, link",
-            _ => "'' AS thread_id, '' AS link",
-        };
         let mut rows = self
             .db
             .query(
                 &format!(
-                    "SELECT requested_at, claimed_by, done_at, error, {thread} FROM {} \
+                    "SELECT requested_at, claimed_by, done_at, error, thread_id, link FROM {} \
                      WHERE request_id = ? ORDER BY done_at DESC LIMIT 1",
                     table.name()
                 ),
@@ -874,118 +872,6 @@ impl PrismClient {
         .await
     }
 
-    pub async fn request_question_answer(
-        &self,
-        request_id: &str,
-        question_id: &str,
-        answers_json: &str,
-        requested_by: &str,
-        now: i64,
-    ) -> Result<(), PrismError> {
-        let _guard = self.alerts_lock.lock().await;
-        // The same request ID (a device retrying) is written once.
-        if self.request_exists("question_answers", request_id).await? {
-            return Ok(());
-        }
-        let claim = self
-            .question_answer_host(question_id, now)
-            .await?
-            .map(|h| crate::host_claim(&h.machine));
-        let (claimed_by, claimed_at) = crate::hosts::claim_columns(claim, now);
-        self.insert_one(
-            "question_answers",
-            "INSERT INTO question_answers (id, request_id, question_id, answers_json, requested_by, requested_at, claimed_by, claimed_at, done_at, error)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
-            params![
-                request_id,
-                question_id,
-                answers_json,
-                requested_by,
-                now,
-                claimed_by,
-                claimed_at,
-                SqlValue::Null,
-            ],
-        )
-        .await
-    }
-
-    pub async fn claimable_question_answers(
-        &self,
-        stale_before: i64,
-    ) -> Result<Vec<QuestionAnswerRow>, PrismError> {
-        self.claimable_question_answers_for(stale_before, "").await
-    }
-
-    /// [`PrismClient::claimable_question_answers`], plus the rows `own` (a `host:` or `device:`
-    /// claim) unacknowledged or stale: a runner
-    /// that crashed mid-answer retries its own claims after the claim
-    /// timeout. Others' `host:` and `device:` claims stay theirs.
-    pub async fn claimable_question_answers_for(
-        &self,
-        stale_before: i64,
-        own: &str,
-    ) -> Result<Vec<QuestionAnswerRow>, PrismError> {
-        let mut rows = self
-            .db
-            .query(
-                "SELECT request_id, question_id, answers_json, requested_by, requested_at, claimed_by, claimed_at, done_at, error
-                 FROM question_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'host:%') OR (claimed_by = ? AND (claimed_at <= requested_at OR claimed_at < ?)))
-                 ORDER BY requested_at ASC",
-                params![stale_before, own, stale_before],
-            )
-            .await
-            .map_err(storage_err)?;
-        let mut out = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        while let Some(r) = rows.next().await.map_err(storage_err)? {
-            if !seen.insert(col_str(&r, "request_id")) {
-                continue;
-            }
-            out.push(QuestionAnswerRow {
-                request_id: col_str(&r, "request_id"),
-                question_id: col_str(&r, "question_id"),
-                answers_json: col_str(&r, "answers_json"),
-                requested_by: col_str(&r, "requested_by"),
-                requested_at: col_i64(&r, "requested_at"),
-                claimed_by: col_opt_str(&r, "claimed_by"),
-                claimed_at: col_opt_i64(&r, "claimed_at"),
-                done_at: col_opt_i64(&r, "done_at"),
-                error: col_str(&r, "error"),
-            });
-        }
-        Ok(out)
-    }
-
-    /// Claims a request for `worker` (leader only), as `claim_alert_action`
-    /// does: true when the worker now holds it, i.e. it was unclaimed, its
-    /// claim went stale, or it was already this worker's, and it is not done.
-    pub async fn claim_question_answer(
-        &self,
-        request_id: &str,
-        worker: &str,
-        now: i64,
-        stale_before: i64,
-    ) -> Result<bool, PrismError> {
-        self.claim_request("question_answers", request_id, worker, now, stale_before)
-            .await
-    }
-
-    pub async fn finish_question_answer(
-        &self,
-        request_id: &str,
-        worker: &str,
-        now: i64,
-        error: &str,
-    ) -> Result<(), PrismError> {
-        let _guard = self.alerts_lock.lock().await;
-        self.exec_one(
-            "UPDATE question_answers SET done_at = ?, error = ? WHERE request_id = ? AND claimed_by = ? AND done_at IS NULL",
-            params![now, error, request_id, worker],
-        )
-        .await
-    }
-
     // --- Agents ---
 
     pub async fn save_agent(&self, a: &AgentRow) -> Result<(), PrismError> {
@@ -1122,471 +1008,6 @@ impl PrismClient {
             out.push(Self::row_to_agent(&r));
         }
         Ok(out)
-    }
-
-    // --- Agent Requests ---
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn request_agent(
-        &self,
-        request_id: &str,
-        task: &str,
-        target: &str,
-        request_text: &str,
-        model_json: &str,
-        project_id: &str,
-        requested_by: &str,
-        now: i64,
-    ) -> Result<(), PrismError> {
-        // A machine running `prism host` gets its requests already claimed
-        // (`crate::hosts`), so only it runs them, with or without the cluster.
-        // Not one whose project is still to be picked ("auto"): that takes
-        // the workers' text generation, so it stays the leader's.
-        let claim = if project_id == crate::hosts::AUTO_PROJECT {
-            None
-        } else {
-            self.claim_for_target(crate::hosts::first_machine(target, project_id), now)
-                .await?
-        };
-        let _guard = self.alerts_lock.lock().await;
-        // The same request ID (a device retrying) is written once.
-        if self.request_exists("agent_requests", request_id).await? {
-            return Ok(());
-        }
-        let (claimed_by, claimed_at) = crate::hosts::claim_columns(claim, now);
-        self.insert_one(
-            "agent_requests",
-            "INSERT INTO agent_requests (id, request_id, task, target, request_text, model_json, project_id, requested_by, requested_at, claimed_by, claimed_at, done_at, thread_id, link, error)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '')",
-            params![
-                request_id,
-                task,
-                target,
-                request_text,
-                model_json,
-                project_id,
-                requested_by,
-                now,
-                claimed_by,
-                claimed_at,
-                SqlValue::Null,
-            ],
-        )
-        .await
-    }
-
-    pub async fn claimable_agent_requests(
-        &self,
-        stale_before: i64,
-    ) -> Result<Vec<AgentRequestRow>, PrismError> {
-        self.agent_requests_where(
-            "done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'host:%'))",
-            params![stale_before],
-        )
-        .await
-    }
-
-    /// The unfinished agent request `request_id`, whoever holds it.
-    pub async fn unfinished_agent_request(
-        &self,
-        request_id: &str,
-    ) -> Result<Option<AgentRequestRow>, PrismError> {
-        Ok(self
-            .agent_requests_where("done_at IS NULL AND request_id = ?", params![request_id])
-            .await?
-            .into_iter()
-            .next())
-    }
-
-    /// The unfinished agent requests `claim` holds (a host's, `crate::hosts`).
-    pub async fn held_agent_requests(
-        &self,
-        claim: &str,
-    ) -> Result<Vec<AgentRequestRow>, PrismError> {
-        self.agent_requests_where("done_at IS NULL AND claimed_by = ?", params![claim])
-            .await
-    }
-
-    async fn agent_requests_where(
-        &self,
-        filter: &str,
-        args: Vec<SqlValue>,
-    ) -> Result<Vec<AgentRequestRow>, PrismError> {
-        let mut rows = self
-            .db
-            .query(
-                &format!(
-                    "SELECT request_id, task, target, request_text, model_json, project_id, requested_by, requested_at, claimed_by, claimed_at, done_at, thread_id, link, error
-                     FROM agent_requests WHERE {filter} ORDER BY requested_at ASC"
-                ),
-                args,
-            )
-            .await
-            .map_err(storage_err)?;
-        let mut out = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        while let Some(r) = rows.next().await.map_err(storage_err)? {
-            if !seen.insert(col_str(&r, "request_id")) {
-                continue;
-            }
-            out.push(AgentRequestRow {
-                request_id: col_str(&r, "request_id"),
-                task: col_str(&r, "task"),
-                target: col_str(&r, "target"),
-                request_text: col_str(&r, "request_text"),
-                model_json: col_str(&r, "model_json"),
-                project_id: col_str(&r, "project_id"),
-                requested_by: col_str(&r, "requested_by"),
-                requested_at: col_i64(&r, "requested_at"),
-                claimed_by: col_opt_str(&r, "claimed_by"),
-                claimed_at: col_opt_i64(&r, "claimed_at"),
-                done_at: col_opt_i64(&r, "done_at"),
-                thread_id: col_str(&r, "thread_id"),
-                link: col_str(&r, "link"),
-                error: col_str(&r, "error"),
-            });
-        }
-        Ok(out)
-    }
-
-    /// Claims a request for `worker` (leader only), as `claim_alert_action`
-    /// does: true when the worker now holds it, i.e. it was unclaimed, its
-    /// claim went stale, or it was already this worker's, and it is not done.
-    pub async fn claim_agent_request(
-        &self,
-        request_id: &str,
-        worker: &str,
-        now: i64,
-        stale_before: i64,
-    ) -> Result<bool, PrismError> {
-        self.claim_request("agent_requests", request_id, worker, now, stale_before)
-            .await
-    }
-
-    pub async fn finish_agent_request(
-        &self,
-        request_id: &str,
-        worker: &str,
-        now: i64,
-        thread_id: &str,
-        link: &str,
-        error: &str,
-    ) -> Result<(), PrismError> {
-        let _guard = self.alerts_lock.lock().await;
-        self.exec_one(
-            "UPDATE agent_requests SET done_at = ?, thread_id = ?, link = ?, error = ? WHERE request_id = ? AND claimed_by = ? AND done_at IS NULL",
-            params![now, thread_id, link, error, request_id, worker],
-        )
-        .await
-    }
-
-    // --- Agent Messages ---
-
-    pub async fn request_agent_message(
-        &self,
-        request_id: &str,
-        agent_id: &str,
-        text: &str,
-        requested_by: &str,
-        now: i64,
-    ) -> Result<(), PrismError> {
-        self.request_agent_message_with(request_id, agent_id, text, &[], requested_by, now)
-            .await
-    }
-
-    /// A follow-up with images already uploaded to the thread's T3: their
-    /// references go into `settings` ([`message_attachments_key`]) in the
-    /// same transaction as the message row.
-    pub async fn request_agent_message_with(
-        &self,
-        request_id: &str,
-        agent_id: &str,
-        text: &str,
-        attachments: &[MessageAttachment],
-        requested_by: &str,
-        now: i64,
-    ) -> Result<(), PrismError> {
-        self.write_agent_message(
-            request_id,
-            agent_id,
-            AGENT_MESSAGE,
-            text,
-            attachments,
-            requested_by,
-            now,
-        )
-        .await
-    }
-
-    /// The images follow-up `request_id` sends ([`Self::request_agent_message_with`]).
-    pub async fn agent_message_attachments(
-        &self,
-        request_id: &str,
-    ) -> Result<Vec<MessageAttachment>, PrismError> {
-        Ok(self
-            .get_setting(&message_attachments_key(request_id))
-            .await?
-            .and_then(|refs| serde_json::from_str(&refs).ok())
-            .unwrap_or_default())
-    }
-
-    /// Drops follow-up `request_id`'s image references once it was sent.
-    pub async fn forget_agent_message_attachments(
-        &self,
-        request_id: &str,
-    ) -> Result<(), PrismError> {
-        self.delete_setting(&message_attachments_key(request_id))
-            .await
-            .map(drop)
-    }
-
-    /// Whether follow-up `request_id`'s image references expired before it
-    /// was sent ([`Self::prune_message_attachments`]): it goes with a note
-    /// that its pictures are missing.
-    pub async fn agent_message_attachments_expired(
-        &self,
-        request_id: &str,
-    ) -> Result<bool, PrismError> {
-        Ok(self
-            .get_setting(&message_attachments_key(request_id))
-            .await?
-            .is_some_and(|value| value == MESSAGE_ATTACHMENTS_EXPIRED))
-    }
-
-    /// Expires forgotten `agent.message.attachments.*` rows in `settings`:
-    ///
-    /// - a row whose `agent_messages` row finished, or is gone (pruned) and
-    ///   the row is older than `before` or already expired, is deleted;
-    /// - a row older than `before` whose message is still unsent becomes
-    ///   [`MESSAGE_ATTACHMENTS_EXPIRED`] (at `now`), so the message still
-    ///   goes, with a note that its pictures are missing, and the row goes
-    ///   once it has.
-    ///
-    /// Returns how many rows changed. Opens no write transaction when none.
-    pub async fn prune_message_attachments(
-        &self,
-        before: i64,
-        now: i64,
-    ) -> Result<usize, PrismError> {
-        let rows = self.list_settings().await?;
-        let mut delete = Vec::new();
-        let mut expire = Vec::new();
-        for row in rows {
-            let Some(request_id) = row.key.strip_prefix(MESSAGE_ATTACHMENTS_PREFIX) else {
-                continue;
-            };
-            let expired = row.value == MESSAGE_ATTACHMENTS_EXPIRED;
-            let old = row.updated_at < before;
-            let mut msg_rows = self
-                .db
-                .query(
-                    "SELECT done_at FROM agent_messages WHERE request_id = ? LIMIT 1",
-                    params![request_id],
-                )
-                .await
-                .map_err(storage_err)?;
-            match msg_rows.next().await.map_err(storage_err)? {
-                Some(msg) if col_opt_i64(&msg, "done_at").is_some() => delete.push(row.key),
-                Some(_) if old && !expired => expire.push(row.key),
-                Some(_) => {}
-                None if old || expired => delete.push(row.key),
-                None => {}
-            }
-        }
-        if delete.is_empty() && expire.is_empty() {
-            return Ok(0);
-        }
-        let count = delete.len() + expire.len();
-        let _guard = self.alerts_lock.lock().await;
-        self.db
-            .write(async move |tx| {
-                for key in delete {
-                    tx.execute("DELETE FROM settings WHERE key = ?", params![key])
-                        .await?;
-                }
-                for key in expire {
-                    crate::alerts::set_setting_tx(tx, &key, MESSAGE_ATTACHMENTS_EXPIRED, now)
-                        .await?;
-                }
-                Ok::<_, rocky_sdk::Error>(())
-            })
-            .await
-            .map_err(storage_err)?;
-        Ok(count)
-    }
-
-    /// Asks the leader to stop the agent's run (Go's `StopAgent`).
-    pub async fn request_agent_stop(
-        &self,
-        request_id: &str,
-        agent_id: &str,
-        requested_by: &str,
-        now: i64,
-    ) -> Result<(), PrismError> {
-        self.write_agent_message(request_id, agent_id, AGENT_STOP, "", &[], requested_by, now)
-            .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn write_agent_message(
-        &self,
-        request_id: &str,
-        agent_id: &str,
-        kind: &str,
-        text: &str,
-        attachments: &[MessageAttachment],
-        requested_by: &str,
-        now: i64,
-    ) -> Result<(), PrismError> {
-        // An agent on a `prism host` machine gets its follow-ups and stops
-        // from that host only (`crate::hosts`).
-        let claim = self.claim_for_agent(agent_id, now).await?;
-        let _guard = self.alerts_lock.lock().await;
-        // The same request ID (a device retrying) is written once.
-        if self.request_exists("agent_messages", request_id).await? {
-            return Ok(());
-        }
-        let (claimed_by, claimed_at) = crate::hosts::claim_columns(claim, now);
-        let args = params![
-            request_id,
-            agent_id,
-            kind,
-            text,
-            requested_by,
-            now,
-            claimed_by,
-            claimed_at,
-            SqlValue::Null,
-        ];
-        let refs = if attachments.is_empty() {
-            None
-        } else {
-            let value = serde_json::to_string(attachments)
-                .map_err(|e| PrismError::Storage(e.to_string()))?;
-            Some((message_attachments_key(request_id), value))
-        };
-        self.db
-            .write(async move |tx| {
-                if let Some((key, value)) = refs {
-                    let id = tx.next_id("settings").await?;
-                    tx.execute(
-                        "INSERT INTO settings (id, key, value, updated_at) VALUES (?, ?, ?, ?)",
-                        params![id, key, value, now],
-                    )
-                    .await?;
-                }
-                let id = tx.next_id("agent_messages").await?;
-                let mut args = args;
-                args.insert(0, id.into());
-                tx.execute(
-                    "INSERT INTO agent_messages (id, request_id, agent_id, kind, text, requested_by, requested_at, claimed_by, claimed_at, done_at, error)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
-                    args,
-                )
-                .await
-            })
-        .await
-        .map(drop)
-        .map_err(storage_err)
-    }
-
-    pub async fn claimable_agent_messages(
-        &self,
-        stale_before: i64,
-    ) -> Result<Vec<AgentMessageRow>, PrismError> {
-        self.agent_messages_where(
-            "done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'host:%'))",
-            params![stale_before],
-        )
-        .await
-    }
-
-    /// The unfinished follow-up or stop `request_id`, whoever holds it.
-    pub async fn unfinished_agent_message(
-        &self,
-        request_id: &str,
-    ) -> Result<Option<AgentMessageRow>, PrismError> {
-        Ok(self
-            .agent_messages_where("done_at IS NULL AND request_id = ?", params![request_id])
-            .await?
-            .into_iter()
-            .next())
-    }
-
-    /// The unfinished follow-ups and stops `claim` holds (a host's).
-    pub async fn held_agent_messages(
-        &self,
-        claim: &str,
-    ) -> Result<Vec<AgentMessageRow>, PrismError> {
-        self.agent_messages_where("done_at IS NULL AND claimed_by = ?", params![claim])
-            .await
-    }
-
-    async fn agent_messages_where(
-        &self,
-        filter: &str,
-        args: Vec<SqlValue>,
-    ) -> Result<Vec<AgentMessageRow>, PrismError> {
-        let mut rows = self
-            .db
-            .query(
-                &format!(
-                    "SELECT request_id, agent_id, kind, text, requested_by, requested_at, claimed_by, claimed_at, done_at, error
-                     FROM agent_messages WHERE {filter} ORDER BY requested_at ASC"
-                ),
-                args,
-            )
-            .await
-            .map_err(storage_err)?;
-        let mut out = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        while let Some(r) = rows.next().await.map_err(storage_err)? {
-            if !seen.insert(col_str(&r, "request_id")) {
-                continue;
-            }
-            out.push(AgentMessageRow {
-                request_id: col_str(&r, "request_id"),
-                agent_id: col_str(&r, "agent_id"),
-                kind: col_opt_str(&r, "kind").unwrap_or_else(|| AGENT_MESSAGE.into()),
-                text: col_str(&r, "text"),
-                requested_by: col_str(&r, "requested_by"),
-                requested_at: col_i64(&r, "requested_at"),
-                claimed_by: col_opt_str(&r, "claimed_by"),
-                claimed_at: col_opt_i64(&r, "claimed_at"),
-                done_at: col_opt_i64(&r, "done_at"),
-                error: col_str(&r, "error"),
-            });
-        }
-        Ok(out)
-    }
-
-    /// Claims a request for `worker` (leader only), as `claim_alert_action`
-    /// does: true when the worker now holds it, i.e. it was unclaimed, its
-    /// claim went stale, or it was already this worker's, and it is not done.
-    pub async fn claim_agent_message(
-        &self,
-        request_id: &str,
-        worker: &str,
-        now: i64,
-        stale_before: i64,
-    ) -> Result<bool, PrismError> {
-        self.claim_request("agent_messages", request_id, worker, now, stale_before)
-            .await
-    }
-
-    pub async fn finish_agent_message(
-        &self,
-        request_id: &str,
-        worker: &str,
-        now: i64,
-        error: &str,
-    ) -> Result<(), PrismError> {
-        let _guard = self.alerts_lock.lock().await;
-        self.exec_one(
-            "UPDATE agent_messages SET done_at = ?, error = ? WHERE request_id = ? AND claimed_by = ? AND done_at IS NULL",
-            params![now, error, request_id, worker],
-        )
-        .await
     }
 
     // --- Outgoing Phone Call Requests ---
@@ -2126,4 +1547,124 @@ pub(crate) async fn save_agent_tx(
     )
     .await
     .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An older app's requests end with a word to the owner, once, and go
+    /// with the other finished rows. Nothing else is touched.
+    #[tokio::test]
+    async fn an_older_apps_thread_requests_end_and_are_pruned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .expect("open");
+        assert_eq!(
+            client
+                .end_stored_thread_requests("x", 1)
+                .await
+                .expect("none"),
+            0
+        );
+        for (table, columns, values) in [
+            (
+                "agent_requests",
+                "task, target, request_text, model_json, project_id, claimed_by, claimed_at, thread_id, link",
+                "'do', '', 'x', '', '', 'host:demo-tp', 100, '', ''",
+            ),
+            (
+                "agent_messages",
+                "agent_id, kind, text",
+                "'t1', 'message', 'go on'",
+            ),
+            (
+                "question_answers",
+                "question_id, answers_json",
+                "'q1', '{}'",
+            ),
+        ] {
+            for (id, done) in [("open", "NULL"), ("done", "50")] {
+                let sql = format!(
+                    "INSERT INTO {table} (id, request_id, requested_by, requested_at, done_at, error, {columns})
+                     VALUES (?, '{id}', 'demo-pixel', 100, {done}, '', {values})"
+                );
+                client
+                    .insert_one(table, &sql, params![])
+                    .await
+                    .expect(table);
+            }
+        }
+        let ask = |id: &str| QuestionRow {
+            question_id: id.into(),
+            payload: "{}".into(),
+            state: "open".into(),
+            created_at: 100,
+            updated_at: 100,
+            ..QuestionRow::default()
+        };
+        for id in ["prism.relaunch.agent_requests.r1.1", "q-of-t3"] {
+            client.upsert_open_question(&ask(id)).await.expect("ask");
+        }
+        for key in ["agent.message.attachments.m1", "model"] {
+            client.set_setting(key, "[]", 100).await.expect("setting");
+        }
+
+        assert_eq!(
+            client
+                .end_stored_thread_requests("Update", 200)
+                .await
+                .expect("end"),
+            3
+        );
+        let rows = async |table: &str| {
+            let sql = format!("SELECT request_id, done_at, error FROM {table} ORDER BY done_at");
+            let mut rows = client.db.query(&sql, params![]).await.expect(table);
+            let mut out = Vec::new();
+            while let Some(r) = rows.next().await.expect("row") {
+                out.push((
+                    col_str(&r, "request_id"),
+                    col_opt_i64(&r, "done_at"),
+                    col_str(&r, "error"),
+                ));
+            }
+            out
+        };
+        for table in ["agent_requests", "agent_messages", "question_answers"] {
+            assert_eq!(
+                rows(table).await,
+                [
+                    ("done".to_string(), Some(50), String::new()),
+                    ("open".to_string(), Some(200), "Update".to_string())
+                ],
+                "{table}"
+            );
+        }
+        let open = client.list_open_questions().await.expect("open");
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].question_id, "q-of-t3");
+        let settings = client.list_settings().await.expect("settings");
+        assert_eq!(settings.len(), 1);
+        assert_eq!(settings[0].key, "model");
+        assert_eq!(
+            client
+                .end_stored_thread_requests("Update", 300)
+                .await
+                .expect("again"),
+            0
+        );
+        // The files of a message that had ended go too.
+        let left = "agent.message.attachments.m2";
+        client.set_setting(left, "[]", 300).await.expect("setting");
+        let ended = client.end_stored_thread_requests("Update", 300).await;
+        assert_eq!(ended.expect("again"), 0);
+        assert_eq!(client.get_setting(left).await.expect("get"), None);
+
+        client.prune_phase3(300, 150).await.expect("prune");
+        for table in ["agent_requests", "agent_messages", "question_answers"] {
+            assert_eq!(rows(table).await.len(), 1, "{table}");
+        }
+        client.close().await.expect("close");
+    }
 }

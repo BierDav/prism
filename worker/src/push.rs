@@ -620,7 +620,7 @@ mod tests {
             let client = &client;
             async move {
                 let record = LaunchRecord {
-                    table: "agent_requests".into(),
+                    table: "alert_actions".into(),
                     request_id: id.into(),
                     state: LaunchState::Started,
                     host: "demo-tp".into(),
@@ -690,7 +690,7 @@ mod tests {
         let pusher = Pusher::new(&ntfy.url, "prism-test", secrets);
         let start = 1_800_000_000;
         let record = LaunchRecord {
-            table: "agent_requests".into(),
+            table: "alert_actions".into(),
             request_id: "r1".into(),
             state: LaunchState::Started,
             host: "demo-tp".into(),

@@ -164,18 +164,6 @@ async fn phase3_tables_round_trip() {
     assert!(q_opened);
     assert!(client.has_open_question("q-1").await.expect("has q"));
     client
-        .request_question_answer("req-q1", "q-1", r#"{"c":"Blue"}"#, "demo-pixel", 101)
-        .await
-        .expect("req q answer");
-    assert_eq!(
-        client
-            .claimable_question_answers(0)
-            .await
-            .expect("claimable")
-            .len(),
-        1
-    );
-    client
         .close_question("q-1", "answered", 102)
         .await
         .expect("close q");
@@ -377,103 +365,12 @@ async fn noop_writes_skip_rocky_transactions() {
 }
 
 #[tokio::test]
-async fn a_request_is_written_once_and_held_by_one_worker_until_stale() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
-        .await
-        .expect("open");
-    // A device retrying writes the same request ID again.
-    for _ in 0..2 {
-        client
-            .request_agent_message("m-1", "thread-1", "go on", "demo-pixel", 100)
-            .await
-            .expect("request");
-    }
-    let claimable = client.claimable_agent_messages(0).await.expect("claimable");
-    assert_eq!(claimable.len(), 1, "one request, not one per write");
-
-    assert!(
-        client
-            .claim_agent_message("m-1", "worker-0", 110, 0)
-            .await
-            .unwrap()
-    );
-    // Another worker (a new leader) cannot take a fresh claim...
-    assert!(
-        !client
-            .claim_agent_message("m-1", "worker-1", 120, 120 - 300)
-            .await
-            .unwrap()
-    );
-    assert!(
-        client
-            .claimable_agent_messages(120 - 300)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    // ...and cannot finish what it does not hold.
-    client
-        .finish_agent_message("m-1", "worker-1", 121, "stolen")
-        .await
-        .unwrap();
-    assert!(
-        client
-            .claim_agent_message("m-1", "worker-0", 122, 0)
-            .await
-            .unwrap(),
-        "still worker-0's and not done"
-    );
-    // Once the claim is stale it can.
-    assert!(
-        client
-            .claim_agent_message("m-1", "worker-1", 500, 500 - 300)
-            .await
-            .unwrap()
-    );
-    client
-        .finish_agent_message("m-1", "worker-1", 501, "")
-        .await
-        .unwrap();
-    // Done: nobody claims it again, and a late finish of the old holder is ignored.
-    assert!(
-        !client
-            .claim_agent_message("m-1", "worker-0", 600, 600)
-            .await
-            .unwrap()
-    );
-    client
-        .finish_agent_message("m-1", "worker-0", 601, "late")
-        .await
-        .unwrap();
-    assert!(
-        client
-            .claimable_agent_messages(1000)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn finished_requests_and_closed_rows_are_pruned_after_a_week() {
+async fn closed_questions_are_pruned_after_a_week() {
     let dir = tempfile::tempdir().expect("tempdir");
     let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
         .await
         .expect("open");
     const WEEK: i64 = 7 * 24 * 60 * 60;
-    for (id, at) in [("old", 100), ("new", 100 + WEEK)] {
-        client
-            .request_agent_message(id, "thread-1", "go on", "demo-pixel", at)
-            .await
-            .unwrap();
-        assert!(client.claim_agent_message(id, "w", at, 0).await.unwrap());
-        client.finish_agent_message(id, "w", at, "").await.unwrap();
-    }
-    client
-        .request_agent_message("open", "thread-1", "go on", "demo-pixel", 100)
-        .await
-        .unwrap();
     let question = |id: &str, at: i64| QuestionRow {
         question_id: id.into(),
         payload: "{}".into(),
@@ -495,23 +392,6 @@ async fn finished_requests_and_closed_rows_are_pruned_after_a_week() {
 
     client.prune_phase3(200 + WEEK, WEEK).await.unwrap();
 
-    // The old finished request is gone, so its ID can be written again.
-    client
-        .request_agent_message("old", "thread-1", "again", "demo-pixel", 300 + WEEK)
-        .await
-        .unwrap();
-    client
-        .request_agent_message("new", "thread-1", "again", "demo-pixel", 300 + WEEK)
-        .await
-        .unwrap();
-    let ids: Vec<String> = client
-        .claimable_agent_messages(0)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|m| m.request_id)
-        .collect();
-    assert_eq!(ids, ["open", "old"]);
     // Open questions stay; closed ones are forgotten, so one reopens as new.
     assert!(
         client
@@ -617,149 +497,6 @@ async fn thread_finishes_are_one_row_per_thread_and_pruned() {
     let all = client.list_thread_finishes(&[]).await.unwrap();
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].thread_id, "t1");
-}
-
-#[tokio::test]
-async fn forgotten_message_attachments_are_pruned() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
-        .await
-        .expect("open");
-    let att = rocky_prism::MessageAttachment {
-        id: "att-1".into(),
-        name: "screen.jpg".into(),
-        mime_type: "image/jpeg".into(),
-        size_bytes: 123,
-        kind: String::new(),
-    };
-    let now = 1_800_000_000;
-    // Unrelated setting must stay untouched.
-    client
-        .set_setting("android.settings.demo-pixel", "{}", now - 10_000)
-        .await
-        .unwrap();
-    // Stale unsent message (older than cutoff): its refs expire, the row stays a marker.
-    client
-        .request_agent_message_with(
-            "stale",
-            "t1",
-            "hi",
-            std::slice::from_ref(&att),
-            "demo-pixel",
-            now - 5_000,
-        )
-        .await
-        .unwrap();
-    // Fresh unfinished message (newer than cutoff): kept.
-    client
-        .request_agent_message_with(
-            "fresh",
-            "t1",
-            "hi",
-            std::slice::from_ref(&att),
-            "demo-pixel",
-            now - 10,
-        )
-        .await
-        .unwrap();
-    // Fresh finished message whose forget step was skipped (crash recovery): pruned.
-    client
-        .request_agent_message_with(
-            "finished",
-            "t1",
-            "hi",
-            std::slice::from_ref(&att),
-            "demo-pixel",
-            now - 10,
-        )
-        .await
-        .unwrap();
-    assert!(
-        client
-            .claim_agent_message("finished", "w0", now - 5, 0)
-            .await
-            .unwrap()
-    );
-    client
-        .finish_agent_message("finished", "w0", now - 5, "")
-        .await
-        .unwrap();
-
-    let pruned = client
-        .prune_message_attachments(now - 1_000, now)
-        .await
-        .unwrap();
-    assert_eq!(pruned, 2);
-    assert!(
-        client
-            .agent_message_attachments_expired("stale")
-            .await
-            .unwrap()
-    );
-    assert!(
-        !client
-            .agent_message_attachments_expired("fresh")
-            .await
-            .unwrap()
-    );
-    assert!(
-        client
-            .agent_message_attachments("stale")
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        client
-            .agent_message_attachments("finished")
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        client.agent_message_attachments("fresh").await.unwrap(),
-        vec![att]
-    );
-    assert_eq!(
-        client
-            .get_setting("android.settings.demo-pixel")
-            .await
-            .unwrap()
-            .as_deref(),
-        Some("{}")
-    );
-    // Second prune is a no-op: the marker stays while its message is unsent.
-    assert_eq!(
-        client
-            .prune_message_attachments(now - 1_000, now)
-            .await
-            .unwrap(),
-        0
-    );
-    // Once it was sent, the marker goes.
-    assert!(
-        client
-            .claim_agent_message("stale", "w0", now, 0)
-            .await
-            .unwrap()
-    );
-    client
-        .finish_agent_message("stale", "w0", now, "")
-        .await
-        .unwrap();
-    assert_eq!(
-        client
-            .prune_message_attachments(now - 1_000, now)
-            .await
-            .unwrap(),
-        1
-    );
-    assert!(
-        !client
-            .agent_message_attachments_expired("stale")
-            .await
-            .unwrap()
-    );
 }
 
 /// A follow-up's attachment reference carries T3's attachment type; one
