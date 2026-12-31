@@ -40,7 +40,8 @@ import kotlinx.coroutines.delay
  * after the page asked a while, unlike a launch whose agent row hasn't
  * come yet), how it stood when it was last read ([standing], also before
  * this screen's first read), or why it can't be read ([error]). [onOpen] opens it in T3 (null until it is known where),
- * [onDismiss] takes its page out of the chat. [onRetry], when T3 couldn't
+ * [onDismiss] moves its page to the chat's history of threads, where those
+ * [past] are; [onShow] brings one back that the owner had dismissed. [onRetry], when T3 couldn't
  * prepare the thread's workspace: has T3 try again, and returns once the
  * thread works (or a while later), or fails with why it couldn't.
  */
@@ -55,6 +56,8 @@ class ThreadPage(
     val missing: Boolean = false,
     val onRetry: (suspend () -> Unit)? = null,
     val standing: Standing = Standing.NEW,
+    val past: Boolean = false,
+    val onShow: (() -> Unit)? = null,
 ) {
     /** Changes whenever the page does: the chat keeps its end in view. */
     val progress: List<Any?>
@@ -154,6 +157,7 @@ object ThreadStatuses {
      * and, for each thread, until it is done; a push reads them again. Empty
      * when no thread is attached. The overlay shows the threads of every
      * chat that still matter ([everyChat], ADR 0015), a stored chat its own.
+     * Then come those in the history of [session]'s chat (ADR 0016).
      * [open] starts the intent that opens a
      * thread in T3 (T3 Code's app, else its web app: T3Activity).
      */
@@ -161,7 +165,9 @@ object ThreadStatuses {
     fun pages(session: AssistantSession?, everyChat: Boolean = false, open: (Intent) -> Unit): List<ThreadPage> {
         val context = LocalContext.current
         val cid = session?.conversationId
-        val attached = (if (everyChat) session?.followedThreads else session?.statusThreads).orEmpty()
+        val past = session?.pastThreads.orEmpty()
+        val pastIds = past.map { it.id }.toSet()
+        val attached = (if (everyChat) session?.followedThreads else session?.statusThreads).orEmpty().filter { it.id !in pastIds } + past
         val reads = remember(if (everyChat) null else cid) { mutableStateMapOf<String, ThreadRead>() }
         var poke by remember { mutableIntStateOf(0) }
         val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
@@ -203,7 +209,8 @@ object ThreadStatuses {
                 }
             }
         }
-        return attached.filter { !everyChat || it.standing != Standing.SNOOZED }.map { t ->
+        // Another chat's snoozed ones are only read, for when they wake.
+        return attached.filter { !it.past || it.id in pastIds }.map { t ->
             val read = reads[t.id]
             val agent = read?.activity?.agent
             val intent = when {
@@ -221,6 +228,8 @@ object ThreadStatuses {
                 onDismiss = { session?.dismissStatus(t.id) },
                 missing = read?.missing == true,
                 standing = t.standing,
+                past = t.past,
+                onShow = if (t.hidden && t.standing != Standing.GONE && t.standing != Standing.SNOOZED) ({ session?.attachStatus(t.id) }) else null,
                 onRetry = read?.activity?.failedSetup?.let {
                     suspend {
                         ThreadTools(context).retrySetup(t.id)

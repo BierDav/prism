@@ -158,6 +158,9 @@ class AssistantSession(
     /** [statusThreads] and those of the other chats that still matter (ADR 0015): the overlay's pages. Compose state. */
     val followedThreads: List<StatusThread> get() = StatusThreads.followed(app, conversationId)
 
+    /** Those of [statusThreads] that aren't among the cards any more: the chat's history of threads (ADR 0016). Compose state. */
+    val pastThreads: List<StatusThread> get() = StatusThreads.past(app, conversationId)
+
     /** Shows thread [id]'s status in this chat. */
     internal fun attachStatus(id: String, title: String = "") {
         StatusThreads.attach(app, conversationId, id, title)
@@ -359,7 +362,7 @@ class AssistantSession(
     private var createdAt: Long = (if (resume) memory.createdAt() else 0L).takeIf { it > 0 } ?: nowSeconds()
     /** When the conversation began, Unix s. */
     val startedAt: Long get() = createdAt
-    /** When it last changed here, Unix s (the recent-chats strip keeps it 15 minutes). */
+    /** When it last changed here, Unix s (the recent-chats strip keeps it a day). */
     var activeAt: Long = nowSeconds()
         private set
     /** The stored revision it was loaded at, which its first save builds on (ConversationStore keeps the later ones). */

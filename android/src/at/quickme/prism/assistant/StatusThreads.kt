@@ -37,6 +37,18 @@ object StatusThreads {
         return synchronized(this) { read(c).followed(conversationId, System.currentTimeMillis() / 1000) }
     }
 
+    /** The threads of chat [conversationId] that aren't among its cards any more. */
+    fun past(c: Context, conversationId: String): List<StatusThread> {
+        changed.intValue
+        return synchronized(this) { read(c).past(conversationId) }
+    }
+
+    /** Until when each chat was in use through its threads ([StatusThreadIndex.inUse]). */
+    fun inUse(c: Context): Map<String, Long> {
+        changed.intValue
+        return synchronized(this) { read(c).inUse() }
+    }
+
     /** Thread [id] was [read] while a screen shows it: how it stands, from how it stood; null: nothing new. */
     fun note(c: Context, id: String, read: (Standing) -> Standing?) {
         change(c) { it.note(id, System.currentTimeMillis() / 1000, read) }
@@ -60,7 +72,7 @@ object StatusThreads {
         return change(c) { it.attach(conversationId, id, title) }
     }
 
-    /** No longer shows thread [id]'s status, in any chat. Returns false when none did. */
+    /** Hides thread [id]'s status in every chat; their histories of threads keep it. Returns false when none showed it. */
     fun dismiss(c: Context, id: String): Boolean = change(c) { it.dismiss(id) }
 
     /** Chat [conversationId] was deleted. */

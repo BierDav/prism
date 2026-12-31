@@ -1,7 +1,7 @@
 // The recent-chats strip's labels and which chats it shows
 // (assistant/core/ChatLabels.kt, assistant/RecentChats.kt): the word as the
 // strip shows it, an icon name the model made up mapped to a real one, the
-// model's answer read, and the chats of the last 15 minutes.
+// model's answer read, and which chats (RecentChatsTest.kt: for how long).
 //
 //   ./gradlew :android:testAndroidHostTest (AppTest.kt)
 
@@ -65,13 +65,13 @@ fun chatLabelsChecks() {
         stored = listOf(
             RecentChats.Stored("fresh", "weather in Graz", now - 130, now - 100),
             RecentChats.Stored("other", "call mum", now - 600, now - 500),
-            RecentChats.Stored("old", "taxes", now - 7200, now - 7000),
-            RecentChats.Stored("shown", "an old chat", now - 9000, now - 8000),
+            RecentChats.Stored("old", "taxes", now - 90_200, now - 90_000),
+            RecentChats.Stored("shown", "an old chat", now - 99_000, now - 98_000),
         ),
         shown = "shown",
         nowSeconds = now,
     )
-    check(picked.map { it.id } == listOf("fresh", "other", "running", "shown"), "the last 15 minutes, running and shown, newest first")
+    check(picked.map { it.id } == listOf("fresh", "other", "running", "shown"), "the last day's, running and shown, newest first")
     check(picked.first().createdAt == now - 130 && picked.first().request == "weather", "a live chat keeps the earliest start and its own words")
 
     println(if (failed == 0) "all passed" else "$failed failed")

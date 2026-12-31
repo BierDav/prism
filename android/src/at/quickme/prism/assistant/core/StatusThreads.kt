@@ -5,6 +5,8 @@
 // on a new chat, so it shows the threads of every chat ([followed]): time
 // alone never takes away one that works or needs the owner, and one that
 // finished stays until the owner has seen that and [KEEP_DONE_SECS] passed.
+// Its own chat never loses a thread: once settled, archived, snoozed or
+// hidden it moves to the chat's history of threads ([past], ADR 0016).
 // Kept across restarts by StatusThreads (assistant/StatusThreads.kt) via
 // [encode] / [decode]. No Android here (tested on a plain JVM:
 // android/test/StatusThreadsTest.kt).
@@ -29,7 +31,7 @@ enum class Standing {
     DONE,
     /** Snoozed in T3: not shown until it wakes. */
     SNOOZED,
-    /** Archived, or settled through Prism: the owner is done with it. */
+    /** Settled or archived: the owner is done with it. */
     GONE;
 
     companion object {
@@ -46,10 +48,9 @@ enum class Standing {
                 activity.putAway == "snoozed" -> SNOOZED
                 agent.status == "waiting" -> ATTENTION
                 agent.status == "running" -> WORKING
-                // Settled, a failure was dealt with. T3 also settles by itself, so this alone doesn't take it away.
-                activity.putAway == "settled" -> DONE
-                activity.failedSetup != null || agent.runStatus == "failed" ->
-                    if (activity.putAway == null && (was == DONE || was == GONE)) null else ATTENTION
+                activity.putAway == "settled" -> GONE
+                activity.putAway == null && was == GONE -> null
+                activity.failedSetup != null || agent.runStatus == "failed" -> ATTENTION
                 // Also `stale`: its turn ended three days ago or more.
                 else -> DONE
             }
@@ -64,8 +65,7 @@ enum class Standing {
         fun of(thread: RunningThread, was: Standing = NEW): Standing? = when (thread.status) {
             "waiting" -> ATTENTION
             "preparing", "queued", "starting", "running" -> if (was == SNOOZED) null else WORKING
-            "failed" -> if (was == SNOOZED || was == GONE) null else ATTENTION
-            else -> if (was == SNOOZED) null else DONE
+            else -> if (was == SNOOZED || was == GONE) null else if (thread.status == "failed") ATTENTION else DONE
         }
     }
 }
@@ -74,6 +74,7 @@ enum class Standing {
  * A thread whose status a chat shows: its ID (a Prism agent's, which is its
  * T3 thread's, or a T3 thread's) and title, how it last stood, and when the
  * owner first saw that it had finished (s since the epoch; 0: not yet).
+ * [hidden]: the owner took its card away, whatever the thread does.
  */
 @Serializable
 data class StatusThread(
@@ -81,7 +82,11 @@ data class StatusThread(
     val title: String = "",
     val standing: Standing = Standing.NEW,
     val seenDone: Long = 0,
-)
+    val hidden: Boolean = false,
+) {
+    /** In its chat's history of threads, no longer among the cards. */
+    val past: Boolean get() = hidden || standing == Standing.GONE || standing == Standing.SNOOZED
+}
 
 @Serializable
 private data class StoredStatus(val conversationId: String, val threads: List<StatusThread>)
@@ -110,8 +115,22 @@ class StatusThreadIndex(private val max: Int = DEFAULT_MAX) {
         val own = of(conversationId)
         val others = byChat.filterKeys { it != conversationId.trim() }.values.flatten()
             .filterNot { it.standing == Standing.DONE && it.seenDone > 0 && now - it.seenDone >= KEEP_DONE_SECS }
-        return (others + own).asReversed().filter { it.standing != Standing.GONE }.distinctBy { it.id }
+        return (others + own).asReversed().filter { it.standing != Standing.GONE && !it.hidden }.distinctBy { it.id }
             .sortedBy { if (it.standing == Standing.NEW) Standing.WORKING else it.standing }
+    }
+
+    /** The threads of [conversationId] that aren't among its cards any more, the last attached first. */
+    fun past(conversationId: String): List<StatusThread> = of(conversationId).asReversed().filter { it.past }
+
+    /**
+     * Until when (s since the epoch) each chat was in use through its
+     * threads, for its chip (RecentChats): [Long.MAX_VALUE] while one works
+     * or needs the owner, else when the owner saw the last one finished.
+     */
+    fun inUse(): Map<String, Long> = byChat.mapValues { (_, threads) ->
+        threads.filterNot { it.past }.maxOfOrNull {
+            if (it.standing == Standing.WORKING || it.standing == Standing.ATTENTION) Long.MAX_VALUE else it.seenDone
+        } ?: 0L
     }
 
     /**
@@ -124,17 +143,17 @@ class StatusThreadIndex(private val max: Int = DEFAULT_MAX) {
         val tid = id.trim()
         if (cid.isEmpty() || tid.isEmpty()) return false
         val name = title.trim().take(MAX_TITLE)
+        // Asked for again after the owner put it away: followed anew, in every chat.
+        val again = change(tid) { if (it.past) StatusThread(tid, it.title) else it }
         val was = byChat[cid].orEmpty()
         val now = if (was.any { it.id == tid }) {
             was.map {
-                if (it.id != tid) it
-                // Asked for again after the owner put it away: followed anew.
-                else (if (it.standing == Standing.GONE || it.standing == Standing.SNOOZED) StatusThread(tid, it.title) else it).let { t -> if (t.title.isEmpty()) t.copy(title = name) else t }
+                if (it.id == tid && it.title.isEmpty()) it.copy(title = name) else it
             }
         } else {
-            (was + StatusThread(tid, name)).let { if (it.size > MAX_PER_CHAT) it - (it.firstOrNull(::over) ?: it.first()) else it }
+            (was + StatusThread(tid, name)).let { if (it.size > MAX_PER_CHAT) it - (it.firstOrNull { t -> t.past } ?: it.firstOrNull { t -> t.standing == Standing.DONE } ?: it.first()) else it }
         }
-        if (now == was) return false
+        if (now == was && !again) return false
         put(cid, now)
         return true
     }
@@ -144,23 +163,20 @@ class StatusThreadIndex(private val max: Int = DEFAULT_MAX) {
         byChat.remove(cid)
         byChat[cid] = threads
         while (byChat.size > max) {
-            byChat.remove(byChat.entries.firstOrNull { (id, its) -> id != cid && its.all(::over) }?.key ?: byChat.keys.first())
+            byChat.remove(byChat.entries.firstOrNull { (id, its) -> id != cid && its.all { it.past || it.standing == Standing.DONE } }?.key ?: byChat.keys.first())
         }
     }
 
-    private fun over(t: StatusThread) = t.standing == Standing.DONE || t.standing == Standing.GONE
-
     /**
      * Thread [id] was read at [now] (s since the epoch) and shown: it stands
-     * so. One the owner is done with stays so until it works or asks again.
-     * Returns true if that is new.
+     * so. Returns true if that is new.
      */
     fun note(id: String, standing: Standing, now: Long): Boolean = note(id, now) { standing }
 
     /** [note], when what was [read] depends on how the thread stood; null: nothing new. */
     fun note(id: String, now: Long, read: (Standing) -> Standing?): Boolean = change(id) {
         val standing = read(it.standing)
-        if (standing == null || it.standing == Standing.GONE && standing == Standing.DONE) it
+        if (standing == null) it
         else it.copy(standing = standing, seenDone = if (standing != Standing.DONE) 0 else if (it.seenDone > 0) it.seenDone else now)
     }
 
@@ -177,18 +193,8 @@ class StatusThreadIndex(private val max: Int = DEFAULT_MAX) {
         return changed
     }
 
-    /** Detaches thread [id] from [conversationId]. Returns true if it was attached. */
-    fun detach(conversationId: String, id: String): Boolean {
-        val cid = conversationId.trim()
-        val was = byChat[cid] ?: return false
-        val now = was.filterNot { it.id == id.trim() }
-        if (now.size == was.size) return false
-        if (now.isEmpty()) byChat.remove(cid) else byChat[cid] = now
-        return true
-    }
-
-    /** Detaches thread [id] from every chat: the owner doesn't want to see it. Returns true if it was attached. */
-    fun dismiss(id: String): Boolean = byChat.keys.toList().count { detach(it, id) } > 0
+    /** Hides thread [id]'s card in every chat: only its chats' histories have it then. Returns true if one showed it. */
+    fun dismiss(id: String): Boolean = change(id) { it.copy(hidden = true) }
 
     /** Drops [conversationId] (a deleted chat). Returns true if it had any. */
     fun forget(conversationId: String): Boolean = byChat.remove(conversationId.trim()) != null
@@ -198,8 +204,8 @@ class StatusThreadIndex(private val max: Int = DEFAULT_MAX) {
     companion object {
         const val DEFAULT_MAX = 200
 
-        /** The most threads one chat shows the status of: the oldest finished one goes first. */
-        const val MAX_PER_CHAT = 12
+        /** The most threads one chat keeps, far more than it gets: the oldest put away goes first, then the oldest finished. */
+        const val MAX_PER_CHAT = 50
 
         /** How long a thread stays in the overlay's other chats once the owner saw it finished: from the evening to the morning. */
         const val KEEP_DONE_SECS = 12 * 60 * 60L

@@ -29,8 +29,8 @@ still shows only its own.
 | Finished, or was stopped | Until 12 hours after the overlay first showed that it finished |
 | Can't be read now | As it last stood. A failed read changes nothing, and an answer from the replica alone doesn't undo a snooze or a settle |
 | No T3 knows it any more | Says "Not found" until dismissed |
-| Dismissed (×, or "hide its status") | Goes from every chat at once |
-| Settled or archived in words, or archived in T3 | Goes. New work brings back one that is still read |
+| Dismissed (×, or "hide its status") | Goes from every chat at once, into the thread history of its own (ADR 0016) |
+| Settled or archived | Goes, into the thread history of its own chat (ADR 0016). New work brings it back |
 | Snoozed | Hidden until T3 wakes it |
 
 - **Order:** those that need the owner, those at work, those that finished.
@@ -39,16 +39,14 @@ still shows only its own.
 - **12 hours** reach from the evening to the morning. They count from when the
   owner could see it, not from the end, so a thread that finished in the night
   or over a weekend is still there.
-- **Settled in T3** alone removes nothing, as T3 also settles threads by
-  itself. A failed thread that is settled counts as finished.
 - **Threads Prism didn't start** are only known from T3's scans, which don't
   tell what is snoozed. Such a thread snoozed in words comes back when it asks
   something, or is woken or asked for in words, not when its time is up.
 - How a thread last stood and when it was first seen finished are kept with the
   attachment in the app's preferences. They outlast restarts, and the card
   shows them until the first read.
-- A chat holds 12 threads and the phone 200 chats. Finished threads make room
-  first.
+- A chat holds 50 threads and the phone 200 chats. Those put away make room
+  first, then finished ones.
 - After the update the threads of the last five chats are followed. Earlier
   versions never forgot a thread, so all of them would come back at once.
 - On the lock screen a chat shows only its own threads.

@@ -47,19 +47,40 @@ class StatusThreadsTest {
     }
 
     @Test
-    fun detachingOrDismissingTakesOnlyThatPage() {
+    fun aChatNeverLosesAThreadThatWasPutAway() {
         val index = StatusThreadIndex()
-        index.attach("chat-1", "agent-a")
-        index.attach("chat-1", "agent-b")
-        index.attach("chat-2", "agent-a")
-        assertTrue(index.detach("chat-1", "agent-a"))
-        assertFalse(index.detach("chat-1", "agent-a"), "gone already")
-        assertEquals(listOf("agent-b"), index.of("chat-1").map { it.id })
-        assertEquals(listOf("agent-a"), index.of("chat-2").map { it.id }, "another chat's page stays")
-        assertTrue(index.detach("chat-1", "agent-b"))
-        assertEquals(1, index.size, "a chat without pages is dropped")
-        assertTrue(index.forget("chat-2"))
-        assertEquals(0, index.size)
+        for (id in listOf("settled", "hidden", "snoozed", "finished")) index.attach("chat", id)
+        index.note("settled", Standing.GONE, 1)
+        index.note("snoozed", Standing.SNOOZED, 1)
+        index.note("finished", Standing.DONE, 1)
+        assertTrue(index.dismiss("hidden"))
+        val back = StatusThreadIndex.decode(index.encode())
+        assertEquals(listOf("snoozed", "hidden", "settled"), back.past("chat").map { it.id })
+        assertEquals(listOf("finished", "snoozed"), back.followed("chat", 1000 * hour).map { it.id }, "unsettled, it stays among the cards")
+        assertEquals(emptyList(), back.past("other"), "the history is its own chat's")
+        // Hidden, it stays so whatever it does.
+        back.note("hidden", Standing.ATTENTION, 2)
+        assertTrue("hidden" in back.past("chat").map { it.id })
+        // Settled in T3, then unsettled there.
+        back.note("settled", Standing.DONE, 2)
+        assertFalse("settled" in back.past("chat").map { it.id })
+        assertTrue(back.forget("chat"))
+        assertEquals(0, back.size)
+    }
+
+    @Test
+    fun aChatIsInUseWhileItsThreadWorks() {
+        val index = StatusThreadIndex()
+        for (id in listOf("works", "asks", "done", "launch", "hidden")) index.attach("chat-$id", id)
+        index.note("works", Standing.WORKING, 5)
+        index.note("asks", Standing.ATTENTION, 5)
+        index.note("done", Standing.DONE, 5)
+        index.note("hidden", Standing.WORKING, 5)
+        index.dismiss("hidden")
+        assertEquals(
+            mapOf("chat-works" to Long.MAX_VALUE, "chat-asks" to Long.MAX_VALUE, "chat-done" to 5L, "chat-launch" to 0L, "chat-hidden" to 0L),
+            index.inUse(),
+        )
     }
 
     @Test
@@ -137,9 +158,8 @@ class StatusThreadsTest {
         assertTrue(index.dismiss("t1"))
         assertFalse(index.dismiss("t1"))
         assertEquals(listOf("t3", "t2"), index.followed("c", 1).map { it.id })
-        // Settled through Prism: a read that finds it finished doesn't bring it back, new work does.
+        // Settled, it goes; new work brings it back.
         index.note("t2", Standing.GONE, 1)
-        index.note("t2", Standing.DONE, 2)
         assertEquals(listOf("t3"), index.followed("a", 2).map { it.id })
         index.note("t2", Standing.WORKING, 3)
         assertEquals(listOf("t3", "t2"), index.followed("a", 3).map { it.id })
@@ -147,6 +167,7 @@ class StatusThreadsTest {
         index.note("t2", Standing.GONE, 4)
         assertTrue(index.attach("a", "t2"))
         assertTrue("t2" in index.followed("a", 4).map { it.id })
+        assertTrue("t2" in index.followed("b", 4).map { it.id }, "in the other chat too")
         // A snoozed one is still read (it wakes in T3), last.
         index.note("t3", Standing.SNOOZED, 5)
         assertEquals("t3" to Standing.SNOOZED, index.followed("a", 5).last().let { it.id to it.standing })
@@ -162,14 +183,16 @@ class StatusThreadsTest {
         assertEquals(Standing.DONE, of("failed", runStatus = "interrupted"), "stopped by the owner")
         assertEquals(Standing.DONE, of("finished"))
         assertEquals(Standing.DONE, of("stale"), "idle for three days: over, and it runs out like any other")
-        assertEquals(Standing.DONE, of("failed", "settled", "failed"))
-        assertEquals(Standing.DONE, of("finished", "settled"), "T3 settles by itself too: it stays until seen")
+        assertEquals(Standing.GONE, of("failed", "settled", "failed"))
+        assertEquals(Standing.GONE, of("finished", "settled"))
+        assertEquals(Standing.WORKING, of("running", "settled"))
         assertEquals(Standing.SNOOZED, of("finished", "snoozed"))
         assertEquals(Standing.GONE, of("finished", "archived"))
         // Only the replica answered (its machine sleeps): it can't know what was put away.
         fun replica(state: String, runStatus: String, was: Standing) = Standing.of(AgentActivity(Agent("a", state = state, runStatus = runStatus)), was)
         assertEquals(null, replica("finished", "completed", Standing.SNOOZED))
-        assertEquals(null, replica("failed", "failed", Standing.DONE), "a failure settled in T3 stays dealt with")
+        assertEquals(null, replica("failed", "failed", Standing.GONE), "a failure settled in T3 stays dealt with")
+        assertEquals(null, replica("finished", "completed", Standing.GONE))
         assertEquals(Standing.ATTENTION, replica("failed", "failed", Standing.WORKING))
         assertEquals(Standing.DONE, replica("finished", "completed", Standing.WORKING))
         assertEquals(Standing.ATTENTION, Standing.of(RunningThread(id = "t", status = "waiting")))
@@ -179,6 +202,7 @@ class StatusThreadsTest {
         assertEquals(null, scan("completed", Standing.SNOOZED))
         assertEquals(null, scan("failed", Standing.SNOOZED))
         assertEquals(null, scan("failed", Standing.GONE), "settled")
+        assertEquals(null, scan("completed", Standing.GONE), "settled")
         assertEquals(null, scan("running", Standing.SNOOZED), "snoozed while it runs")
         assertEquals(Standing.ATTENTION, scan("waiting", Standing.SNOOZED))
         assertEquals(Standing.WORKING, scan("running", Standing.GONE))

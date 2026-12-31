@@ -430,7 +430,7 @@ object ConversationStore {
         }
     }
 
-    private const val RECENT = 8
+    private const val RECENT = 12
     private const val RECENT_MS = 10 * 60_000L
     private const val FIRST_RETRY_MS = 5_000L
     private const val LAST_RETRY_MS = 5 * 60_000L

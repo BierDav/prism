@@ -424,7 +424,7 @@ fun androidx.compose.foundation.lazy.LazyListScope.transcriptItems(
     }
     if (statuses.isNotEmpty()) item(key = "t3-status") {
         val fresh = remember { seen?.add("t3-status") == true }
-        ThreadStatusPager(statuses, Modifier.animateItem().entrance(fresh, Entrance.CARD))
+        ThreadStatusList(statuses, Modifier.animateItem().entrance(fresh, Entrance.CARD))
     }
 }
 
