@@ -1183,7 +1183,8 @@ impl Api {
                 item["embed"] = old["embed"].clone();
             }
         }
-        let mut out = json!({"agent": agent, "status": steps["status"], "items": items});
+        let mut out = json!({"agent": agent, "status": steps["status"], "items": items,
+            "putAway": steps["putAway"].as_str().unwrap_or_default()});
         let surface = c.get_agent_status(id).await.ok().flatten();
         if let Some(surface) = surface
             .map(|s| parse(&s.surface_json))

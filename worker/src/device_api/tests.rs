@@ -299,6 +299,85 @@ async fn an_ended_thread_is_not_stopped_and_an_unknown_one_is_not_found() {
     assert_eq!((status, &said["code"]), (404, &json!("not_found")));
 }
 
+/// Snoozing for three days, settling and the rest are T3's own commands, on
+/// the machine that has the thread, and without the replica.
+#[tokio::test]
+async fn a_thread_is_organized_where_it_is() {
+    let r = rig().await;
+    thread(&r.t3, "t1", json!({"status": "completed", "title": "Fix"}));
+    thread(&r.linked, "far", json!({"status": "running"}));
+    r.client.refuse_storage().await.unwrap();
+    let until = "2027-01-18T10:00:00+02:00";
+    let snooze = json!({"action": "snooze", "snoozedUntil": until});
+    let (status, said) = r.post("/v1/threads/t1/organize", snooze).await;
+    assert_eq!((status, &said["title"]), (200, &json!("Fix")), "{said}");
+    for body in [
+        json!({"action": "snooze"}),
+        json!({"action": "settle"}),
+        json!({"action": "archive"}),
+        json!({"action": "rename", "title": " Fix the build "}),
+    ] {
+        let (status, said) = r.post("/v1/threads/t1/organize", body).await;
+        assert_eq!(status, 200, "{said}");
+    }
+    let organize = |args: Value| ("t3_thread_organize".to_string(), args);
+    assert_eq!(
+        *r.t3.organized.lock().unwrap(),
+        [
+            organize(json!({"action": "snooze", "threadId": "t1",
+                "snoozedUntil": "2027-01-18T08:00:00.000Z"})),
+            organize(json!({"action": "snooze", "threadId": "t1"})),
+            organize(json!({"action": "settle", "threadId": "t1"})),
+            organize(json!({"action": "archive", "threadId": "t1"})),
+            (
+                "t3_thread_update".to_string(),
+                json!({"action": "rename", "threadId": "t1", "title": "Fix the build"})
+            ),
+        ]
+    );
+    let pin = json!({"action": "pin"});
+    assert_eq!(r.post("/v1/threads/far/organize", pin).await.0, 200);
+    assert_eq!(r.linked.organized.lock().unwrap().len(), 1);
+}
+
+/// What T3 refuses comes back in its words, and what its apps don't offer
+/// isn't sent at all.
+#[tokio::test]
+async fn a_thread_that_cannot_be_organized_so_says_why() {
+    let r = rig().await;
+    thread(&r.t3, "t1", json!({"status": "running"}));
+    for body in [
+        json!({"action": "delete"}),
+        json!({"action": "rename", "title": " "}),
+        json!({"action": "snooze", "snoozedUntil": "in three days"}),
+        json!({"action": "snooze", "snoozedUntil": "2027-01-01T00:00:00Z"}),
+        json!({"action": "settle", "snoozedUntil": "2027-02-01T00:00:00Z"}),
+    ] {
+        let (status, said) = r.post("/v1/threads/t1/organize", body).await;
+        assert_eq!((status, &said["code"]), (400, &json!("invalid")), "{said}");
+    }
+    let archive = json!({"action": "archive"});
+    let (status, said) = r.post("/v1/threads/t1/organize", archive).await;
+    assert_eq!((status, &said["code"]), (409, &json!("refused")), "{said}");
+    assert!(r.t3.organized.lock().unwrap().is_empty());
+
+    let why = "Thread t1 is still running. Stop it before settling.";
+    let fail = |code: &str, message: &str| {
+        let failure = (code.to_string(), message.to_string());
+        let mut failing = r.t3.failing_tools.lock().unwrap();
+        failing.insert("t3_thread_organize".into(), failure);
+    };
+    let settle = json!({"action": "settle"});
+    fail("orchestration_error", why);
+    let (status, said) = r.post("/v1/threads/t1/organize", settle.clone()).await;
+    assert_eq!((status, &said["error"]), (409, &json!(why)));
+    fail("unavailable", "Try later.");
+    let (status, said) = r.post("/v1/threads/t1/organize", settle.clone()).await;
+    assert_eq!((status, &said["code"]), (504, &json!("unknown")), "{said}");
+    let (status, _) = r.post("/v1/threads/nope/organize", settle).await;
+    assert_eq!(status, 404);
+}
+
 #[tokio::test]
 async fn only_the_owners_devices_and_dev_hosts_may_ask() {
     let r = rig().await;
@@ -309,6 +388,7 @@ async fn only_the_owners_devices_and_dev_hosts_may_ask() {
             "/v1/threads/start",
             "/v1/threads/t1/messages",
             "/v1/threads/t1/stop",
+            "/v1/threads/t1/organize",
             "/v1/threads/t1/questions/q/answer",
         ] {
             let (status, _) = post_as(&r.router, token, path, work("r1")).await;
@@ -515,6 +595,10 @@ async fn real_t3_starts_messages_and_stops_a_thread_without_the_replica() {
         }
     };
     assert!(live(id.clone()).await, "it runs, live");
+    let organize = format!("/v1/threads/{id}/organize");
+    let settle = json!({"action": "settle"});
+    let (status, said) = ask("settle while it runs", &organize, settle.clone()).await;
+    assert_eq!(status, 409, "{said}");
     let stop = json!({"requestId": format!("live-s-{run}")});
     assert_eq!(
         ask("stop", &format!("/v1/threads/{id}/stop"), stop).await.0,
@@ -522,6 +606,22 @@ async fn real_t3_starts_messages_and_stops_a_thread_without_the_replica() {
     );
     for _ in 0..20 {
         if !live(id.clone()).await {
+            let in_days = |n| (chrono::Utc::now() + chrono::Duration::days(n)).to_rfc3339();
+            for body in [
+                json!({"action": "rename", "title": "Prism organize test"}),
+                json!({"action": "pin"}),
+                json!({"action": "unpin"}),
+                json!({"action": "snooze", "snoozedUntil": in_days(3)}),
+                json!({"action": "unsnooze"}),
+                settle,
+                json!({"action": "unsettle"}),
+                json!({"action": "archive"}),
+                json!({"action": "unarchive"}),
+                json!({"action": "archive"}),
+            ] {
+                let (status, said) = ask(&body.to_string(), &organize, body.clone()).await;
+                assert_eq!(status, 200, "{said}");
+            }
             return;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;

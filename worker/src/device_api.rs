@@ -1,5 +1,5 @@
 //! What a device asks of T3, over HTTP: start a thread, send it a message,
-//! stop it, answer its question (docs/prism-api.md, "Direct requests").
+//! stop it, organize it, answer its question (docs/prism-api.md, "Direct requests").
 //!
 //! These calls need no Rocky. T3 does the work and says what came of it, and
 //! the device gets that answer; what the apps show of it later (the agent's
@@ -777,6 +777,110 @@ async fn stop(state: &AppState, by: &str, id: &str, request_id: &str) -> Answer 
             .map_err(|err| Failure::of_call(err, "the stop"))?;
     }
     Ok((StatusCode::OK, json!({"ok": true})))
+}
+
+// --- Organizing threads -----------------------------------------------------
+
+/// What `t3_thread_organize` does to a thread. T3 decides whether it can be
+/// done now, and says why not.
+const ORGANIZE: [&str; 9] = [
+    "pin",
+    "unpin",
+    "snooze",
+    "unsnooze",
+    "settle",
+    "unsettle",
+    "archive",
+    "unarchive",
+    "mark_unread",
+];
+const MAX_TITLE_CHARS: usize = 200;
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct OrganizeBody {
+    /// One of [`ORGANIZE`], `rename` or `regenerate_title`.
+    action: String,
+    /// When a snoozed thread wakes (RFC 3339); without it only the owner wakes it.
+    snoozed_until: Option<String>,
+    /// The new title, for `rename`.
+    title: Option<String>,
+}
+
+/// `POST /v1/threads/{id}/organize`: pins, snoozes, settles, archives, marks
+/// unread or renames a thread, as T3's own menu does.
+pub(crate) async fn organize_thread(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    device: Option<Extension<DeviceIdentity>>,
+    machine: Option<Extension<MachineIdentity>>,
+    Json(body): Json<OrganizeBody>,
+) -> Response {
+    if let Err(failure) = caller(device, machine) {
+        return failure.into_response();
+    }
+    detached(async move { organize(&state, &id, body).await }).await
+}
+
+async fn organize(state: &AppState, id: &str, body: OrganizeBody) -> Answer {
+    let action = body.action.as_str();
+    let (tool, mut args) = match action {
+        "rename" => {
+            let title = body.title.as_deref().unwrap_or_default().trim();
+            if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
+                return Err(Failure::invalid(
+                    "A title of 1 to 200 characters is required.",
+                ));
+            }
+            (
+                "t3_thread_update",
+                json!({"action": action, "title": title}),
+            )
+        }
+        "regenerate_title" => ("t3_thread_update", json!({"action": action})),
+        _ if ORGANIZE.contains(&action) => ("t3_thread_organize", json!({"action": action})),
+        _ => return Err(Failure::invalid("That is nothing T3 does to a thread.")),
+    };
+    if let Some(until) = &body.snoozed_until {
+        let wakes = chrono::DateTime::parse_from_rfc3339(until)
+            .map_err(|_| Failure::invalid("snoozedUntil must be an RFC 3339 time."))?;
+        if action != "snooze" || wakes.timestamp() <= (state.now_fn)() {
+            return Err(Failure::invalid(
+                "snoozedUntil is a time to come, and only for snooze.",
+            ));
+        }
+        args["snoozedUntil"] = json!(
+            wakes
+                .to_utc()
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        );
+    }
+    let thread = thread_now(state, id).await?;
+    // T3's apps don't offer it then either: its server would end the turn.
+    let runs = ["preparing", "queued", "starting", "running"].contains(&thread.status.as_str());
+    if action == "archive" && runs {
+        return Err(Failure::refused(
+            "The thread is still at work. Stop it, or wait for its turn to end, before you archive it.",
+        ));
+    }
+    args["threadId"] = json!(thread.id);
+    thread
+        .hub
+        .call(&thread.route.client, &thread.route.via, tool, args)
+        .await
+        .map_err(|err| match err {
+            // T3's reason ("is still running. Stop it before settling.").
+            T3Error::Tool { code, message }
+                if code == "orchestration_error" && !message.is_empty() =>
+            {
+                Failure::refused(message)
+            }
+            err => Failure::of_call(err, "the change"),
+        })?;
+    Ok((
+        StatusCode::OK,
+        json!({"ok": true, "title": thread.route.title}),
+    ))
 }
 
 // --- Questions --------------------------------------------------------------

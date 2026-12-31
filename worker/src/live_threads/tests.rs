@@ -148,7 +148,7 @@ async fn a_threads_steps_come_from_t3() {
         {"itemId": "2", "position": 2, "type": "assistant_message", "text": "Done"},
         {"itemId": "1", "position": 1, "type": "user_message", "text": prompt},
     ]);
-    let read = json!({"thread": {"status": "completed"}, "items": items});
+    let read = json!({"thread": {"status": "completed", "settled": true, "snoozed": false}, "items": items});
     mini.reads.lock().unwrap().insert("t2".into(), read);
     let (status, body) = get(&state, "/v1/threads/t2/activity").await;
     assert_eq!(
@@ -156,6 +156,7 @@ async fn a_threads_steps_come_from_t3() {
         (200, &json!("completed")),
         "{body}"
     );
+    assert_eq!(body["putAway"], "settled");
     let texts: Vec<_> = body["items"]
         .as_array()
         .unwrap()

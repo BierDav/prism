@@ -13,7 +13,9 @@
 // A chat that starts a T3 thread stays the assistant's (ADR 0007): the
 // thread gets a card in it (Open in T3), and the live status of the threads
 // attached to the chat shows at its end, a page each in a pager the owner
-// swipes through (assistant/ThreadView.kt). The composer goes on talking to
+// swipes through (assistant/ThreadView.kt). A new chat goes on showing the
+// threads of the chats before it, above the composer, until the owner is done
+// with them (ADR 0015). The composer goes on talking to
 // the assistant, by text or by voice (Voice.kt).
 //
 // Dragged up, the card grows with the finger; past a threshold it grows on
@@ -284,7 +286,7 @@ class AssistActivity : ComponentActivity() {
     /** Asks to listen while open ([relisten]), for the overlay's composition; the latest one only. */
     private val relistens = Channel<Relisten>(Channel.CONFLATED)
 
-    /** Has the open overlay listen: "Sarah" said again, the power button or the buds held. Main thread. */
+    /** Has the open overlay listen: "Sarah" said again or the buds held. Main thread. */
     internal fun relisten(r: Relisten): Boolean = !isFinishing && relistens.trySend(r).isSuccess
 
     /** Asks the open overlay to go full screen (Live's notification tapped). */
@@ -540,7 +542,7 @@ private fun Assist(
     fromWake: Boolean = false,
     /** With [fromWake]: where "Sarah" ended in the wake word's shared recording, for the dictation to start at. */
     wakeFrom: Long? = null,
-    /** The power button was held: it opens without listening, until held again ([relistens]). */
+    /** The power button was held: it opens without listening. */
     fromPower: Boolean = false,
     /** Asks to listen while the overlay is open (AssistActivity.relisten). */
     relistens: Flow<Relisten> = emptyFlow(),
@@ -903,9 +905,20 @@ private fun Assist(
         if (!reducedMotion) clock.animateTo(GLOW_MS, tween(GLOW_MS.toInt(), easing = LinearEasing))
     }
 
-    // The live status of the threads attached to this chat, read while the
+    // Other chats' threads don't show over the lock screen.
+    val keyguard = remember { context.getSystemService(KeyguardManager::class.java) }
+    var locked by remember { mutableStateOf(keyguard?.isKeyguardLocked == true) }
+    LifecycleStartEffect(Unit) {
+        locked = keyguard?.isKeyguardLocked == true
+        val unlocked = object : android.content.BroadcastReceiver() {
+            override fun onReceive(c: Context, intent: Intent) { locked = false }
+        }
+        context.registerReceiver(unlocked, android.content.IntentFilter(Intent.ACTION_USER_PRESENT))
+        onStopOrDispose { context.unregisterReceiver(unlocked) }
+    }
+    // The live status of the threads of this chat and the ones before it, read while the
     // overlay shows it (assistant/ThreadStatuses.kt); a page opens its thread in T3.
-    val statuses = at.quickme.prism.assistant.ThreadStatuses.pages(session) { intent ->
+    val statuses = at.quickme.prism.assistant.ThreadStatuses.pages(session, everyChat = !locked) { intent ->
         scope.launch {
             if (!unlock()) return@launch
             context.startActivity(intent)
@@ -1233,8 +1246,8 @@ private fun Assist(
     }
 
     // Gemini listens as soon as it opens: its mic pulses until speech begins.
-    // Not opened by the power button: that shows it, and held again over it,
-    // it listens (relistens, below).
+    // Not opened by the power button: that only shows it, and held again
+    // over it, mutes or unmutes Live (PrismAssistantService).
     // Not over a kept draft (the owner was typing; what is heard would go
     // out on its own, the draft staying) unless "Sarah" asked for it, and
     // only with the microphone already allowed (no prompt on every open).
@@ -1256,8 +1269,8 @@ private fun Assist(
         }
     }
 
-    // Open, it listens again when asked ("Sarah" said again, the power
-    // button or the buds held), whatever is typed: the owner called it. Not
+    // Open, it listens again when asked ("Sarah" said again, the buds
+    // held), whatever is typed: the owner called it. Not
     // while it listens already, nor on a call (it would hear the call).
     // Live's notification tapped with the overlay open: Live's chat, full screen.
     LaunchedEffect(Unit) {
@@ -1708,7 +1721,10 @@ private fun Assist(
                             modifier = Modifier.fillMaxWidth().keepWidth(transition.targetState == androidx.compose.animation.EnterExitState.PostExit).then(rise).chipEnter(0),
                         )
                     } else {
-                        Box(Modifier.fillMaxWidth())
+                        // No chat to show them in yet: the threads that go on, above the composer.
+                        Box(Modifier.fillMaxWidth()) {
+                            if (!locked) at.quickme.prism.assistant.ThreadStatusPanel(statuses, Modifier.chipEnter(0))
+                        }
                     }
                 }
             } }

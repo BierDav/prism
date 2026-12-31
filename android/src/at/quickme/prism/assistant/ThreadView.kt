@@ -11,12 +11,16 @@
 package at.quickme.prism.assistant
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
@@ -35,6 +39,7 @@ import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,11 +48,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import at.quickme.prism.geminiChip
+import at.quickme.prism.geminiPalette
 import at.quickme.prism.assistant.a2ui.A2uiSurface
 import at.quickme.prism.assistant.a2ui.rememberSurfaceHost
 import at.quickme.prism.assistant.core.Entry
@@ -65,6 +74,11 @@ private const val STATUS_TOOL = "t3_status"
 internal fun ThreadStatusPager(pages: List<ThreadPage>, modifier: Modifier = Modifier) {
     if (pages.isEmpty()) return
     val state = rememberPagerState { pages.size }
+    // The first page is the one that matters most; the pager stays with it as
+    // the order changes, until the owner swipes to another.
+    var swiped by remember { mutableStateOf(false) }
+    LaunchedEffect(state) { state.interactionSource.interactions.collect { if (it is DragInteraction.Start) swiped = true } }
+    LaunchedEffect(pages.first().id) { if (!swiped) state.scrollToPage(0) }
     Column(modifier.fillMaxWidth().semantics { contentDescription = "T3 thread status" }) {
         HorizontalPager(
             state,
@@ -78,6 +92,28 @@ internal fun ThreadStatusPager(pages: List<ThreadPage>, modifier: Modifier = Mod
         if (pages.size > 1) PageDots(state.currentPage, pages.size, Modifier.align(Alignment.CenterHorizontally).padding(top = 8.dp))
     }
 }
+
+/**
+ * [ThreadStatusPager] above the composer while the overlay has no chat to
+ * show it in: in the chat's panel's look, at most [PanelMax] tall.
+ */
+@Composable
+internal fun ThreadStatusPanel(pages: List<ThreadPage>, modifier: Modifier = Modifier) {
+    if (pages.isEmpty()) return
+    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    Box(
+        modifier.fillMaxWidth().padding(bottom = 8.dp).clip(RoundedCornerShape(28.dp))
+            .geminiChip(if (dark) Color.Black else Color.White, geminiPalette(), dark, 28.dp),
+    ) {
+        ThreadStatusPager(
+            pages,
+            Modifier.heightIn(max = PanelMax).verticalScroll(rememberScrollState()).padding(16.dp),
+        )
+    }
+}
+
+/** A thread's status over another app leaves most of it in view. */
+private val PanelMax = 280.dp
 
 /** Which of [count] pages shows ([current]): a dot each, the current one filled. */
 @Composable
@@ -116,7 +152,7 @@ internal fun ThreadStatusView(page: ThreadPage, modifier: Modifier = Modifier) {
             } else {
                 // From the scans (not found once the page stopped asking), else the activity or, until either has it, starting.
                 val f = if (page.activity == null && (page.thread != null || page.missing)) ThreadStatus.scanned(page.thread, page.title)
-                else ThreadStatus.fallback(page.activity, page.title)
+                else ThreadStatus.last(page.standing, page.title).takeIf { page.activity == null } ?: ThreadStatus.fallback(page.activity, page.title)
                 ThreadFallback(f)
             }
             page.onRetry?.let { RetryButton(page.id, it) }
@@ -175,7 +211,7 @@ internal fun ThreadFallback(f: ThreadStatus.Fallback, modifier: Modifier = Modif
         Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
             when (f.state) {
                 ThreadStatus.State.WORKING -> LoadingIndicator(Modifier.size(32.dp))
-                ThreadStatus.State.WAITING -> Icon(PrismIcons.Chat, null, Modifier.size(22.dp), tint = colors.tertiary)
+                ThreadStatus.State.WAITING, ThreadStatus.State.ATTENTION -> Icon(PrismIcons.Chat, null, Modifier.size(22.dp), tint = colors.tertiary)
                 ThreadStatus.State.FAILED -> Icon(Icons.Rounded.Warning, null, Modifier.size(22.dp), tint = colors.error)
                 ThreadStatus.State.DONE -> Icon(Icons.Rounded.Check, null, Modifier.size(22.dp), tint = colors.primary)
                 ThreadStatus.State.MISSING -> Icon(Icons.Rounded.Warning, null, Modifier.size(22.dp), tint = colors.onSurfaceVariant)
@@ -188,7 +224,7 @@ internal fun ThreadFallback(f: ThreadStatus.Fallback, modifier: Modifier = Modif
                 style = MaterialTheme.typography.bodyMedium,
                 color = when (f.state) {
                     ThreadStatus.State.FAILED -> colors.error
-                    ThreadStatus.State.WAITING -> colors.tertiary
+                    ThreadStatus.State.WAITING, ThreadStatus.State.ATTENTION -> colors.tertiary
                     else -> colors.onSurfaceVariant
                 },
                 maxLines = 2, overflow = TextOverflow.Ellipsis,

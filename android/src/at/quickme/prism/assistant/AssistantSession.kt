@@ -155,6 +155,9 @@ class AssistantSession(
      */
     val statusThreads: List<StatusThread> get() = StatusThreads.of(app, conversationId)
 
+    /** [statusThreads] and those of the other chats that still matter (ADR 0015): the overlay's pages. Compose state. */
+    val followedThreads: List<StatusThread> get() = StatusThreads.followed(app, conversationId)
+
     /** Shows thread [id]'s status in this chat. */
     internal fun attachStatus(id: String, title: String = "") {
         StatusThreads.attach(app, conversationId, id, title)
@@ -162,8 +165,8 @@ class AssistantSession(
 
     /** The owner dismissed thread [id]'s status page; the model hears of it in the next turn. */
     fun dismissStatus(id: String) {
-        val thread = statusThreads.firstOrNull { it.id == id } ?: return
-        if (StatusThreads.detach(app, conversationId, id)) {
+        val thread = followedThreads.firstOrNull { it.id == id } ?: statusThreads.firstOrNull { it.id == id } ?: return
+        if (StatusThreads.dismiss(app, id)) {
             notes.add("The owner dismissed the live status of T3 thread $id" + thread.title.takeIf { it.isNotBlank() }?.let { " (\"$it\")" }.orEmpty() + " from the chat.")
         }
     }
@@ -593,7 +596,7 @@ class AssistantSession(
             if (id.isEmpty()) return ToolOutput("Provide a thread ID.")
             val mine = conversationId
             if (!args.boolean("show")) {
-                val gone = StatusThreads.detach(app, mine, id)
+                val gone = StatusThreads.dismiss(app, id)
                 return ToolOutput(if (gone) "The thread's status no longer shows in the chat." else "That thread's status wasn't shown in the chat.")
             }
             val title = ThreadStatuses.title(app, id) ?: return ToolOutput("Prism couldn't find that thread; use an ID from list_threads.")

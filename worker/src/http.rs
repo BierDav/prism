@@ -407,6 +407,11 @@ pub fn api_routes(state: AppState) -> Router {
             post(crate::device_api::stop_agent).layer(DefaultBodyLimit::max(4 << 10)),
         )
         .route(
+            "/v1/threads/{id}/organize",
+            Permission::Mcp,
+            post(crate::device_api::organize_thread).layer(DefaultBodyLimit::max(4 << 10)),
+        )
+        .route(
             "/v1/threads/{id}/questions/{question}/answer",
             Permission::Mcp,
             post(crate::device_api::answer_question).layer(DefaultBodyLimit::max(64 << 10)),

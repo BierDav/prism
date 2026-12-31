@@ -342,6 +342,38 @@ fn opens(t3: &FakeT3, id: &str, status: &str, updated: &str, more: Value) {
     t3.listed.lock().unwrap().push(row);
 }
 
+/// To wake or reopen a thread the owner put away, it has to be found first.
+#[tokio::test]
+async fn threads_put_away_are_listed_by_how() {
+    let r = rig().await;
+    let away = json!({"snoozed": true, "snoozedUntil": "2027-01-18T09:00:00.000Z"});
+    opens(&r.own, "open", "completed", "09:00", json!({}));
+    opens(&r.own, "later", "completed", "07:00", away.clone());
+    opens(&r.mini, "sooner", "completed", "08:00", away);
+    opens(
+        &r.own,
+        "done",
+        "completed",
+        "08:30",
+        json!({"settled": true}),
+    );
+
+    let (status, out) = r.search("&state=snoozed").await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(ids(&out), ["sooner", "later"], "{out}");
+    assert_eq!(out["threads"][0]["host"], "demo-mm");
+    assert_eq!(
+        out["threads"][0]["snoozedUntil"],
+        "2027-01-18T09:00:00.000Z"
+    );
+    assert_eq!(ids(&r.search("&state=settled").await.1), ["done"]);
+    assert_eq!(
+        r.search("&state=lost").await.0,
+        StatusCode::BAD_REQUEST,
+        "nothing T3 lists"
+    );
+}
+
 /// Asked what needed the owner, the assistant saw the running threads and
 /// some of Prism's own agents: the list ended there, and 13 of the 18
 /// threads that waited for the owner weren't on it (2026-12-24).

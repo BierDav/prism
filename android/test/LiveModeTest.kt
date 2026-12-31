@@ -3,6 +3,7 @@ import at.quickme.prism.assistant.core.LocalActionResult
 import at.quickme.prism.assistant.core.LocalCapability
 import at.quickme.prism.assistant.core.LocalExecution
 import at.quickme.prism.assistant.core.LocalRouteResult
+import at.quickme.prism.assistant.core.PowerHold
 import at.quickme.prism.assistant.core.RouteDecision
 import at.quickme.prism.assistant.core.Tools
 import kotlin.test.Test
@@ -14,6 +15,17 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 class LiveModeTest {
+    /** A hold on the power button first only shows the overlay; over it, it is Live's mute, and without Live nothing. */
+    @Test
+    fun a_hold_on_the_power_button_only_ever_mutes_a_live_that_shows() {
+        for (live in listOf(true, false)) for (paused in listOf(true, false)) {
+            assertEquals(PowerHold.SHOW, PowerHold.of(shown = false, live = live, paused = paused))
+        }
+        assertEquals(PowerHold.TOGGLE_MUTE, PowerHold.of(shown = true, live = true, paused = false))
+        assertEquals(PowerHold.NOTHING, PowerHold.of(shown = true, live = true, paused = true), "a call or media has the microphone")
+        assertEquals(PowerHold.NOTHING, PowerHold.of(shown = true, live = false, paused = false))
+    }
+
     @Test
     fun level_1_answers_that_live_starts_and_reports_it_as_its_own_route() = runBlocking<Unit> {
         for (cap in listOf(LocalCapability.LIVE_ON, LocalCapability.LIVE_OFF)) {

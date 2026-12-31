@@ -292,6 +292,8 @@ pub struct FakeT3 {
     pub stalled: Arc<std::sync::atomic::AtomicBool>,
     /// `t3_thread_interrupt` calls, as sent.
     pub interrupts: Arc<Mutex<Vec<Value>>>,
+    /// `t3_thread_organize` and `t3_thread_update` calls: (tool, arguments).
+    pub organized: Arc<Mutex<Vec<(String, Value)>>>,
     /// More threads `t3_thread_list` lists, as T3 lists them (`status`
     /// filtered by the call's `statuses`), newest change first.
     pub listed: Arc<Mutex<Vec<Value>>>,
@@ -559,6 +561,23 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
             let page: Vec<&&Value> = open.iter().skip(from).take(2).collect();
             json!({"threads": page, "nextCursor": next, "total": open.len()})
         }
+        // The threads put away in one way.
+        "t3_thread_list"
+            if ["settled", "snoozed", "archived"]
+                .iter()
+                .any(|k| args[k] == true) =>
+        {
+            let listed = f.listed.lock().expect("listed");
+            let page: Vec<&Value> = listed
+                .iter()
+                .filter(|t| {
+                    ["settled", "snoozed", "archived"]
+                        .iter()
+                        .all(|k| args[k] != true || t[k] == true)
+                })
+                .collect();
+            json!({"threads": page, "nextCursor": null})
+        }
         "t3_thread_list" => {
             f.thread_lists
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -723,6 +742,11 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
         "t3_thread_interrupt" => {
             f.interrupts.lock().expect("interrupts").push(args.clone());
             json!({"interrupted": true})
+        }
+        "t3_thread_organize" | "t3_thread_update" => {
+            let mut organized = f.organized.lock().expect("organized");
+            organized.push((tool.to_string(), args.clone()));
+            json!({"sequence": organized.len()})
         }
         "t3_thread_place" => {
             f.places.lock().expect("places").push(args.clone());

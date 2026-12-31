@@ -75,3 +75,21 @@ object LiveMode {
         started != "assistant" to STARTING
     }
 }
+
+/** What a hold on the power button does (PrismAssistantService). It never opens the microphone for dictation. */
+internal enum class PowerHold {
+    /** The overlay was hidden: it shows, and the microphone stays as it is. */
+    SHOW,
+    /** The overlay shows and Live is on: its microphone is muted, or unmuted. */
+    TOGGLE_MUTE,
+    /** The overlay shows without Live, or with one that is paused for a call or media: nothing changes. */
+    NOTHING;
+
+    companion object {
+        fun of(shown: Boolean, live: Boolean, paused: Boolean): PowerHold = when {
+            !shown -> SHOW
+            live && !paused -> TOGGLE_MUTE
+            else -> NOTHING
+        }
+    }
+}
