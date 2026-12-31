@@ -21,3 +21,4 @@ Durable decisions that shape Prism's primitives. When adding or superseding an A
 | [0015](0015-the-overlay-follows-threads-across-chats.md) | The overlay follows T3 threads across chats | accepted (settled and dismissed threads changed by 0016) | 2026-12-31 |
 | [0016](0016-chats-stay-at-hand-and-keep-their-threads.md) | Chats stay at hand for a day and keep their threads | accepted | 2026-12-31 |
 | [0017](0017-chats-go-on-by-themselves.md) | A chat goes on by itself when what it watches comes | proposed | 2026-12-31 |
+| [0018](0018-live-hears-only-the-owner.md) | Live hears only the owner, through a network trained on their voice | proposed | 2026-12-31 |

@@ -332,6 +332,18 @@ primitives:
     adrs:
       - docs/decisions/0013-voice-archive.md
 
+  - id: voice-filter
+    group: clients
+    name: Live's voice filter
+    summary: A network trained on the owner's voice leaves everyone else out of what Live hears, on the phone. Its file is private and copied to the phone, never in a build.
+    code:
+      - android/src/at/quickme/prism/assistant/LiveVoiceFilter.kt
+      - android/src/at/quickme/prism/assistant/core/VoiceFilter.kt
+    docs:
+      - docs/voice-filter.md
+    adrs:
+      - docs/decisions/0018-live-hears-only-the-owner.md
+
   - id: health-data
     group: runtime
     name: Health data

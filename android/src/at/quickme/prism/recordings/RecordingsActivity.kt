@@ -34,6 +34,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import at.quickme.prism.assistant.LiveVoiceFilter
 import at.quickme.prism.assistant.PrismHosts
 import at.quickme.prism.assistant.LiveCall
 import at.quickme.prism.ui.Health
@@ -44,6 +45,7 @@ import at.quickme.prism.ui.PrismTheme
 import at.quickme.prism.ui.SectionHeader
 import at.quickme.prism.ui.SettingGroup
 import at.quickme.prism.ui.SettingToggle
+import kotlinx.coroutines.flow.update
 import at.quickme.prism.ui.StatusRow
 
 class RecordingsActivity : ComponentActivity() {
@@ -66,6 +68,8 @@ internal data class RecordingsState(
     val waiting: Int,
     /** In bytes, what the server refused included. */
     val size: Long,
+    /** Whether Live hears only the owner's voice; null without the network for it. */
+    val onlyMe: Boolean? = null,
 )
 
 @Composable
@@ -79,6 +83,7 @@ private fun RecordingsScreen(onBack: () -> Unit) {
             Recordings.status(context) ?: (Health.Off to "This device doesn't record"),
             Recordings.waiting(context).size,
             Recordings.size(context),
+            LiveVoiceFilter.enabled(context).takeIf { LiveVoiceFilter.available(context) },
         )
     }
     RecordingsContent(
@@ -86,6 +91,10 @@ private fun RecordingsScreen(onBack: () -> Unit) {
         onKind = { kind, on ->
             Recordings.setEnabled(context, kind, on)
             if (kind == Recordings.Kind.LIVE && !on) LiveCall.current?.stopRecording()
+        },
+        onOnlyMe = {
+            LiveVoiceFilter.setEnabled(context, it)
+            Recordings.changes.update { n -> n + 1 }
         },
         onUpload = { Recordings.schedule(context, now = true) },
         onBack = onBack,
@@ -96,6 +105,7 @@ private fun RecordingsScreen(onBack: () -> Unit) {
 internal fun RecordingsContent(
     s: RecordingsState,
     onKind: (Recordings.Kind, Boolean) -> Unit,
+    onOnlyMe: (Boolean) -> Unit,
     onUpload: () -> Unit,
     onBack: () -> Unit,
 ) {
@@ -141,6 +151,13 @@ internal fun RecordingsContent(
                 SettingGroup(kinds.size) { i, shape ->
                     val kind = kinds[i]
                     SettingToggle(kind.label, kind.note, kind in s.kinds, { onKind(kind, it) }, shape = shape)
+                }
+            }
+            if (s.onlyMe != null) {
+                item { SectionHeader("What Live hears", Modifier.padding(start = 4.dp, top = 8.dp)) }
+                item {
+                    SettingToggle("Only my voice", "Other people, music and noise are left out on the phone, about a quarter of a second later. " +
+                        "Recordings keep them. Counts from the next Live on.", s.onlyMe, onOnlyMe)
                 }
             }
             item { SectionHeader("On this phone", Modifier.padding(start = 4.dp, top = 8.dp)) }

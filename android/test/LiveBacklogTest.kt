@@ -1,6 +1,8 @@
 import at.quickme.prism.assistant.LiveBacklog
 import at.quickme.prism.assistant.LiveCatchUp
 import at.quickme.prism.assistant.LiveSpeedUp
+import at.quickme.prism.assistant.core.VoiceFilter
+import at.quickme.prism.assistant.core.VoiceNetwork
 import java.nio.FloatBuffer
 import kotlin.math.PI
 import kotlin.math.abs
@@ -364,5 +366,18 @@ class LiveBacklogTest {
         backlog.forget(unsure = 0)
         backlog.add(room(1.0))
         assertFalse(backlog.owesWords())
+    }
+
+    @Test
+    fun with_the_voice_filter_the_microphone_itself_never_goes_out() {
+        // A network that lets no one through.
+        val filter = VoiceFilter(object : VoiceNetwork {
+            override fun run(wav: FloatArray) = FloatArray(VoiceFilter.CHUNK / VoiceFilter.HOP * VoiceFilter.WINDOW)
+        }, { it.run() }) { error(it) }
+        val backlog = LiveBacklog()
+        lateinit var catchUp: LiveCatchUp
+        catchUp = LiveCatchUp(backlog, onFirst = { catchUp.live = true }, onDone = {}, filter = filter)
+        catchUp.open = true
+        assertTrue(catchUp.sends(tone(400, 3.0, at = 48_000)).all { abs(it) < 1f })
     }
 }

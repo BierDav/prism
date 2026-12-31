@@ -6,6 +6,7 @@
 
 package at.quickme.prism.assistant
 
+import at.quickme.prism.assistant.core.VoiceFilter
 import java.nio.FloatBuffer
 import kotlin.math.sqrt
 
@@ -326,6 +327,8 @@ internal class LiveCatchUp(
     private val onFirst: () -> Unit,
     /** Muted, and Live has heard the silence too ([ending]). */
     private val onDone: () -> Unit,
+    /** Leaves only the owner's voice in what the microphone hears. */
+    private val filter: VoiceFilter? = null,
 ) {
     /** Whether the microphone is on (not muted). */
     @Volatile var open = false
@@ -335,6 +338,8 @@ internal class LiveCatchUp(
     @Volatile var ending = TURN_END
     private val speedUp = LiveSpeedUp(backlog)
     private val slice = ShortArray(LiveSpeedUp.SLICE)
+    /** What [filter] left of this frame. */
+    private val heard = ShortArray(LiveSpeedUp.SLICE)
     private var begun = false
     /** The microphone goes out as it is. */
     private var direct = false
@@ -348,8 +353,10 @@ internal class LiveCatchUp(
         }
         if (open && live) {
             read(frame, count)
+            filter?.apply(slice)
             backlog.add(slice)
-        }
+            if (filter != null) slice.copyInto(heard)
+        } else if (filter != null) heard.fill(0)
         val silent = !open
         when {
             speedUp.read(slice) || silent && speedUp.rest(slice) -> {
@@ -368,7 +375,12 @@ internal class LiveCatchUp(
             }
             // Caught up but for a few ms: the microphone itself from here.
             backlog.pass(LiveSpeedUp.WINDOW) -> {
-                if (!direct) {
+                if (filter != null) {
+                    // Never the microphone itself: others are in it.
+                    heard.copyInto(slice)
+                    if (!direct) speedUp.join(slice)
+                    write(frame, count)
+                } else if (!direct) {
                     read(frame, count)
                     speedUp.join(slice)
                     write(frame, count)
