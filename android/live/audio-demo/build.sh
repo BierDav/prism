@@ -13,7 +13,7 @@ if [ ! -f "$root/android/build/native/jniLibs/arm64-v8a/libprism_echo.so" ] ||
     (cd "$root" && ./gradlew :android:natives) >&2
 fi
 cp "$root/android/build/native/jniLibs/arm64-v8a/libprism_echo.so" "$app/jniLibs/arm64-v8a/"
-cp "$demo/AndroidManifest.xml" "$demo/AudioDemo.kt" "$app/src/"
+cp "$demo/AndroidManifest.xml" "$demo/AudioDemo.kt" "$demo/Stubs.kt" "$app/src/"
 cp "$sources/core/AnswerPace.kt" "$sources/LiveMicGate.kt" "$sources/LiveEcho.kt" "$sources/LivePlayback.kt" "$sources/LiveConversationProtocol.kt" "$app/src/"
 sample() {
     say -v "$2" -o "$project/$1.aiff" "$3"

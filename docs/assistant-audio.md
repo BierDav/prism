@@ -306,7 +306,8 @@ before opening Live and keep the capture running through the issue. The log
 groups events by call and connection attempt and records setup and outage
 timings, route types, stalls, rebuilds, and reply buffer sizes. These events
 contain no audio, transcripts, or credentials. With `sentry_dsn` set they are
-in Sentry too (Explore → Logs), under `live.call` and the chat's `chat.id`.
+in Sentry too (Explore → Logs), under the chat's `chat.id`, most with the
+call's `live.call`.
 
 **When the voice breaks up.** What of GPT-Live's voice doesn't arrive in time
 WebRTC makes up, fading to silence. Each gap of 40 ms or more that is heard is

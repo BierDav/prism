@@ -1,5 +1,6 @@
 package at.quickme.prism
 
+import at.quickme.prism.core.LogText
 import io.sentry.Sentry
 import io.sentry.SentryAttributes
 import io.sentry.SentryLogLevel
@@ -10,12 +11,11 @@ import kotlinx.coroutines.asContextElement
 /**
  * Prism's log: Android's, and Sentry's where it is set up (PrismApplication),
  * as logcat keeps less than a minute of it. A line names the chat it belongs
- * to, never what was said there.
+ * to, never what was said there (core/LogText.kt).
  */
 object Log {
     /** The attribute with a chat's ID, on every line and metric about it. */
     const val CHAT = "chat.id"
-    private const val MAX_STACK = 8_000
 
     private val chat = ThreadLocal<String?>()
 
@@ -40,14 +40,14 @@ object Log {
             chat.get()?.let { put(CHAT, it) }
             if (error != null) {
                 put("exception.type", error.javaClass.name)
-                put("exception.message", error.message.orEmpty())
-                put("exception.stacktrace", error.stackTraceToString().take(MAX_STACK))
+                LogText.message(error)?.let { put("exception.message", it) }
+                put("exception.stacktrace", LogText.trace(error))
             }
             putAll(about)
         }
         val parameters = SentryLogParameters.create(SentryAttributes.fromMap(attributes))
         // A % in it is no placeholder.
         parameters.isMessageAlreadyFormatted = true
-        Sentry.logger().log(level, parameters, message)
+        Sentry.logger().log(level, parameters, LogText.line(message))
     }
 }

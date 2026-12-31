@@ -108,7 +108,7 @@ internal object AttachmentStore {
             val input = open() ?: return discard(dir)
             input.use { copy(it, target, maxBytes) }
         } catch (e: Exception) {
-            Log.w(TAG, "keeping $name failed (${e.javaClass.simpleName})")
+            Log.w(TAG, "keeping a file failed (${e.javaClass.simpleName})")
             -1L
         }
         if (size <= 0) return discard(dir)

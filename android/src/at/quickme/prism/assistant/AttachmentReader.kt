@@ -146,10 +146,10 @@ internal object AttachmentReader {
             if (bytes.isEmpty()) return Read.Failed("“$shown” is empty.")
             Read.Ok(Attached(AssistAttachment(bytes, mime, shown, original = file), null))
         } catch (e: IOException) {
-            Log.w(TAG, "read $shown", e)
+            Log.w(TAG, "reading a file failed", e)
             Read.Failed("Couldn't read “$shown”.")
         } catch (e: SecurityException) {
-            Log.w(TAG, "read $shown", e)
+            Log.w(TAG, "reading a file failed", e)
             Read.Failed("Prism may not read “$shown”.")
         }
     }
@@ -208,7 +208,7 @@ internal object AttachmentReader {
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             }
         } catch (e: IOException) {
-            Log.w(TAG, "decode $name", e)
+            Log.w(TAG, "decoding a picture failed", e)
             return null
         }
         return try {

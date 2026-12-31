@@ -285,7 +285,7 @@ internal object LiveCall {
         val tools = ThreadTools(app)
         val tape = LiveTape.open(app, id)
         val chat = target.liveChat(id)
-        conversation = LiveConversation(app, scope, tools,
+        conversation = LiveConversation(app, scope + Log.inChat(id), tools,
             chat = if (tape == null) chat else TapedChat(chat, tape),
             tape = tape,
             chatId = id,

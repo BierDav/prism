@@ -120,7 +120,7 @@ internal class AssistantLevelCoordinator(
         },
         { t -> withContext(Log.inChat(t.conversation)) { runTurn(t) } },
         onPreparing = onDeciding,
-        decide = ::levelOne,
+        decide = { conversation, message -> withContext(Log.inChat(conversation)) { levelOne(conversation, message) } },
         onLocal = ::answeredLocally,
         koogConfigured = configured,
     )
@@ -192,7 +192,7 @@ internal class AssistantLevelCoordinator(
         val mine = conversationId()
         if (launches[entryId]?.job?.isActive == true) return
         val settled = CompletableDeferred<Unit>()
-        val job = scope.launch(main) {
+        val job = scope.launch(main + Log.inChat(mine)) {
             try {
                 startHandoff(mine, entryId) { settled.complete(Unit) }
             } finally {

@@ -16,7 +16,7 @@ class LiveLossTest {
         counts = counts.copy(
             samples = counts.samples + 4_800, seconds = counts.seconds + 0.1,
             concealed = counts.concealed + concealedMs * 48, silent = counts.silent + silentMs * 48,
-            lost = counts.lost + lost, jitterMs = jitterMs,
+            packets = counts.packets + 5 - lost, lost = counts.lost + lost, jitterMs = jitterMs,
         )
         loss.read(now, counts)
     }
@@ -34,12 +34,31 @@ class LiveLossTest {
         repeat(4) { pass() }
         assertEquals(emptyList(), found)
         repeat(2) { pass() }
-        assertEquals(listOf(LiveLoss.Gap(160, 40, 8, 5)), found)
+        assertEquals(listOf(LiveLoss.Gap(160, 40, 8, 80)), found)
         assertEquals(LiveLoss.Gap(160, 40, 8, 80), loss.close())
         assertEquals(1, loss.gaps)
     }
 
+    @Test fun `packets known to be lost before their place is played count for the gap, once`() {
+        repeat(5) { pass() }
+        pass(lost = 5)
+        pass(concealedMs = 100)
+        repeat(6) { pass() }
+        pass(concealedMs = 60)
+        repeat(6) { pass() }
+        assertEquals(listOf(LiveLoss.Gap(100, 0, 5, 5), LiveLoss.Gap(60, 0, 0, 5)), found)
+    }
+
+    @Test fun `what is made up before the voice arrives is no gap`() {
+        loss.read(100, LiveLoss.Counts(samples = 4_800, seconds = 0.1, concealed = 4_800))
+        counts = LiveLoss.Counts(samples = 4_800, seconds = 0.1, concealed = 4_800)
+        repeat(12) { pass() }
+        assertEquals(0, loss.close().ms)
+        assertEquals(emptyList(), found)
+    }
+
     @Test fun `a single packet and silence made up in a pause are not heard`() {
+        pass()
         pass(concealedMs = 20, lost = 1)
         repeat(6) { pass() }
         repeat(10) { pass(concealedMs = 100, silentMs = 100) }
@@ -56,6 +75,7 @@ class LiveLossTest {
     }
 
     @Test fun `a gap the session ends in counts, and late packets don't make it negative`() {
+        pass()
         pass(concealedMs = 80, lost = 4)
         pass(concealedMs = 20, lost = -6)
         loss.close()

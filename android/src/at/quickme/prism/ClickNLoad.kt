@@ -220,9 +220,9 @@ object ClickNLoad {
             ClickNLoadHttp.Outcome("Ferry: links not added", "Ferry is unreachable: ${e.message}", added = false)
         }
         if (outcome.added) {
-            Log.i(TAG, "click'n'load: ${outcome.title}: ${outcome.text}")
+            Log.i(TAG, "click'n'load: links added")
         } else {
-            Log.w(TAG, "click'n'load: ${outcome.title}: ${outcome.text}")
+            Log.w(TAG, "click'n'load: links not added")
         }
         notify(app, outcome, base)
     }
