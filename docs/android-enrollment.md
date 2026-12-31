@@ -32,7 +32,8 @@ python3 android/enroll.py --settings-only \
   The optional `decision_url` points to the System One proxy origin.
   Without it, requests needing classification fall through to the next tier.
 - Set `telemetry_url` and `telemetry_password` to send metrics. To enable
-  Sentry at next startup, set `sentry_dsn`. The phone shares it with its watch.
+  Sentry at next startup, for crashes and the app's log, set `sentry_dsn`. The
+  phone shares it with its watch.
 - Device names default to `phone` and `watch`. Set them explicitly before
   enrollment. App restriction and exemption lists default to empty.
 

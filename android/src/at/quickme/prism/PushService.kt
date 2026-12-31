@@ -71,7 +71,7 @@ class PushService : Service() {
             try {
                 app.startForegroundService(Intent(app, PushService::class.java))
             } catch (e: RuntimeException) {
-                android.util.Log.w("PushService", "no foreground service for the turn: $e")
+                Log.w("PushService", "no foreground service for the turn: $e")
             }
             try {
                 return block()
@@ -218,7 +218,7 @@ class PushService : Service() {
         } catch (e: RuntimeException) {
             // Not allowed from the background right now (a Device Owner and a
             // VPN app usually are): the service keeps running while it may.
-            android.util.Log.w("PushService", "no foreground service: $e")
+            Log.w("PushService", "no foreground service: $e")
         }
     }
 

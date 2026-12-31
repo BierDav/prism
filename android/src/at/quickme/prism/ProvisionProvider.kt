@@ -31,7 +31,6 @@ import android.os.Binder
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.os.Process
-import android.util.Log
 import at.quickme.prism.netbird.Netbird
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking

@@ -33,7 +33,7 @@ package at.quickme.prism.watch
 
 import android.content.Context
 import android.content.pm.PackageManager
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.core.Wire
 import at.quickme.prism.shared.PairDocument
 import at.quickme.prism.shared.Question

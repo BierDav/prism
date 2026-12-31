@@ -47,7 +47,6 @@ import android.media.MediaPlayer
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
-import android.util.Log
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val GOOGLE = "com.google.android.googlequicksearchbox"
@@ -57,7 +56,8 @@ internal class Earcons(private val context: Context) {
     class Sound internal constructor() {
         @Volatile internal var stopped = false
         internal var player: MediaPlayer? = null
-        internal var finished = false
+        /** It played to its end, was stopped, or couldn't play. */
+        @Volatile internal var finished = false
     }
 
     /** Whether a chime can still have reached this microphone frame (one asked for counts at once). Any thread. */

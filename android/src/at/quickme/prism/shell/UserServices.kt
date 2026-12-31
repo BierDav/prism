@@ -20,7 +20,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Parcel
 import android.os.RemoteException
-import android.util.Log
+import at.quickme.prism.Log
 import moe.shizuku.api.BinderContainer
 import java.io.File
 import java.util.UUID

@@ -18,7 +18,6 @@
 package at.quickme.prism
 
 import android.content.Context
-import android.util.Log
 import at.quickme.prism.shared.PrismError
 import kotlinx.coroutines.runBlocking
 

@@ -32,7 +32,6 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
 
 object AssistFocus {
     private const val TAG = "PrismFocus"

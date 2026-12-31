@@ -41,7 +41,7 @@ import android.net.nsd.NsdServiceInfo
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.R
 import at.quickme.prism.core.ShellPairing
 import at.quickme.prism.watch.Watch

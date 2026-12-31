@@ -80,7 +80,7 @@ import at.quickme.prism.assistant.core.AwayAnswer
 import at.quickme.prism.assistant.core.Transcript
 import at.quickme.prism.assistant.core.TypedPace
 import ai.koog.prompt.message.Message
-import android.util.Log
+import at.quickme.prism.Log
 import java.io.ByteArrayOutputStream
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -290,7 +290,7 @@ class AssistantSession(
         liveTools: List<AssistantTool>,
         memory: List<Message>?,
         progress: (String) -> Unit,
-    ): LiveDelegation = withContext(Dispatchers.Main.immediate) {
+    ): LiveDelegation = withContext(Dispatchers.Main.immediate + Log.inChat(id)) {
         val start = memory ?: history
         if (conversationId != id) return@withContext LiveDelegation("This chat has moved on; Prism didn't do it.", start, failed = true)
         val model = AssistantModel.forTurn(app) ?: return@withContext LiveDelegation(

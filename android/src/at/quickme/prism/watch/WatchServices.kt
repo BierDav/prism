@@ -25,7 +25,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.R
 import at.quickme.prism.shell.Shell
 import java.util.concurrent.TimeUnit

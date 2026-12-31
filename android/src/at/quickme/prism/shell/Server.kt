@@ -45,7 +45,7 @@ import android.os.Process
 import android.os.RemoteException
 import android.os.SystemClock
 import android.system.Os
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.core.ShellStart
 import moe.shizuku.api.BinderContainer
 import java.io.File

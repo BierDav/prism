@@ -62,7 +62,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.provider.Settings
-import android.util.Log
+import at.quickme.prism.Log
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket

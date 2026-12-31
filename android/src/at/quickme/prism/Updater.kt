@@ -23,7 +23,6 @@ import android.content.pm.PackageManager
 import android.content.pm.Signature
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
 import at.quickme.overdub.ui.TrackFeed
 import at.quickme.prism.shared.OverdubTracks
 import at.quickme.prism.watch.PhoneTasks

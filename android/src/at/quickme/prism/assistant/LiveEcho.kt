@@ -1,6 +1,6 @@
 package at.quickme.prism.assistant
 
-import android.util.Log
+import at.quickme.prism.Log
 import com.sun.jna.Library
 import com.sun.jna.Native
 import com.sun.jna.Pointer

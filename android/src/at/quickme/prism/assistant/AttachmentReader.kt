@@ -16,7 +16,7 @@ import android.graphics.Canvas
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.util.Log
+import at.quickme.prism.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue

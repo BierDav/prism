@@ -305,7 +305,17 @@ For a long-call test, start `phone-adb logcat -v threadtime -s PrismLive:V`
 before opening Live and keep the capture running through the issue. The log
 groups events by call and connection attempt and records setup and outage
 timings, route types, stalls, rebuilds, and reply buffer sizes. These events
-contain no audio, transcripts, or credentials.
+contain no audio, transcripts, or credentials. With `sentry_dsn` set they are
+in Sentry too (Explore → Logs), under `live.call` and the chat's `chat.id`.
+
+**When the voice breaks up.** What of GPT-Live's voice doesn't arrive in time
+WebRTC makes up, fading to silence. Each gap of 40 ms or more that is heard is
+logged as `gpt-live voice broke up`, with the packets lost, the jitter, whether
+the microphone was muted and the output's device type, and measured as
+`live.voice.gap` (Explore → Metrics). At its end each session logs all it lost
+(`LiveLoss.kt`). Without such a line, the voice arrived whole: then it was
+broken as Live made it, or on the way to the headphones. Android's underruns
+don't show gaps in the network, as WebRTC always has something to play.
 
 For a code walk, ask for a T3 thread by title or project, discuss its messages, or
 ask Prism to forward a decision or answer a pending question. Those actions

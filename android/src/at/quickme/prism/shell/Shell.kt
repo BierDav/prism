@@ -34,7 +34,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.RemoteException
 import android.os.SystemClock
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.shell.adb.AdbAddress
 import moe.shizuku.api.BinderContainer
 import java.io.ByteArrayOutputStream

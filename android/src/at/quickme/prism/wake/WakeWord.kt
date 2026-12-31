@@ -16,7 +16,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Process
 import android.provider.Settings
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.core.MIC_RATE
 import at.quickme.prism.core.MicShare
 import at.quickme.prism.watch.Watch

@@ -25,7 +25,6 @@ import android.media.MediaRecorder
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
 import at.quickme.prism.core.MIC_RATE
 import at.quickme.prism.core.MicShare
 import at.quickme.prism.core.PressAudio

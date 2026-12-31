@@ -27,7 +27,7 @@ import android.media.MediaRecorder
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.ClaudeVoice
 import at.quickme.prism.Dictation
 import at.quickme.prism.Settings

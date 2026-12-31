@@ -53,7 +53,6 @@ import android.provider.Telephony
 import android.telephony.PhoneNumberUtils
 import android.telephony.SubscriptionInfo
 import android.telephony.SubscriptionManager
-import android.util.Log
 import at.quickme.prism.core.GmBridgeState
 import at.quickme.prism.core.GmRateLimit
 import at.quickme.prism.core.GmRetry

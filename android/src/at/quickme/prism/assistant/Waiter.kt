@@ -38,7 +38,7 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.PowerManager
 import android.service.notification.StatusBarNotification
-import android.util.Log
+import at.quickme.prism.Log
 import androidx.compose.runtime.mutableIntStateOf
 import at.quickme.prism.PrismApi
 import at.quickme.prism.PushService

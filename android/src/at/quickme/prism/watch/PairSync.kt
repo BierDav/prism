@@ -9,7 +9,7 @@
 package at.quickme.prism.watch
 
 import android.content.Context
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.shared.PairDocument
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers

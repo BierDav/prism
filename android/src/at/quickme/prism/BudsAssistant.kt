@@ -30,7 +30,6 @@ import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
 import androidx.core.content.IntentCompat
 import at.quickme.prism.core.Gsound
 import java.io.IOException

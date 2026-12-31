@@ -16,7 +16,7 @@ import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Process
 import android.provider.Settings
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.shared.LiveInboxItem
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json

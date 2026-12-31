@@ -15,7 +15,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings.Secure
-import android.util.Log
+import at.quickme.prism.Log
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import at.quickme.prism.Settings

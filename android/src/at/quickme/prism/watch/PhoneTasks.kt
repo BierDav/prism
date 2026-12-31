@@ -7,7 +7,7 @@
 package at.quickme.prism.watch
 
 import android.content.Context
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.Metrics
 import at.quickme.prism.Updater
 import at.quickme.prism.core.PhoneFirst

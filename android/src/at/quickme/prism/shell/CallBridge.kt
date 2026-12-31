@@ -71,7 +71,7 @@ import android.telecom.TelecomManager
 import android.telephony.PhoneStateListener
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.core.CallLink
 import at.quickme.prism.core.HotspotToken
 import org.json.JSONException

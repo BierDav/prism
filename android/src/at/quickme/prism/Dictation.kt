@@ -8,7 +8,6 @@ package at.quickme.prism
 
 import android.content.Context
 import android.os.SystemClock
-import android.util.Log
 import at.quickme.prism.assistant.AssistantSession
 import at.quickme.prism.core.Cleanup
 import java.io.IOException

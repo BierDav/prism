@@ -6,7 +6,6 @@ package at.quickme.prism
 
 import android.app.job.JobParameters
 import android.app.job.JobService
-import android.util.Log
 import java.io.InterruptedIOException
 
 class UpdateJob : JobService() {

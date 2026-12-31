@@ -23,7 +23,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.util.Log
 import at.quickme.prism.core.ClickNLoadHttp
 import at.quickme.prism.watch.Watch
 import java.io.ByteArrayOutputStream

@@ -7,7 +7,7 @@
 package at.quickme.prism.assistant
 
 import android.content.Context
-import android.util.Log
+import at.quickme.prism.Log
 import android.util.LruCache
 import at.quickme.prism.assistant.core.MapParts
 import kotlinx.coroutines.CancellationException

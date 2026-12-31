@@ -13,7 +13,7 @@
 package at.quickme.prism.assistant
 
 import android.content.Context
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.assistant.core.HomeDevices
 import at.quickme.prism.assistant.core.HomeRequest
 import at.quickme.prism.assistant.core.JevProtocol

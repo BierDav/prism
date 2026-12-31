@@ -31,7 +31,6 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
-import android.util.Log
 import at.quickme.prism.assistant.Waiter
 import at.quickme.prism.core.Checkin
 import at.quickme.prism.core.PhoneMetrics

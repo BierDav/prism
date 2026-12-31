@@ -7,7 +7,7 @@ package at.quickme.prism.recordings
 
 import android.content.Context
 import android.os.SystemClock
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.assistant.LiveBacklog
 import at.quickme.prism.assistant.LiveChat
 import at.quickme.prism.core.MicInfo

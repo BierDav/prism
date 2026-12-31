@@ -13,7 +13,7 @@
 package at.quickme.prism.watch
 
 import android.content.Context
-import android.util.Log
+import at.quickme.prism.Log
 import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.DataEvent
 import com.google.android.gms.wearable.DataEventBuffer
