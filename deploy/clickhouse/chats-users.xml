@@ -1,0 +1,14 @@
+<!-- The chats database's user (docs/chats.md), for users.xml. The password is
+     a new one of its own: only the Prism hosts hold it. -->
+<clickhouse>
+  <profiles>
+    <!-- Not async: the phone forgets that a chat waits only once it is stored. -->
+    <chats><max_memory_usage>268435456</max_memory_usage><max_threads>1</max_threads><max_execution_time>30</max_execution_time>
+      <async_insert>0</async_insert><log_queries>0</log_queries></chats>
+  </profiles>
+  <users>
+    <chats><password_sha256_hex>CHATS_SHA256</password_sha256_hex><networks><ip>::/0</ip></networks><profile>chats</profile><quota>default</quota><grants>
+      <query>GRANT INSERT, SELECT ON chats.chats</query>
+    </grants></chats>
+  </users>
+</clickhouse>

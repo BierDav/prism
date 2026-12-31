@@ -352,6 +352,7 @@ primitives:
       - android/src/at/quickme/prism/healthdata/
       - android/src/at/quickme/prism/assistant/PrismHosts.kt
       - worker/src/health_data.rs
+      - worker/src/clickhouse.rs
       - deploy/clickhouse/
       - scripts/health_clickhouse.py
     docs:
@@ -359,6 +360,23 @@ primitives:
       - docs/prism-mcp.md
     adrs:
       - docs/decisions/0009-health-data-through-health-connect.md
+
+  - id: chats
+    group: runtime
+    name: Chats
+    summary: The Android assistant's chats, files on the phone with a private copy of each in ClickHouse's chats database, stored and given back by the hosts.
+    code:
+      - android/src/at/quickme/prism/assistant/ConversationStore.kt
+      - android/src/at/quickme/prism/assistant/PrismHosts.kt
+      - worker/src/chats.rs
+      - worker/src/clickhouse.rs
+      - deploy/clickhouse/
+      - scripts/health_clickhouse.py
+    docs:
+      - docs/chats.md
+    adrs:
+      - docs/decisions/0016-chats-stay-at-hand-and-keep-their-threads.md
+      - docs/decisions/0019-chats-live-on-the-phone.md
 
   - id: surface-authorization
     group: runtime

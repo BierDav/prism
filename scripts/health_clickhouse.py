@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""A throwaway ClickHouse with the health database, for tests on synthetic data.
+"""A throwaway ClickHouse with the health and chats databases, for tests on synthetic data.
 
     python3 scripts/health_clickhouse.py [--clickhouse PATH] -- COMMAND...
 
 Starts a server of its own on free loopback ports in a temporary directory,
-loads deploy/clickhouse/health.sql and health-users.xml (the files the cluster
-uses) with random passwords, runs COMMAND with
+loads health.sql, chats.sql and their users from deploy/clickhouse (the files
+the cluster uses) with random passwords, runs COMMAND with
 
     PRISM_TEST_HEALTH_CLICKHOUSE   the HTTP address
     PRISM_TEST_HEALTH_WRITER       health_writer's password
     PRISM_TEST_HEALTH_READER       health_reader's password
     PRISM_TEST_HEALTH_ADMIN        admin's password
+    PRISM_TEST_CHATS_PASSWORD      chats' password
     PRISM_TEST_HEALTH_LOG          the server's log
 
 and removes everything when it ends. It never contacts a real ClickHouse.
@@ -33,8 +34,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMA = ROOT / "deploy/clickhouse/health.sql"
-USERS = ROOT / "deploy/clickhouse/health-users.xml"
+DEPLOY = ROOT / "deploy/clickhouse"
 REPLICATED = re.compile(r"ReplicatedReplacingMergeTree\('[^']*', '[^']*', ")
 
 CONFIG = """<clickhouse>
@@ -72,13 +72,17 @@ def query(url, password, sql, user="admin"):
         raise SystemExit("ClickHouse refused:\n%s\n=> %s" % (sql[:200], error.read(800).decode("utf-8", "replace")))
 
 
-def users(writer, reader, admin):
+def users(writer, reader, chats, admin):
     digest = lambda password: hashlib.sha256(password.encode()).hexdigest()
-    xml = USERS.read_text().replace("HEALTH_WRITER_SHA256", digest(writer)).replace("HEALTH_READER_SHA256", digest(reader))
-    root = ('<users><admin><password_sha256_hex>%s</password_sha256_hex><networks><ip>127.0.0.1</ip></networks>'
+    health, chat = ((DEPLOY / name).read_text() for name in ("health-users.xml", "chats-users.xml"))
+    part = lambda xml, tag: re.search("<%s>(.*)</%s>" % (tag, tag), xml, re.S).group(1)
+    root = ('<admin><password_sha256_hex>%s</password_sha256_hex><networks><ip>127.0.0.1</ip></networks>'
             "<profile>default</profile><quota>default</quota><access_management>1</access_management></admin>" % digest(admin))
-    return xml.replace("<users>", root, 1).replace("<profiles>", "<profiles><default/>", 1).replace(
-        "</clickhouse>", "<quotas><default/></quotas></clickhouse>")
+    xml = "<clickhouse><profiles><default/>%s</profiles><users>%s</users><quotas><default/></quotas></clickhouse>" % (
+        part(health, "profiles") + part(chat, "profiles"), root + part(health, "users") + part(chat, "users"))
+    for name, password in (("HEALTH_WRITER", writer), ("HEALTH_READER", reader), ("CHATS", chats)):
+        xml = xml.replace(name + "_SHA256", digest(password))
+    return xml
 
 
 def binary(given):
@@ -95,11 +99,11 @@ def main():
     parser.add_argument("command", nargs="+")
     args = parser.parse_args()
     clickhouse = binary(args.clickhouse)
-    writer, reader, admin = (secrets.token_urlsafe(24) for _ in range(3))
+    writer, reader, chats, admin = (secrets.token_urlsafe(24) for _ in range(4))
     with tempfile.TemporaryDirectory(prefix="prism-health-ch-") as tmp:
         http, tcp = free_ports(2)
         Path(tmp, "config.xml").write_text(CONFIG.format(dir=tmp, http=http, tcp=tcp))
-        Path(tmp, "users.xml").write_text(users(writer, reader, admin))
+        Path(tmp, "users.xml").write_text(users(writer, reader, chats, admin))
         server = subprocess.Popen([clickhouse, "server", "--config-file", tmp + "/config.xml"], cwd=tmp,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         url = "http://127.0.0.1:%d/" % http
@@ -114,12 +118,13 @@ def main():
                         log = Path(tmp, "server.err.log")
                         raise SystemExit("ClickHouse didn't start:\n" + (log.read_text()[-3000:] if log.exists() else ""))
                     time.sleep(0.2)
-            schema = REPLICATED.sub("ReplacingMergeTree(", SCHEMA.read_text())
+            schema = REPLICATED.sub("ReplacingMergeTree(", "".join((DEPLOY / name).read_text() for name in ("health.sql", "chats.sql")))
             # Twice: the cluster repeats it on every sync.
             for sql in statements(schema) * 2:
                 query(url, admin, sql)
             env = dict(os.environ, PRISM_TEST_HEALTH_CLICKHOUSE=url, PRISM_TEST_HEALTH_WRITER=writer,
-                       PRISM_TEST_HEALTH_READER=reader, PRISM_TEST_HEALTH_ADMIN=admin, PRISM_TEST_HEALTH_LOG=tmp + "/server.log")
+                       PRISM_TEST_HEALTH_READER=reader, PRISM_TEST_HEALTH_ADMIN=admin,
+                       PRISM_TEST_CHATS_PASSWORD=chats, PRISM_TEST_HEALTH_LOG=tmp + "/server.log")
             return subprocess.run(args.command, env=env).returncode
         finally:
             server.terminate()

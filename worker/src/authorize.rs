@@ -40,6 +40,9 @@ pub(crate) enum SurfacePermission {
     /// Storing recordings (`recordings.rs`): the upload token of a device that
     /// is configured and named in `recordings.devices`.
     RecordingWrite,
+    /// Storing, reading and deleting the assistant's chats (`chats.rs`): the
+    /// upload token of a device that is configured and named in `chats.devices`.
+    Chats,
     /// Prism's MCP endpoint (`/mcp`, `mcp.rs`): a dev host's machine token
     /// (`dev_hosts`, full tool set including `status_set`/`status_clear`) or a
     /// configured device token (`devices`, scoped to notifications,
@@ -139,7 +142,8 @@ pub(crate) fn authorize(
             Ok(Grant::Machine(MachineIdentity(name)))
         }
         Permission::ProxyFetch => {
-            let Some(expected) = (state.secrets)(PROXY_TOKEN_SECRET).filter(|secret| !secret.is_empty())
+            let Some(expected) =
+                (state.secrets)(PROXY_TOKEN_SECRET).filter(|secret| !secret.is_empty())
             else {
                 return Err(error(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -222,60 +226,27 @@ pub(crate) fn authorize(
                 "unauthorized",
             ))
         }
-        Permission::HealthWrite => {
-            let key = key.ok_or_else(|| {
-                error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Health data needs PRISM_EVENT_KEY.",
-                    "unavailable",
-                )
-            })?;
-            let Some(device) = bearer.and_then(|token| verify_device_upload_token(key, token))
-            else {
-                return Err(error(
-                    StatusCode::UNAUTHORIZED,
-                    "Storing health records needs a device's upload token.",
-                    "unauthorized",
-                ));
-            };
-            if !state.cfg.devices.contains_key(&device)
-                || !state.cfg.health_data.export_devices.contains(&device)
-            {
-                return Err(error(
-                    StatusCode::FORBIDDEN,
-                    format!("{device} may not store health records (health_data.export_devices)."),
-                    "forbidden",
-                ));
-            }
-            Ok(Grant::Device(DeviceIdentity(device)))
-        }
-        Permission::RecordingWrite => {
-            let key = key.ok_or_else(|| {
-                error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Recordings need PRISM_EVENT_KEY.",
-                    "unavailable",
-                )
-            })?;
-            let Some(device) = bearer.and_then(|token| verify_device_upload_token(key, token))
-            else {
-                return Err(error(
-                    StatusCode::UNAUTHORIZED,
-                    "Storing recordings needs a device's upload token.",
-                    "unauthorized",
-                ));
-            };
-            if !state.cfg.devices.contains_key(&device)
-                || !state.cfg.recordings.devices.contains(&device)
-            {
-                return Err(error(
-                    StatusCode::FORBIDDEN,
-                    format!("{device} may not store recordings (recordings.devices)."),
-                    "forbidden",
-                ));
-            }
-            Ok(Grant::Device(DeviceIdentity(device)))
-        }
+        Permission::HealthWrite => named_device(
+            state,
+            bearer,
+            "health records",
+            "health_data.export_devices",
+            &state.cfg.health_data.export_devices,
+        ),
+        Permission::RecordingWrite => named_device(
+            state,
+            bearer,
+            "recordings",
+            "recordings.devices",
+            &state.cfg.recordings.devices,
+        ),
+        Permission::Chats => named_device(
+            state,
+            bearer,
+            "chats",
+            "chats.devices",
+            &state.cfg.chats.devices,
+        ),
         Permission::Mcp => {
             if let Some(own) = state.host_token.as_deref()
                 && bearer.is_some_and(|given| same_secret(given, own))
@@ -356,6 +327,40 @@ fn machine_bearer(
     bearer
         .and_then(|token| verify_machine_token(key, token))
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, "invalid token").into_response())
+}
+
+/// The device whose upload token this is, if it is configured and among
+/// `allowed`, the list `setting` in the configuration: it may store `what`.
+#[allow(clippy::result_large_err)]
+fn named_device(
+    state: &AppState,
+    bearer: Option<&str>,
+    what: &str,
+    setting: &str,
+    allowed: &[String],
+) -> Result<Grant, Response> {
+    let Some(key) = state.event_key.as_deref().filter(|key| !key.is_empty()) else {
+        return Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("Storing {what} needs PRISM_EVENT_KEY."),
+            "unavailable",
+        ));
+    };
+    let Some(device) = bearer.and_then(|token| verify_device_upload_token(key, token)) else {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            format!("Storing {what} needs a device's upload token."),
+            "unauthorized",
+        ));
+    };
+    if !state.cfg.devices.contains_key(&device) || !allowed.contains(&device) {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            format!("{device} may not store {what} ({setting})."),
+            "forbidden",
+        ));
+    }
+    Ok(Grant::Device(DeviceIdentity(device)))
 }
 
 #[allow(clippy::result_large_err)]
@@ -603,13 +608,15 @@ mod tests {
         );
         // Admin, missing, wrong, and Basic auth are 401.
         let basic = format!("Basic {}", BASE64.encode(b"prism_phone:telemetry-secret"));
-        for bad in [
-            None,
-            Some("Bearer wrong"),
-            Some(basic.as_str()),
-        ] {
-            assert_eq!(check(&worker_state, bad).unwrap_err(), StatusCode::UNAUTHORIZED);
-            assert_eq!(check(&host_state, bad).unwrap_err(), StatusCode::UNAUTHORIZED);
+        for bad in [None, Some("Bearer wrong"), Some(basic.as_str())] {
+            assert_eq!(
+                check(&worker_state, bad).unwrap_err(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                check(&host_state, bad).unwrap_err(),
+                StatusCode::UNAUTHORIZED
+            );
         }
         assert_eq!(
             check(&worker_state, Some(&format!("Bearer {admin}"))).unwrap_err(),
