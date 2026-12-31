@@ -374,7 +374,7 @@ async fn start(state: &AppState, by: String, body: StartBody) -> Answer {
                 Err(LaunchError::Failed(err)) => return Err(refuse(&file, entry, &err)),
                 Err(err) => {
                     return Err(Failure::not_started(format!(
-                        "T3 couldn't plan the thread ({err}). Try again."
+                        "The thread wasn't started: {err}"
                     )));
                 }
             };
