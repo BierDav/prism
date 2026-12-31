@@ -42,8 +42,8 @@ still shows only its own.
 - **Settled in T3** alone removes nothing, as T3 also settles threads by
   itself. A failed thread that is settled counts as finished.
 - **Threads Prism didn't start** are only known from T3's scans, which don't
-  tell what is snoozed. Such a thread snoozed in words comes back when it works
-  or asks again, or is woken in words, not when its time is up.
+  tell what is snoozed. Such a thread snoozed in words comes back when it asks
+  something, or is woken or asked for in words, not when its time is up.
 - How a thread last stood and when it was first seen finished are kept with the
   attachment in the app's preferences. They outlast restarts, and the card
   shows them until the first read.

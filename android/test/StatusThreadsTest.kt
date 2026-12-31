@@ -179,7 +179,9 @@ class StatusThreadsTest {
         assertEquals(null, scan("completed", Standing.SNOOZED))
         assertEquals(null, scan("failed", Standing.SNOOZED))
         assertEquals(null, scan("failed", Standing.GONE), "settled")
-        assertEquals(Standing.WORKING, scan("running", Standing.SNOOZED))
+        assertEquals(null, scan("running", Standing.SNOOZED), "snoozed while it runs")
+        assertEquals(Standing.ATTENTION, scan("waiting", Standing.SNOOZED))
+        assertEquals(Standing.WORKING, scan("running", Standing.GONE))
         assertEquals(Standing.ATTENTION, scan("failed", Standing.WORKING))
     }
 

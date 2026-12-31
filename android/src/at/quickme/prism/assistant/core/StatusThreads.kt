@@ -58,11 +58,12 @@ enum class Standing {
         /**
          * The standing of a thread only T3's scans know, which stood as
          * [was]; null when they say nothing new. They don't tell that the
-         * owner put it away, so only new work or a question undoes that.
+         * owner put it away: only a question undoes a snooze (T3 snoozes a
+         * running thread too), new work or a question a settle.
          */
         fun of(thread: RunningThread, was: Standing = NEW): Standing? = when (thread.status) {
             "waiting" -> ATTENTION
-            "preparing", "queued", "starting", "running" -> WORKING
+            "preparing", "queued", "starting", "running" -> if (was == SNOOZED) null else WORKING
             "failed" -> if (was == SNOOZED || was == GONE) null else ATTENTION
             else -> if (was == SNOOZED) null else DONE
         }
@@ -127,8 +128,8 @@ class StatusThreadIndex(private val max: Int = DEFAULT_MAX) {
         val now = if (was.any { it.id == tid }) {
             was.map {
                 if (it.id != tid) it
-                // Asked for again after the owner was done with it: followed anew.
-                else (if (it.standing == Standing.GONE) StatusThread(tid, it.title) else it).let { t -> if (t.title.isEmpty()) t.copy(title = name) else t }
+                // Asked for again after the owner put it away: followed anew.
+                else (if (it.standing == Standing.GONE || it.standing == Standing.SNOOZED) StatusThread(tid, it.title) else it).let { t -> if (t.title.isEmpty()) t.copy(title = name) else t }
             }
         } else {
             (was + StatusThread(tid, name)).let { if (it.size > MAX_PER_CHAT) it - (it.firstOrNull(::over) ?: it.first()) else it }
