@@ -32,6 +32,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 
 object ConversationStore {
@@ -44,7 +45,7 @@ object ConversationStore {
     private val version = MutableStateFlow(0)
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, e ->
-            Log.w(TAG, "a chat was not kept on the phone", e)
+            warn("a chat was not kept on the phone", e)
             failures.value = "Chats could not be kept on the phone: ${e.message}"
         },
     )
@@ -66,7 +67,7 @@ object ConversationStore {
 
     private suspend fun <T> files(c: Context, use: ChatFiles.() -> T): T = withContext(disk) {
         val files = opened ?: ChatFiles(File(c.applicationContext.filesDir, DIR)).also {
-            it.adopt { e -> Log.w(TAG, "a chat that waited for Rocky can't be read", e) }
+            it.open { e -> warn("a chat that waited for Rocky can't be read", e) }
             opened = it
         }
         files.use()
@@ -116,7 +117,7 @@ object ConversationStore {
     /** Every chat, the last changed first. */
     suspend fun list(c: Context): List<ChatFiles.Listed> =
         if (Sample.on(c)) Sample.chats().map { ChatFiles.Listed(it.id, it.title, it.createdAt, it.updatedAt, it.version, sent = true) }
-        else files(c) { list { e -> Log.w(TAG, "a chat's file can't be read", e) } }
+        else files(c) { list { e -> warn("a chat's file can't be read", e) } }
 
     /** Chat [id]. Throws PrismError. */
     suspend fun load(c: Context, id: String): ConversationSnapshot {
@@ -142,7 +143,7 @@ object ConversationStore {
         next = scope.launch {
             delay(ms)
             // From here on it isn't cancelled: a newer round waits for it.
-            next = null
+            synchronized(this@ConversationStore) { next = null }
             send(app)
         }
     }
@@ -156,7 +157,7 @@ object ConversationStore {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "chats wait for a host", e)
+                warn("chats wait for a host", e)
                 // Not a device or a host that stores chats: asking again won't help.
                 (e as? HttpException)?.status !in REFUSED
             }
@@ -175,39 +176,47 @@ object ConversationStore {
         val host = PrismHosts.current.ready()
         val auth = mapOf("Authorization" to "Bearer ${Settings.uploadToken(app)}")
         for (id in deletions) {
-            Http.request("DELETE", "$host$PATH/$id?version=${System.currentTimeMillis()}", headers = auth)
-            files(app) { deletionSent(id) }
+            if (taken(id) { delete(host, auth, id) }) files(app) { deletionSent(id) }
         }
-        var refused: HttpException? = null
         for (chat in unsent) {
             // Deleted or changed meanwhile: what is there now goes, or nothing.
             val now = files(app) { read(chat.id) } ?: continue
-            try {
-                withContext(Log.inChat(now.id)) { Http.request("PUT", "$host$PATH/${now.id}", ChatFiles.encode(now), auth) }
-            } catch (e: HttpException) {
-                // This chat only; the others still go.
-                if (e.status != 400 && e.status != 413) throw e
-                Log.w(TAG, "a chat was refused: HTTP ${e.status}", about = mapOf(Log.CHAT to now.id))
-                refused = e
-                continue
-            }
+            if (!taken(now.id) { Http.request("PUT", "$host$PATH/${now.id}", ChatFiles.encode(now), auth) }) continue
             files(app) { sent(now.id, now.version) }
             version.value++
         }
         if (!restored) restore(app, host, auth)
-        refused?.let { throw it }
+    }
+
+    /** Whether the host took what [send] sends of chat [id]. One it refuses for good doesn't hold up the others. */
+    private suspend fun taken(id: String, send: suspend () -> Unit): Boolean = try {
+        withContext(Log.inChat(id)) { send() }
+        true
+    } catch (e: HttpException) {
+        if (e.status !in UNSENDABLE) throw e
+        Log.w(TAG, "a chat was refused: HTTP ${e.status}", about = mapOf(Log.CHAT to id))
+        false
+    }
+
+    private suspend fun delete(host: String, auth: Map<String, String>, id: String) {
+        Http.request("DELETE", "$host$PATH/$id?version=${System.currentTimeMillis()}", headers = auth)
     }
 
     private suspend fun restore(app: Context, host: String, auth: Map<String, String>) {
         val there = json.decodeFromString<There>(Http.get(host + PATH, auth)).chats
         var count = 0
         for (chat in there) {
-            if (!files(app) { wants(chat.id, chat.version) }) continue
+            // Deleted here before ClickHouse had the chats: it wasn't told.
+            if (files(app) { deleted(chat.id) }) {
+                delete(host, auth, chat.id)
+                continue
+            }
+            if (!files(app) { lacks(chat.id) }) continue
             val got = ChatFiles.decode(Http.get("$host$PATH/${chat.id}", auth))
             files(app) { restore(got) }
             count++
         }
-        files(app) { restored = true }
+        files(app) { restored() }
         if (count > 0) version.value++
         Log.i(TAG, "$count of ${there.size} chats came back from ClickHouse")
     }
@@ -215,7 +224,12 @@ object ConversationStore {
     @Serializable
     private class There(val chats: List<Chat>) {
         @Serializable
-        class Chat(val id: String, val version: Long)
+        class Chat(val id: String)
+    }
+
+    /** Logs [e]; of one about a file's JSON only what it is, as its message quotes the chat. */
+    private fun warn(what: String, e: Throwable) {
+        if (e is SerializationException) Log.w(TAG, "$what: ${e.javaClass.simpleName}") else Log.w(TAG, what, e)
     }
 
     /** One upload for what a turn saves with each step. */
@@ -223,4 +237,5 @@ object ConversationStore {
     private const val FIRST_RETRY_MS = 15_000L
     private const val LAST_RETRY_MS = 15 * 60_000L
     private val REFUSED = setOf(401, 403, 503)
+    private val UNSENDABLE = setOf(400, 404, 405, 413)
 }

@@ -75,17 +75,24 @@ class ChatFilesTest {
         assertEquals(listOf("c.gone"), dir.list()!!.toList())
     }
 
-    @Test fun `only what is missing or older comes from there`() {
-        files.save(chat("unsent", "mine"))
-        files.save(chat("sent", "old"))
-        files.sent("sent", clock)
-        for (id in listOf("unsent", "sent", "missing")) files.restore(chat(id, "theirs").at(clock + 5))
-        assertEquals(mapOf("unsent" to "mine", "sent" to "theirs", "missing" to "theirs"), files.list().associate { it.id to it.title })
-        assertEquals(listOf("unsent"), unsent())
-        assertFalse(files.wants("sent", clock + 5))
+    @Test fun `only what is missing comes from there`() {
+        files.save(chat("here", "mine"))
+        for (id in listOf("here", "missing")) files.restore(chat(id, "theirs").at(clock + 5))
+        assertEquals(mapOf("here" to "mine", "missing" to "theirs"), files.list().associate { it.id to it.title })
+        assertEquals(listOf("here"), unsent())
         assertFalse(files.restored)
-        files.restored = true
+        files.restored()
         assertTrue(files.restored)
+    }
+
+    @Test fun `a chat whose deletion was cut short is gone at the next start`() {
+        for (mark in listOf("deleted", "gone")) {
+            files.save(chat(mark, "a"))
+            File(dir, "$mark.$mark").writeText(mark)
+        }
+        files.open()
+        assertEquals(emptyList(), files.list())
+        assertEquals(listOf("deleted"), files.deletions())
     }
 
     @Test fun `what waited for Rocky is kept, the newest version of it`() {
@@ -97,19 +104,21 @@ class ChatFilesTest {
         File(dir, "done.json").writeText("""{"committed":3}""")
         File(dir, "bad.json").writeText("{")
         val failed = ArrayList<Exception>()
-        files.adopt { failed += it }
+        files.open { failed += it }
         assertEquals(1, failed.size)
-        assertEquals(mapOf("lost" to "second", "same" to "chat"), files.list().associate { it.id to it.title })
+        assertEquals(mapOf("lost" to "second", "same" to "outbox"), files.list().associate { it.id to it.title })
         assertEquals(listOf("bad.json", "lost.chat", "same.chat"), dir.list()!!.sorted())
     }
 
-    @Test fun `an unreadable chat is left out, told and never replaced by itself`() {
+    @Test fun `an unreadable chat is left out, told and set aside for the next save`() {
         files.save(chat("good", "a"))
         File(dir, "bad.chat").writeText("{")
         var told = 0
         assertEquals(listOf("good"), files.list { told++ }.map { it.id })
         assertEquals(1, told)
         assertFailsWith<Exception> { files.read("bad") }
-        assertEquals("{", File(dir, "bad.chat").readText())
+        assertTrue(files.save(chat("bad", "new")))
+        assertEquals("new", files.read("bad")!!.title)
+        assertEquals("{", File(dir, "bad.chat.unreadable-$clock").readText())
     }
 }

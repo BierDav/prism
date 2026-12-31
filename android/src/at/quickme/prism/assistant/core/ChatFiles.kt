@@ -13,6 +13,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 
 /** A chat as it is kept and sent: what the list shows, and its rows (Conversations). Times in Unix seconds. */
@@ -51,12 +52,21 @@ class ChatFiles(private val dir: File, private val now: () -> Long = System::cur
     /** Keeps [chat] as the newest version; false when it was deleted. */
     fun save(chat: ConversationSnapshot): Boolean {
         if (deleted(chat.id)) return false
-        write(chat.at(maxOf(now(), (read(chat.id)?.version ?: 0) + 1)))
+        write(chat.at(maxOf(now(), newest(chat.id) + 1)))
         return true
     }
 
     /** Chat [id], null without one. An unreadable file throws and stays. */
     fun read(id: String): ConversationSnapshot? = file(id, CHAT).takeIf { it.exists() }?.let(::decode)
+
+    /** The version of [id] here, 0 without one. An unreadable file is set aside for the chat that replaces it, never deleted. */
+    private fun newest(id: String): Long = try {
+        read(id)?.version ?: 0
+    } catch (e: SerializationException) {
+        val f = file(id, CHAT)
+        Files.move(f.toPath(), File(dir, "${f.name}.unreadable-${now()}").toPath())
+        0
+    }
 
     /** Every chat, the last changed first. An unreadable file is told to [failed] and left out. */
     fun list(failed: (Exception) -> Unit = {}): List<Listed> = files(CHAT).mapNotNull { f ->
@@ -94,38 +104,37 @@ class ChatFiles(private val dir: File, private val now: () -> Long = System::cur
         file(id, DELETED).delete()
     }
 
-    /** Whether ClickHouse's [version] of [id] is one to get: newer than the one here, with nothing unsent here. */
-    fun wants(id: String, version: Long): Boolean {
-        if (deleted(id)) return false
-        val mine = read(id)?.version ?: return true
-        return mine < version && sent(id) == mine
-    }
+    /** Whether [id] is missing here, and not because it was deleted. */
+    fun lacks(id: String): Boolean = !deleted(id) && !file(id, CHAT).exists()
 
-    /** Keeps [chat], which came from ClickHouse, if it is still wanted. */
+    /** Keeps [chat], which came from ClickHouse, if it is still missing. */
     fun restore(chat: ConversationSnapshot) {
-        if (!wants(chat.id, chat.version)) return
+        if (!lacks(chat.id)) return
         write(chat)
         sent(chat.id, chat.version)
     }
 
     /** Whether the chats ClickHouse has were fetched here, which a new installation does once. */
-    var restored: Boolean
-        get() = File(dir, RESTORED).exists()
-        set(value) {
-            if (value) replace(File(dir, RESTORED), "") else File(dir, RESTORED).delete()
-        }
+    val restored: Boolean get() = File(dir, RESTORED).exists()
+
+    fun restored() = replace(File(dir, RESTORED), "")
 
     /**
-     * Takes over what waited for Rocky until chats left it (ADR 0019): the
-     * newest version in each outbox file, unless the chat's own is as new.
-     * An outbox that can't be taken over stays for the next start.
+     * Finishes what a crash cut short: a deleted chat's file goes. Then takes
+     * over what waited for Rocky until chats left it (ADR 0019): the newest
+     * version in each outbox file, unless the chat's own is newer. One that
+     * can't be taken over stays for the next start.
      */
-    fun adopt(failed: (Exception) -> Unit = {}) {
+    fun open(failed: (Exception) -> Unit = {}) {
+        for (mark in files(DELETED) + files(GONE)) for (suffix in listOf(CHAT, SENT)) {
+            File(dir, mark.nameWithoutExtension + suffix).delete()
+        }
         for (f in files(OUTBOX)) {
             try {
                 val waits = json.decodeFromString<OldOutbox>(f.readText())
                 (waits.next ?: waits.sending)?.takeUnless { deleted(it.id) }?.let { chat ->
-                    if ((read(chat.id)?.version ?: 0) < chat.version) write(chat)
+                    // Of two saves in one second, only the outbox may have the later one.
+                    if (newest(chat.id) <= chat.version) write(chat)
                 }
                 f.delete()
             } catch (e: Exception) {
