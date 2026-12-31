@@ -15,3 +15,19 @@ and `kubectl logs` either way.
 - A line names what it is about, never what was said there. The queries of URLs
   are cut before a host's line is sent.
 - `RUST_LOG`'s events from Rocky go to stderr only: there are too many.
+
+## From a chat to its model requests
+
+The phone names the chat in each model request (`X-Conversation-Id`,
+`CHAT_HEADER` in `assistant/Harness.kt`), and the AI gateway's record of the
+request has it as `session_id`. So one ID finds the chat, its lines in Sentry
+and its requests:
+
+```sql
+SELECT received_at, endpoint, model, status_code
+FROM ai_usage.proxy_requests
+WHERE session_id = '…' ORDER BY received_at;
+```
+
+Dictation, wake words and spoken answers aren't part of a chat's request and
+have no ID.

@@ -19,7 +19,7 @@ use crate::admin::error;
 use crate::authorize::DeviceIdentity;
 use crate::config::Config;
 use crate::http::AppState;
-use crate::t3::{Secrets, T3Error, T3Hub, THREAD_NOT_FOUND};
+use crate::t3::{Secrets, T3Hub, THREAD_NOT_FOUND};
 use axum::{
     Extension, Json,
     extract::{Query, State},
@@ -309,12 +309,7 @@ impl Reach {
                         };
                     }
                     Err(err) if err.code() == THREAD_NOT_FOUND => return Asked::NoThread,
-                    // T3's messages may quote what it was asked.
-                    Err(T3Error::Tool { code, .. }) => {
-                        failed(client, &format!("T3 refused it ({code})"));
-                    }
-                    Err(T3Error::Other(_)) => failed(client, "no usable answer"),
-                    Err(err) => failed(client, &err.to_string()),
+                    Err(err) => failed(client, &err.for_log()),
                 }
             }
             Asked::Silent

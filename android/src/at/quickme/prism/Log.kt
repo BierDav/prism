@@ -19,6 +19,9 @@ object Log {
 
     private val chat = ThreadLocal<String?>()
 
+    /** The chat that what runs here belongs to ([inChat]). */
+    val currentChat: String? get() = chat.get()
+
     /** What is logged in this context, on any thread, belongs to chat [id]. */
     fun inChat(id: String): CoroutineContext = chat.asContextElement(id)
 

@@ -1026,8 +1026,9 @@ pub async fn run_alert_action(
         }
         Err(LaunchError::Failed(err)) => {
             eprintln!(
-                "prism-worker: fix launch for {} failed: {err}",
-                req.request_id
+                "prism-worker: fix launch for {} failed: {}",
+                req.request_id,
+                err.for_log()
             );
             Ok(failed(err.for_owner()))
         }
@@ -1089,8 +1090,9 @@ async fn place_fix_attempt(
         }),
         Err(err) => {
             eprintln!(
-                "prism-worker: T3 picked no machine for fix {}: {err}",
-                req.request_id
+                "prism-worker: T3 picked no machine for fix {}: {}",
+                req.request_id,
+                err.for_log()
             );
             None
         }

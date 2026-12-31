@@ -44,10 +44,21 @@ fn init_tracing() {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn main() -> std::process::ExitCode {
+    // Sends what is left of the log (up to 2 s) once it is dropped.
     #[cfg(feature = "sentry")]
     let _sentry = prism_worker::log::init();
     init_tracing();
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("prism-worker: failed: {err}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(done) = provision::command(&std::env::args().collect::<Vec<_>>()).await {
         return done;
     }

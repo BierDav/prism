@@ -607,6 +607,7 @@ internal class LiveConversation(
         request = Request.Builder()
             .url(url.newBuilder().addPathSegments("v1/realtime").addQueryParameter("model", LiveConversationProtocol.MODEL).build())
             .header("Authorization", "Bearer $key")
+            .header(CHAT_HEADER, chatId)
             .build()
         gatewayUrl = url
         gatewayKey = key
@@ -682,7 +683,7 @@ internal class LiveConversation(
         }
         scope.launch {
             try {
-                session.connect(url, gatewayKey, LiveConversationProtocol.liveSession(LIVE_INSTRUCTIONS, history()))
+                session.connect(url, gatewayKey, chatId, LiveConversationProtocol.liveSession(LIVE_INSTRUCTIONS, history()))
                 if (rtc !== session || ended) return@launch session.close()
                 liveReady(session)
             } catch (e: CancellationException) {

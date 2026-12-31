@@ -192,7 +192,10 @@ impl Failure {
 
     /// `err` of a call that acts on a thread.
     fn of_call(err: T3Error, what: &str) -> Self {
-        eprintln!("prism-worker: a device's request: {what} failed: {err}");
+        eprintln!(
+            "prism-worker: a device's request: {what} failed: {}",
+            err.for_log()
+        );
         match &err {
             T3Error::Tool { code, .. } if code == THREAD_NOT_FOUND => {
                 Self::not_found("T3 no longer has that thread.")
@@ -355,7 +358,10 @@ async fn start(state: &AppState, by: String, body: StartBody) -> Answer {
             }
             Ok(None) => launch,
             Err(err) => {
-                eprintln!("prism-worker: looking for a device's launch failed: {err}");
+                eprintln!(
+                    "prism-worker: looking for a device's launch failed: {}",
+                    err.for_log()
+                );
                 return Err(Failure::unknown(format!(
                     "T3 on {} doesn't answer whether the thread started.",
                     launch.place()
@@ -383,7 +389,10 @@ async fn start(state: &AppState, by: String, body: StartBody) -> Answer {
             launch.place()
         ))),
         Err(LaunchError::Unknown(err)) => {
-            eprintln!("prism-worker: a device's launch has no outcome yet: {err}");
+            eprintln!(
+                "prism-worker: a device's launch has no outcome yet: {}",
+                err.for_log()
+            );
             Err(Failure::unknown(format!(
                 "T3 on {} didn't confirm the thread.",
                 launch.place()
@@ -724,14 +733,20 @@ async fn send_attached(
             write_entry(&file, &entry)?;
             match err {
                 T3Error::Tool { .. } => {
-                    eprintln!("prism-worker: T3 refused a message's attachments: {err}");
+                    eprintln!(
+                        "prism-worker: T3 refused a message's attachments: {}",
+                        err.for_log()
+                    );
                     Ok(false)
                 }
                 err => Err(Failure::of_call(err, "the message")),
             }
         }
         Err(err) => {
-            eprintln!("prism-worker: a message with attachments has no answer: {err}");
+            eprintln!(
+                "prism-worker: a message with attachments has no answer: {}",
+                err.for_log()
+            );
             Err(Failure::refused(
                 "T3 didn't confirm this message. Look at the thread before you send it again.",
             ))
@@ -931,7 +946,7 @@ async fn answer(state: &AppState, thread: &str, id: &str, body: AnswerBody) -> A
         Err(NotAnswered::Invalid(message)) => return Err(Failure::invalid(message)),
         // An answer that got there is no longer pending: asking again is safe.
         Err(NotAnswered::T3(err)) => {
-            eprintln!("prism-worker: a device's answer failed: {err}");
+            eprintln!("prism-worker: a device's answer failed: {}", err.for_log());
             let message = crate::questions::no_answer(&thread.route.host, &err);
             return Err(Failure::not_started(message));
         }

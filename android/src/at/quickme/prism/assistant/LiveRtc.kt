@@ -176,14 +176,14 @@ internal class LiveRtc(
     private var connecting: Job? = null
 
     /**
-     * Opens the session with [session] (Live's settings) and returns ChatGPT's
+     * Opens the session of [chat] with [session] (Live's settings) and returns ChatGPT's
      * session object. [close] cancels it: after a close it never touches the
      * peer connection again (disposed, it is freed native memory).
      */
-    suspend fun connect(base: HttpUrl, key: String, session: JsonObject): JsonObject {
+    suspend fun connect(base: HttpUrl, key: String, chat: String, session: JsonObject): JsonObject {
         connecting = currentCoroutineContext()[Job]
         try {
-            return open(base, key, session)
+            return open(base, key, chat, session)
         } finally {
             connecting = null
         }
@@ -194,7 +194,7 @@ internal class LiveRtc(
         if (closed) throw CancellationException("Live's session was closed")
     }
 
-    private suspend fun open(base: HttpUrl, key: String, session: JsonObject): JsonObject {
+    private suspend fun open(base: HttpUrl, key: String, chat: String, session: JsonObject): JsonObject {
         stillOpen()
         val startedAt = android.os.SystemClock.elapsedRealtime()
         fun at() = android.os.SystemClock.elapsedRealtime() - startedAt
@@ -266,6 +266,7 @@ internal class LiveRtc(
                     .url(base.newBuilder().addPathSegments("v1/live/sessions").build())
                     .header("Authorization", "Bearer $key")
                     .header("OpenAI-Alpha", LiveConversationProtocol.LIVE_ALPHA)
+                    .header(CHAT_HEADER, chat)
                     .post(body.toString().toRequestBody("application/json".toMediaType()))
                     .build(),
             ).execute().use { it.code to it.body.string() }
