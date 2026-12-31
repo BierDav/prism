@@ -86,7 +86,7 @@ class RtcDemo : Activity() {
             say("$asset: open $open ms after the tap")
             rtc.voiceEnabled(false)
             backlog.trim()
-            rtc.hear(backlog, open = true) { say("$asset: WebRTC's microphone runs ${SystemClock.elapsedRealtime() - tap - open} ms later") }
+            rtc.hear(backlog, open = true, filter = null) { say("$asset: WebRTC's microphone runs ${SystemClock.elapsedRealtime() - tap - open} ms later") }
             val text = withTimeoutOrNull(25_000) { heard.await() }
             withTimeoutOrNull(10_000) { answered.await() }
             val ok = text != null && expect.any { text.lowercase().contains(it) }

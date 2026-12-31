@@ -7,7 +7,7 @@ package at.quickme.prism.assistant
 
 import android.content.Context
 import android.os.Process
-import android.util.Log
+import at.quickme.prism.Log
 import androidx.core.content.edit
 import at.quickme.prism.assistant.core.VoiceFilter
 import at.quickme.prism.assistant.core.VoiceNetwork
