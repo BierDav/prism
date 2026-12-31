@@ -55,11 +55,16 @@ enum class Standing {
             }
         }
 
-        /** The standing of a thread only T3's scans know. */
-        fun of(thread: RunningThread): Standing = when (thread.status) {
-            "waiting", "failed" -> ATTENTION
+        /**
+         * The standing of a thread only T3's scans know, which stood as
+         * [was]; null when they say nothing new. They don't tell that the
+         * owner put it away, so only new work or a question undoes that.
+         */
+        fun of(thread: RunningThread, was: Standing = NEW): Standing? = when (thread.status) {
+            "waiting" -> ATTENTION
             "preparing", "queued", "starting", "running" -> WORKING
-            else -> DONE
+            "failed" -> if (was == SNOOZED || was == GONE) null else ATTENTION
+            else -> if (was == SNOOZED) null else DONE
         }
     }
 }

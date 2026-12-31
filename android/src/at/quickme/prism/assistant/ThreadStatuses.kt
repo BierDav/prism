@@ -92,7 +92,7 @@ private class ThreadRead(
     fun standing(was: Standing): Standing? = when {
         error != null -> null
         activity != null -> Standing.of(activity, was)
-        else -> thread?.let { Standing.of(it) }
+        else -> thread?.let { Standing.of(it, was) }
     }
 
     /** Whether it is still at work: true, false once it is done, null while it is unknown (neither has it yet). */

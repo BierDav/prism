@@ -174,6 +174,13 @@ class StatusThreadsTest {
         assertEquals(Standing.DONE, replica("finished", "completed", Standing.WORKING))
         assertEquals(Standing.ATTENTION, Standing.of(RunningThread(id = "t", status = "waiting")))
         assertEquals(Standing.DONE, Standing.of(RunningThread(id = "t", status = "completed")))
+        // The scans go on listing a thread the owner put away.
+        fun scan(status: String, was: Standing) = Standing.of(RunningThread(id = "t", status = status), was)
+        assertEquals(null, scan("completed", Standing.SNOOZED))
+        assertEquals(null, scan("failed", Standing.SNOOZED))
+        assertEquals(null, scan("failed", Standing.GONE), "settled")
+        assertEquals(Standing.WORKING, scan("running", Standing.SNOOZED))
+        assertEquals(Standing.ATTENTION, scan("failed", Standing.WORKING))
     }
 
     @Test

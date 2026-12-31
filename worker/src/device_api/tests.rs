@@ -588,12 +588,15 @@ async fn real_t3_organizes_a_thread_without_the_replica() {
     assert_eq!((status, &said["code"]), (409, &json!("refused")), "{said}");
     let archive = json!({"action": "archive"});
     assert_eq!(ask(&path, archive.clone()).await.0, 409);
+    let mut settled = false;
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        if ask(&path, settle.clone()).await.0 == 200 {
+        settled = ask(&path, settle.clone()).await.0 == 200;
+        if settled {
             break;
         }
     }
+    assert!(settled, "it was never settled");
     let in_days = |n| (chrono::Utc::now() + chrono::Duration::days(n)).to_rfc3339();
     for body in [
         json!({"action": "unsettle"}),
