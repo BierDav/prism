@@ -23,6 +23,11 @@
 // and refuses further ones: "Call cannot be placed due to your
 // at.quickme.prism call"). So for a call the owner asks Prism for it ends first
 // ([finish], LiveCall.handOver), and a new one starts after that call.
+//
+// Telecom keeps the audio focus locked for as long as the call is up, on hold
+// too, and Gboard's voice typing doesn't start without the focus. So a muted
+// Live that has gone quiet is no call (LiveCall.settle); the buds' tap is then
+// a media key ([LiveTap]), and an unmute makes it a call again.
 
 package at.quickme.prism.assistant
 
@@ -61,6 +66,8 @@ internal class LiveTelecom(
     private val onMute: (Boolean) -> Unit,
     /** Telecom ended the call (another call, a car's or watch's hang up). */
     private val onDisconnect: () -> Unit,
+    /** Live's last call, while it still ends: Telecom would have to choose between the two. */
+    private val after: Job? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var started = false
@@ -87,6 +94,8 @@ internal class LiveTelecom(
         setUp(true)
         running = scope.launch {
             try {
+                after?.join()
+                if (ended) return@launch
                 add()
             } catch (e: CancellationException) {
                 throw e

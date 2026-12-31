@@ -301,8 +301,13 @@ internal class LiveRtc(
     /** Whether WebRTC's microphone runs, as it does while its track is on; its frames are also the clock of what [backlog] sends. */
     val recording: Boolean get() = mic?.enabled() == true
 
-    /** Muted: Live still hears what was said until now, and that it has ended ([LiveCatchUp] turns the track off then). */
-    fun mute() {
+    /**
+     * Muted: Live still hears what was said until now, and that it has ended ([LiveCatchUp] turns the track off then).
+     * [midTurn]: the owner said something that Live may wait to hear more of. The recorder runs until all that is
+     * sent, and keeps the microphone from every other app.
+     */
+    fun mute(midTurn: Boolean) {
+        catchUp?.ending = if (midTurn) LiveCatchUp.TURN_END else LiveCatchUp.NO_TURN
         catchUp?.open = false
         ending = mic?.enabled() == true
         micLevel = 0f
