@@ -27,7 +27,8 @@ still shows only its own.
 | Works, or hasn't started yet | Until that changes |
 | Asks something, or failed | Until that changes, or the owner puts it away |
 | Finished, or was stopped | Until 12 hours after the overlay first showed that it finished |
-| Can't be read now | As it last stood. A failed read changes nothing |
+| Can't be read now | As it last stood. A failed read changes nothing, and an answer from the replica alone doesn't undo a snooze or a settle |
+| No T3 knows it any more | Says "Not found" until dismissed |
 | Dismissed (×, or "hide its status") | Goes from every chat at once |
 | Settled or archived in words, or archived in T3 | Goes. New work brings back one that is still read |
 | Snoozed | Hidden until T3 wakes it |
@@ -45,6 +46,8 @@ still shows only its own.
   shows them until the first read.
 - A chat holds 12 threads and the phone 200 chats. Finished threads make room
   first.
+- After the update the threads of the last five chats are followed. Earlier
+  versions never forgot a thread, so all of them would come back at once.
 - On the lock screen a chat shows only its own threads.
 
 ## Alternatives

@@ -513,6 +513,104 @@ fn the_files_are_the_users_own() {
     );
 }
 
+/// A real T3 behind a replica that refuses every read and write.
+struct RealT3 {
+    host: String,
+    client: Arc<PrismClient>,
+    cfg: Value,
+    data: tempfile::TempDir,
+    _dir: tempfile::TempDir,
+}
+
+impl RealT3 {
+    fn env(k: &str) -> String {
+        std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"))
+    }
+
+    async fn new() -> Self {
+        let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None);
+        let client = Arc::new(client.await.unwrap());
+        client.refuse_storage().await.unwrap();
+        // The test's own device, and nothing else of the machine's config.
+        let cfg = std::fs::read_to_string(Self::env("LIVE_T3_CONFIG")).unwrap();
+        let mut cfg: Value = serde_json::from_str(&cfg).unwrap();
+        cfg["devices"] = json!({"demo-pixel": {"key": "k"}});
+        Self {
+            host: Self::env("LIVE_T3_HOST"),
+            client,
+            cfg,
+            data,
+            _dir: dir,
+        }
+    }
+
+    /// A host that just started.
+    fn router(&self) -> Router {
+        let token = std::fs::read_to_string(Self::env("LIVE_T3_TOKEN_FILE")).unwrap();
+        let local = crate::host::HostT3 {
+            origin: Self::env("LIVE_T3_URL"),
+            mcp_token: Some(token.trim().into()),
+            ..Default::default()
+        };
+        crate::http::router(
+            AppState::new(Arc::clone(&self.client), Some(KEY.to_vec()))
+                .with_node(&self.host)
+                .with_config(Arc::new(Config::parse(&self.cfg.to_string()).unwrap()))
+                .with_data_dir(self.data.path().into())
+                .with_local_t3(&self.host, local),
+        )
+    }
+}
+
+/// As `real_t3_starts_…` below: starts one small thread, does everything
+/// `organize` can do to it, and leaves it archived.
+#[tokio::test]
+#[ignore = "needs a real T3"]
+async fn real_t3_organizes_a_thread_without_the_replica() {
+    let t3 = RealT3::new().await;
+    let device = device_upload_token(KEY, "demo-pixel").unwrap();
+    let ask = async |path: &str, body: Value| {
+        let (status, said) = post_as(&t3.router(), &device, path, body.clone()).await;
+        eprintln!("{path} {body}: {status} {}", said["error"]);
+        (status, said)
+    };
+    let work = json!({"task": "do", "target": t3.host, "projectId": "",
+        "request": "This is a test of Prism's direct requests. Change nothing. Run `sleep 15`, then say done.",
+        "requestId": format!("live-o-{}", chrono::Utc::now().timestamp())});
+    let (status, started) = ask("/v1/threads/start", work).await;
+    assert_eq!(status, 201, "{started}");
+    let id = started["agent"]["id"].as_str().unwrap();
+    let path = format!("/v1/threads/{id}/organize");
+    let settle = json!({"action": "settle"});
+    // T3 refuses while it runs, and says so; then its turn ends.
+    let (status, said) = ask(&path, settle.clone()).await;
+    assert_eq!((status, &said["code"]), (409, &json!("refused")), "{said}");
+    let archive = json!({"action": "archive"});
+    assert_eq!(ask(&path, archive.clone()).await.0, 409);
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if ask(&path, settle.clone()).await.0 == 200 {
+            break;
+        }
+    }
+    let in_days = |n| (chrono::Utc::now() + chrono::Duration::days(n)).to_rfc3339();
+    for body in [
+        json!({"action": "unsettle"}),
+        json!({"action": "rename", "title": "Prism organize test"}),
+        json!({"action": "pin"}),
+        json!({"action": "unpin"}),
+        json!({"action": "snooze", "snoozedUntil": in_days(3)}),
+        json!({"action": "unsnooze"}),
+        json!({"action": "mark_unread"}),
+        archive.clone(),
+        json!({"action": "unarchive"}),
+        archive,
+    ] {
+        assert_eq!(ask(&path, body).await.0, 200);
+    }
+}
+
 /// The real wire, against a real T3 with a replica that refuses every read
 /// and write (opt-in; it starts one small thread and stops it):
 ///
@@ -524,31 +622,9 @@ fn the_files_are_the_users_own() {
 #[tokio::test]
 #[ignore = "needs a real T3"]
 async fn real_t3_starts_messages_and_stops_a_thread_without_the_replica() {
-    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
-    let host = env("LIVE_T3_HOST");
-    let token = std::fs::read_to_string(env("LIVE_T3_TOKEN_FILE")).unwrap();
-    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let client = PrismClient::open_or_create(dir.path().display().to_string(), None);
-    let client = Arc::new(client.await.unwrap());
-    client.refuse_storage().await.unwrap();
-    // The test's own device, and nothing else of the machine's config.
-    let cfg = std::fs::read_to_string(env("LIVE_T3_CONFIG")).unwrap();
-    let mut cfg: Value = serde_json::from_str(&cfg).unwrap();
-    cfg["devices"] = json!({"demo-pixel": {"key": "k"}});
-    let router = || {
-        let local = crate::host::HostT3 {
-            origin: env("LIVE_T3_URL"),
-            mcp_token: Some(token.trim().into()),
-            ..Default::default()
-        };
-        crate::http::router(
-            AppState::new(Arc::clone(&client), Some(KEY.to_vec()))
-                .with_node(&host)
-                .with_config(Arc::new(Config::parse(&cfg.to_string()).unwrap()))
-                .with_data_dir(data.path().into())
-                .with_local_t3(&host, local),
-        )
-    };
+    let t3 = RealT3::new().await;
+    let (host, data) = (t3.host.clone(), &t3.data);
+    let router = || t3.router();
     let device = device_upload_token(KEY, "demo-pixel").unwrap();
     let run = chrono::Utc::now().timestamp();
     let ask = async |what: &str, path: &str, body: Value| {
@@ -595,10 +671,6 @@ async fn real_t3_starts_messages_and_stops_a_thread_without_the_replica() {
         }
     };
     assert!(live(id.clone()).await, "it runs, live");
-    let organize = format!("/v1/threads/{id}/organize");
-    let settle = json!({"action": "settle"});
-    let (status, said) = ask("settle while it runs", &organize, settle.clone()).await;
-    assert_eq!(status, 409, "{said}");
     let stop = json!({"requestId": format!("live-s-{run}")});
     assert_eq!(
         ask("stop", &format!("/v1/threads/{id}/stop"), stop).await.0,
@@ -606,22 +678,6 @@ async fn real_t3_starts_messages_and_stops_a_thread_without_the_replica() {
     );
     for _ in 0..20 {
         if !live(id.clone()).await {
-            let in_days = |n| (chrono::Utc::now() + chrono::Duration::days(n)).to_rfc3339();
-            for body in [
-                json!({"action": "rename", "title": "Prism organize test"}),
-                json!({"action": "pin"}),
-                json!({"action": "unpin"}),
-                json!({"action": "snooze", "snoozedUntil": in_days(3)}),
-                json!({"action": "unsnooze"}),
-                settle,
-                json!({"action": "unsettle"}),
-                json!({"action": "archive"}),
-                json!({"action": "unarchive"}),
-                json!({"action": "archive"}),
-            ] {
-                let (status, said) = ask(&body.to_string(), &organize, body.clone()).await;
-                assert_eq!(status, 200, "{said}");
-            }
             return;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;

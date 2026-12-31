@@ -347,16 +347,22 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
             visibleOverlay.close()
             return
         }
-        // Invoked again over the open overlay: the buds have it listen, as
-        // the mic button would; the power button only ever mutes or unmutes Live.
-        val open = shownOverlay()
+        val open = shownOverlay().takeIf { reinvoked }
         val power = invocation == INVOCATION_TYPE_POWER_BUTTON_LONG_PRESS
-        if (reinvoked && open != null) {
-            if (args?.getBoolean(FROM_LIVE) == true) open.expand()
-            else if (power) {
-                val live = LiveCall.current
-                if (PowerHold.of(shown = true, live = live != null, paused = live?.away != null) == PowerHold.TOGGLE_MUTE) live?.toggleMute()
+        if (power) {
+            val live = LiveCall.current
+            when (PowerHold.of(shown = open != null, live = live != null, paused = live?.away != null)) {
+                PowerHold.SHOW -> Unit
+                PowerHold.TOGGLE_MUTE -> {
+                    live?.toggleMute()
+                    return
+                }
+                PowerHold.NOTHING -> return
             }
+        }
+        // Invoked again over the open overlay (the buds): it listens, as the mic button would have it.
+        if (open != null) {
+            if (args?.getBoolean(FROM_LIVE) == true) open.expand()
             else open.relisten(Relisten(chimed = args?.getBoolean(FROM_BUDS) == true, from = null))
             return
         }

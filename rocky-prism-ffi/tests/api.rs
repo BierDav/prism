@@ -801,6 +801,8 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
     })
     .await;
     assert_eq!(activity["statusSurface"], surface);
+    // T3 wasn't asked: that is not the same as not put away.
+    assert_eq!(activity.get("putAway"), None);
     // Without a status, the field is left out.
     worker
         .save_agent(&agent("t-plain", 0, "running"))

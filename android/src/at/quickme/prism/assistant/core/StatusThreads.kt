@@ -33,20 +33,25 @@ enum class Standing {
     GONE;
 
     companion object {
-        /** [activity]'s standing; null when it says nothing new. */
-        fun of(activity: AgentActivity): Standing? {
+        /**
+         * [activity]'s standing, of a thread that stood as [was]; null when it
+         * says nothing new. Without T3 ([AgentActivity.putAway] is null) the
+         * replica can't know that the owner put it away.
+         */
+        fun of(activity: AgentActivity, was: Standing = NEW): Standing? {
             val agent = activity.agent
             return when {
+                activity.putAway == null && was == SNOOZED -> null
                 activity.putAway == "archived" -> GONE
                 activity.putAway == "snoozed" -> SNOOZED
                 agent.status == "waiting" -> ATTENTION
                 agent.status == "running" -> WORKING
                 // Settled, a failure was dealt with. T3 also settles by itself, so this alone doesn't take it away.
                 activity.putAway == "settled" -> DONE
-                activity.failedSetup != null || agent.runStatus == "failed" -> ATTENTION
-                agent.status == "finished" || agent.status == "failed" -> DONE
-                // `stale`: Prism stopped watching it.
-                else -> null
+                activity.failedSetup != null || agent.runStatus == "failed" ->
+                    if (activity.putAway == null && (was == DONE || was == GONE)) null else ATTENTION
+                // Also `stale`: its turn ended three days ago or more.
+                else -> DONE
             }
         }
 
@@ -99,8 +104,7 @@ class StatusThreadIndex(private val max: Int = DEFAULT_MAX) {
         val own = of(conversationId)
         val others = byChat.filterKeys { it != conversationId.trim() }.values.flatten()
             .filterNot { it.standing == Standing.DONE && it.seenDone > 0 && now - it.seenDone >= KEEP_DONE_SECS }
-        return (others + own).asReversed().distinctBy { it.id }
-            .filter { it.standing != Standing.GONE }
+        return (others + own).asReversed().filter { it.standing != Standing.GONE }.distinctBy { it.id }
             .sortedBy { if (it.standing == Standing.NEW) Standing.WORKING else it.standing }
     }
 
@@ -145,8 +149,12 @@ class StatusThreadIndex(private val max: Int = DEFAULT_MAX) {
      * so. One the owner is done with stays so until it works or asks again.
      * Returns true if that is new.
      */
-    fun note(id: String, standing: Standing, now: Long): Boolean = change(id) {
-        if (it.standing == Standing.GONE && standing == Standing.DONE) it
+    fun note(id: String, standing: Standing, now: Long): Boolean = note(id, now) { standing }
+
+    /** [note], when what was [read] depends on how the thread stood; null: nothing new. */
+    fun note(id: String, now: Long, read: (Standing) -> Standing?): Boolean = change(id) {
+        val standing = read(it.standing)
+        if (standing == null || it.standing == Standing.GONE && standing == Standing.DONE) it
         else it.copy(standing = standing, seenDone = if (standing != Standing.DONE) 0 else if (it.seenDone > 0) it.seenDone else now)
     }
 
@@ -190,8 +198,24 @@ class StatusThreadIndex(private val max: Int = DEFAULT_MAX) {
         /** How long a thread stays in the overlay's other chats once the owner saw it finished: from the evening to the morning. */
         const val KEEP_DONE_SECS = 12 * 60 * 60L
         private const val MAX_TITLE = 200
+
+        /** Of how many chats from before ADR 0015 the overlay takes over the threads. */
+        const val UPGRADED_CHATS = 5
         private val json = Json { ignoreUnknownKeys = true; encodeDefaults = false; coerceInputValues = true }
         private val serializer = ListSerializer(StoredStatus.serializer())
+
+        /**
+         * What a version before ADR 0015 kept, which never forgot a thread:
+         * only those of the last [UPGRADED_CHATS] chats are followed, the
+         * others stay in their own chat.
+         */
+        fun upgrade(raw: String?): StatusThreadIndex {
+            val out = decode(raw)
+            for (cid in out.byChat.keys.toList().dropLast(UPGRADED_CHATS)) {
+                out.byChat[cid] = out.byChat.getValue(cid).map { it.copy(standing = Standing.DONE, seenDone = 1) }
+            }
+            return out
+        }
 
         /** What [encode] wrote; empty for nothing or what doesn't parse. */
         fun decode(raw: String?, max: Int = DEFAULT_MAX): StatusThreadIndex {

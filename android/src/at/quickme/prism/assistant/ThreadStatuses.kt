@@ -88,12 +88,16 @@ private class ThreadRead(
      */
     val agent: Boolean get() = activity != null || !scanned || thread == null || thread.agentId.isNotBlank()
 
-    /** How the thread stands by this read; null when it says nothing new. */
-    val standing: Standing? get() = if (error != null) null else activity?.let(Standing::of) ?: thread?.let(Standing::of)
+    /** How the thread, which stood as [was], stands by this read; null when it says nothing new. */
+    fun standing(was: Standing): Standing? = when {
+        error != null -> null
+        activity != null -> Standing.of(activity, was)
+        else -> thread?.let { Standing.of(it) }
+    }
 
     /** Whether it is still at work: true, false once it is done, null while it is unknown (neither has it yet). */
     val busy: Boolean?
-        get() = if (standing == Standing.SNOOZED) false else activity?.agent?.active ?: thread?.let { it.status in WORKING }
+        get() = if (activity?.putAway == "snoozed") false else activity?.agent?.active ?: thread?.let { it.status in WORKING }
 }
 
 private val WORKING = setOf("preparing", "queued", "starting", "running", "waiting")
@@ -171,7 +175,8 @@ object ThreadStatuses {
         // Another chat in the overlay goes on with the same threads.
         val screen = if (everyChat) null else cid
         if (shown) for (t in attached) key(screen, t.id) {
-            LaunchedEffect(screen, t.id, poke) {
+            // Read again too when the owner has it woken.
+            LaunchedEffect(screen, t.id, poke, t.standing == Standing.SNOOZED) {
                 // Scans that didn't list it, and failed reads in a row: only the first say it isn't there.
                 var misses = 0
                 var errors = 0
@@ -186,7 +191,7 @@ object ThreadStatuses {
                         ThreadRead(was?.activity, was?.thread, was?.scanned ?: false, e.message ?: "The thread couldn't be read.")
                     }.missingAs(was)
                     reads[t.id] = now
-                    now.standing?.let { StatusThreads.note(context, t.id, it) }
+                    StatusThreads.note(context, t.id, now::standing)
                     val busy = now.busy
                     if (busy == false) break
                     if (busy == null && now.error == null && ++misses >= UNKNOWN_READS) {

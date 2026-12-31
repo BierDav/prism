@@ -161,11 +161,17 @@ class StatusThreadsTest {
         assertEquals(Standing.ATTENTION, of("failed", runStatus = "failed"))
         assertEquals(Standing.DONE, of("failed", runStatus = "interrupted"), "stopped by the owner")
         assertEquals(Standing.DONE, of("finished"))
-        assertEquals(null, of("stale"), "not watched any more says nothing")
+        assertEquals(Standing.DONE, of("stale"), "idle for three days: over, and it runs out like any other")
         assertEquals(Standing.DONE, of("failed", "settled", "failed"))
         assertEquals(Standing.DONE, of("finished", "settled"), "T3 settles by itself too: it stays until seen")
         assertEquals(Standing.SNOOZED, of("finished", "snoozed"))
         assertEquals(Standing.GONE, of("finished", "archived"))
+        // Only the replica answered (its machine sleeps): it can't know what was put away.
+        fun replica(state: String, runStatus: String, was: Standing) = Standing.of(AgentActivity(Agent("a", state = state, runStatus = runStatus)), was)
+        assertEquals(null, replica("finished", "completed", Standing.SNOOZED))
+        assertEquals(null, replica("failed", "failed", Standing.DONE), "a failure settled in T3 stays dealt with")
+        assertEquals(Standing.ATTENTION, replica("failed", "failed", Standing.WORKING))
+        assertEquals(Standing.DONE, replica("finished", "completed", Standing.WORKING))
         assertEquals(Standing.ATTENTION, Standing.of(RunningThread(id = "t", status = "waiting")))
         assertEquals(Standing.DONE, Standing.of(RunningThread(id = "t", status = "completed")))
     }
@@ -186,11 +192,15 @@ class StatusThreadsTest {
         assertTrue(index.of("chat").isNotEmpty())
     }
 
-    /** What versions before this kept: only IDs and titles. */
+    /** What versions before this kept: only IDs and titles, of every thread there ever was. */
     @Test
-    fun whatOlderVersionsKeptIsFollowedToo() {
+    fun onlyTheLastChatsOfAnOlderVersionAreFollowed() {
+        val chats = (1..StatusThreadIndex.UPGRADED_CHATS + 2).map { """{"conversationId":"c$it","threads":[{"id":"t$it"}]}""" }
+        val upgraded = StatusThreadIndex.upgrade(chats.joinToString(",", "[", "]"))
+        assertEquals(listOf("t7", "t6", "t5", "t4", "t3"), upgraded.followed("new", 1_000_000).map { it.id })
+        assertEquals(listOf("t1"), upgraded.of("c1").map { it.id }, "still in its own chat")
         val old = """[{"conversationId":"c1","threads":[{"id":"a","title":"A"},{"id":"b"}]}]"""
-        val index = StatusThreadIndex.decode(old)
+        val index = StatusThreadIndex.upgrade(old)
         assertEquals(listOf(StatusThread("b"), StatusThread("a", "A")), index.followed("new", 1))
         assertEquals(old, index.encode())
         assertEquals(1, StatusThreadIndex.decode("""[{"conversationId":"c","threads":[{"id":"a","standing":"LATER"}]}]""").of("c").size)

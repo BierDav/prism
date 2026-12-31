@@ -132,8 +132,8 @@ data class AgentActivity(
      * action from it.
      */
     val statusSurface: kotlinx.serialization.json.JsonObject? = null,
-    /** How the owner put the thread away in T3: `snoozed`, `settled` or `archived`; empty when they didn't, or T3 wasn't asked now. */
-    val putAway: String = "",
+    /** How the owner put the thread away in T3: `snoozed`, `settled` or `archived`; empty when they didn't, null when T3 wasn't asked now. */
+    val putAway: String? = null,
 ) {
     /**
      * The step that says T3 couldn't prepare the thread's workspace, or was

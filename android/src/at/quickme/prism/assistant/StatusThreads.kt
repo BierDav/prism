@@ -13,7 +13,10 @@ import at.quickme.prism.assistant.core.StatusThreadIndex
 
 object StatusThreads {
     private const val PREFS = "assistant_status_threads"
-    private const val KEY = "chats"
+    private const val KEY = "followed"
+
+    /** Where versions before ADR 0015 kept it. */
+    private const val OLD_KEY = "chats"
 
     /** What older versions kept of the chats handed to a thread (ThreadChats): nothing reads it any more. */
     private const val RETIRED_PREFS = "assistant_threads"
@@ -34,9 +37,9 @@ object StatusThreads {
         return synchronized(this) { read(c).followed(conversationId, System.currentTimeMillis() / 1000) }
     }
 
-    /** Thread [id] was read while a screen shows it, and stands so. */
-    fun note(c: Context, id: String, standing: Standing) {
-        change(c) { it.note(id, standing, System.currentTimeMillis() / 1000) }
+    /** Thread [id] was [read] while a screen shows it: how it stands, from how it stood; null: nothing new. */
+    fun note(c: Context, id: String, read: (Standing) -> Standing?) {
+        change(c) { it.note(id, System.currentTimeMillis() / 1000, read) }
     }
 
     /** T3 did [action] to thread [id] at the owner's word (organize_thread): what they put away goes from the chats at once. */
@@ -48,7 +51,7 @@ object StatusThreads {
             "unsnooze", "unsettle", "unarchive" -> Standing.NEW
             else -> return
         }
-        note(c, id, standing)
+        note(c, id) { standing }
     }
 
     /** Shows thread [id]'s ([title]'s) status in chat [conversationId]. Returns false when it was there already. */
@@ -68,7 +71,7 @@ object StatusThreads {
     private fun change(c: Context, edit: (StatusThreadIndex) -> Boolean): Boolean {
         val done = synchronized(this) {
             val index = read(c)
-            edit(index).also { if (it) prefs(c).edit().putString(KEY, index.encode()).apply() }
+            edit(index).also { if (it) prefs(c).edit().putString(KEY, index.encode()).remove(OLD_KEY).apply() }
         }
         if (done) changed.intValue++
         return done
@@ -76,7 +79,9 @@ object StatusThreads {
 
     private fun read(c: Context): StatusThreadIndex = cached ?: run {
         c.applicationContext.getSharedPreferences(RETIRED_PREFS, Context.MODE_PRIVATE).edit().clear().apply()
-        StatusThreadIndex.decode(prefs(c).getString(KEY, null)).also { cached = it }
+        val prefs = prefs(c)
+        (if (prefs.contains(KEY)) StatusThreadIndex.decode(prefs.getString(KEY, null)) else StatusThreadIndex.upgrade(prefs.getString(OLD_KEY, null)))
+            .also { cached = it }
     }
 
     private fun prefs(c: Context) = c.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
