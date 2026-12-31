@@ -107,6 +107,7 @@ async fn the_host_serves_the_api_to_everyone_and_admin_to_loopback_only() {
         ("POST", "/v1/rocky/admins"),
         ("POST", "/v1/rocky/invite"),
         ("POST", "/v1/t3/pair"),
+        ("POST", "/v1/t3/unpair"),
     ] {
         let (status, body) = call(&app, method, uri, Some(&admin), netbird).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");

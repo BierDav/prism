@@ -834,6 +834,10 @@ worker serves them to the admin token, `admin:<hex HMAC-SHA256(event key,
   pairing (`pairing.rs`): T3's MCP OAuth flow with the pairing code, stored
   as a `t3_sessions` row. Refusals are 200 with `paired: false` and the
   owner's text. `prism` never sends a code twice.
+- `POST /v1/t3/unpair` `{machine}` → `{unpaired, answer}` (`prism unpair
+  <machine>`): forgets a machine that is gone for good, with its T3 sessions,
+  its `machines` row and its projects. Its agents and threads stay. Remove
+  it from the config first: a machine that is still listed is refused.
 - `GET /v1/machines` → Go's machines view (`machines.rs`), which `prism
   machines` prints as Go did.
 - The `prism_` device tokens (`prism device-token`, `POST|DELETE
@@ -863,7 +867,7 @@ request row.
 | | Rust |
 | --- | --- |
 | `prism run`, `report`, `ping`, `token`, `register-t3`, `register-t3-devices`, `register-t3-mcp`, the Mac app's subcommands | `prism` (`cli/`), packages.<system>.prism |
-| `prism pair`, `machines` | `prism` in a worker pod, over the admin routes above |
+| `prism pair`, `unpair`, `machines` | `prism` in a worker pod, over the admin routes above |
 | Admin promotion (`make-admins`) | `prism-worker make-admins`, the one-shot Job `deploy/jobs/rocky-make-admins.yaml` |
 | The server | `prism-worker` (`worker/`), the image's entrypoint |
 | `prism host` on a dev host | `prism-worker host`, which `prism host` runs in its place |

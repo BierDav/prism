@@ -579,6 +579,57 @@ impl PrismClient {
         Ok(())
     }
 
+    /// Forgets how to reach a retired `machine`: its paired session, its
+    /// client session, its row in `machines` and its project catalogue. Its
+    /// agents and threads are history and stay. Returns whether there was
+    /// anything; writes nothing otherwise.
+    pub async fn forget_machine(&self, machine: &str) -> Result<bool, PrismError> {
+        let _guard = self.alerts_lock.lock().await;
+        let prefix = format!("host:{machine}/");
+        let mut rows = self
+            .db
+            .query(
+                "SELECT machine FROM t3_sessions WHERE machine = ?
+                 UNION ALL SELECT machine FROM t3_client_sessions WHERE machine = ?
+                 UNION ALL SELECT name FROM machines WHERE name = ?
+                 UNION ALL SELECT project_id FROM projects WHERE substr(project_id, 1, length(?)) = ?
+                 LIMIT 1",
+                params![
+                    machine.to_string(),
+                    machine.to_string(),
+                    machine.to_string(),
+                    prefix.clone(),
+                    prefix.clone()
+                ],
+            )
+            .await
+            .map_err(storage_err)?;
+        let known = rows.next().await.map_err(storage_err)?.is_some();
+        drop(rows);
+        if !known {
+            return Ok(false);
+        }
+        let machine = machine.to_string();
+        self.db
+            .write(async move |tx| {
+                for sql in [
+                    "DELETE FROM t3_sessions WHERE machine = ?",
+                    "DELETE FROM t3_client_sessions WHERE machine = ?",
+                    "DELETE FROM machines WHERE name = ?",
+                ] {
+                    tx.execute(sql, params![machine.clone()]).await?;
+                }
+                tx.execute(
+                    "DELETE FROM projects WHERE substr(project_id, 1, length(?)) = ?",
+                    params![prefix.clone(), prefix],
+                )
+                .await
+            })
+            .await
+            .map_err(storage_err)?;
+        Ok(true)
+    }
+
     async fn t3_session_rows(&self, machine: &str) -> Result<Vec<T3SessionRow>, PrismError> {
         let mut rows = self
             .db

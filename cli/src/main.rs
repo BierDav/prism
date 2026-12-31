@@ -63,6 +63,9 @@ const USAGE: &str = r#"Usage:
   prism pair <machine> [access] < link
       Pair the server with a machine's T3. Reads the pairing link (or
       "[url] <code>") from stdin, so it never appears in arguments or logs.
+  prism unpair <machine>
+      Forget a machine that is gone for good: its T3 session and projects.
+      Remove it from the config first.
   prism machines
       Print how the server reaches each machine.
 
@@ -72,7 +75,7 @@ PRISM_TOKEN and PRISM_TOKEN_FILE override the file or its values.
 The client tries URLs in order on connection failures.
 Severity is info, warning (default) or critical.
 
-pair and machines need PRISM_EVENT_KEY (or
+pair, unpair and machines need PRISM_EVENT_KEY (or
 PRISM_EVENT_KEY_FILE): run them on a dev host with the loopback URL in
 client.json, or in a prism-worker pod (default http://127.0.0.1:8080).
 PRISM_URL can override the address.
@@ -154,6 +157,18 @@ fn dispatch(argv: &[String], env: Env) -> i32 {
                 return fail("usage: prism pair <machine> [access] < link");
             }
             match pair_command(args, std::io::stdin(), env) {
+                Ok(answer) => {
+                    println!("{answer}");
+                    0
+                }
+                Err(err) => fail(err),
+            }
+        }
+        "unpair" => {
+            let [machine] = args else {
+                return fail("usage: prism unpair <machine>");
+            };
+            match unpair_command(machine, env) {
                 Ok(answer) => {
                     println!("{answer}");
                     0
@@ -469,6 +484,19 @@ fn pair_command(args: &[String], input: impl Read, env: Env) -> Result<String, S
     let out = client.json("POST", "/v1/t3/pair", Some(&body))?;
     let answer = text(&out, "answer");
     if out.get("paired").and_then(Value::as_bool) == Some(true) {
+        Ok(answer)
+    } else {
+        Err(answer)
+    }
+}
+
+/// `prism unpair`: forgets a machine that is gone for good.
+fn unpair_command(machine: &str, env: Env) -> Result<String, String> {
+    let client = Client::admin_from_env(env)?;
+    let body = json!({"machine": machine});
+    let out = client.json("POST", "/v1/t3/unpair", Some(&body))?;
+    let answer = text(&out, "answer");
+    if out["unpaired"] == true {
         Ok(answer)
     } else {
         Err(answer)
