@@ -536,6 +536,9 @@ internal object LiveCall {
             telecom = null
             call?.finish()
             leaving?.join()
+            // Until Android counts Live's call no more, the line is busy: a phone call asked for now would
+            // be refused. ([telecom]: a Live that started meanwhile has its own.)
+            if (telecom == null) AudioContext.liveTelecomCall = false
         }
         override fun began(byOwner: Boolean) = conversation.awayBegan(byOwner)
         override suspend fun resume(): Boolean {
