@@ -997,6 +997,7 @@ private fun Assist(
     val shownId = session.conversationId.takeIf { !session.transcript.isEmpty }
     LaunchedEffect(shownId) { shownId?.let { at.quickme.prism.assistant.ChatUse.open(context, it) } }
     val threadsUse = at.quickme.prism.assistant.StatusThreads.inUse(context)
+    val waiting = at.quickme.prism.assistant.Waiter.chats(context)
     val recent = at.quickme.prism.assistant.RecentChats.pick(
         live = AssistantSession.all().filter { !it.transcript.isEmpty }.map {
             at.quickme.prism.assistant.RecentChats.Live(
@@ -1008,7 +1009,8 @@ private fun Assist(
         shown = shownId,
         nowSeconds = System.currentTimeMillis() / 1000,
         windowMs = if (locked) at.quickme.prism.assistant.RecentChats.LOCKED_WINDOW_MS else at.quickme.prism.assistant.RecentChats.WINDOW_MS,
-        used = { if (locked) 0L else maxOf(at.quickme.prism.assistant.ChatUse.opened(context, it), threadsUse[it] ?: 0L) },
+        // One that watches something stays as long as it does.
+        used = { if (locked) 0L else if (it in waiting) Long.MAX_VALUE else maxOf(at.quickme.prism.assistant.ChatUse.opened(context, it), threadsUse[it] ?: 0L) },
         hidden = { at.quickme.prism.assistant.ChatUse.isHidden(context, it) },
     )
     // Chats that are T3 threads in a project show that project's icon in T3;
@@ -1029,6 +1031,7 @@ private fun Assist(
         at.quickme.prism.assistant.RecentChat(
             it.id, at.quickme.prism.assistant.ChatLabeler.label(context, it.id), it.running, it.createdAt,
             project = threadProjects[it.id],
+            waiting = it.id in waiting,
         )
     }
     // Chats without a label (another device's, or one whose labeling failed)
@@ -1306,7 +1309,8 @@ private fun Assist(
         val answers = remember(session) { session.transcript.spokenAnswers(running = false).keys.toMutableSet() }
         LaunchedEffect(session.transcript, session.running) {
             session.transcript.spokenAnswers(session.running).forEach { (id, answer) ->
-                if (answers.add(id)) Speaker.enqueue(context, id, answer)
+                // What it waited for came by itself: written only.
+                if (answers.add(id) && !session.unasked(id)) Speaker.enqueue(context, id, answer)
             }
         }
     }
@@ -1719,6 +1723,8 @@ private fun Assist(
                             reveals = shown.session.reveals,
                             working = shown.working,
                             statuses = if (now) statuses else emptyList(),
+                            watches = shown.session.waits,
+                            onStopWatch = shown.session::stopWait,
                             onNew = ::newChat,
                             onAction = act,
                             lastChat = lastChat?.second,
@@ -1917,6 +1923,8 @@ private fun Assist(
                         // The camera's picture fills the screen: no handle to pull it down by.
                         pullDown = live?.videoOn != true,
                         statuses = statuses,
+                        watches = session.waits,
+                        onStopWatch = session::stopWait,
                         composer = {
                             // In a wide window it stays where the card was, in its box.
                             InputCard(Modifier, null, {},

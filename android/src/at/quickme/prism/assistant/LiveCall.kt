@@ -316,6 +316,7 @@ internal object LiveCall {
             },
         )
         tools.inbox = conversation.inbox
+        tools.conversation = { id }
         tools.endLive = { withContext(Dispatchers.Main.immediate) { current === conversation && conversation.endAsked() } }
         tools.muteLive = { on, byTask -> withContext(Dispatchers.Main.immediate) { if (current === conversation) conversation.muteAsked(on, byTask) else LiveMode.NOT_ON } }
         current = conversation

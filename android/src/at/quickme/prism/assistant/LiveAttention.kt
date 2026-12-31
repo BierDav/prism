@@ -66,6 +66,21 @@ internal object LiveAttention {
         else -> null
     }
 
+    /** Whether Live may speak of something else now. */
+    enum class Opening { NOW, LATER, NO }
+
+    /**
+     * Whether what a chat waited for may be said now ([Waiter]): the owner
+     * asked for it, so it needs only a free floor, not the minute between two
+     * announcements. In Focus, Do Not Disturb, on hold and while Live makes
+     * way it isn't said at all: the chat has it.
+     */
+    fun opening(floor: Floor, policy: Policy, nowMs: Long): Opening = when {
+        policy.focus || policy.dnd || floor.ended || floor.held || floor.away -> Opening.NO
+        blocker(floor, policy, 0, nowMs) == null -> Opening.NOW
+        else -> Opening.LATER
+    }
+
     /**
      * The updates one tone tells of while Live is away: all that a sentence
      * would have been said for, so that several together stay one tone. Of

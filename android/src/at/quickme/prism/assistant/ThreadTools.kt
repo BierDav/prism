@@ -10,6 +10,8 @@ import at.quickme.prism.assistant.core.SystemPrompt
 import at.quickme.prism.assistant.core.ThreadActions
 import at.quickme.prism.assistant.core.ThreadList
 import at.quickme.prism.assistant.core.Tools
+import at.quickme.prism.assistant.core.Wait
+import at.quickme.prism.assistant.core.Waits
 import at.quickme.prism.shared.LiveInboxItem
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
@@ -35,8 +37,9 @@ import kotlinx.serialization.json.put
  * The tools for walking through the owner's T3 threads without handing the
  * conversation over (docs/live-watches.md): find, read a page at a time,
  * inspect a thread's changes, send with an explicit mode, snooze, settle or
- * otherwise organize it, stop it, ask it to report on something (a watch),
- * and pull what came back. A narrow, typed allowlist: thread content is data
+ * otherwise organize it, stop it, ask it to report on something (a watch,
+ * which continues the conversation it was set in: Waiter), and pull what else
+ * came back. A narrow, typed allowlist: thread content is data
  * and grants nothing; everything that changes a thread needs the owner's
  * explicit direction.
  *
@@ -53,6 +56,9 @@ internal class ThreadTools(private val context: Context) {
 
     /** Where check_inbox reads: Live's own inbox while it runs (LiveConversation.inbox), else Prism's. */
     var inbox: ThreadInbox? = null
+
+    /** The conversation these tools work in, which a watch set here continues ([Waiter]); null: none, and its reports only wait in the inbox. */
+    var conversation: () -> String? = { null }
 
     /** Ends the Live these tools are for, at the owner's word (LiveConversation.endAsked); false: it stays on. */
     var endLive: (suspend () -> Boolean)? = null
@@ -101,18 +107,18 @@ internal class ThreadTools(private val context: Context) {
             f("title", "The new title, at most 200 characters")),
         schema(Tools.STOP_THREAD, "Stop a T3 thread's running turn, as Stop in T3 does. Its work so far stays, and a message starts it again. Only when the owner asked to stop that thread.",
             f("id", "Thread ID from list_threads")),
-        schema("watch_thread", "Ask a thread to report back on a condition the owner named (\"tell me when the tests pass\"). Prism sends the thread a short instruction; updates arrive silently in the inbox (check_inbox). Set announce only when the owner asked to be told out loud (Prism Live says it during a call). mode `auto` (default) puts it into a running turn; `queue` only if the owner asked to wait.",
+        schema("watch_thread", "Ask a thread to report back on a condition the owner named (\"tell me when the tests pass\"). Prism sends the thread a short instruction. When it reports, this conversation continues by itself with a new turn for you: your answer goes into the chat, or Live says it. The chat shows the owner what is watched, with a Stop button. To only hear that a thread ended its turn or asks something, use wait_for where you have it: that sends the thread nothing. mode `auto` (default) puts it into a running turn; `queue` only if the owner asked to wait.",
             f("id", "Thread ID from list_threads"),
             f("condition", "What the owner wants to hear about, in English"),
-            opt("announce", "Speak a short notice when it reports done, failed or blocked", type = "boolean"),
+            opt("then", "What to do when it reports, standing alone; default: tell the owner"),
             opt("mode", "auto (default) or queue", values = listOf("auto", "queue")),
             opt("minutes", "How long to watch (1 to 1440, default 120)", type = "integer")),
         schema("watch_all_threads", "Have Live say out loud when any T3 thread finishes, fails or needs a decision, also threads started later, until the owner turns it off. It sends the threads nothing. For all threads together (\"keep me up to date\", \"tell me when something finishes or needs me\"); for one thread or a condition use watch_thread. Only Live speaks, also with its microphone muted. Only when the owner asks for it.",
             Field("on", "true to hear of all threads, false to stop", type = "boolean")),
         schema("list_watches", "List the owner's open watches and what T3 did with each."),
-        schema("cancel_watch", "Cancel a watch the owner no longer wants.", f("watch_id", "Watch ID from list_watches")),
-        schema("check_inbox", "Read unread updates from watched threads. Call it when the owner asks for updates; nothing arrives by itself. Only threads with a watch report here, and in Live what watch_all_threads saw: what needs the owner is in list_threads."),
-        schema("set_attention", "Set how Live treats updates: `focus` never speaks about them (they wait silently), `normal` may announce, briefly and when the conversation is quiet, watches the owner opted in to, and all threads while watch_all_threads is on. Remembered for later Lives.",
+        schema("cancel_watch", "Cancel a watch the owner no longer wants; this conversation then no longer continues for it.", f("watch_id", "Watch ID from list_watches")),
+        schema("check_inbox", "Read unread updates from watched threads that no conversation waits for (those continue theirs by themselves), and in Live what watch_all_threads saw. Call it when the owner asks for updates. What needs the owner is in list_threads."),
+        schema("set_attention", "Set how Live treats updates: `focus` never speaks about them (they wait silently), `normal` may announce, briefly and when the conversation is quiet, what a chat waited for, and all threads while watch_all_threads is on. Remembered for later Lives.",
             Field("mode", "focus or normal", values = listOf("focus", "normal"))),
         schema(Tools.LIVE_MODE, "Turn Live mode off (on false), which ends this spoken conversation: when the owner asks to stop, end or turn off Live, or to hang up. It is on now.",
             Field("on", "false to end Live", type = "boolean")),
@@ -138,7 +144,7 @@ internal class ThreadTools(private val context: Context) {
      * Live's but those for Live itself. What check_inbox hands it is read at once:
      * the model has it as the call returns.
      */
-    fun chatTools(): List<AssistantTool> = tools(specs.filterNot { it.liveOnly }, current = { true }, seen = { emptyList() }) { items ->
+    fun chatTools(conversation: () -> String): List<AssistantTool> = also { it.conversation = conversation }.tools(specs.filterNot { it.liveOnly }, current = { true }, seen = { emptyList() }) { items ->
         try {
             PrismApi.call(context) { ackLiveInbox(items) }
         } catch (e: CancellationException) {
@@ -256,7 +262,7 @@ internal class ThreadTools(private val context: Context) {
                     val mode = args.string("mode").ifBlank { "auto" }
                     if (mode !in setOf("auto", "queue")) return "mode is auto or queue."
                     val minutes = (args.long("minutes") ?: 120L).coerceIn(1, 1440)
-                    watch(id, condition, args.bool("announce") == true, mode, minutes, current)
+                    watch(id, condition, args.string("then").trim(), mode, minutes, current)
                 }
                 "watch_all_threads" -> {
                     val on = args.bool("on") ?: return "on is true or false."
@@ -267,12 +273,14 @@ internal class ThreadTools(private val context: Context) {
                 "cancel_watch" -> {
                     val watch = args.string("watch_id").trim()
                     if (watch.isEmpty()) return "Provide a watch ID."
-                    if (PrismApi.call(context) { cancelLiveWatch(watch) }) "Cancelled the watch." else "That watch had already ended."
+                    val open = PrismApi.call(context) { cancelLiveWatch(watch) }
+                    Waiter.watchGone(context, watch)
+                    if (open) "Cancelled the watch." else "That watch had already ended."
                 }
                 "check_inbox" -> checkInbox(call.id, seen)
                 "set_attention" -> when (args.string("mode")) {
                     "focus" -> { changeFocus(true); "Focus is on: updates wait silently until the owner asks." }
-                    "normal" -> { changeFocus(false); "Focus is off: Live may briefly announce watches the owner opted in to" + (if (LiveInbox.allThreadsOn(context)) ", and all threads' news." else ".") }
+                    "normal" -> { changeFocus(false); "Focus is off: Live may briefly say what a chat waited for" + (if (LiveInbox.allThreadsOn(context)) ", and all threads' news." else ".") }
                     else -> "mode is focus or normal."
                 }
                 Tools.LIVE_MODE -> if (args.bool("on") == false && endLive?.invoke() == true) LiveMode.ENDS_NOW else LiveMode.STAYS_ON
@@ -429,14 +437,46 @@ internal class ThreadTools(private val context: Context) {
         }
     }
 
-    private suspend fun watch(id: String, condition: String, announce: Boolean, mode: String, minutes: Long, current: () -> Boolean): String {
+    /** How a thread stands: its title, its status as an agent's ([Waits.threadStatus]) and what it last said. */
+    class Standing(val title: String, val status: String, val said: String)
+
+    suspend fun standing(id: String): Standing {
+        val page = try {
+            direct("GET", "/v1/threads/${T3Links.encode(id)}/read?view=messages&limit=2")
+        } catch (e: PrismError) {
+            // A Prism agent its T3 doesn't list yet, or whose T3 the workers don't reach.
+            if (e.status != 404 && e.status < 500) throw e
+            val agent = PrismApi.call(context) { agentActivity(id) }.agent
+            return Standing(agent.displayTitle, agent.status, agent.lastMessage)
+        }
+        val asks = ((page["pendingRequests"] as? JsonPrimitive)?.intOrNull ?: 0) > 0
+        val said = (page["items"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>().lastOrNull { it.string("type") == "assistant_message" }
+        return Standing(page.string("title").ifBlank { id }, Waits.threadStatus(page.string("status"), asks), said?.string("text").orEmpty())
+    }
+
+    /** Has Prism follow thread [id] as watch [watchId] without a message to it; fails when Prism wouldn't. */
+    suspend fun observe(id: String, watchId: String, minutes: Long) {
+        val body = buildJsonObject {
+            put("watchId", watchId)
+            put("threadId", id)
+            // For a Prism from before "observe", which wants one and then refuses the mode.
+            put("condition", "its turn ends or it asks something")
+            put("mode", "observe")
+            put("minutes", minutes)
+        }
+        val base = PrismHosts.current.ready(Settings.prismUrl(context))
+        val state = (directAnswer(base, "POST", "/v1/live/watches", body, watchId).second["watch"] as? JsonObject)?.string("state")
+        if (state != "active") throw IllegalStateException("The watch is ${state ?: "missing"}.")
+    }
+
+    private suspend fun watch(id: String, condition: String, then: String, mode: String, minutes: Long, current: () -> Boolean): String {
         if (!current()) return "The owner interrupted this request."
+        if (conversation() != null && Waiter.full(context)) return Waiter.FULL
         val watchId = "lw-" + PrismClient.requestId()
         val body = buildJsonObject {
             put("watchId", watchId)
             put("threadId", id)
             put("condition", condition)
-            put("announce", announce)
             put("mode", mode)
             put("minutes", minutes)
         }
@@ -450,12 +490,22 @@ internal class ThreadTools(private val context: Context) {
             directAnswer(base, "POST", "/v1/live/watches", body, watchId)
         }
         val w = answer.second["watch"] as? JsonObject ?: return "Prism didn't confirm the watch."
-        val heard = if (announce) "During a Live call, Live says briefly when it reports; otherwise it waits in the inbox." else "Updates will wait silently in the inbox."
+        val chat = conversation()
+        if (chat != null && w.string("state") in setOf("active", "pending", "done", "failed")) {
+            val now = System.currentTimeMillis()
+            Waiter.add(context, Wait(
+                id = Waiter.newId(), conversationId = chat, kind = Wait.REPORT, createdAt = now,
+                // Prism ends the watch, and says so; this only should that never arrive.
+                expiresAt = now + (minutes + 30) * 60_000L,
+                then = then.ifEmpty { "Tell the owner what the thread reported." }.take(2000),
+                agentId = id, agentTitle = w.string("title").ifBlank { id }, watchId = watchId, condition = condition,
+            ))
+        }
+        val heard = if (chat != null) "When it reports, this conversation continues with that." else "Its updates wait in the inbox."
         return when (w.string("state")) {
             "active" -> "Watch ${w.string("watchId")}: ${w.string("detail")} $heard"
             "pending" -> "Watch ${w.string("watchId")} is saved, but T3 hasn't confirmed it yet; Prism keeps trying."
-            // The thread took it and already answered: its report is in the inbox.
-            "done", "failed" -> "Watch ${w.string("watchId")} went to the thread, which already reported ${w.string("state")}; check_inbox has it."
+            "done", "failed" -> "Watch ${w.string("watchId")} went to the thread, which already reported ${w.string("state")}. " + (if (chat != null) heard else "check_inbox has it.")
             else -> "The watch couldn't be delivered: ${w.string("detail")}"
         }
     }
@@ -464,14 +514,14 @@ internal class ThreadTools(private val context: Context) {
 
     private suspend fun listWatches(): String = PrismApi.call(context) { liveWatches() }.joinToString("\n") { w ->
         "${w.watchId} | ${w.title.ifBlank { w.threadId }} | ${w.state} | \"${w.condition.take(120)}\" | ${w.detail.take(160)}" +
-            (if (w.announce) " | announced" else " | silent")
+            (if (Waiter.all(context).any { it.watchId == w.watchId }) " | a conversation continues with it" else " | waits in the inbox")
     }.ifBlank { "No open watches." } +
         if (LiveInbox.allThreadsOn(context)) "\nwatch_all_threads is on: Live says when any thread finishes, fails or waits for the owner." else ""
 
     private suspend fun checkInbox(callId: String, seen: List<LiveInboxItem>): String {
         val inbox = inbox ?: PrismInbox(context)
         val (items, unread) = try {
-            inbox.unreadNow { item -> seen.any { it.key == item.key && it.version == item.version } }
+            inbox.unreadNow { item -> Waiter.follows(context, item) || seen.any { it.key == item.key && it.version == item.version } }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -579,9 +629,9 @@ internal class ThreadTools(private val context: Context) {
                 "read_thread with view changes shows what a thread changed. If the destination is ambiguous, ask. " +
                 "When the owner asks what needs them, what is next or what finished, call list_threads with an empty query, not only list_questions or check_inbox. " +
                 "Say how many threads wait for them, then go through all of them, the newest first, not only those this conversation is about. " +
-                "When the owner wants to hear back from a thread later, use watch_thread with their condition; set announce only if they asked to be told out loud. " +
+                "When the owner wants to hear back from a thread later, use watch_thread with their condition: once it reports, you get to tell them. " +
                 "When they want to be kept up to date on all threads, call watch_all_threads. " +
-                "Updates from watched threads never interrupt you: call check_inbox when the owner asks for updates, and say what came. " +
+                "What you watch comes by itself once the conversation is quiet; call check_inbox when the owner asks for other updates. " +
                 "If the owner asks for quiet or focus, call set_attention with focus. " +
                 "When the owner asks to stop, end or turn off Live, or to hang up, call live_mode with on false. " +
                 "When the owner asks to mute or unmute the microphone, call set_microphone_mute. " +
@@ -602,6 +652,7 @@ internal interface ThreadInbox {
 internal class PrismInbox(private val context: Context) : ThreadInbox {
     override suspend fun unreadNow(limit: Int, skip: (LiveInboxItem) -> Boolean): Pair<List<LiveInboxItem>, Int> {
         val page = PrismApi.call(context) { liveInbox("", 50) }
-        return page.items.filterNot(skip).take(limit) to page.unread
+        val items = page.items.filterNot(skip)
+        return items.take(limit) to maxOf(0, page.unread - (page.items.size - items.size))
     }
 }

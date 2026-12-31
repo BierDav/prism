@@ -117,11 +117,6 @@ internal class LiveInbox(
         jobs.clear()
     }
 
-    private fun dnd(): Boolean = runCatching {
-        context.getSystemService(NotificationManager::class.java).currentInterruptionFilter >
-            NotificationManager.INTERRUPTION_FILTER_ALL
-    }.getOrDefault(false)
-
     suspend fun refresh() {
         try {
             loadInbox()
@@ -134,7 +129,8 @@ internal class LiveInbox(
 
     private suspend fun loadInbox() {
         val page = PrismApi.call(context) { liveInbox("", 50) }
-        items = page.items.filter { handed[it.key] != it.version }
+        // What a chat waits for goes on there, not here.
+        items = page.items.filter { handed[it.key] != it.version && !Waiter.follows(context, it) }
         stored = maxOf(0, page.unread - (page.items.size - items.size))
         count()
     }
@@ -154,7 +150,10 @@ internal class LiveInbox(
                 val open = watches.filter { it.state == "pending" || it.state == "active" }.groupBy({ it.threadId }, { it.watchId }).mapValues { it.value.toSet() }
                 val reported = watches.filter { it.state == "done" || it.state == "failed" }.mapTo(HashSet()) { it.watchId }
                 // Turned off meanwhile: the next round clears it.
-                threadNews.update(threads, open, reported, System.currentTimeMillis() / 1000)
+                // A chat that waits for one goes on by itself, and Live says that.
+                val waited = Waiter.threads(context).mapValues { (id, asks) -> asks.mapTo(HashSet()) { ThreadNews.chat(id, it) } }
+                val went = Waiter.went().map { (id, asks) -> ThreadNews.chat(id, asks) }
+                threadNews.update(threads, (open.keys + waited.keys).associateWith { open[it].orEmpty() + waited[it].orEmpty() }, reported + went, System.currentTimeMillis() / 1000)
             } else threadNews.clear()
             count()
         } catch (e: CancellationException) {
@@ -198,7 +197,7 @@ internal class LiveInbox(
         val waiting = (items + threadNews.unread).filter { told[it.key] != it.version }
         if (waiting.isEmpty()) return
         val floor = floor()
-        val policy = LiveAttention.Policy(focus, dnd())
+        val policy = policy(context)
         if (floor.away) return signal(LiveAttention.toSignal(waiting, policy, lastAnnouncedMs, now, since), now)
         val why = LiveAttention.blocker(floor, policy, lastAnnouncedMs, now)
         if (why != null) return
@@ -241,6 +240,14 @@ internal class LiveInbox(
         private val allThreads = MutableStateFlow<Boolean?>(null)
 
         private fun prefs(c: Context) = c.getSharedPreferences("prism-live", Context.MODE_PRIVATE)
+
+        private fun dnd(c: Context): Boolean = runCatching {
+            c.getSystemService(NotificationManager::class.java).currentInterruptionFilter >
+                NotificationManager.INTERRUPTION_FILTER_ALL
+        }.getOrDefault(false)
+
+        /** Whether the owner wants quiet now. */
+        fun policy(c: Context) = LiveAttention.Policy(focusOn(c), dnd(c))
 
         fun focusOn(c: Context): Boolean = focusNow ?: saved(c, FOCUS)
 

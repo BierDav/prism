@@ -33,6 +33,8 @@ pub const LIVE_WATCH_MIN_SECS: i64 = 60;
 pub const LIVE_WATCH_MAX_SECS: i64 = 24 * 60 * 60;
 /// ... and this long when the owner names no time.
 pub const LIVE_WATCH_DEFAULT_SECS: i64 = 2 * 60 * 60;
+/// A watch that only follows its thread ([`MODE_OBSERVE`]) may live this long.
+pub const LIVE_OBSERVE_MAX_SECS: i64 = 14 * 24 * 60 * 60;
 /// Open watches a device may have at once.
 pub const LIVE_WATCHES_OPEN_MAX: usize = 20;
 /// A thread's progress (or blocked) report replaces the last one at most this often.
@@ -54,6 +56,10 @@ pub const WATCH_DONE: &str = "done";
 pub const WATCH_FAILED: &str = "failed";
 pub const WATCH_EXPIRED: &str = "expired";
 pub const WATCH_CANCELLED: &str = "cancelled";
+
+/// A watch's mode that sends the thread nothing: Prism only tells that its
+/// turn ended or that it waits for the owner.
+pub const MODE_OBSERVE: &str = "observe";
 
 /// A watch a report or milestone may still change.
 pub fn watch_open(state: &str) -> bool {
@@ -126,7 +132,7 @@ pub struct LiveWatchRow {
     pub condition: String,
     /// The owner opted in to hearing about it.
     pub announce: bool,
-    /// How the instruction goes to T3: `auto` (steers a running turn) or `queue`.
+    /// How the instruction goes to T3: `auto` (steers a running turn) or `queue`; `observe` sends none.
     pub mode: String,
     pub state: String,
     /// What T3 said, or why it can't be delivered, or how it ended.
@@ -360,8 +366,8 @@ impl PrismClient {
         self.watches_where("state IN ('pending', 'active')", vec![]).await
     }
 
-    /// Writes the phone's watch request, `pending`, unless `watch_id` is
-    /// written already: then the stored one, which must be the same
+    /// Writes the phone's watch request, `pending` (one that only follows
+    /// its thread, `active`), unless `watch_id` is written already: then the stored one, which must be the same
     /// device's for the same thread. Returns it and whether it is new.
     pub async fn create_live_watch(&self, row: &LiveWatchRow) -> Result<(LiveWatchRow, bool), PrismError> {
         if !valid_live_id(&row.watch_id) {
@@ -374,15 +380,17 @@ impl PrismClient {
         if condition.is_empty() {
             return Err(PrismError::InvalidInput("say what the thread should report on".into()));
         }
-        if !matches!(row.mode.as_str(), "auto" | "queue") {
-            return Err(PrismError::InvalidInput("mode is auto or queue".into()));
+        if !matches!(row.mode.as_str(), "auto" | "queue" | MODE_OBSERVE) {
+            return Err(PrismError::InvalidInput("mode is auto, queue or observe".into()));
         }
+        let observe = row.mode == MODE_OBSERVE;
         let life = row.expires_at - row.created_at;
-        if !(LIVE_WATCH_MIN_SECS..=LIVE_WATCH_MAX_SECS).contains(&life) {
+        let longest = if observe { LIVE_OBSERVE_MAX_SECS } else { LIVE_WATCH_MAX_SECS };
+        if !(LIVE_WATCH_MIN_SECS..=longest).contains(&life) {
             return Err(PrismError::InvalidInput(format!(
                 "a watch lasts {} minute to {} hours",
                 LIVE_WATCH_MIN_SECS / 60,
-                LIVE_WATCH_MAX_SECS / 3600
+                longest / 3600
             )));
         }
         let _guard = self.alerts_lock.lock().await;
@@ -401,7 +409,8 @@ impl PrismClient {
         let mut r = row.clone();
         r.condition = condition;
         r.title = clean_text(&r.title, 200);
-        r.state = WATCH_PENDING.into();
+        // Nothing to send: it follows the thread from now on.
+        r.state = if observe { WATCH_ACTIVE } else { WATCH_PENDING }.into();
         r.updated_at = r.created_at;
         let w = r.clone();
         self.db
@@ -541,9 +550,11 @@ impl PrismClient {
         if self.inbox_row(&format!("{watch_id}:{INBOX_SETTLED}:{run_id}")).await?.is_some() {
             return Ok(false);
         }
+        // Without an instruction, no report can cross it.
+        let grace = if w.mode == MODE_OBSERVE { 0 } else { LIVE_SETTLE_GRACE_SECS };
         self.exec_one(
             "UPDATE live_watches SET settle_run = ?, settle_due_at = ?, settle_reconstructed = ?, first_settled_at = CASE WHEN first_settled_at = 0 THEN ? ELSE first_settled_at END, updated_at = ? WHERE watch_id = ? AND state = 'active'",
-            params![run_id.to_owned(), now + LIVE_SETTLE_GRACE_SECS, reconstructed, now, now, watch_id.to_owned()],
+            params![run_id.to_owned(), now + grace, reconstructed, now, now, watch_id.to_owned()],
         )
         .await?;
         Ok(true)
@@ -577,7 +588,9 @@ impl PrismClient {
                 thread_id: w.thread_id.clone(),
                 title: w.title.clone(),
                 kind: INBOX_SETTLED.into(),
-                summary: if w.settle_reconstructed {
+                summary: if w.mode == MODE_OBSERVE {
+                    "The thread's turn ended.".into()
+                } else if w.settle_reconstructed {
                     "Prism reconnected and found the thread's turn had ended without a report. That is not proof the condition held.".into()
                 } else {
                     "The thread's turn ended without a report. That is not proof the condition held.".into()
@@ -621,6 +634,8 @@ impl PrismClient {
         for w in due {
             let summary = if w.state == WATCH_PENDING {
                 "The watch expired before T3 took it."
+            } else if w.mode == MODE_OBSERVE {
+                "The watch expired."
             } else {
                 "The watch expired without a final report. That is not proof the condition held."
             };
@@ -910,6 +925,31 @@ impl PrismClient {
             _ => String::new(),
         };
         Ok(LiveInboxPage { items, next_cursor, unread })
+    }
+
+    /// Unread inbox rows written since `since` that a phone asleep should
+    /// hear of now: what ends a watch or needs the owner, never progress.
+    pub async fn live_news(&self, since: i64) -> Result<Vec<LiveInboxRow>, PrismError> {
+        let mut rows = self
+            .db
+            .query(
+                &format!(
+                    "SELECT {INBOX_COLUMNS} FROM live_inbox i WHERE updated_at >= ? AND NOT EXISTS \
+                     (SELECT 1 FROM live_inbox_acks a WHERE a.key = i.key AND a.device = i.device AND a.version >= i.version) \
+                     ORDER BY updated_at, key, id"
+                ),
+                params![since],
+            )
+            .await
+            .map_err(storage_err)?;
+        let mut out: Vec<LiveInboxRow> = Vec::new();
+        while let Some(r) = rows.next().await.map_err(storage_err)? {
+            let row = inbox_row(&r);
+            if announceable_kind(&row.kind) && !out.iter().any(|o| o.key == row.key) {
+                out.push(row);
+            }
+        }
+        Ok(out)
     }
 
     /// The device has the inbox rows `(key, version)`: they are read. A

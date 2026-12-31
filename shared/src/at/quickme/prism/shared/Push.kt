@@ -31,7 +31,7 @@ data class PushMessage(
     val v: Int = 0,
     /** `alert.firing`, `alert.ended`, `agent.started`, `agent.question`, `question.closed`,
      *  `agent.finished`, `thread.finished`, `thread.cleared`, `notice`,
-     *  `app.release`, `app.settings`, `subscription.fired`,
+     *  `app.release`, `app.settings`, `subscription.fired`, `live.update`,
      *  or something newer. */
     val type: String = "",
     /** Drop a message whose key was handled ([SeenKeys]). */
@@ -56,6 +56,8 @@ data class PushMessage(
     /** subscription.fired: the subscription and the notification's [Urgency]. */
     val subscriptionId: String = "",
     val urgency: String = "",
+    /** live.update: the watch it is about; [state] is the news' kind (LiveInboxItem.kind). */
+    val watchId: String = "",
 ) {
     /** Recent enough to notify: old news from a catch-up only refreshes. */
     fun fresh(now: Long): Boolean = time == 0L || now - time < 15 * 60

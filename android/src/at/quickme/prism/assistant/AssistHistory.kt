@@ -325,6 +325,8 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
             onNew = { openConversation(null) },
             onBack = ::leave,
             statuses = statuses,
+            watches = shown?.waits.orEmpty(),
+            onStopWatch = { id -> shown?.stopWait(id) },
         )
         }
     }
@@ -586,6 +588,9 @@ internal fun HistoryChat(
     pullDown: Boolean = true,
     /** The live status of the threads attached to the chat (ThreadView.kt's pager, at its end). */
     statuses: List<ThreadPage> = emptyList(),
+    /** What the chat watches in the background, and stopping one by its ID (AssistantSession.waits, stopWait). */
+    watches: List<at.quickme.prism.assistant.core.Wait> = emptyList(),
+    onStopWatch: (String) -> Unit = {},
     /** In place of the plain field: the overlay's card. */
     composer: (@Composable () -> Unit)? = null,
     /** [composer] is at the bottom end, where the overlay's card is in a wide window (AssistActivity's wideBox), not in the middle. */
@@ -884,7 +889,7 @@ internal fun HistoryChat(
                                 .above { if (inChatField) keyboardUp() else 0 }
                                 .then(keyboard.drags).nestedScroll(overscrollPull).nestedScroll(follow.scrolls).fadeUnderBar(list, padding.calculateTopPadding()),
                         ) {
-                            transcriptItems(transcript, working, surfaces, statuses, now, seen, waiting, busy, reveals, onward = working && !running)
+                            transcriptItems(transcript, working, surfaces, statuses, now, seen, waiting, busy, reveals, onward = working && !running, watches = watches, onStopWatch = onStopWatch)
                         }
                     }
                 }

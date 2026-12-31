@@ -502,7 +502,8 @@ class Turns(
             if (t.stopped || t.job.isCancelled) return@synchronized emptyList<Sent>()
             if (waitForPreparing) {
                 for (item in queue) {
-                    if (item.conversation != t.conversation) break
+                    if (item.background && !t.background) continue
+                    if (item.conversation != t.conversation || item.background != t.background) break
                     if (item.preparing) {
                         if (item.prepDone.isActive) {
                             pending = item.prepDone
@@ -516,12 +517,15 @@ class Turns(
             val out = ArrayList<Sent>()
             // In send order: one still preparing, or of another conversation,
             // holds back what came after it; so does one Level 1 hands to a
-            // T3 thread (it starts the next turn). One Level 1 answered is
+            // T3 thread (it starts the next turn), and what the owner sent
+            // while a background turn runs or the other way round: one's
+            // answer is read aloud, the other's never. One Level 1 answered is
             // answered, and steers nothing.
+            // A wait's message holds back nothing of the owner's.
             while (true) {
-                val head = queue.firstOrNull() ?: break
-                if (head.preparing || head.conversation != t.conversation || head.forThread()) break
-                queue.removeFirst()
+                val head = queue.firstOrNull { t.background || !it.background } ?: break
+                if (head.preparing || head.conversation != t.conversation || head.forThread() || !head.local() && head.background != t.background) break
+                queue.remove(head)
                 if (head.local()) {
                     local += head
                     continue

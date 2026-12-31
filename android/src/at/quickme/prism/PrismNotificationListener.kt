@@ -1,4 +1,4 @@
-// Prism's notification listener, for two things only:
+// Prism's notification listener, for three things only:
 //
 // - the media sessions of other apps (MediaSessionManager.getActiveSessions
 //   takes an enabled listener): what plays, locally or cast to another
@@ -6,7 +6,10 @@
 //   cast's volume (MediaSessions.kt);
 // - VoIP apps' call notifications (CallStyle, or CATEGORY_CALL): that the
 //   owner is on, or gets, a WhatsApp or Signal call, and from which app
-//   (AudioContext.notice).
+//   (AudioContext.notice);
+// - that a messaging or mail app notified, while a chat waits for a message
+//   or an email (Waiter.onNotification): Prism then looks at the owner's
+//   accounts. What the notification says isn't read.
 //
 // Every other notification is ignored, and nothing is kept: a call
 // notification is reduced to its app's name and whether it rings, and that
@@ -25,6 +28,7 @@ import android.content.pm.PackageManager
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
+import at.quickme.prism.assistant.Waiter
 import at.quickme.prism.core.CallNotice
 import at.quickme.prism.shell.Shell
 
@@ -96,6 +100,8 @@ class PrismNotificationListener : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         posted(sbn)
+        // Maybe the message or email a chat waits for.
+        Waiter.onNotification(this, sbn)
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {

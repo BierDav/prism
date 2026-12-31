@@ -768,6 +768,9 @@ pub struct Notification {
     pub subscription_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub urgency: String,
+    /// live.update: the watch it is about (docs/live-watches.md).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub watch_id: String,
 }
 
 fn is_zero(v: &i64) -> bool {

@@ -147,7 +147,7 @@ object Level1Context {
 
     fun of(transcript: Transcript): String = transcript.entries.mapNotNull { entry ->
         when (entry) {
-            is Entry.User -> "Owner: " + entry.text.trim().take(CHARS)
+            is Entry.User -> "Owner: " + Waits.said(entry.text).trim().take(CHARS)
             is Entry.Answer -> "Prism: " + entry.text.trim().take(CHARS)
             else -> null
         }

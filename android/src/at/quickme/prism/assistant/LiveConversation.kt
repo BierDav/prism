@@ -34,6 +34,7 @@ import at.quickme.prism.assistant.core.PlayedPace
 import at.quickme.prism.assistant.core.TimedPace
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.VoiceClock
+import at.quickme.prism.assistant.core.Waits
 import at.quickme.prism.recordings.LiveTape
 import at.quickme.prism.shared.LiveInboxItem
 import at.quickme.prism.wake.WakeWord
@@ -42,6 +43,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -1755,10 +1757,47 @@ internal class LiveConversation(
     }
 
     /** Has the assistant model answer the owner's [line], which the chat has, as [prompt] puts it. */
-    private fun ask(line: String, prompt: String, files: List<AssistAttachment> = emptyList()) {
+    private fun ask(line: String, prompt: String, files: List<AssistAttachment> = emptyList()): Task {
         val asked = Task(line, words(line), session = null, item = null).also { it.line = ownerLines }
         tasks += asked
         begin(asked, { prompt }) { files }
+        return asked
+    }
+
+    /**
+     * What this chat waited for came ([Waiter], once the floor is free): the
+     * assistant model does [task], as one of Live's, and Live says the answer.
+     * The chat shows [line] for it. What became of it once it is over; null: Live can't now.
+     */
+    fun waitMet(line: String, task: String): Deferred<Met>? {
+        if (ended || held || away != null || !(ready || parked)) return null
+        active()
+        lines.owner(line, typed = true)
+        // As the chat gives it to the next session, which may hand it on again.
+        val asked = ask(Waits.said(line), task)
+        val met = CompletableDeferred<Met>()
+        // Live's end cancels it, begun or not.
+        delegation!!.invokeOnCompletion {
+            met.complete(if (asked.done != null) Met.DONE else if (asked.begun) Met.CUT else Met.NOT_BEGUN)
+        }
+        return met
+    }
+
+    /** What became of a task for something a chat waited for: its answer is Live's to say (or in the chat), Live ended during it, or before it. */
+    enum class Met { DONE, CUT, NOT_BEGUN }
+
+    /** Says what chat [title] answered meanwhile to something it waited for, once the floor is free. False: Live can't now. */
+    fun sayFrom(title: String, answer: String): Boolean {
+        if (ended || held || away != null || !(ready || parked)) return false
+        active()
+        val done = LiveDelegate.Done(LiveConversationProtocol.fromChat(title, answer))
+        val session = rtc
+        if (session == null || !ready || !deliver(session, null, done)) {
+            replies.add(done)
+            tellRealtime()
+        } else given.add(LiveReplies.Kept(done, next = 0, begun = false))
+        onKeep()
+        return true
     }
 
     /** What was typed, as the chat has it: [files] by name. */
@@ -2582,7 +2621,7 @@ internal class LiveConversation(
                 "T3 Code threads (finding, reading, sending to, watching), updates from watched threads, muting or unmuting your microphone, ending Live itself when the owner asks to stop it or hang up, and anything about what the owner's camera shows: you can't see it, Prism sees the current view. " +
                 "Put everything Prism needs into the task, in the owner's words. While Prism works, say at most one short sentence. " +
                 "Then tell the owner what Prism found, confirmed or couldn't do, in your own words; never claim more than it said. " +
-                "Updates from watched threads never interrupt you; when the owner asks for them, delegate."
+                "What a chat waited for (a thread's end, a message) may come at any time: Prism gives it to you to say, once nobody speaks. For other updates from watched threads the owner asks; then delegate."
         /** Asked to end, Live waits for the tool's result, then for its own words, but no longer than this. */
         private const val END_PAUSE_MS = 500L
         private const val END_WAIT_MS = 4_000L

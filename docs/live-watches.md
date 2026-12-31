@@ -11,8 +11,63 @@ Code: `rocky-prism/src/live.rs` (the store), `worker/src/live_watch.rs`
 (routes, dispatch, the milestone consumer, sweeps),
 `worker/src/thread_reach.rs` (finding and reaching threads), `worker/src/mcp.rs`
 (`report`), `rocky-prism-ffi/src/api.rs` (the phone's replica routes), and on
-Android `ThreadTools.kt`, `LiveInbox.kt`, `ThreadNews.kt`, `LiveAttention.kt` and
+Android `Waiter.kt`, `core/Waits.kt`, `WaitTools.kt`, `WatchRows.kt`,
+`ThreadTools.kt`, `LiveInbox.kt`, `ThreadNews.kt`, `LiveAttention.kt` and
 `LiveConversation.kt`.
+
+## Chats that go on by themselves
+
+A chat can watch something in the background and go on once it comes
+([ADR 0017](decisions/0017-chats-go-on-by-themselves.md)). The assistant sets a
+wait, in every tier and in Live, with what to do then:
+
+| Tool | Watches | How the phone hears of it |
+| --- | --- | --- |
+| `watch_thread` | a condition the owner named; the thread is asked to report | `live.update` push, the inbox |
+| `wait_for` source `thread` | a thread's turn ends, or it asks something; the thread gets no message (watch mode `observe`) | `live.update`, the inbox |
+| `wait_for` source `message` | the next message of someone else in a Matrix chat, WhatsApp and Signal through their bridges (a bridge's bot doesn't count) | it looks (below) |
+| `wait_for` source `email` | the next email in any linked mailbox, by sender and subject | it looks (below) |
+| `wait_for` source `subscription` | a subscription's next find | `subscription.fired` push |
+
+The phone keeps the waits (at most 20, one more is refused; three days unless told otherwise, two weeks
+at most). While a chat has one, its chip above the composer has a dot and stays in
+the strip, unless the owner hides it (the wait goes on, and its notification brings
+the chat back), and the chat ends in a row per wait with **Stop**. The lock screen
+keeps no chip for a wait. Stopping cancels
+Prism's watch too, and the model hears of it in its next turn. `cancel_wait` and
+`cancel_watch` do the same in words. Deleting the chat stops its waits.
+
+When it comes, the chat goes on with a turn of its own. The model gets what
+the owner wanted then, and what arrived, framed as data by a tag that is another
+one each time, with the names and titles others chose inside it:
+
+- **Without Live** the answer is written, never spoken, also in an overlay opened
+  hands-free. A notification says it unless a screen shows the chat.
+- **With Live in that chat** it is a task of Live's: Live says the answer once the
+  floor is free (`LiveAttention.opening`), also muted. If the owner hangs up before
+  the task begins, it is written instead; during it, a notification says so.
+- **With Live in another chat** the answer is written in its own chat, and Live
+  then says it.
+- In Focus, Do Not Disturb, on hold, or while Live makes way for a call or media, it
+  is only written. So it is if the floor isn't free within five minutes.
+
+A wait is met once, unless it is for `every` message, email or find: then it goes on
+after each, and what comes during a turn is told together after it.
+A report that leaves the watch open (`blocked`, `needs_input`, `settled`) starts a
+turn and the wait goes on; `progress` starts none. An expired wait only notifies.
+If Prism's process ends during the turn, the owner is told and nothing is repeated.
+A turn of a wait and one of the owner's never take each other's messages: only the
+owner's is read aloud.
+
+When Prism couldn't take a watch on a thread (an older host), the agent's own pushes
+and the replica's agents are all there is. Both may still tell of the turn before, so
+the phone asks T3 before it believes them.
+
+**Looking for messages and mail.** Nothing pushes them, so the phone reads the
+owner's gateway (`matrix__read_recent_messages`, `mail_changes`), only while such a
+wait is open: 3, 18 and 63 seconds after a messaging or mail app posts a notification
+(what it says isn't read), each minute while the screen is on, each half minute in
+Live, and with the periodic look (10 minutes, an hour while idle on battery).
 
 ## Who calls the tools
 
@@ -31,7 +86,8 @@ its quick and its full tier, except Live's `live_mode`, which only ends it,
 and its `set_microphone_mute`. (The quick tier has its own of these two: its `live_mode`
 starts Live too, and it can mute a Live that is about to start:
 [Live](assistant-audio.md#live).) Watches and the inbox belong to the device, so a watch set in
-the chat shows up in Live and the other way round. So do Focus
+the chat shows up in Live and the other way round. A chat that waits for a watch
+gets its news, and the inbox leaves that out. So do Focus
 (`set_attention`) and `watch_all_threads`, which the phone remembers. In the chat,
 `check_inbox` reads Prism's inbox directly (`PrismInbox`), and what it hands
 the model is marked read as the call returns. Only Live speaks reports. Here
@@ -114,10 +170,12 @@ approvals (these need the owner's signature in the app).
    `summary` of at most 600 characters, and an `idempotencyKey`.
    `POST /v1/threads/{id}/reports` is the same call for harnesses without
    MCP. `status_set` stays display-only and is unrelated.
-4. **Inbox.** Reports, plus what Prism observes about watched threads, become
+4. **Inbox.** (A chat that waits for the watch goes on with this instead.) Reports, plus what Prism observes about watched threads, become
    rows in `live_inbox`. These rows replicate to the phone through Rocky. The
    replica's change stream for that table is the quiet wake signal. A
-   15-second poll catches anything a closed replica missed.
+   15-second poll catches anything a closed replica missed. For a phone asleep, the
+   leader pushes what ends a watch or needs the owner (`live.update`), once per
+   version.
 5. **Attention.** The phone alone decides whether anything is said (see
    "Attention").
 
@@ -133,10 +191,13 @@ approvals (these need the owner's signature in the app).
   spoken. The sender cannot change this.
 - Summaries are stored as plain text, with control characters removed and a
   length limit. Live gives them to the model framed as the thread's own
-  data. The spoken sentence is Prism's own wording plus the thread's title,
-  never the summary.
+  data. A sentence of `LiveAttention`'s is Prism's own wording plus the thread's
+  title, never the summary. A chat that waited for the report answers it in the
+  model's words, and Live says that answer.
+- A report can start a turn of the chat that waits for it. That turn does what the
+  owner asked for then, and gets the report as data.
 - Nothing a thread reports makes Prism send, interrupt, answer or approve
-  anything. Writes still need the owner's explicit direction in Live:
+  anything by itself. Writes still need the owner's explicit direction in Live:
   `send_message` queues unless the owner asked to steer or restart, and
   answers need the owner's words. Approvals still need the owner's signature
   in the app.
@@ -187,16 +248,18 @@ wake delivery, or any process staying alive.
 
 ## Attention
 
-Background intake never touches the Realtime conversation. It adds no item
-and never triggers `response.create`. The owner pulls updates with
-`check_inbox`. A silent count is shown on Live's mute button and in the call
+What a chat waited for reaches Live as a task's answer, once the floor is free
+("Chats that go on by themselves"). No other background intake touches the
+Realtime conversation: it adds no item and never triggers `response.create`, and
+the owner pulls it with `check_inbox`. A silent count is shown on Live's mute button and in the call
 notification.
 
 `LiveAttention` allows at most one short announcement, spoken with Android's
 own on-device voice (muted, with the assistant's voice, Gemini's TTS on the
 gateway) rather than the model, for an unread `done`, `failed`,
 `blocked`, `settled`, `expired`, `undeliverable` or `needs_input` row of a
-watch the owner asked to hear about. It speaks only when all of these hold:
+watch the owner asked to hear about. Those are threads under `watch_all_threads`
+and watches with `announce`, which only apps from before ADR 0017 set. It speaks only when all of these hold:
 
 - Focus is off, and Android's Do Not Disturb is off.
 - Live is ready, not on hold, and listening. While it makes way for media or a
@@ -284,7 +347,7 @@ In a phone call without Live there is no tone for it.
 
 | Route | Who | What |
 | --- | --- | --- |
-| `POST /v1/live/watches` `{watchId, threadId, condition, announce?, mode?: auto\|queue, minutes?}` | device | Store, then send. `200` sent; `202` stored, T3 hasn't confirmed (retried); `409` undeliverable. Always answers `{watch}`. |
+| `POST /v1/live/watches` `{watchId, threadId, condition, announce?, mode?: auto\|queue\|observe, minutes?}` | device | Store, then send; `observe` sends nothing, needs no condition and may last two weeks. `200` sent; `202` stored, T3 hasn't confirmed (retried); `409` undeliverable. Always answers `{watch}`. |
 | `GET /v1/live/watches[?closed=true]` | device, replica | The device's open watches, plus those that ended in the last day. |
 | `DELETE /v1/live/watches/{id}` | device, replica | Cancel. |
 | `GET /v1/live/inbox?cursor=&limit=` | device, replica | Unread rows, oldest first: `{items, nextCursor, unread}`. |

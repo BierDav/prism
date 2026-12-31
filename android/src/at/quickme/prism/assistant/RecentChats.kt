@@ -23,6 +23,9 @@
 //   same shimmer; the label then appears behind a soft edge moving left to
 //   right whose front carries the shimmer's band, so the reveal runs
 //   straight into the shimmer (G2).
+// - A chat that watches something in the background (Waiter.kt) has a dot at
+//   its chip's top end for as long as it does, and stays in the strip (as
+//   `used` says), unless the owner hides it.
 
 package at.quickme.prism.assistant
 
@@ -104,6 +107,8 @@ data class RecentChat(
     val running: Boolean,
     val createdAt: Long,
     val project: at.quickme.prism.shared.ProjectLook? = null,
+    /** It watches something in the background: its chip has a dot. */
+    val waiting: Boolean = false,
 )
 
 object RecentChats {
@@ -247,8 +252,10 @@ private fun ChatChip(chat: RecentChat, selected: Boolean, arrives: Boolean, onCl
     val sweep = if (chat.running) shimmerPhase() else null
     val shape = RoundedCornerShape(radius)
     val blur = with(androidx.compose.ui.platform.LocalDensity.current) { ArriveBlur.toPx() }
+    val watches by animateFloatAsState(if (chat.waiting) 1f else 0f, spring(0.5f, 420f), label = "watches")
+    Box(modifier) {
     Box(
-        modifier
+        Modifier
             .graphicsLayer {
                 val a = arrival.value
                 val s = 0.55f + 0.45f * a
@@ -273,6 +280,7 @@ private fun ChatChip(chat: RecentChat, selected: Boolean, arrives: Boolean, onCl
                 contentDescription = buildString {
                     append(label?.word ?: "Unnamed chat")
                     if (chat.running) append(", answering")
+                    if (chat.waiting) append(", watching something")
                 }
                 this.selected = selected
             }
@@ -315,6 +323,12 @@ private fun ChatChip(chat: RecentChat, selected: Boolean, arrives: Boolean, onCl
                 Text(label.word, style = MaterialTheme.typography.labelLarge.copy(fontSize = 14.sp), color = fg, maxLines = 1)
             }
         }
+    }
+    // Over the chip's rounded corner, not cut by it.
+    if (watches > 0.01f) WatchDot(
+        Modifier.align(Alignment.TopEnd).padding(1.dp).graphicsLayer { scaleX = watches; scaleY = watches; alpha = (watches * arrival.value).coerceIn(0f, 1f) },
+        ring = if (dark) Color.Black else Color.White,
+    )
     }
 }
 

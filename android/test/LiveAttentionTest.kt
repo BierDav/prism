@@ -53,6 +53,17 @@ class LiveAttentionTest {
     }
 
     @Test
+    fun what_a_chat_waited_for_waits_for_the_floor_and_quiet_means_never() {
+        assertEquals(LiveAttention.Opening.NOW, LiveAttention.opening(quiet, open, now))
+        for (busy in listOf(quiet.copy(ownerPending = true), quiet.copy(playing = true), quiet.copy(toolRunning = true), quiet.copy(lastActivityMs = now)))
+            assertEquals(LiveAttention.Opening.LATER, LiveAttention.opening(busy, open, now))
+        for (floor in listOf(quiet.copy(held = true), quiet.copy(ended = true), quiet.copy(away = true)))
+            assertEquals(LiveAttention.Opening.NO, LiveAttention.opening(floor, open, now))
+        assertEquals(LiveAttention.Opening.NO, LiveAttention.opening(quiet, open.copy(focus = true), now))
+        assertEquals(LiveAttention.Opening.NO, LiveAttention.opening(quiet, open.copy(dnd = true), now))
+    }
+
+    @Test
     fun only_opted_in_final_news_is_spoken_never_progress() {
         val items = listOf(
             item("a", "progress", announce = true, at = 1),

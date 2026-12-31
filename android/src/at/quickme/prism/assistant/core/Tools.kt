@@ -137,7 +137,7 @@ object Tools {
             INTEGRATION_CALL -> s("tool")?.let { "Using ${it.substringBefore("__")}: ${it.substringAfter("__").replace('_', ' ')}" } ?: "Using a connected account"
             APP_ACTIONS -> s("app")?.let { "Looking at what $it can do" } ?: "Looking at what your apps can do"
             APP_ACTION_RUN -> s("action")?.let { "Using an app: ${words(it.substringAfterLast('/').substringAfterLast('#'))}" } ?: "Using an app"
-            WAIT_FOR -> "Waiting for the T3 agent"
+            WAIT_FOR -> "Setting up a watch"
             LIST_WAITS -> "Looking at what I wait for"
             CANCEL_WAIT -> "Stopping a wait"
             LIST_SUBSCRIPTIONS -> "Looking at your subscriptions"

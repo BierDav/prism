@@ -179,6 +179,28 @@ class MatrixClient(
         GatewayMatrix.messages(text, names.await()).takeLast(limit)
     }
 
+    /**
+     * The text messages of [roomId] after [at] (Unix ms) that aren't [seen]
+     * yet, oldest first: one read while there are none, else back to the
+     * first of them, at most [SINCE_PAGES] pages.
+     */
+    suspend fun since(roomId: String, at: Long, seen: Set<String>): List<Matrix.Message> {
+        val new = LinkedHashMap<String, Matrix.Message>()
+        var from = ""
+        for (i in 1..SINCE_PAGES) {
+            val text = call(GatewayMatrix.READ, GatewayMatrix.readArguments(roomId, if (i == 1) SINCE else ALL, from))
+            val page = GatewayMatrix.messages(text)
+            page.filter { it.at > at && it.eventId !in seen }.forEach { new.putIfAbsent(it.eventId, it) }
+            // Down to what was there before.
+            if (page.any { it.at <= at || it.eventId in seen }) break
+            from = GatewayMatrix.older(text) ?: break
+        }
+        if (new.isEmpty()) return emptyList()
+        val names = runCatching { GatewayMatrix.members(call(GatewayMatrix.MEMBERS, GatewayMatrix.membersArguments(roomId, 200))).names }
+            .onFailure { if (it is CancellationException) throw it }.getOrDefault(emptyMap())
+        return new.values.map { m -> names[m.sender]?.let { m.copy(senderName = it) } ?: m }.sortedBy { it.at }
+    }
+
     /** Sends [text] to [roomId]; the new event's ID. */
     suspend fun send(roomId: String, text: String): String =
         GatewayMatrix.eventId(call(GatewayMatrix.SEND, GatewayMatrix.sendArguments(roomId, text)))
@@ -228,6 +250,9 @@ class MatrixClient(
 
         /** All rooms. */
         const val ALL = Int.MAX_VALUE
+        /** The messages a look at a chat reads first, and the most pages it goes back. */
+        private const val SINCE = 20
+        private const val SINCE_PAGES = 5
 
         /** The rooms whose members one background read looks at, and how many at once. */
         /** Member reads a minute (MemberReads). */
