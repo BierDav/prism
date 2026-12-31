@@ -77,6 +77,7 @@ class RtcDemo : Activity() {
                 }
             },
             onLost = { say("lost: $it") },
+            onGap = { gap, ended -> say(if (ended == null) "voice broke up: $gap" else "voice of the session: gaps=$ended $gap") },
         )
         return try {
             rtc.connect(url, key, LiveConversationProtocol.liveSession(

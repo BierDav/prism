@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds android/live/rtc-demo (RtcDemo.kt) with Live's own LiveRtc.kt,
-# LiveBacklog.kt and LiveConversationProtocol.kt; prints the APK's path.
+# LiveLoss.kt, LiveBacklog.kt and LiveConversationProtocol.kt; prints the APK's path.
 # Install it beside Prism (its own package) and start it as RtcDemo.kt says.
 set -eu
 
@@ -11,7 +11,7 @@ app="$project/app"
 sources="$root/android/src/at/quickme/prism/assistant"
 mkdir -p "$app/src" "$app/assets"
 cp "$demo/AndroidManifest.xml" "$demo/RtcDemo.kt" "$demo/Stubs.kt" "$demo/WakeStub.kt" "$app/src/"
-cp "$sources/core/AnswerPace.kt" "$sources/LiveRtc.kt" "$sources/LiveBacklog.kt" "$sources/LiveConversationProtocol.kt" "$app/src/"
+cp "$sources/core/AnswerPace.kt" "$sources/LiveRtc.kt" "$sources/LiveLoss.kt" "$sources/LiveBacklog.kt" "$sources/LiveConversationProtocol.kt" "$app/src/"
 sample() {
     say -v Samantha -o "$project/$1.aiff" "$2"
     afconvert -f WAVE -d LEI16@24000 -c 1 "$project/$1.aiff" "$project/$1.wav"
