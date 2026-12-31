@@ -25,6 +25,7 @@ import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import at.quickme.prism.assistant.core.VoiceFilter
 import at.quickme.prism.assistant.core.VoiceSound
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -330,9 +331,10 @@ internal class LiveRtc(
     /**
      * Live hears [backlog] first, sped up, then the microphone if it is [open].
      * [onTakeOver]: this session's microphone runs, and goes on where the
-     * backlog ends. The backlog keeps what Live gets from then on.
+     * backlog ends. The backlog keeps what Live gets from then on. [filter]
+     * goes on from what the recorder before this one gave it.
      */
-    fun hear(backlog: LiveBacklog, open: Boolean, onTakeOver: () -> Unit) {
+    fun hear(backlog: LiveBacklog, open: Boolean, filter: VoiceFilter?, onTakeOver: () -> Unit) {
         lateinit var next: LiveCatchUp
         next = LiveCatchUp(
             backlog,
@@ -351,6 +353,7 @@ internal class LiveRtc(
                     micEnabled(next.open)
                 }
             },
+            filter = filter,
         )
         this.backlog = backlog
         catchUp = next

@@ -40,7 +40,7 @@ room's noise before Prism gets it, and nothing brings them back. The second one
 takes `UNPROCESSED` where the phone has it, else `VOICE_RECOGNITION`. Muting
 Live, a phone call and the end of the call close it at once. Where the phone
 doesn't give two recorders at once, or gives the second one silence, the file
-has what Live heard. Live starts a new part if it loses the second recorder
+has what Live heard, with the [voice filter](voice-filter.md) only the owner. Live starts a new part if it loses the second recorder
 mid-call, and after each mute.
 
 The description says what Android really gave, not what Prism asked for:

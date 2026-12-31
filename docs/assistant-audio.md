@@ -7,6 +7,7 @@ with no Android in them are tested on a plain JVM (`./gradlew :android:testAndro
 ## Live
 
 Tap the waveform beside the composer to start Live in a Prism chat.
+On a phone set up for it, Live hears only the owner: [the voice filter](voice-filter.md).
 You can interrupt a spoken reply by speaking. On a headset, the microphone
 goes straight to the gateway. On the speaker, Live feeds the microphone and
 its own playback to WebRTC AEC3 (Sonora, `android/live/echo`), like Gemini's
