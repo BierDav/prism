@@ -119,7 +119,7 @@ internal inline fun <reified T> wire(): Wire<T> = Wire.json(serializer())
 internal inline fun <reified T> ByteArray.unwire(): T? = try {
     wire<T>().decode(this)
 } catch (e: IllegalArgumentException) {
-    Log.w("PrismLink", "a message doesn't parse: ${e.message}")
+    Log.w("PrismLink", "a message doesn't parse", e)
     null
 }
 

@@ -9,7 +9,10 @@ import kotlinx.serialization.SerializationException
 
 internal object LogText {
     private const val MAX_TRACE = 8_000
-    /** What kotlinx.serialization's errors put before the text they quote. */
+    /**
+     * What kotlinx.serialization's errors put before most of what they quote. Some quote a value before it too:
+     * give the log the error itself, not its message in a line.
+     */
     private const val QUOTED = "JSON input:"
 
     fun line(message: String): String = if (QUOTED in message) message.substringBefore(QUOTED) + "(input left out)" else message
