@@ -18,8 +18,8 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// which T3 thread belongs to which Space. Version 14 adds `agent_status`
 /// (what T3 threads publish through Prism MCP, rocky-prism/src/agent_status.rs)
 /// and `outbound_messages`. `publications` (`prism publish`),
-/// `micro_apps`/`micro_app_spaces`, `automations`, and `outbound_messages` are
-/// retired: nothing reads or writes them, and they stay defined only so live
+/// `micro_apps`/`micro_app_spaces`, `automations`, `outbound_messages`, and the
+/// `assistant_*` tables (docs/chats.md) are retired: nothing reads or writes them, and they stay defined only so live
 /// replicas still open. All are additive changes, which the first issuer
 /// opening with them publishes as a `continue` seal and every other replica
 /// follows (docs/worker.md, "Schema changes"). Version 15 adds Live's watch
@@ -492,10 +492,7 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 ),
         )
         .table(
-            // The phone assistant's conversations (rocky-prism/src/assistant.rs):
-            // one row per conversation, naming its committed revision, how
-            // many entries it has and which messages (`history_from` up to
-            // `history_to`); `deleted` makes it a tombstone that refuses saves.
+            // Retired with the two below: the chats, until they left Rocky.
             Table::replayed("assistant_conversations")
                 .column(Column::new("conversation_id", Affinity::Text).required())
                 .column(Column::new("device", Affinity::Text).required())

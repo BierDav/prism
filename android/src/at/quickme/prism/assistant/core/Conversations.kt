@@ -20,7 +20,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
 object Conversations {
-    /** The most one row's JSON holds, in UTF-8 bytes (rocky-prism's ASSISTANT_MAX_BODY_BYTES). */
+    /** The most one row's JSON holds, in UTF-8 bytes. */
     const val ROW_BYTES = 16 * 1024
 
     /** What a cut text ends with. */

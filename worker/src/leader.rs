@@ -147,7 +147,7 @@ pub struct LeaderWork {
     retries: crate::launches::Retries,
     pub(crate) host: bool,
     last_mark_write: std::sync::Mutex<Option<tokio::time::Instant>>,
-    /// Whether this process deleted the [`RETIRED_SETTINGS`] already.
+    /// Whether this process deleted what is retired already ([`LeaderWork::forget_retired`]).
     retired_gone: std::sync::atomic::AtomicBool,
     pub agent_watch: crate::agents::AgentWatchState,
 }
@@ -220,7 +220,7 @@ impl LeaderWork {
         // does (the device config, pushes over HTTP).
         self.owner_requests().await?;
         self.publish_device_config(now).await;
-        self.forget_retired_settings().await;
+        self.forget_retired().await;
         if let Err(err) = self.pusher.deliver_pending(&self.client, now).await {
             eprintln!("prism-worker: hosts' pending pushes failed; retrying: {err}");
         }
@@ -299,8 +299,8 @@ impl LeaderWork {
         }
     }
 
-    /// Deletes the [`RETIRED_SETTINGS`], once per process once it worked.
-    async fn forget_retired_settings(&self) {
+    /// Deletes the [`RETIRED_SETTINGS`] and the chats, once per process once it worked.
+    async fn forget_retired(&self) {
         use std::sync::atomic::Ordering;
         if self.retired_gone.load(Ordering::Relaxed) {
             return;
@@ -311,6 +311,14 @@ impl LeaderWork {
                 eprintln!(
                     "prism-worker: deleting the retired setting {key} failed; retrying: {err}"
                 );
+                all = false;
+            }
+        }
+        match self.client.forget_assistant_conversations().await {
+            Ok(0) => {}
+            Ok(rows) => eprintln!("prism-worker: deleted {rows} row(s) of chats left in Rocky"),
+            Err(err) => {
+                eprintln!("prism-worker: deleting the chats left in Rocky failed; retrying: {err}");
                 all = false;
             }
         }

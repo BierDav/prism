@@ -154,7 +154,7 @@ object RecentChats {
     /** A chat as the strip picks it: its [request] (first words, or the title), times in Unix s. */
     data class Live(val id: String, val request: String, val createdAt: Long, val updatedAt: Long, val running: Boolean)
 
-    /** A stored conversation's row ([at.quickme.prism.shared.AssistantConversation]). */
+    /** A stored chat's row. */
     data class Stored(val id: String, val title: String, val createdAt: Long, val updatedAt: Long)
 }
 
