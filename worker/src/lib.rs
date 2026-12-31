@@ -2,6 +2,10 @@
 //! the apps' replica (`rocky-prism-ffi`) runs the same request handling with
 //! a device's own T3 sessions when the workers are unreachable (`direct`).
 
+// First: the modules below get its `eprintln!`.
+#[macro_use]
+pub mod log;
+
 pub mod admin;
 mod agent_attachments;
 pub mod agent_status;

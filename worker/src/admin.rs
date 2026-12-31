@@ -536,7 +536,7 @@ pub async fn finish_retired_hosts(client: &rocky_prism::PrismClient) -> Vec<Stri
             eprintln!("prism-worker: clearing retired host {machine} failed: {err}");
             continue;
         }
-        println!("prism-worker: rocky: retired host {machine} ({node}) is gone from the mesh");
+        eprintln!("prism-worker: rocky: retired host {machine} ({node}) is gone from the mesh");
         done.push(machine);
     }
     done
@@ -746,7 +746,7 @@ pub async fn post_rocky_admins(State(state): State<AppState>, body: Bytes) -> Re
         }
     };
     for p in promotions.iter().chain(&demotions) {
-        println!(
+        eprintln!(
             "prism-worker: rocky: admin standing of {}: {:?}",
             p.person, p.outcome
         );
@@ -833,7 +833,7 @@ async fn demote_then_promote(
         Err(err) => return promotion_error(err),
     };
     for p in demotions.iter().chain(&promotions) {
-        println!(
+        eprintln!(
             "prism-worker: rocky: admin standing of {}: {:?}",
             p.person, p.outcome
         );
@@ -977,7 +977,7 @@ pub async fn post_rocky_approve_link(State(state): State<AppState>, body: Bytes)
     };
     match state.client.approve_link(&req.device, &req.code).await {
         Ok(()) => {
-            println!(
+            eprintln!(
                 "prism-worker: rocky: approved the link of device {}",
                 req.device.trim()
             );
@@ -1140,11 +1140,11 @@ async fn unlink_nodes(client: &rocky_prism::PrismClient, nodes: Vec<String>) -> 
         };
         match client.unlink_node(&node).await {
             Ok(rocky_prism::Unlink::Unlinked) => {
-                println!("prism-worker: rocky: unlinked node {node}");
+                eprintln!("prism-worker: rocky: unlinked node {node}");
                 unlinked.push(node);
             }
             Ok(rocky_prism::Unlink::UnknownDevice) => {
-                println!("prism-worker: rocky: no member has node {node}");
+                eprintln!("prism-worker: rocky: no member has node {node}");
                 unknown.push(node);
             }
             // Being the issuer is this device's, not the node's, so the
@@ -1167,7 +1167,7 @@ async fn unlink_nodes(client: &rocky_prism::PrismClient, nodes: Vec<String>) -> 
             Err(err) => return fail(unlinked, unknown, err.to_string()),
         }
     }
-    println!(
+    eprintln!(
         "prism-worker: rocky: unlink finished: {} unlinked, {} unknown",
         unlinked.len(),
         unknown.len()

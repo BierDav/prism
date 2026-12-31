@@ -378,6 +378,18 @@ primitives:
       - docs/decisions/0016-chats-stay-at-hand-and-keep-their-threads.md
       - docs/decisions/0019-chats-live-on-the-phone.md
 
+  - id: logs
+    group: runtime
+    name: Logs
+    summary: What the phone and the hosts log, in Sentry next to logcat and the journal, with the ID of the chat a line is about.
+    code:
+      - android/src/at/quickme/prism/Log.kt
+      - worker/src/log.rs
+    docs:
+      - docs/logs.md
+    adrs:
+      - docs/decisions/0019-chats-live-on-the-phone.md
+
   - id: surface-authorization
     group: runtime
     name: Surface authorization

@@ -1,6 +1,6 @@
 use prism_worker::http::{self, AppState, router};
 use prism_worker::rocky_route::{RockyRoute, valid_node};
-use prism_worker::{auth, config, leader, lease, provision};
+use prism_worker::{auth, config, eprintln, leader, lease, provision};
 use std::{future::IntoFuture, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 
@@ -45,6 +45,8 @@ fn init_tracing() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(feature = "sentry")]
+    let _sentry = prism_worker::log::init();
     init_tracing();
     if let Some(done) = provision::command(&std::env::args().collect::<Vec<_>>()).await {
         return done;
@@ -104,7 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let client = Arc::new(provision::open(data_dir.clone(), network).await?);
     let listener = TcpListener::bind(http_bind).await?;
 
-    println!(
+    eprintln!(
         "prism-worker: Rocky over TCP at {}, HTTP at {}, data at {}",
         transport.address().await?.as_deref().unwrap_or("none"),
         listener.local_addr()?,

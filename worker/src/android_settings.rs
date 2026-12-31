@@ -168,7 +168,7 @@ pub(crate) async fn put_settings(
             return unavailable("android settings", err);
         }
         let keys: Vec<&str> = req.settings.keys().map(String::as_str).collect();
-        println!(
+        eprintln!(
             "prism-worker: android settings published for {} ({}) by {publisher}",
             req.device,
             keys.join(",")

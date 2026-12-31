@@ -678,7 +678,7 @@ pub(crate) async fn put_release(
         return unavailable(err);
     }
     prune_apks(&state.data_dir, &pkg, version_code).await;
-    println!(
+    eprintln!(
         "prism-worker: android app published: {pkg} {version_code} ({size} bytes) by {}",
         rel.uploaded_by
     );
@@ -746,7 +746,7 @@ async fn relay_upload(
                     break;
                 }
             }
-            println!("prism-worker: passed an Android upload on to the workers: {status}");
+            eprintln!("prism-worker: passed an Android upload on to the workers: {status}");
             let mut out = (status, bytes).into_response();
             if let Some(content_type) = content_type {
                 out.headers_mut().insert(header::CONTENT_TYPE, content_type);
