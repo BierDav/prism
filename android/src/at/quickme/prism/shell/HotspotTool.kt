@@ -44,7 +44,7 @@ import android.net.wifi.WifiManager
 import android.net.wifi.WifiSsid
 import android.os.IBinder
 import android.os.Looper
-import android.util.Log
+import at.quickme.prism.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.lang.reflect.Proxy

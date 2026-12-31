@@ -3,7 +3,7 @@ package at.quickme.prism.assistant
 import android.app.NotificationManager
 import android.content.Context
 import android.os.SystemClock
-import android.util.Log
+import at.quickme.prism.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf

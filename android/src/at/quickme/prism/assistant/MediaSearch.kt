@@ -25,7 +25,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.service.media.MediaBrowserService
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.MediaSessions
 import at.quickme.prism.assistant.core.MediaPick
 import at.quickme.prism.assistant.core.ToolArgumentException

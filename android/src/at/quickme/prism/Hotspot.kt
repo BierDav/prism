@@ -58,7 +58,6 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import android.os.SystemClock
-import android.util.Log
 import at.quickme.prism.core.HotspotToken
 import at.quickme.prism.core.PhoneMetrics
 import at.quickme.prism.shell.HotspotTool

@@ -40,7 +40,7 @@ import android.os.BatteryManager
 import android.os.Looper
 import android.provider.AlarmClock
 import android.provider.CalendarContract
-import android.util.Log
+import at.quickme.prism.Log
 import android.view.KeyEvent
 import at.quickme.prism.AssistFocus
 import at.quickme.prism.AudioContext

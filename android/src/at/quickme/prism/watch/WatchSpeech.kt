@@ -15,7 +15,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.Speaker
 import at.quickme.prism.core.Speech
 import kotlinx.coroutines.CancellationException

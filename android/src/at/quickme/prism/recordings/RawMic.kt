@@ -16,7 +16,7 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.SystemClock
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.core.MIC_RATE
 import at.quickme.prism.core.MicInfo
 import java.io.Closeable

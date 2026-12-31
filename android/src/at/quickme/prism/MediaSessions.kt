@@ -18,7 +18,6 @@ import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.IBinder
 import android.service.media.MediaBrowserService
-import android.util.Log
 import at.quickme.prism.assistant.core.MediaSessionInfo
 
 object MediaSessions {

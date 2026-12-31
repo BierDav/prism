@@ -33,7 +33,7 @@ package at.quickme.prism.watch
 
 import android.content.Context
 import android.content.pm.PackageManager
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.core.Wire
 import at.quickme.prism.shared.PairDocument
 import at.quickme.prism.shared.Question
@@ -119,7 +119,7 @@ internal inline fun <reified T> wire(): Wire<T> = Wire.json(serializer())
 internal inline fun <reified T> ByteArray.unwire(): T? = try {
     wire<T>().decode(this)
 } catch (e: IllegalArgumentException) {
-    Log.w("PrismLink", "a message doesn't parse: ${e.message}")
+    Log.w("PrismLink", "a message doesn't parse", e)
     null
 }
 

@@ -16,7 +16,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
 import android.telecom.TelecomManager
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.AudioContext
 import at.quickme.prism.assistant.core.LineState
 import at.quickme.prism.assistant.core.PhoneCallWatch

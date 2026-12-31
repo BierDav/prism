@@ -15,7 +15,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.net.ConnectivityManager
 import android.text.format.Formatter
-import android.util.Log
+import at.quickme.prism.Log
 import androidx.core.content.edit
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.PrismHosts

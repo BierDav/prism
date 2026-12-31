@@ -17,7 +17,7 @@
 package at.quickme.prism.assistant.a2ui
 
 import android.content.Context
-import android.util.Log
+import at.quickme.prism.Log
 import androidx.a2ui.compose.runtime.A2uiComponentState
 import androidx.a2ui.compose.runtime.A2uiMessageParser
 import androidx.a2ui.compose.runtime.LocalA2uiReadinessEvaluator

@@ -18,7 +18,6 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
-import android.util.Log
 import at.quickme.prism.assistant.PhoneCalls
 import at.quickme.prism.core.CallLink
 import at.quickme.prism.core.HotspotToken

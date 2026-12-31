@@ -11,7 +11,6 @@ import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
 import android.speech.RecognitionService
 import android.speech.SpeechRecognizer
-import android.util.Log
 import android.app.KeyguardManager
 import android.app.assist.AssistStructure
 import at.quickme.prism.assistant.LiveCall

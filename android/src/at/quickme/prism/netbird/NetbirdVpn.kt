@@ -39,7 +39,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.R
 import at.quickme.prism.Settings
 import io.netbird.gomobile.android.Android

@@ -26,7 +26,7 @@ import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.AssistFocus
 import at.quickme.prism.AudioContext
 import at.quickme.prism.MediaSessions

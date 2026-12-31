@@ -44,7 +44,6 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
-import android.util.Log
 import at.quickme.prism.assistant.core.CallDump
 import at.quickme.prism.assistant.core.CallTalk
 import at.quickme.prism.assistant.core.Ear

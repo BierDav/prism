@@ -9,7 +9,6 @@ import android.content.pm.ApplicationInfo
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
 import at.quickme.overdub.Updates
 import at.quickme.overdub.app.OverdubApp
 import at.quickme.overdub.ui.AndroidPreferences
@@ -72,8 +71,8 @@ class PrismApplication : Application() {
         SentryAndroid.init(this) { options ->
             options.dsn = dsn
             options.environment = if (isDebug) "debug" else "production"
-            // No tracing or logs: our Sentry (selfhosted-platform, docs/sentry.md)
-            // doesn't process them.
+            options.logs.isEnabled = true
+            // No tracing: our Sentry (selfhosted-platform, docs/sentry.md) doesn't process it.
 
             // Session replay is disabled until embedded AndroidView WebViews (BrowserActivity, T3Activity)
             // are explicitly masked and verified on-device.

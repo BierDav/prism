@@ -15,7 +15,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
-import android.util.Log
+import at.quickme.prism.Log
 import java.io.BufferedOutputStream
 import java.io.Closeable
 import java.io.File

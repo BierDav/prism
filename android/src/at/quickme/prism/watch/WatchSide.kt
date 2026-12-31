@@ -17,7 +17,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.Metrics
 import at.quickme.prism.R
 import at.quickme.prism.Settings

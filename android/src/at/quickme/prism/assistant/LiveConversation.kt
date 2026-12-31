@@ -16,7 +16,7 @@ import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
-import android.util.Log
+import at.quickme.prism.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -69,6 +69,9 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import io.sentry.Sentry
+import io.sentry.metrics.MetricsUnit
+import io.sentry.metrics.SentryMetricsParameters
 
 /** Runs a task GPT-Live hands on, or one typed while Live had no session (AssistantSession.liveDelegate). */
 internal fun interface LiveDelegate {
@@ -96,6 +99,8 @@ internal class LiveConversation(
     private val delegate: LiveDelegate,
     /** Records what the owner and Prism say; closed with the call. */
     private val tape: LiveTape? = null,
+    /** The chat it is in, for the log. */
+    private val chatId: String = "",
 ) {
     enum class Phase { Connecting, Reconnecting, Listening, Thinking, Speaking, OnHold }
 
@@ -658,7 +663,7 @@ internal class LiveConversation(
         if (listens) hear()
         val session = try {
             LiveRtc(context, scope, onEvent = { receiveLive(it) }, onLost = { liveLost(it) }, onArrived = ::liveArrived, onCameraLost = ::cameraLost,
-                onVoice = { pcm, rate -> tape?.prism(pcm, rate) })
+                onVoice = { pcm, rate -> tape?.prism(pcm, rate) }, onGap = ::voiceBroke)
         } catch (e: RuntimeException) {
             log("gpt-live couldn't start WebRTC $e", warning = true)
             useRealtime("GPT-Live couldn't start on this phone: Live uses gpt-realtime, without video.")
@@ -705,6 +710,18 @@ internal class LiveConversation(
                 useRealtime(note)
             }
         }
+    }
+
+    /** GPT-Live's voice broke up on its way here; [ended]: that of a whole session, in so many gaps. */
+    private fun voiceBroke(gap: LiveLoss.Gap, ended: Int?) {
+        val about = mapOf(
+            "live.concealed_ms" to gap.ms, "live.silent_ms" to gap.silentMs, "live.packets_lost" to gap.lost, "live.jitter_ms" to gap.jitterMs,
+            "live.muted" to muted, "live.phase" to phase.name, "live.output" to (communicationDevice?.type ?: 0), "live.gaps" to (ended ?: 1),
+        )
+        val told = "ms=${gap.ms} silentMs=${gap.silentMs} lost=${gap.lost} jitterMs=${gap.jitterMs} muted=$muted output=${communicationDevice?.type}"
+        if (ended != null) return log("gpt-live voice of the session: gaps=$ended $told", about = about)
+        log("gpt-live voice broke up $told", warning = true, about = about)
+        Sentry.metrics().distribution("live.voice.gap", gap.ms.toDouble(), MetricsUnit.Duration.MILLISECOND, SentryMetricsParameters.create(about + (Log.CHAT to chatId)))
     }
 
     /** Live goes on with gpt-realtime, [note] saying so in the chat. */
@@ -1937,7 +1954,8 @@ internal class LiveConversation(
     /**
      * Gemini Live's waiting sounds while an answer takes long (a T3 thread's
      * tool call, say): one after another, [WAIT_PERIOD_MS] apart, until it is
-     * cancelled (the phase moves on), which stops the one playing.
+     * cancelled (the phase moves on), which stops the one playing. Each plays
+     * to its end first: headphones are up to 0.3 s behind.
      */
     private suspend fun waitSounds() {
         delay(WAIT_START_MS)
@@ -1945,9 +1963,12 @@ internal class LiveConversation(
         var last = -1
         try {
             while (true) {
-                earcons.stop(player)
-                earcons.liveWaiting(last).let { (i, p) -> last = i; player = p }
+                val (i, sound) = earcons.liveWaiting(last)
+                last = i
+                player = sound
                 delay(WAIT_PERIOD_MS)
+                withTimeoutOrNull(WAIT_END_MS) { while (!sound.finished) delay(20) }
+                earcons.stop(sound)
             }
         } finally {
             earcons.stop(player)
@@ -2600,10 +2621,11 @@ internal class LiveConversation(
         return false
     }
 
-    private fun log(event: String, warning: Boolean = false) {
+    private fun log(event: String, warning: Boolean = false, about: Map<String, Any> = emptyMap()) {
         val elapsed = SystemClock.elapsedRealtime() - callStartedAt
         val line = "call=$startedAt elapsedMs=$elapsed connection=$connectionAttempt $event"
-        if (warning) Log.w("PrismLive", line) else Log.i("PrismLive", line)
+        val all = about + mapOf(Log.CHAT to chatId, "live.call" to startedAt)
+        if (warning) Log.w("PrismLive", line, about = all) else Log.i("PrismLive", line, all)
     }
 
     /**
@@ -2767,6 +2789,8 @@ internal class LiveConversation(
          */
         private const val WAIT_START_MS = 3_000L
         private const val WAIT_PERIOD_MS = 5_000L
+        /** A waiting sound still going after this much longer is stopped. */
+        private const val WAIT_END_MS = 1_000L
         /** A dead network is noticed after two of these at the latest. */
         private val client = OkHttpClient.Builder().pingInterval(10, TimeUnit.SECONDS).build()
 

@@ -16,7 +16,6 @@ package at.quickme.prism
 import android.graphics.drawable.Icon
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
-import android.util.Log
 import java.io.IOException
 
 class HotspotTileService : TileService() {

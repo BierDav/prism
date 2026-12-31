@@ -26,7 +26,6 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.content.pm.PermissionInfo
 import android.provider.Settings
-import android.util.Log
 import at.quickme.prism.shell.Shell
 import java.io.IOException
 import java.util.concurrent.Executors

@@ -17,7 +17,7 @@
 package at.quickme.prism.assistant
 
 import android.content.Context
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.PrismApi
 import at.quickme.prism.Sample
 import at.quickme.prism.assistant.core.Outbox

@@ -1,7 +1,7 @@
 package at.quickme.prism.assistant
 
 import android.content.Context
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.core.JevResponse
 import io.ktor.client.HttpClient

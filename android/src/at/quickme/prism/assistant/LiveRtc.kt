@@ -21,7 +21,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaRecorder
 import android.os.SystemClock
-import android.util.Log
+import at.quickme.prism.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -97,6 +97,8 @@ internal class LiveRtc(
     private val onCameraLost: (String) -> Unit = {},
     /** Gets Live's voice as it is played: mono samples and their rate (WebRTC's audio thread). */
     private val onVoice: (ShortArray, Int) -> Unit = { _, _ -> },
+    /** Live's voice broke up; after the session's end, all that did ([LiveLoss.close]) and in how many gaps. */
+    private val onGap: (gap: LiveLoss.Gap, ended: Int?) -> Unit = { _, _ -> },
 ) {
     /** The gateway or ChatGPT turned the session down: [code] and what it said. */
     class Refused(val code: Int, val body: String) : Exception("GPT-Live refused the session ($code)") {
@@ -127,6 +129,7 @@ internal class LiveRtc(
     private var voice: AudioTrack? = null
     private var video: RtpTransceiver? = null
     private var stats: Job? = null
+    private val loss = LiveLoss { onGap(it, null) }
     private val gathered = CompletableDeferred<Unit>()
     private val opened = CompletableDeferred<Unit>()
     @Volatile private var closed = false
@@ -539,6 +542,7 @@ internal class LiveRtc(
         connecting = null
         if (catchUp != null) capture = null
         catchUp = null
+        if (stats != null) onGap(loss.close(), loss.gaps)
         stats?.cancel()
         // Until the teardown is through, silence goes out and Live's voice is off (these only set flags).
         val captured = current === this
@@ -607,6 +611,13 @@ internal class LiveRtc(
             voiceLevel = (number(inbound, "audioLevel")?.toFloat() ?: 0f) * 32768f
             // The report's own times are two clocks, which drift apart as the phone sleeps.
             val now = SystemClock.elapsedRealtime()
+            fun count(name: String) = number(inbound, name)?.toLong() ?: 0L
+            if (inbound != null && !closed) loss.read(now, LiveLoss.Counts(
+                samples = count("totalSamplesReceived"), seconds = number(inbound, "totalSamplesDuration")?.toDouble() ?: 0.0,
+                concealed = count("concealedSamples"), silent = count("silentConcealedSamples"),
+                packets = count("packetsReceived"), lost = count("packetsLost"),
+                jitterMs = ((number(inbound, "jitter")?.toDouble() ?: 0.0) * 1_000).toLong(),
+            ))
             val received = number(inbound, "packetsReceived")?.toLong() ?: 0L
             if (received != packets) packetAt = now
             packets = received

@@ -23,7 +23,7 @@ import android.os.IBinder
 import android.os.Process
 import android.os.SystemClock
 import android.os.UserHandle
-import android.util.Log
+import at.quickme.prism.Log
 import java.io.File
 import java.io.IOException
 import java.lang.reflect.InvocationTargetException

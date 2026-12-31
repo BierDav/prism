@@ -43,7 +43,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.VibratorManager
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.PrismAssistantService
 import at.quickme.prism.PrismAssistantSession
 import at.quickme.prism.R

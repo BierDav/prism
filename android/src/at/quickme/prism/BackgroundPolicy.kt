@@ -47,7 +47,6 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.PowerManager
 import android.os.SystemClock
-import android.util.Log
 import at.quickme.prism.core.PackageNames
 import at.quickme.prism.shell.Shell
 

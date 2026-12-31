@@ -679,7 +679,7 @@ private fun Assist(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                android.util.Log.w("PrismAssist", "Reading the photo failed", e)
+                Log.w("PrismAssist", "Reading the photo failed", e)
                 Read.Failed("Couldn't read the photo. Try again.")
             } finally {
                 preview.cancel()
@@ -956,7 +956,7 @@ private fun Assist(
                     }
                 showSession(s)
                 val done = android.os.SystemClock.elapsedRealtime()
-                android.util.Log.i("PrismAssist", "chat opened in ${done - started} ms (unlock ${unlocked - started} ms)")
+                Log.i("PrismAssist", "chat opened in ${done - started} ms (unlock ${unlocked - started} ms)")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -986,7 +986,7 @@ private fun Assist(
             storedChats = stored.map { at.quickme.prism.assistant.RecentChats.Stored(it.id, it.title, it.createdAt, it.updatedAt) }
             ConversationStore.keepAll(context, stored.map { it.id })
         } catch (e: PrismError) {
-            android.util.Log.i("PrismAssist", "chats not kept now: ${e.message}")
+            Log.i("PrismAssist", "chats not kept now: ${e.message}")
         }
     }
     // Its chip opens it at once: loaded ahead (the replica can take seconds).

@@ -7,7 +7,6 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.SystemClock
-import android.util.Log
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.File

@@ -8,7 +8,7 @@
 
 package at.quickme.prism.shell.adb
 
-import android.util.Log
+import at.quickme.prism.Log
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.Closeable

@@ -17,7 +17,7 @@ package at.quickme.prism.assistant
 
 import android.content.Context
 import android.net.Uri
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.assistant.core.SentFile
 import java.io.File
 import java.io.InputStream
@@ -108,7 +108,7 @@ internal object AttachmentStore {
             val input = open() ?: return discard(dir)
             input.use { copy(it, target, maxBytes) }
         } catch (e: Exception) {
-            Log.w(TAG, "keeping $name failed (${e.javaClass.simpleName})")
+            Log.w(TAG, "keeping a file failed (${e.javaClass.simpleName})")
             -1L
         }
         if (size <= 0) return discard(dir)

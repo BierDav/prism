@@ -9,7 +9,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
-import android.util.Log
+import at.quickme.prism.Log
 import androidx.compose.runtime.snapshotFlow
 import at.quickme.prism.AudioContext
 import at.quickme.prism.PushService

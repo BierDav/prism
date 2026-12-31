@@ -69,7 +69,8 @@ working while the cluster is down, with no central service in between.
   `android/publish.py --settings-only` for changes. The watch receives
   settings through the paired phone.
 - Crash reporting is off unless you provide `SENTRY_DSN` to the macOS
-  app or `sentry_dsn` to Android. Restart the app after changing it.
+  app or `sentry_dsn` to Android. Android sends its log there too. Restart
+  the app after changing it.
 
 Release builds use the project's signed [client updates](docs/client-updates.md).
 Forks distributing their own builds need their own signing keys and release

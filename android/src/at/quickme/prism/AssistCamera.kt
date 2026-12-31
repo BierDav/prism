@@ -44,7 +44,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.hardware.camera2.CameraCharacteristics
 import android.net.Uri
-import android.util.Log
 import android.view.HapticFeedbackConstants
 import android.view.Surface
 import androidx.compose.animation.AnimatedVisibility

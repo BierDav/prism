@@ -11,7 +11,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.provider.AlarmClock
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.core.CallDefaults
 import at.quickme.prism.assistant.core.GatewayHome

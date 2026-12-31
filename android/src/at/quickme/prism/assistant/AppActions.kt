@@ -10,7 +10,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.MediaSessions
 import at.quickme.prism.assistant.core.ActionApp
 import at.quickme.prism.assistant.core.AppActionCard

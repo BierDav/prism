@@ -26,7 +26,7 @@ import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
-import android.util.Log
+import at.quickme.prism.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -285,9 +285,10 @@ internal object LiveCall {
         val tools = ThreadTools(app)
         val tape = LiveTape.open(app, id)
         val chat = target.liveChat(id)
-        conversation = LiveConversation(app, scope, tools,
+        conversation = LiveConversation(app, scope + Log.inChat(id), tools,
             chat = if (tape == null) chat else TapedChat(chat, tape),
             tape = tape,
+            chatId = id,
             onKeep = { keep(app, target, id, conversation, saved) },
             startedAt = saved?.startedAt ?: System.currentTimeMillis(),
             // GPT-Live's tasks: the assistant model, with Live's thread tools while this call runs.

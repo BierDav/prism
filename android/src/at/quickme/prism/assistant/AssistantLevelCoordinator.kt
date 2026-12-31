@@ -5,6 +5,8 @@
 
 package at.quickme.prism.assistant
 
+import kotlinx.coroutines.withContext
+import at.quickme.prism.Log
 import at.quickme.prism.assistant.core.AssistantRoute
 import at.quickme.prism.assistant.core.AttachmentSummary
 import at.quickme.prism.assistant.core.Entry
@@ -116,9 +118,9 @@ internal class AssistantLevelCoordinator(
             turnRunning = it
             onTurnRunning(it)
         },
-        ::runTurn,
+        { t -> withContext(Log.inChat(t.conversation)) { runTurn(t) } },
         onPreparing = onDeciding,
-        decide = ::levelOne,
+        decide = { conversation, message -> withContext(Log.inChat(conversation)) { levelOne(conversation, message) } },
         onLocal = ::answeredLocally,
         koogConfigured = configured,
     )
@@ -190,7 +192,7 @@ internal class AssistantLevelCoordinator(
         val mine = conversationId()
         if (launches[entryId]?.job?.isActive == true) return
         val settled = CompletableDeferred<Unit>()
-        val job = scope.launch(main) {
+        val job = scope.launch(main + Log.inChat(mine)) {
             try {
                 startHandoff(mine, entryId) { settled.complete(Unit) }
             } finally {

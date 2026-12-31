@@ -14,7 +14,7 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.AudioContext
 
 /** [unmute] runs on the main thread, for a play or a play/pause key, until [close]. */

@@ -27,7 +27,6 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
-import android.util.Log
 import at.quickme.prism.assistant.Waiter
 import at.quickme.prism.core.CallNotice
 import at.quickme.prism.shell.Shell

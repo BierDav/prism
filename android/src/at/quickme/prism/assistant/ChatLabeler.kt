@@ -11,7 +11,7 @@
 package at.quickme.prism.assistant
 
 import android.content.Context
-import android.util.Log
+import at.quickme.prism.Log
 import androidx.compose.runtime.mutableStateMapOf
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.core.ChatLabel

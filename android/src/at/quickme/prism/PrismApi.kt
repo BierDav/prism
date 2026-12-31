@@ -28,7 +28,6 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.PowerManager
 import android.os.SystemClock
-import android.util.Log
 import at.quickme.prism.assistant.PrismHosts
 import at.quickme.prism.rocky.ReplicaException
 import at.quickme.prism.shared.PrismClient

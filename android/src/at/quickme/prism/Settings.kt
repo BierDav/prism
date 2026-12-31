@@ -20,7 +20,6 @@ import android.content.IntentFilter
 import android.content.RestrictionsManager
 import android.content.SharedPreferences
 import android.os.Bundle
-import android.util.Log
 import at.quickme.prism.assistant.PrismHosts
 import at.quickme.prism.core.ClaudeSpeech
 import at.quickme.prism.netbird.Netbird

@@ -18,7 +18,7 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.R
 
 object ShellApps {

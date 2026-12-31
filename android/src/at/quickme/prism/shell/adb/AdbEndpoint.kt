@@ -29,7 +29,7 @@
 
 package at.quickme.prism.shell.adb
 
-import android.util.Log
+import at.quickme.prism.Log
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetSocketAddress

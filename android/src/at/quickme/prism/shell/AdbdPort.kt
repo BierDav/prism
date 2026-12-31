@@ -25,7 +25,7 @@ import android.provider.Settings
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.core.PortSearch
 import java.io.File
 import java.io.IOException

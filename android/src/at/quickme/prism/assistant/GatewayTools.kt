@@ -17,7 +17,7 @@ package at.quickme.prism.assistant
 import ai.koog.agents.core.tools.ToolParameterDescriptor
 import ai.koog.agents.core.tools.ToolParameterType
 import android.content.Context
-import android.util.Log
+import at.quickme.prism.Log
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.core.Args
 import at.quickme.prism.assistant.core.McpGateway
