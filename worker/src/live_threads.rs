@@ -289,7 +289,7 @@ pub(crate) async fn get_live(
     }
 }
 
-/// `GET /v1/agents/{id}/activity`: a thread's status and latest steps, read
+/// `GET /v1/threads/{id}/activity`: a thread's status and latest steps, read
 /// from its T3 now, oldest first. The pages its steps show are the
 /// replica's (`agent_activity`), as they are read once.
 pub(crate) async fn get_activity(

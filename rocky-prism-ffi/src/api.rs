@@ -1305,7 +1305,12 @@ impl Api {
         let request_id = self.request_id(body, &format!("agent:{task}:{target}:{request}"))?;
         let pending = json!({"agent": self.pending_agent(0)});
         if let Some(reply) = self
-            .direct("/v1/agents".into(), &request_id, body.clone(), pending)
+            .direct(
+                crate::link::START.into(),
+                &request_id,
+                body.clone(),
+                pending,
+            )
             .await?
         {
             return Ok(reply);
@@ -1371,7 +1376,7 @@ impl Api {
             if !attachments.is_empty() {
                 direct["attachments"] = json!(attachments);
             }
-            let path = format!("/v1/agents/{}/messages", segment(id));
+            let path = format!("/v1/threads/{}/messages", segment(id));
             if let Some(reply) = self
                 .direct(path, &request_id, direct, json!({"agent": agent}))
                 .await?
@@ -1415,7 +1420,7 @@ impl Api {
 
     async fn stop(&self, id: &str, body: &Value) -> Result<Reply, ApiError> {
         let request_id = self.request_id(body, &format!("stop:{id}"))?;
-        let path = format!("/v1/agents/{}/stop", segment(id));
+        let path = format!("/v1/threads/{}/stop", segment(id));
         if let Some(reply) = self
             .direct(path, &request_id, json!({}), json!({"ok": true}))
             .await?
@@ -1678,6 +1683,16 @@ impl Api {
         ok(json!({"questions": out}))
     }
 
+    /// The thread that asks question `id`: the app's word, else the replica's.
+    async fn asking(&self, id: &str, body: &Value) -> Option<String> {
+        let named = str_field(body, "threadId");
+        if !named.is_empty() {
+            return Some(named);
+        }
+        let question = self.client.get_open_question(id).await.ok().flatten()?;
+        Some(question.thread_id).filter(|thread| !thread.is_empty())
+    }
+
     async fn answer_question(&self, id: &str, body: &Value) -> Result<Reply, ApiError> {
         let answers = body.get("answers").cloned().unwrap_or(Value::Null);
         if answers.as_object().is_none_or(Map::is_empty) {
@@ -1686,18 +1701,19 @@ impl Api {
         // Prism's own questions are the replica's; every other one is T3's.
         if self.link.is_some() && !id.starts_with(rocky_prism::RELAUNCH_QUESTION_PREFIX) {
             let request_id = self.request_id(body, &format!("answer:{id}:{answers}"))?;
-            let mut direct = json!({"answers": answers, "threadId": str_field(body, "threadId")});
-            if direct["threadId"] == ""
-                && let Ok(Some(question)) = self.client.get_open_question(id).await
-            {
-                direct["threadId"] = question.thread_id.into();
-            }
-            let path = format!("/v1/questions/{}/answer", segment(id));
-            if let Some(reply) = self
-                .direct(path, &request_id, direct, json!({"ok": true}))
-                .await?
-            {
-                return Ok(reply);
+            if let Some(thread) = self.asking(id, body).await {
+                let path = format!(
+                    "/v1/threads/{}/questions/{}/answer",
+                    segment(&thread),
+                    segment(id)
+                );
+                let direct = json!({"answers": answers});
+                if let Some(reply) = self
+                    .direct(path, &request_id, direct, json!({"ok": true}))
+                    .await?
+                {
+                    return Ok(reply);
+                }
             }
         }
         let Some(question) = self.client.get_open_question(id).await? else {

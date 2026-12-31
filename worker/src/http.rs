@@ -382,7 +382,7 @@ pub fn api_routes(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(crate::telemetry::MAX_BODY + 1)),
         )
         .route(
-            "/v1/agents",
+            "/v1/threads/start",
             Permission::Mcp,
             post(crate::device_api::start_agent).layer(DefaultBodyLimit::max(64 << 10)),
         )
@@ -392,22 +392,22 @@ pub fn api_routes(state: AppState) -> Router {
             get(crate::live_threads::get_live),
         )
         .route(
-            "/v1/agents/{id}/activity",
+            "/v1/threads/{id}/activity",
             Permission::Mcp,
             get(crate::live_threads::get_activity),
         )
         .route(
-            "/v1/agents/{id}/messages",
+            "/v1/threads/{id}/messages",
             Permission::Mcp,
             post(crate::device_api::send_message).layer(DefaultBodyLimit::max(64 << 10)),
         )
         .route(
-            "/v1/agents/{id}/stop",
+            "/v1/threads/{id}/stop",
             Permission::Mcp,
             post(crate::device_api::stop_agent).layer(DefaultBodyLimit::max(4 << 10)),
         )
         .route(
-            "/v1/questions/{id}/answer",
+            "/v1/threads/{id}/questions/{question}/answer",
             Permission::Mcp,
             post(crate::device_api::answer_question).layer(DefaultBodyLimit::max(64 << 10)),
         )

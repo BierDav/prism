@@ -43,6 +43,9 @@ const LIVE_FOR: Duration = Duration::from_secs(60);
 const LIVE_FIRST: Duration = Duration::from_millis(1500);
 const STEPS_ANSWER: Duration = Duration::from_secs(8);
 
+/// Where a host starts a thread.
+pub(crate) const START: &str = "/v1/threads/start";
+
 /// A request on its way.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -414,7 +417,7 @@ impl HostLink {
     /// A thread's status and steps from its T3, when a host answers.
     pub(crate) async fn steps(&self, segment: &str) -> Option<Value> {
         let host = self.ready().await.into_iter().next()?;
-        let path = format!("/v1/agents/{segment}/activity");
+        let path = format!("/v1/threads/{segment}/activity");
         self.get(&host, &path, STEPS_ANSWER).await
     }
 
@@ -425,7 +428,7 @@ impl HostLink {
             .flatten()
             .flatten()
             .filter_map(|f| serde_json::from_str(&std::fs::read_to_string(f.path()).ok()?).ok())
-            .filter(|q: &Queued| q.path == "/v1/agents")
+            .filter(|q: &Queued| q.path == START)
             .filter_map(|q| {
                 let (_, body) = q.answer.filter(|(status, _)| *status == 201)?;
                 let mut body: Value = serde_json::from_str(&body).ok()?;

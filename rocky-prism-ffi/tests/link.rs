@@ -28,6 +28,8 @@ impl Host {
         *host.answers.lock().unwrap() = answers.to_vec();
         let app = Router::new()
             .route("/v1/health", get(|| async { Json(json!({"ok": true})) }))
+            // It says nothing of what runs: only requests are scripted here.
+            .route("/v1/threads/live", get(|| async { StatusCode::NOT_FOUND }))
             .fallback(ask)
             .with_state(host.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -119,7 +121,7 @@ async fn requests_go_to_the_first_host_and_keep_their_answer() {
     }
     let asked = first.asked();
     assert_eq!(asked.len(), 1, "the kept answer is given again: {asked:?}");
-    assert_eq!(asked[0].0, "/v1/agents");
+    assert_eq!(asked[0].0, "/v1/threads/start");
     assert_eq!(asked[0].1["requestId"], "r1");
     assert!(second.asked().is_empty());
 
@@ -129,7 +131,7 @@ async fn requests_go_to_the_first_host_and_keep_their_answer() {
     let asked = first.asked();
     assert_eq!(
         (asked[1].0.as_str(), &asked[1].1["text"]),
-        (path, &json!("go on"))
+        ("/v1/threads/mcp%3Alaunch%3A1/messages", &json!("go on"))
     );
 }
 
@@ -260,13 +262,13 @@ async fn live_host(live: &Arc<Mutex<Value>>) -> String {
             }),
         )
         .route(
-            "/v1/agents/{id}/activity",
+            "/v1/threads/{id}/activity",
             get(|| async {
                 Json(json!({"status": "running", "items": [{"id": "1", "text": "Reading"}]}))
             }),
         )
         .route(
-            "/v1/agents",
+            "/v1/threads/start",
             axum::routing::post(|| async {
                 let agent = json!({"id": "t1", "title": "Fix it", "state": "running",
                                "createdAt": 4_000_000_000_i64, "updatedAt": 4_000_000_000_i64});
@@ -363,4 +365,30 @@ async fn without_a_host_the_replica_is_shown() {
         get_json(&phone, "/v1/questions").await,
         json!({"questions": []})
     );
+}
+
+/// A real host's HTTPS listener, as the phone meets it (opt-in): the
+/// certificate holds, and the proxy passes the request to the host, which
+/// refuses a token that is none.
+///
+/// ```sh
+/// LIVE_HOST=https://demo-server.netbird.cloud:7414 LIVE_CA=…/ca.crt \
+///   cargo test -p rocky-prism-ffi --test link a_real_host -- --ignored
+/// ```
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real host"]
+async fn a_real_host_is_reached_over_https() {
+    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
+    let ca = std::fs::read_to_string(env("LIVE_CA")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let directory = dir.path().join("rocky").display().to_string();
+    let replica = open_replica(directory, false).await.unwrap();
+    let hosts = vec![env("LIVE_HOST")];
+    replica
+        .use_hosts(hosts, "no-token".into(), ca)
+        .await
+        .unwrap();
+    let (_, said) = post(&replica, "/v1/agents", work(), 5).await;
+    let why = said["detail"].as_str().unwrap_or_default();
+    assert!(!why.contains("No Prism host is reachable"), "{said}");
 }

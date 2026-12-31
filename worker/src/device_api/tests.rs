@@ -103,13 +103,19 @@ fn thread(t3: &FakeT3, id: &str, read: Value) {
 #[tokio::test]
 async fn a_thread_starts_once_however_often_it_is_asked_for() {
     let mut r = rig().await;
-    let (status, first) = r.post("/v1/agents", work("r1")).await;
+    let (status, first) = r.post("/v1/threads/start", work("r1")).await;
     assert_eq!(status, 201, "{first}");
     assert_eq!(first["agent"]["t3"]["host"], "demo-server");
     assert_eq!(first["agent"]["requestedBy"], "demo-pixel");
-    assert_eq!(r.post("/v1/agents", work("r1")).await, (201, first.clone()));
+    assert_eq!(
+        r.post("/v1/threads/start", work("r1")).await,
+        (201, first.clone())
+    );
     r.restart();
-    assert_eq!(r.post("/v1/agents", work("r1")).await, (201, first.clone()));
+    assert_eq!(
+        r.post("/v1/threads/start", work("r1")).await,
+        (201, first.clone())
+    );
     assert_eq!(r.t3.launch_calls(), 1);
 
     // The result is in Rocky, for every device.
@@ -118,7 +124,7 @@ async fn a_thread_starts_once_however_often_it_is_asked_for() {
     let saved = r.client.get_agent(id).await.unwrap().expect("the agent");
     assert_eq!(saved.request_text, "Fix the build");
 
-    assert_eq!(r.post("/v1/agents", work("r2")).await.0, 201);
+    assert_eq!(r.post("/v1/threads/start", work("r2")).await.0, 201);
     assert_eq!(r.t3.distinct_threads(), 2);
 }
 
@@ -126,7 +132,7 @@ async fn a_thread_starts_once_however_often_it_is_asked_for() {
 async fn everything_works_while_rocky_refuses_every_read_and_write() {
     let r = rig().await;
     r.client.refuse_storage().await.unwrap();
-    let (status, started) = r.post("/v1/agents", work("r1")).await;
+    let (status, started) = r.post("/v1/threads/start", work("r1")).await;
     assert_eq!(status, 201, "{started}");
     save_agents(&r.state).await;
     assert!(
@@ -137,13 +143,13 @@ async fn everything_works_while_rocky_refuses_every_read_and_write() {
     thread(&r.t3, "t1", json!({"status": "running", "title": "Docs"}));
     let (status, sent) = r
         .post(
-            "/v1/agents/t1/messages",
+            "/v1/threads/t1/messages",
             json!({"text": "Also the docs", "requestId": "m1"}),
         )
         .await;
     assert_eq!((status, &sent["agent"]["title"]), (200, &json!("Docs")));
     let (status, _) = r
-        .post("/v1/agents/t1/stop", json!({"requestId": "s1"}))
+        .post("/v1/threads/t1/stop", json!({"requestId": "s1"}))
         .await;
     assert_eq!((status, r.t3.interrupts.lock().unwrap().len()), (200, 1));
 
@@ -153,14 +159,19 @@ async fn everything_works_while_rocky_refuses_every_read_and_write() {
         .lock()
         .unwrap()
         .insert("t1".into(), vec![("q-1".into(), asks)]);
-    let body = json!({"answers": {"color": "Blue"}, "threadId": "t1", "requestId": "a1"});
-    let (status, answered) = r.post("/v1/questions/q-1/answer", body.clone()).await;
+    let body = json!({"answers": {"color": "Blue"}, "requestId": "a1"});
+    let (status, answered) = r
+        .post("/v1/threads/t1/questions/q-1/answer", body.clone())
+        .await;
     assert_eq!(status, 200, "{answered}");
     assert_eq!(
         r.t3.responds.lock().unwrap()[0]["answers"],
         json!({"color": "Blue"})
     );
-    assert_eq!(r.post("/v1/questions/q-1/answer", body).await.0, 404);
+    assert_eq!(
+        r.post("/v1/threads/t1/questions/q-1/answer", body).await.0,
+        404
+    );
 }
 
 /// T3 started the thread and its answer got lost: the repeat finds it, also
@@ -169,11 +180,11 @@ async fn everything_works_while_rocky_refuses_every_read_and_write() {
 async fn a_launch_without_an_answer_is_found_again() {
     let mut r = rig().await;
     r.t3.lose_launch_reply.store(true, Ordering::SeqCst);
-    let (status, lost) = r.post("/v1/agents", work("r1")).await;
+    let (status, lost) = r.post("/v1/threads/start", work("r1")).await;
     assert_eq!((status, &lost["code"]), (504, &json!(UNKNOWN)));
     r.t3.lose_launch_reply.store(false, Ordering::SeqCst);
     r.restart();
-    let (status, found) = r.post("/v1/agents", work("r1")).await;
+    let (status, found) = r.post("/v1/threads/start", work("r1")).await;
     assert_eq!(status, 201, "{found}");
     assert_eq!((r.t3.launch_calls(), r.t3.distinct_threads()), (1, 1));
 }
@@ -183,10 +194,10 @@ async fn a_launch_without_an_answer_is_found_again() {
 async fn an_unknown_launch_waits_for_t3() {
     let r = rig().await;
     r.t3.lose_launch_reply.store(true, Ordering::SeqCst);
-    r.post("/v1/agents", work("r1")).await;
+    r.post("/v1/threads/start", work("r1")).await;
     r.t3.lose_launch_reply.store(false, Ordering::SeqCst);
     r.t3.list_down.store(true, Ordering::SeqCst);
-    let (status, said) = r.post("/v1/agents", work("r1")).await;
+    let (status, said) = r.post("/v1/threads/start", work("r1")).await;
     assert_eq!((status, &said["code"]), (504, &json!(UNKNOWN)));
     assert_eq!(r.t3.launch_calls(), 1);
 }
@@ -194,9 +205,9 @@ async fn an_unknown_launch_waits_for_t3() {
 #[tokio::test]
 async fn a_device_that_hangs_up_still_gets_its_thread() {
     let r = rig().await;
-    let asked = r.post("/v1/agents", work("r1"));
+    let asked = r.post("/v1/threads/start", work("r1"));
     let _ = timeout(Duration::from_millis(1), asked).await;
-    let (status, _) = r.post("/v1/agents", work("r1")).await;
+    let (status, _) = r.post("/v1/threads/start", work("r1")).await;
     assert_eq!((status, r.t3.launch_calls()), (201, 1));
 }
 
@@ -212,9 +223,9 @@ async fn t3s_refusal_is_final_and_a_t3_that_is_away_is_not() {
     };
     fails("model_unavailable");
     let refused = (409, json!({"error": "No such model.", "code": "refused"}));
-    assert_eq!(r.post("/v1/agents", work("r1")).await, refused);
+    assert_eq!(r.post("/v1/threads/start", work("r1")).await, refused);
     r.t3.failing_tools.lock().unwrap().clear();
-    assert_eq!(r.post("/v1/agents", work("r1")).await, refused);
+    assert_eq!(r.post("/v1/threads/start", work("r1")).await, refused);
     assert_eq!(r.t3.launch_calls(), 0);
 
     let mut away = work("r2");
@@ -224,10 +235,10 @@ async fn t3s_refusal_is_final_and_a_t3_that_is_away_is_not() {
         r.t3.links.lock().unwrap().insert("env-mini".into(), link);
     };
     set("unreachable");
-    let (status, said) = r.post("/v1/agents", away.clone()).await;
+    let (status, said) = r.post("/v1/threads/start", away.clone()).await;
     assert_eq!((status, &said["code"]), (503, &json!(NOT_STARTED)));
     set("reachable");
-    let (status, started) = r.post("/v1/agents", away).await;
+    let (status, started) = r.post("/v1/threads/start", away).await;
     assert_eq!(status, 201, "{started}");
     assert_eq!(started["agent"]["t3"]["host"], "demo-mm");
     assert_eq!(r.linked.launch_calls(), 1);
@@ -244,7 +255,7 @@ async fn a_message_follows_a_thread_t3_moved() {
         json!({"status": "running", "title": "Docs"}),
     );
     let body = json!({"text": "Go on", "requestId": "m1"});
-    let (status, sent) = r.post("/v1/agents/t1/messages", body).await;
+    let (status, sent) = r.post("/v1/threads/t1/messages", body).await;
     assert_eq!((status, &sent["agent"]["id"]), (200, &json!("t2")));
     let sends = r.linked.sends.lock().unwrap().clone();
     assert_eq!((sends.len(), &sends[0].1["threadId"]), (1, &json!("t2")));
@@ -259,7 +270,7 @@ async fn a_message_takes_its_attachments_once() {
     let body = json!({"text": "Look", "requestId": "m1", "attachments": [
         {"id": id, "name": "a.png", "mimeType": "image/png", "sizeBytes": 3, "type": "image"}]});
     for _ in 0..2 {
-        assert_eq!(r.post("/v1/agents/t1/messages", body.clone()).await.0, 200);
+        assert_eq!(r.post("/v1/threads/t1/messages", body.clone()).await.0, 200);
     }
     let sends = r.t3.sends.lock().unwrap().clone();
     assert_eq!(sends.len(), 1);
@@ -268,7 +279,9 @@ async fn a_message_takes_its_attachments_once() {
 
     // Another thread's reference is not used.
     thread(&r.t3, "t2", json!({"status": "idle"}));
-    assert_eq!(r.post("/v1/agents/t2/messages", body).await.0, 200);
+    let mut other = body;
+    other["requestId"] = "m2".into();
+    assert_eq!(r.post("/v1/threads/t2/messages", other).await.0, 200);
     let sends = r.t3.sends.lock().unwrap().clone();
     assert_eq!((sends.len(), sends[1].0.as_str()), (2, "t3_thread_send"));
     let text = sends[1].1["message"].as_str().unwrap();
@@ -280,9 +293,9 @@ async fn an_ended_thread_is_not_stopped_and_an_unknown_one_is_not_found() {
     let r = rig().await;
     thread(&r.t3, "t1", json!({"status": "completed"}));
     let stop = json!({"requestId": "s1"});
-    assert_eq!(r.post("/v1/agents/t1/stop", stop.clone()).await.0, 200);
+    assert_eq!(r.post("/v1/threads/t1/stop", stop.clone()).await.0, 200);
     assert!(r.t3.interrupts.lock().unwrap().is_empty());
-    let (status, said) = r.post("/v1/agents/nope/stop", stop).await;
+    let (status, said) = r.post("/v1/threads/nope/stop", stop).await;
     assert_eq!((status, &said["code"]), (404, &json!("not_found")));
 }
 
@@ -293,10 +306,10 @@ async fn only_the_owners_devices_and_dev_hosts_may_ask() {
     let machine = crate::auth::machine_token(KEY, "demo-web").unwrap();
     for token in ["", "x", &stranger, &machine] {
         for path in [
-            "/v1/agents",
-            "/v1/agents/t1/messages",
-            "/v1/agents/t1/stop",
-            "/v1/questions/q/answer",
+            "/v1/threads/start",
+            "/v1/threads/t1/messages",
+            "/v1/threads/t1/stop",
+            "/v1/threads/t1/questions/q/answer",
         ] {
             let (status, _) = post_as(&r.router, token, path, work("r1")).await;
             assert!(matches!(status, 401 | 403), "{path}: {status}");
@@ -322,4 +335,100 @@ fn the_files_are_the_users_own() {
         std::fs::read_dir(dir.path().join("kept")).unwrap().count(),
         1
     );
+}
+
+/// The real wire, against a real T3 with a replica that refuses every read
+/// and write (opt-in; it starts one small thread and stops it):
+///
+/// ```sh
+/// LIVE_T3_URL=http://127.0.0.1:3773 LIVE_T3_TOKEN_FILE=… LIVE_T3_HOST=demo-server \
+/// LIVE_T3_CONFIG=/etc/prism/config.json \
+///   cargo test -p prism-worker --lib device_api::tests::real_t3 -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "needs a real T3"]
+async fn real_t3_starts_messages_and_stops_a_thread_without_the_replica() {
+    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
+    let host = env("LIVE_T3_HOST");
+    let token = std::fs::read_to_string(env("LIVE_T3_TOKEN_FILE")).unwrap();
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let client = PrismClient::open_or_create(dir.path().display().to_string(), None);
+    let client = Arc::new(client.await.unwrap());
+    client.refuse_storage().await.unwrap();
+    // The test's own device, and nothing else of the machine's config.
+    let cfg = std::fs::read_to_string(env("LIVE_T3_CONFIG")).unwrap();
+    let mut cfg: Value = serde_json::from_str(&cfg).unwrap();
+    cfg["devices"] = json!({"demo-pixel": {"key": "k"}});
+    let router = || {
+        let local = crate::host::HostT3 {
+            origin: env("LIVE_T3_URL"),
+            mcp_token: Some(token.trim().into()),
+            ..Default::default()
+        };
+        crate::http::router(
+            AppState::new(Arc::clone(&client), Some(KEY.to_vec()))
+                .with_node(&host)
+                .with_config(Arc::new(Config::parse(&cfg.to_string()).unwrap()))
+                .with_data_dir(data.path().into())
+                .with_local_t3(&host, local),
+        )
+    };
+    let device = device_upload_token(KEY, "demo-pixel").unwrap();
+    let run = chrono::Utc::now().timestamp();
+    let ask = async |what: &str, path: &str, body: Value| {
+        let began = std::time::Instant::now();
+        let (status, said) = post_as(&router(), &device, path, body).await;
+        eprintln!(
+            "{what}: {status} in {:?} {}",
+            began.elapsed(),
+            said["error"]
+        );
+        (status, said)
+    };
+    let work = json!({"task": "do", "target": host, "projectId": "",
+        "request": "This is a test of Prism's direct requests. Change nothing. Run `sleep 60`, then say done.",
+        "requestId": format!("live-{run}")});
+    let (status, first) = ask("start", "/v1/threads/start", work.clone()).await;
+    assert_eq!(status, 201, "{first}");
+    let id = first["agent"]["id"].as_str().unwrap().to_string();
+    eprintln!("thread {id}");
+    // Every call here is a host that just restarted. This one also lost its answer.
+    for file in std::fs::read_dir(data.path().join(DIR)).unwrap().flatten() {
+        let mut entry = read_entry(&file.path()).unwrap().unwrap();
+        entry.agent = None;
+        write_entry(&file.path(), &entry).unwrap();
+    }
+    let (_, again) = ask("start again", "/v1/threads/start", work).await;
+    assert_eq!(again["agent"]["id"], *id, "the same thread");
+    let message = json!({"text": "Say done now.", "requestId": format!("live-m-{run}")});
+    let path = format!("/v1/threads/{id}/messages");
+    for what in ["message", "message again"] {
+        assert_eq!(ask(what, &path, message.clone()).await.0, 200);
+    }
+    let live = |id: String| {
+        let request = Request::get("/v1/threads/live")
+            .header("authorization", format!("Bearer {device}"))
+            .body(Body::empty())
+            .unwrap();
+        let router = router();
+        async move {
+            let answer = router.oneshot(request).await.unwrap();
+            let bytes = answer.into_body().collect().await.unwrap().to_bytes();
+            let live: Value = serde_json::from_slice(&bytes).unwrap();
+            live["threads"].to_string().contains(&id)
+        }
+    };
+    assert!(live(id.clone()).await, "it runs, live");
+    let stop = json!({"requestId": format!("live-s-{run}")});
+    assert_eq!(
+        ask("stop", &format!("/v1/threads/{id}/stop"), stop).await.0,
+        200
+    );
+    for _ in 0..20 {
+        if !live(id.clone()).await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!("it still runs");
 }

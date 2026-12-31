@@ -283,7 +283,7 @@ pub(crate) struct StartBody {
     model: Option<Value>,
 }
 
-/// `POST /v1/agents`: starts a thread in T3 and answers with its agent.
+/// `POST /v1/threads/start`: starts a thread in T3 and answers with its agent.
 pub(crate) async fn start_agent(
     State(state): State<AppState>,
     device: Option<Extension<DeviceIdentity>>,
@@ -580,7 +580,7 @@ pub(crate) struct MessageBody {
     attachments: Vec<MessageAttachment>,
 }
 
-/// `POST /v1/agents/{id}/messages`: the owner's message into a thread.
+/// `POST /v1/threads/{id}/messages`: the owner's message into a thread.
 pub(crate) async fn send_message(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -717,7 +717,7 @@ pub(crate) struct StopBody {
     request_id: String,
 }
 
-/// `POST /v1/agents/{id}/stop`: stops the thread's run, if it has one.
+/// `POST /v1/threads/{id}/stop`: stops the thread's run, if it has one.
 pub(crate) async fn stop_agent(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -757,15 +757,13 @@ async fn stop(state: &AppState, by: &str, id: &str, request_id: &str) -> Answer 
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct AnswerBody {
     answers: Value,
-    /// The thread that asks. Without it the replica has to know.
-    thread_id: String,
 }
 
-/// `POST /v1/questions/{id}/answer`: the owner's answers to a thread's
+/// `POST /v1/threads/{id}/questions/{question}/answer`: the owner's answers to a thread's
 /// question.
 pub(crate) async fn answer_question(
     State(state): State<AppState>,
-    UrlPath(id): UrlPath<String>,
+    UrlPath((thread, question)): UrlPath<(String, String)>,
     device: Option<Extension<DeviceIdentity>>,
     machine: Option<Extension<MachineIdentity>>,
     Json(body): Json<AnswerBody>,
@@ -773,22 +771,17 @@ pub(crate) async fn answer_question(
     if let Err(failure) = caller(device, machine) {
         return failure.into_response();
     }
-    detached(async move { answer(&state, &id, body).await }).await
+    detached(async move { answer(&state, &thread, &question, body).await }).await
 }
 
-async fn answer(state: &AppState, id: &str, body: AnswerBody) -> Answer {
+async fn answer(state: &AppState, thread: &str, id: &str, body: AnswerBody) -> Answer {
     let input: Map<String, Value> = match body.answers {
         Value::Object(answers) if !answers.is_empty() => answers,
         Value::Object(_) | Value::Null => return Err(Failure::invalid("answers is required.")),
         _ => return Err(Failure::invalid(BAD_ANSWERS)),
     };
     let row = stored(state.client.get_open_question(id)).await.flatten();
-    let thread_id = match &row {
-        _ if !body.thread_id.is_empty() => body.thread_id,
-        Some(row) => row.thread_id.clone(),
-        None => return Err(Failure::not_found("Not found.")),
-    };
-    let thread = thread_now(state, &thread_id).await?;
+    let thread = thread_now(state, thread).await?;
     let (client, via) = (&thread.route.client, &thread.route.via);
     let done = crate::questions::answer_in_t3(
         &thread.hub,

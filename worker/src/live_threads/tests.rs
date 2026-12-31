@@ -150,7 +150,7 @@ async fn a_threads_steps_come_from_t3() {
     ]);
     let read = json!({"thread": {"status": "completed"}, "items": items});
     mini.reads.lock().unwrap().insert("t2".into(), read);
-    let (status, body) = get(&state, "/v1/agents/t2/activity").await;
+    let (status, body) = get(&state, "/v1/threads/t2/activity").await;
     assert_eq!(
         (status, &body["status"]),
         (200, &json!("completed")),
@@ -163,5 +163,5 @@ async fn a_threads_steps_come_from_t3() {
         .map(|i| &i["text"])
         .collect();
     assert_eq!(texts, ["Fix the build", "Done"]);
-    assert_eq!(get(&state, "/v1/agents/nope/activity").await.0, 404);
+    assert_eq!(get(&state, "/v1/threads/nope/activity").await.0, 404);
 }

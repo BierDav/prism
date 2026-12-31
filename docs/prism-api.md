@@ -73,17 +73,20 @@ e-reader from its config. The token goes only to `https://*.netbird.cloud`,
 loopback and NetBird addresses.
 
 These routes exist on the hosts (`worker/src/device_api.rs`,
-`worker/src/live_threads.rs`) with the same bodies as on the device. They take
-a configured device's token or a dev host's machine token:
+`worker/src/live_threads.rs`). They take a configured device's token or a dev
+host's machine token:
 
 | Route | What the host does |
 | --- | --- |
-| `POST /v1/agents` | Starts the thread in T3 and answers with its agent |
-| `POST /v1/agents/{id}/messages` | Sends the message, to where the thread is now |
-| `POST /v1/agents/{id}/stop` | Stops the thread's run, if it has one |
-| `POST /v1/questions/{id}/answer` | Answers T3. The body names the `threadId` that asks |
-| `GET /v1/agents/{id}/activity` | The thread's status and steps, read from T3 now |
+| `POST /v1/threads/start` | Starts the thread in T3 and answers with its agent |
+| `POST /v1/threads/{id}/messages` | Sends the message, to where the thread is now |
+| `POST /v1/threads/{id}/stop` | Stops the thread's run, if it has one |
+| `POST /v1/threads/{id}/questions/{question}/answer` | Answers the thread's question |
+| `GET /v1/threads/{id}/activity` | The thread's status and steps, read from T3 now |
 | `GET /v1/threads/live?since=&wait=` | What T3 runs now, below |
+
+The bodies are the device's own (`POST /v1/agents` and so on, below). All paths
+are under `/v1/threads/`, which the hosts' HTTPS listeners pass to the phone.
 
 An error's `code` says whether the request may be sent again:
 
