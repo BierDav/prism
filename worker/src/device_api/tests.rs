@@ -318,6 +318,46 @@ async fn only_the_owners_devices_and_dev_hosts_may_ask() {
     assert_eq!(r.t3.launch_calls(), 0);
 }
 
+/// The owner's default model and the projects count also while the replica
+/// is stuck. Without them only `auto` waits: a launch must not guess.
+#[tokio::test]
+async fn a_stuck_replica_leaves_the_choices_it_last_had() {
+    let mut r = rig().await;
+    let model = json!({"instanceId": "codex", "model": "demo-model"});
+    let setting = model.to_string();
+    let set = r.client.set_setting(agents::MODEL_SETTING, &setting, NOW);
+    set.await.unwrap();
+    choices(&r.state).await;
+    r.client.refuse_storage().await.unwrap();
+    r.restart();
+    assert_eq!(r.post("/v1/threads/start", work("r1")).await.0, 201);
+    let launched = r.t3.launches.lock().unwrap()[0].clone();
+    assert_eq!(launched["modelSelection"], model, "{launched}");
+
+    std::fs::remove_file(r.state.data_dir.join(PROJECTS_FILE)).unwrap();
+    let mut auto = work("r2");
+    auto["projectId"] = AUTO_CHOICE.into();
+    let (status, body) = r.post("/v1/threads/start", auto).await;
+    assert_eq!((status, &body["code"]), (503, &json!("not_started")));
+    assert_eq!(r.t3.launch_calls(), 1);
+}
+
+/// Nothing starts that a repeat couldn't find again, and another host may
+/// take the request.
+#[tokio::test]
+async fn a_host_that_cannot_write_starts_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = rig().await;
+    let dir = r.state.data_dir.join(DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mode = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
+    mode(0o500).unwrap();
+    let (status, body) = r.post("/v1/threads/start", work("r1")).await;
+    mode(0o700).unwrap();
+    assert_eq!((status, &body["code"]), (503, &json!("not_started")));
+    assert_eq!(r.t3.launch_calls(), 0);
+}
+
 #[test]
 fn the_files_are_the_users_own() {
     use std::os::unix::fs::PermissionsExt;

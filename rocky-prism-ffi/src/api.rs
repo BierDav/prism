@@ -291,7 +291,7 @@ fn show_live(agent: &mut Value, live: &Live) {
 }
 
 /// `id` as one segment of a path.
-fn segment(id: &str) -> String {
+pub(crate) fn segment(id: &str) -> String {
     id.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
@@ -1173,13 +1173,18 @@ impl Api {
             Err(_) if self.link.is_some() => Vec::new(),
             agents => agents?.iter().map(|a| self.agent_view(a)).collect(),
         };
-        // Those the replica hasn't heard of yet.
-        let mut started = self.link.as_ref().map(|l| l.started()).unwrap_or_default();
-        started.retain(|s| !views.iter().any(|v| v["id"] == s["id"]));
-        if !started.is_empty() {
-            views.extend(started);
-            views.sort_by_key(|v| std::cmp::Reverse(v["createdAt"].as_i64()));
+        // Those the replica hasn't heard of yet. One that T3 moved is listed
+        // under its new ID.
+        for agent in self.link.as_ref().map(|l| l.started()).unwrap_or_default() {
+            let id = agent["id"].as_str().unwrap_or_default();
+            if views.iter().any(|v| v["id"] == id)
+                || matches!(self.client.get_agent(id).await, Ok(Some(_)))
+            {
+                continue;
+            }
+            views.push(agent);
         }
+        views.sort_by_key(|v| std::cmp::Reverse(v["createdAt"].as_i64()));
         let mut out = Vec::new();
         for mut v in views {
             let at = |key: &str| v[key].as_i64().unwrap_or_default();

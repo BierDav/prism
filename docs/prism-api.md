@@ -101,10 +101,15 @@ final answer. While no host can take it, or the answer is out, the call answers
 `202` with `"pending": true` and a `detail`, and the device tries again by
 itself, up to once a minute. The same `requestId` again gives that request's
 answer, for six days. A request no host took in six days ends as `expired`.
+The file names the host before the request goes out, so a request the app's
+end cut off goes to the same host again. A host whose replica is stuck
+(`/v1/health` says `ok: false`) takes requests too, after the others.
 
 The host keeps a launch in `<data>/device-requests/` before T3 gets it, and
 writes the agent to Rocky once the replica takes it. For when the replica
-refuses reads it also keeps the paired T3 sessions, in `<data>/t3-sessions.json`.
+refuses reads it also keeps the paired T3 sessions, the projects and the
+default model, in `<data>/t3-sessions.json`, `projects.json` and
+`default-model.json`.
 
 ### Live threads
 

@@ -165,3 +165,15 @@ async fn a_threads_steps_come_from_t3() {
     assert_eq!(texts, ["Fix the build", "Done"]);
     assert_eq!(get(&state, "/v1/threads/nope/activity").await.0, 404);
 }
+
+/// T3 lists at most 100 threads a page: one on the second page runs too.
+#[tokio::test]
+async fn a_long_list_is_read_to_its_end() {
+    let (state, own, _, _dir) = rig().await;
+    *own.listed.lock().unwrap() = (0..130)
+        .map(|n| listed(&format!("t{n}"), "running"))
+        .collect();
+    let now = live(&state, "").await;
+    assert!(now.threads.iter().any(|t| t.thread_id == "t129"));
+    assert_eq!(now.threads.len(), 130);
+}

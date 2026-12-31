@@ -107,7 +107,7 @@ async fn ask(
     let list = |statuses: &[&str], limit: usize| json!({"allProjects": true, "statuses": statuses, "includeSubagents": true, "limit": limit});
     let (running, ended) = (list(&ACTIVE_STATUSES, 100), list(&ENDED_STATUSES, ENDED));
     let ((running, mut unanswered), (ended, _)) = tokio::join!(
-        reach.ask_all("t3_thread_list", &running),
+        reach.list_all(&running),
         reach.ask_all("t3_thread_list", &ended),
     );
     let sources: Vec<SourceThreads> = running
@@ -299,10 +299,22 @@ pub(crate) async fn get_activity(
     if !crate::agent_status::valid_thread_id(&id) {
         return error(StatusCode::BAD_REQUEST, "That is no thread ID.", "invalid");
     }
-    let id = thread_reach::current_id(&state, id).await;
-    let agent = timeout(STORAGE_WAIT, state.client.get_agent(&id)).await;
+    // The device waits 8 s: a stuck replica costs 2 s of them, once.
+    let (agent, reach) = tokio::join!(
+        timeout(STORAGE_WAIT, state.client.get_agent(&id)),
+        Reach::of(&state)
+    );
+    let stuck = !matches!(agent, Ok(Ok(_)));
     let agent = agent.ok().and_then(Result::ok).flatten();
-    let raw = match thread_reach::read(&state, &id, agents::activity_args(&id)).await {
+    // T3 may have moved the thread.
+    let id = agent.as_ref().map_or(id, |a| a.thread_id.clone());
+    let args = agents::activity_args(&id);
+    let read = if stuck {
+        reach.find(&args).await
+    } else {
+        thread_reach::read_through(&state, &reach, &id, args).await
+    };
+    let raw = match read {
         Ok((_, raw)) => raw,
         Err(why) => return why.into_response(),
     };

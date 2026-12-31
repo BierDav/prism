@@ -11,14 +11,16 @@
 //! **Live.** While the replica is open, [`HostLink::follow`] has a host tell it
 //! what T3 runs now (`worker/src/live_threads.rs`) and each change of it.
 //!
-//! **One host.** A host that may have acted on a request without saying so
-//! keeps it: only that host can tell a repeat from a new request.
+//! **One host.** The file names the host before the request goes to it, and
+//! until that host says that it did nothing. So one that may have acted keeps
+//! the request, also when the app stops meanwhile: only that host can tell a
+//! repeat from a new request.
 
 use crate::{ApiResponse, ReplicaError, now_unix};
 use prism_worker::live_threads::Live;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -55,6 +57,8 @@ struct Queued {
     at: i64,
     /// The host that may have acted on it.
     host: String,
+    /// It went through the replica instead, and never goes to a host.
+    in_replica: bool,
     /// The final answer: its status and body.
     answer: Option<(i32, String)>,
 }
@@ -80,6 +84,9 @@ pub(crate) struct HostLink {
     live: watch::Sender<Option<(Instant, Arc<Live>)>>,
     /// Counts the changes of `live`.
     changed: watch::Sender<u64>,
+    /// The questions answered here, as their paths name them: a host's
+    /// snapshot may still have them for some seconds.
+    answered: Mutex<HashSet<String>>,
     /// No host answers, or none knows: nobody waits for a first snapshot.
     blind: watch::Sender<bool>,
 }
@@ -125,6 +132,7 @@ impl HostLink {
             trying: Mutex::default(),
             live: watch::channel(None).0,
             changed: watch::channel(0).0,
+            answered: Mutex::default(),
             blind: watch::channel(false).0,
         })
     }
@@ -170,8 +178,15 @@ impl HostLink {
             Ok(Ok(sent)) => sent.clone().unwrap_or_else(waits),
             _ => waits(),
         };
-        if sent == Sent::NotTaken {
-            self.forget(&key);
+        if sent == Sent::NotTaken
+            && let Some(mut queued) = self.read(&key)
+        {
+            // The caller gives it to the replica: no host gets it as well,
+            // not even one that takes such requests by the next repeat.
+            queued.in_replica = true;
+            if let Err(err) = self.write(&key, &queued) {
+                return Sent::Waits(format!("This device can't keep the request: {err}"));
+            }
         }
         sent
     }
@@ -207,14 +222,22 @@ impl HostLink {
         if let Some((status, body)) = queued.answer {
             return Sent::Answer(ApiResponse { status, body });
         }
-        let hosts = if queued.host.is_empty() {
-            self.ready().await
-        } else {
+        if queued.in_replica {
+            return Sent::NotTaken;
+        }
+        let pinned = !queued.host.is_empty();
+        let hosts = if pinned {
             vec![queued.host.clone()]
+        } else {
+            self.ready().await
         };
         let mut why = "No Prism host is reachable; the request waits for one.".to_string();
         let mut not_taken = !hosts.is_empty();
         for host in hosts {
+            queued.host.clone_from(&host);
+            if let Err(err) = self.write(key, &queued) {
+                return Sent::Waits(format!("This device can't keep the request: {err}"));
+            }
             let post = self
                 .http
                 .post(format!("{host}{}", queued.path))
@@ -252,8 +275,6 @@ impl HostLink {
                 }
                 (408 | 429 | 500.., _) => {
                     // It may have acted: only this host is asked again.
-                    queued.host = host;
-                    let _ = self.write(key, &queued);
                     return Sent::Waits(if message.is_empty() {
                         "Prism hasn't confirmed it yet; it is asked again.".into()
                     } else {
@@ -265,34 +286,78 @@ impl HostLink {
                     queued.answer = Some((status, body.clone()));
                     // Unkept, the next ask gets it from the host again.
                     let _ = self.write(key, &queued);
+                    if matches!(status, 200..300 | 404) {
+                        self.close_question(&queued.path);
+                    }
                     return Sent::Answer(ApiResponse { status, body });
                 }
             }
         }
-        // One that may have acted is never given to anyone else.
-        if not_taken && queued.host.is_empty() {
+        // One that may have acted before is never given to anyone else.
+        if pinned {
+            return Sent::Waits(why);
+        }
+        queued.host.clear();
+        let _ = self.write(key, &queued);
+        if not_taken {
             return Sent::NotTaken;
         }
         Sent::Waits(why)
     }
 
-    /// The hosts that answer, in order of preference.
+    /// The question `path` answered is closed: it leaves the screens now.
+    fn close_question(&self, path: &str) {
+        let Some((_, question)) = path.split_once("/questions/") else {
+            return;
+        };
+        let question = question.trim_end_matches("/answer").to_string();
+        self.answered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(question);
+        let shown = self.live.send_if_modified(|live| {
+            let Some((_, live)) = live else {
+                return false;
+            };
+            let open = self.open(Live::clone(live));
+            let fewer = open.questions.len() < live.questions.len();
+            *live = Arc::new(open);
+            fewer
+        });
+        if shown {
+            self.changed.send_modify(|n| *n += 1);
+        }
+    }
+
+    /// `live` without the questions answered here.
+    fn open(&self, mut live: Live) -> Live {
+        let answered = self.answered.lock().unwrap_or_else(PoisonError::into_inner);
+        live.questions
+            .retain(|q| !answered.contains(&crate::api::segment(&q.question_id)));
+        live
+    }
+
+    /// The hosts that answer, in order of preference. One whose replica is
+    /// stuck says `ok: false`, and still reaches T3: it comes after the others.
     async fn ready(&self) -> Vec<String> {
         let probes = self.hosts.iter().map(|host| {
             let probe = self.http.get(format!("{host}/v1/health")).timeout(PROBE);
             tokio::spawn(async move {
                 let answer = probe.send().await.ok()?.text().await.ok()?;
                 let answer: Value = serde_json::from_str(&answer).ok()?;
-                (answer["ok"] == true).then_some(())
+                answer["ok"].as_bool()
             })
         });
         let probes: Vec<_> = probes.collect();
-        let mut ready = Vec::new();
+        let (mut ready, mut stuck) = (Vec::new(), Vec::new());
         for (host, probe) in self.hosts.iter().zip(probes) {
-            if let Ok(Some(())) = probe.await {
-                ready.push(host.clone());
+            match probe.await {
+                Ok(Some(true)) => ready.push(host.clone()),
+                Ok(Some(false)) => stuck.push(host.clone()),
+                _ => {}
             }
         }
+        ready.append(&mut stuck);
         ready
     }
 
@@ -315,6 +380,11 @@ impl HostLink {
             };
             let old = now - queued.at > KEEP_SECS;
             match queued.answer {
+                _ if queued.in_replica => {
+                    if now - queued.at > 2 * KEEP_SECS {
+                        self.forget(key);
+                    }
+                }
                 Some(_) if now - queued.at > 2 * KEEP_SECS => self.forget(key),
                 Some(_) => {}
                 None if old => {
@@ -357,8 +427,9 @@ impl HostLink {
                         let last = self.live.borrow();
                         last.as_ref().map(|(_, l)| &l.revision) != Some(&live.revision)
                     };
-                    self.live
-                        .send_replace(Some((Instant::now(), Arc::new(live))));
+                    self.live.send_modify(|shown| {
+                        *shown = Some((Instant::now(), Arc::new(self.open(live))));
+                    });
                     self.blind.send_replace(false);
                     if new {
                         self.changed.send_modify(|n| *n += 1);

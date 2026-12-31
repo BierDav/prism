@@ -22,11 +22,11 @@ use crate::admin::error;
 use crate::agents::{self, agent_view};
 use crate::authorize::{DeviceIdentity, MachineIdentity};
 use crate::http::AppState;
-use crate::magic::DEFAULT_PROJECT;
+use crate::magic::{AUTO_CHOICE, DEFAULT_PROJECT};
 use crate::push::Pusher;
 use crate::questions::{BAD_ANSWERS, NotAnswered};
 use crate::t3::{LaunchError, T3Error, T3Hub, THREAD_NOT_FOUND};
-use crate::thread_reach::{self, Reach, STORAGE_WAIT, ThreadRoute, Unreached};
+use crate::thread_reach::{self, Reach, STORAGE_WAIT, ThreadRoute, Unreached, kept};
 use axum::{
     Extension, Json,
     extract::{Path as UrlPath, State},
@@ -34,7 +34,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use rocky_prism::{
-    AgentRequestRow, AgentRow, LaunchRecord, MessageAttachment, agent_request_key, sha256_hex,
+    AgentRequestRow, AgentRow, LaunchRecord, MessageAttachment, ProjectRow, agent_request_key,
+    sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -48,6 +49,9 @@ use tokio::time::timeout;
 
 /// The requests' files, in the process's data directory.
 const DIR: &str = "device-requests";
+/// What a launch takes from the replica, as it was last read there.
+const PROJECTS_FILE: &str = "projects.json";
+const MODEL_FILE: &str = "default-model.json";
 /// How long a request's file stays: as long as a device may repeat it.
 const KEEP_SECS: i64 = 7 * 24 * 60 * 60;
 /// How often agents the replica didn't take yet are written again.
@@ -154,6 +158,11 @@ fn read_entry(file: &Path) -> Result<Option<Entry>, Failure> {
 fn write_entry(file: &Path, entry: &Entry) -> Result<(), Failure> {
     let text = serde_json::to_string(entry).map_err(|err| Failure::storage(&err))?;
     write_private(file, &text).map_err(|err| Failure::storage(&err))
+}
+
+/// [`write_entry`] before T3 gets the request: when it fails, nothing was done.
+fn write_first(file: &Path, entry: &Entry) -> Result<(), Failure> {
+    write_entry(file, entry).map_err(|Failure(_, message, _)| Failure::not_started(message))
 }
 
 /// An answer that isn't the thing asked for.
@@ -360,7 +369,7 @@ async fn start(state: &AppState, by: String, body: StartBody) -> Answer {
                 Err(err) => return Err(Failure::not_started(err.to_string())),
             };
             entry.launch = Some(launch.clone());
-            write_entry(&file, &entry)?;
+            write_first(&file, &entry)?;
             launch
         }
     };
@@ -383,8 +392,18 @@ async fn start(state: &AppState, by: String, body: StartBody) -> Answer {
     }
 }
 
-/// Where the request runs and what T3 gets, from what the replica says of
-/// the projects and the default model when it answers.
+/// The projects and the setting of the default model, as the replica has
+/// them or last had them.
+async fn choices(state: &AppState) -> (Option<Vec<ProjectRow>>, String) {
+    let client = &state.client;
+    let (projects, model) = tokio::join!(
+        kept(state, PROJECTS_FILE, client.list_projects()),
+        kept(state, MODEL_FILE, client.get_setting(agents::MODEL_SETTING)),
+    );
+    (projects, model.flatten().unwrap_or_default())
+}
+
+/// Where the request runs and what T3 gets.
 async fn plan(
     state: &AppState,
     hub: &T3Hub,
@@ -392,11 +411,18 @@ async fn plan(
     now: i64,
 ) -> Result<LaunchRecord, LaunchError> {
     let client = &state.client;
-    let catalog = stored(client.list_projects()).await.unwrap_or_default();
-    let model = timeout(STORAGE_WAIT, agents::request_model(client, request))
-        .await
-        .ok()
-        .flatten();
+    let (projects, default_model) = choices(state).await;
+    if projects.is_none() && request.project_id == AUTO_CHOICE {
+        return Err(LaunchError::Pending(
+            "This Prism host doesn't know the projects yet.".into(),
+        ));
+    }
+    let catalog = projects.unwrap_or_default();
+    let model = agents::chosen_model(if request.model_json.is_empty() {
+        &default_model
+    } else {
+        &request.model_json
+    });
     let (placed, _) = agents::place(
         client,
         &state.cfg,
@@ -509,6 +535,8 @@ async fn save_agents(state: &AppState) {
 
 /// Writes started agents to the replica until it takes them.
 pub async fn keep_saving(state: AppState) {
+    // Kept from the start, for a replica that gets stuck before the first launch.
+    choices(&state).await;
     loop {
         save_agents(&state).await;
         tokio::time::sleep(SAVE_EVERY).await;
@@ -673,7 +701,7 @@ async fn send_attached(
         return Ok(false);
     };
     entry.sending = true;
-    write_entry(&file, &entry)?;
+    write_first(&file, &entry)?;
     let sent = thread
         .hub
         .call(

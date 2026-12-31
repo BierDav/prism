@@ -29,10 +29,9 @@ use axum::{
 use futures_util::future::join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use rocky_prism::{PrismError, T3SessionRow};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -75,37 +74,34 @@ const SESSIONS_FILE: &str = "t3-sessions.json";
 /// The paired T3 sessions, as the replica has them, or as they were kept here
 /// when it doesn't answer.
 pub(crate) async fn paired_sessions(state: &AppState) -> Vec<T3SessionRow> {
-    let kept = state.data_dir.join(SESSIONS_FILE);
-    let why = match timeout(STORAGE_WAIT, state.client.list_t3_sessions()).await {
-        Ok(Ok(rows)) => {
-            keep_sessions(&kept, &rows);
-            return rows;
+    kept(state, SESSIONS_FILE, state.client.list_t3_sessions())
+        .await
+        .unwrap_or_default()
+}
+
+/// What `read` has from the replica, or its last answer, kept in `file` of
+/// the data directory, when the replica doesn't answer. None without both.
+pub(crate) async fn kept<T: Serialize + DeserializeOwned + PartialEq>(
+    state: &AppState,
+    file: &str,
+    read: impl Future<Output = Result<T, PrismError>>,
+) -> Option<T> {
+    let path = state.data_dir.join(file);
+    let last = || -> Option<T> { serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok() };
+    let why = match timeout(STORAGE_WAIT, read).await {
+        Ok(Ok(now)) => {
+            if last().as_ref() != Some(&now)
+                && let Err(err) = crate::device_api::write_private(&path, &json!(now).to_string())
+            {
+                eprintln!("prism-worker: keeping {file} failed: {err}");
+            }
+            return Some(now);
         }
         Ok(Err(err)) => err.to_string(),
         Err(_) => "the replica didn't answer".into(),
     };
-    let rows = kept_sessions(&kept);
-    eprintln!(
-        "prism-worker: reaching T3 with the {} paired sessions kept here: {why}",
-        rows.len()
-    );
-    rows
-}
-
-fn keep_sessions(file: &Path, rows: &[T3SessionRow]) {
-    if kept_sessions(file) == rows {
-        return;
-    }
-    if let Err(err) = crate::device_api::write_private(file, &json!(rows).to_string()) {
-        eprintln!("prism-worker: keeping the paired T3 sessions failed: {err}");
-    }
-}
-
-fn kept_sessions(file: &Path) -> Vec<T3SessionRow> {
-    std::fs::read_to_string(file)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    eprintln!("prism-worker: using {file} as it was kept here: {why}");
+    last()
 }
 
 /// Where a thread runs, and the T3 (and its link) Prism calls for it.
@@ -333,6 +329,39 @@ impl Reach {
     pub(crate) async fn ask_all(&self, tool: &str, args: &Value) -> (Vec<Answered>, Vec<String>) {
         let machines = self.machines().await;
         let answers = join_all(machines.iter().map(|m| self.ask(m, tool, args))).await;
+        Self::sorted(machines, answers)
+    }
+
+    /// [`Reach::ask_all`] for the threads `args` lists, every page of them.
+    pub(crate) async fn list_all(&self, args: &Value) -> (Vec<Answered>, Vec<String>) {
+        let machines = self.machines().await;
+        let answers = join_all(machines.iter().map(|m| self.list(m, args))).await;
+        Self::sorted(machines, answers)
+    }
+
+    /// The threads one machine's T3 lists, every page of them: half a list
+    /// is no answer. T3 cuts a page by size too.
+    async fn list(&self, machine: &Machine, args: &Value) -> Asked {
+        let mut args = args.clone();
+        let mut threads = Vec::new();
+        loop {
+            let Asked::Answer { client, via, value } =
+                self.ask(machine, "t3_thread_list", &args).await
+            else {
+                return Asked::Silent;
+            };
+            threads.extend(value["threads"].as_array().into_iter().flatten().cloned());
+            match value["nextCursor"].as_i64() {
+                Some(next) if Some(next) > args["cursor"].as_i64() => args["cursor"] = json!(next),
+                _ => {
+                    let value = json!({"threads": threads});
+                    return Asked::Answer { client, via, value };
+                }
+            }
+        }
+    }
+
+    fn sorted(machines: Vec<Machine>, answers: Vec<Asked>) -> (Vec<Answered>, Vec<String>) {
         let (mut answered, mut silent) = (Vec::new(), Vec::new());
         for (machine, answer) in machines.into_iter().zip(answers) {
             match answer {
@@ -349,7 +378,7 @@ impl Reach {
     }
 
     /// Reads the thread wherever it is: the first T3 that has it.
-    async fn find(&self, args: &Value) -> Result<(ThreadRoute, Value), Unreached> {
+    pub(crate) async fn find(&self, args: &Value) -> Result<(ThreadRoute, Value), Unreached> {
         let machines = self.machines().await;
         let mut asked: FuturesUnordered<_> = machines
             .iter()
@@ -468,8 +497,17 @@ pub(crate) async fn read(
     id: &str,
     args: Value,
 ) -> Result<(ThreadRoute, Value), Unreached> {
-    let reach = Reach::of(state).await;
-    if let Some(route) = recorded_route(state, &reach, id).await? {
+    read_through(state, &Reach::of(state).await, id, args).await
+}
+
+/// [`read`] with a [`Reach`] the caller has.
+pub(crate) async fn read_through(
+    state: &AppState,
+    reach: &Reach,
+    id: &str,
+    args: Value,
+) -> Result<(ThreadRoute, Value), Unreached> {
+    if let Some(route) = recorded_route(state, reach, id).await? {
         let machine = Machine {
             host: route.host.clone(),
             routes: vec![(route.client.clone(), route.via.clone())],
@@ -729,40 +767,30 @@ impl Reach {
     /// The machine's open threads; None when its T3 didn't answer. A copy
     /// left behind when a thread moved to another machine isn't one.
     async fn open_on(&self, machine: &Machine) -> Option<Vec<Open>> {
-        let mut args = json!({"allProjects": true, "settled": false, "snoozed": false,
-                              "includeSubagents": false, "limit": 100});
-        let mut out = Vec::new();
-        // T3 cuts a page by size too.
-        loop {
-            let Asked::Answer { client, via, value } =
-                self.ask(machine, "t3_thread_list", &args).await
-            else {
-                return None;
-            };
-            for t in value["threads"].as_array().into_iter().flatten() {
-                if !t["movedTo"].is_null() {
-                    continue;
-                }
-                out.push(Open {
-                    host: machine.host.clone(),
-                    client: client.clone(),
-                    via: via.clone(),
-                    state: if t["waitingForInput"] == true {
-                        "asks"
-                    } else if WORKING.contains(&t["status"].as_str().unwrap_or_default()) {
-                        "working"
-                    } else {
-                        "ended"
-                    },
-                    listed: t.clone(),
-                    said: None,
-                });
-            }
-            match value["nextCursor"].as_i64() {
-                Some(next) if Some(next) > args["cursor"].as_i64() => args["cursor"] = json!(next),
-                _ => return Some(out),
-            }
-        }
+        let args = json!({"allProjects": true, "settled": false, "snoozed": false,
+                          "includeSubagents": false, "limit": 100});
+        let Asked::Answer { client, via, value } = self.list(machine, &args).await else {
+            return None;
+        };
+        let listed = value["threads"].as_array().into_iter().flatten();
+        let here = listed.filter(|t| t["movedTo"].is_null());
+        Some(
+            here.map(|t| Open {
+                host: machine.host.clone(),
+                client: client.clone(),
+                via: via.clone(),
+                state: if t["waitingForInput"] == true {
+                    "asks"
+                } else if WORKING.contains(&t["status"].as_str().unwrap_or_default()) {
+                    "working"
+                } else {
+                    "ended"
+                },
+                listed: t.clone(),
+                said: None,
+            })
+            .collect(),
+        )
     }
 
     /// The start and end of what the thread last said.

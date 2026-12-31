@@ -27,7 +27,7 @@ const ACTIVITY_ITEMS: usize = 40;
 const ACTIVITY_TEXT: usize = 4000;
 const ACTIVITY_STEP_TEXT: usize = 300;
 /// The `settings` key the apps store the default launch model under.
-const MODEL_SETTING: &str = "model";
+pub(crate) const MODEL_SETTING: &str = "model";
 const LAUNCH_PROMPT_PREFIX: &str = "Prism, the owner's alert and operations app, started you.";
 
 pub(crate) fn is_terminal_status(status: &str) -> bool {
@@ -670,7 +670,12 @@ pub(crate) async fn request_model(
     } else {
         req.model_json.clone()
     };
-    serde_json::from_str::<Value>(&model_json)
+    chosen_model(&model_json)
+}
+
+/// The model `model_json` names, as T3 takes it.
+pub(crate) fn chosen_model(model_json: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(model_json)
         .ok()
         .filter(|m| {
             m.get("model")

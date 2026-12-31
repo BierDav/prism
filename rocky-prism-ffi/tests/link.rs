@@ -9,8 +9,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use rocky_prism::{AgentRow, PrismClient};
 use rocky_prism_ffi::{ApiRequest, Replica, open_replica};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +22,8 @@ struct Host {
     answers: Arc<Mutex<Vec<(u16, Value)>>>,
     asked: Arc<Mutex<Vec<(String, Value)>>>,
     delay: Arc<Mutex<Duration>>,
+    /// Its replica is: `/v1/health` says so.
+    stuck: Arc<AtomicBool>,
 }
 
 impl Host {
@@ -27,7 +31,7 @@ impl Host {
         let host = Self::default();
         *host.answers.lock().unwrap() = answers.to_vec();
         let app = Router::new()
-            .route("/v1/health", get(|| async { Json(json!({"ok": true})) }))
+            .route("/v1/health", get(health))
             // It says nothing of what runs: only requests are scripted here.
             .route("/v1/threads/live", get(|| async { StatusCode::NOT_FOUND }))
             .fallback(ask)
@@ -41,6 +45,14 @@ impl Host {
     fn asked(&self) -> Vec<(String, Value)> {
         self.asked.lock().unwrap().clone()
     }
+}
+
+async fn health(State(host): State<Host>) -> Response {
+    if host.stuck.load(Ordering::SeqCst) {
+        let stuck = Json(json!({"ok": false}));
+        return (StatusCode::SERVICE_UNAVAILABLE, stuck).into_response();
+    }
+    Json(json!({"ok": true})).into_response()
 }
 
 async fn ask(State(host): State<Host>, headers: HeaderMap, uri: Uri, body: Bytes) -> Response {
@@ -218,12 +230,86 @@ async fn a_host_without_the_routes_leaves_the_request_to_the_replica() {
     let (status, body) = post(&phone, "/v1/agents", work(), 1).await;
     assert_eq!((status, &body["pending"]), (202, &json!(true)));
     assert_eq!(host.asked().len(), 1);
+
+    // The host is updated: the replica has the request, so it gets it never.
+    *host.answers.lock().unwrap() = vec![started()];
+    let (status, _) = post(&phone, "/v1/agents", work(), 1).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!((status, host.asked().len()), (202, 1), "not started twice");
+}
+
+/// A host's stuck replica is no reason to wait: T3 does the work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_whose_replica_is_stuck_takes_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let (stuck, a) = Host::start(&[started()]).await;
+    stuck.stuck.store(true, Ordering::SeqCst);
+    let first = phone(&dir, &[&a]).await;
+    assert_eq!(post(&first, "/v1/agents", work(), 20).await.0, 201);
+    assert_eq!(stuck.asked().len(), 1);
+
+    // One that is well goes first.
+    let (well, b) = Host::start(&[started()]).await;
+    let other = tempfile::tempdir().unwrap();
+    let second = phone(&other, &[&a, &b]).await;
+    assert_eq!(post(&second, "/v1/agents", work(), 20).await.0, 201);
+    assert_eq!((stuck.asked().len(), well.asked().len()), (1, 1));
+}
+
+/// The app stops while a host starts the thread: the next start of the app
+/// asks that host again, also when it prefers another by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_cut_off_by_the_apps_end_stays_with_its_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, a) = Host::start(&[started()]).await;
+    let (second, b) = Host::start(&[started()]).await;
+    *first.delay.lock().unwrap() = Duration::from_secs(60);
+    let before = phone(&dir, &[&a, &b]).await;
+    assert_eq!(post(&before, "/v1/agents", work(), 1).await.0, 202);
+    until("it is out", || first.asked().len() == 1).await;
+    // As the file is when the app is killed now.
     let outbox = dir.path().join("rocky.outbox");
-    assert_eq!(
-        std::fs::read_dir(outbox).unwrap().count(),
-        0,
-        "not queued twice"
-    );
+    let after = tempfile::tempdir().unwrap();
+    let copy = after.path().join("rocky.outbox");
+    std::fs::create_dir_all(&copy).unwrap();
+    for file in std::fs::read_dir(outbox).unwrap().flatten() {
+        std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+    }
+
+    *first.delay.lock().unwrap() = Duration::ZERO;
+    let again = phone(&after, &[&b, &a]).await;
+    assert_eq!(post(&again, "/v1/agents", work(), 20).await.0, 201);
+    assert_eq!((first.asked().len(), second.asked().len()), (2, 0));
+}
+
+/// T3 moved a thread this device started: the list has it once, by its new
+/// ID.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_started_thread_that_moved_is_listed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rocky").display().to_string();
+    let store = PrismClient::open_or_create(path, None).await.unwrap();
+    let agent = |id: &str| AgentRow {
+        thread_id: id.into(),
+        kind: "do".into(),
+        link: format!("t3-thread://v2/env/{id}"),
+        state: "active".into(),
+        created_at: 4_000_000_000,
+        updated_at: 4_000_000_000,
+        ..AgentRow::default()
+    };
+    store.save_agent(&agent("t1")).await.unwrap();
+    store.move_agent(&agent("t1"), &agent("t2")).await.unwrap();
+    store.close().await.unwrap();
+    drop(store);
+
+    let (_, origin) = Host::start(&[started()]).await;
+    let phone = phone(&dir, &[&origin]).await;
+    assert_eq!(post(&phone, "/v1/agents", work(), 20).await.0, 201);
+    let agents = get_json(&phone, "/v1/agents?state=active").await;
+    let ids = agents["agents"].as_array().unwrap().iter();
+    let ids: Vec<_> = ids.map(|a| a["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["t2"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -266,6 +352,10 @@ async fn live_host(live: &Arc<Mutex<Value>>) -> String {
             get(|| async {
                 Json(json!({"status": "running", "items": [{"id": "1", "text": "Reading"}]}))
             }),
+        )
+        .route(
+            "/v1/threads/{id}/questions/{question}/answer",
+            axum::routing::post(|| async { Json(json!({"ok": true})) }),
         )
         .route(
             "/v1/threads/start",
@@ -350,6 +440,42 @@ async fn the_screens_show_what_t3_runs_now() {
     );
     let agents = get_json(&phone, "/v1/agents?state=recent").await;
     assert_eq!(agents["agents"][0]["state"], "failed");
+}
+
+/// The host's word may be some seconds old: a question answered here doesn't
+/// come back with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answered_question_leaves_the_screen_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let question = json!({"questions": [{"id": "a", "question": "Which?"}]}).to_string();
+    let row = |id: &str| {
+        json!({"question_id": id, "thread_id": "t1", "environment_id": "env",
+               "host": "demo-server", "client": "demo-server", "via": "",
+               "title": "Fix it", "payload": question, "state": "open",
+               "created_at": 1, "updated_at": 1})
+    };
+    let live = Arc::new(Mutex::new(json!({
+        "revision": "one", "questions": [row("q:1"), row("q2")], "answered": ["demo-server"],
+    })));
+    let phone = phone(&dir, &[&live_host(&live).await]).await;
+    let open = async || {
+        let body = get_json(&phone, "/v1/questions").await;
+        body["questions"].as_array().unwrap().len()
+    };
+    assert_eq!(open().await, 2);
+    let changes = phone.changes(Some(vec!["questions".into()])).await.unwrap();
+    let body = json!({"answers": {"a": "x"}, "threadId": "t1", "requestId": "a1"});
+    let path = "/v1/questions/q%3A1/answer";
+    assert_eq!(post(&phone, path, body, 20).await.0, 200);
+    assert_eq!(open().await, 1);
+    let told = tokio::time::timeout(Duration::from_secs(5), changes.next()).await;
+    assert_eq!(told.expect("a change").unwrap(), ["questions"]);
+
+    // The next snapshot still has it.
+    live.lock().unwrap()["revision"] = "two".into();
+    let told = tokio::time::timeout(Duration::from_secs(10), changes.next()).await;
+    assert_eq!(told.expect("a change").unwrap(), ["questions"]);
+    assert_eq!(open().await, 1);
 }
 
 /// A host that can't say what runs leaves the replica's rows on the screens.
