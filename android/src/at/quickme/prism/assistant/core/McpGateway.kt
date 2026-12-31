@@ -131,6 +131,15 @@ object McpGateway {
         return if (limit != null && text.length > limit) text.take(limit) + "\n…(cut off)" else text
     }
 
+    /** The structured content of a `tools/call` answer [body], else its text read as JSON; throws [Failure] for a tool error or neither. */
+    fun structured(body: String): JsonObject {
+        val r = result(body)
+        if ((r["isError"] as? JsonPrimitive)?.booleanOrNull == true) text(body) // says why
+        return r["structuredContent"] as? JsonObject
+            ?: runCatching { json.parseToJsonElement(text(body, null)).jsonObject }.getOrNull()
+            ?: throw Failure("The tool's answer wasn't readable.")
+    }
+
     /**
      * The tools that match [query] (all of its words in the name or
      * description; every tool when it is blank), best first: name hits before

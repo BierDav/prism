@@ -56,18 +56,25 @@ internal class ThreadNews {
             known[thread.id] = next
             val ends = next.phase != Phase.Working && next.phase != Phase.Asks
             val watches = open[thread.id]
-            if (watches != null && !ends) covers[thread.id] = Cover(watches, now + REPORTED_SECS)
+            if (watches != null && next.phase == Phase.Working) covers[thread.id] = Cover(watches, now + REPORTED_SECS)
             if (first || before?.phase == next.phase && before.token == next.token) continue
             // The last news of it is out of date, whatever comes now.
             val unheard = news.remove(thread.id) != null
-            val covered = ends && covers.remove(thread.id)?.let { now < it.until && it.watches.any(reported::contains) } == true
+            // A chat tells of what it waits for; an open watch of both.
+            val speaks = watches?.any { it.startsWith(if (ends) CHAT_ENDS else CHAT_ASKS) || !it.startsWith(CHAT_ASKS) && !it.startsWith(CHAT_ENDS) } == true
+            // A question only by the chat that went on with it: after another watch's report it is news.
+            val covered = (ends || next.phase == Phase.Asks) && covers[thread.id]?.let {
+                now < it.until && it.watches.any { w -> w in reported && if (ends) !w.startsWith(CHAT_ASKS) else w.startsWith(CHAT_ASKS) }
+            } == true
+            // Once: what the thread does after that is news again.
+            if (ends || covered || speaks && next.phase == Phase.Asks) covers.remove(thread.id)
             val kind = when (next.phase) {
                 Phase.Asks -> "needs_input"
                 Phase.Ended -> "ended"
                 Phase.Failed -> "failed"
                 Phase.Working, Phase.Stopped -> continue
             }
-            if (watches != null || covered || next.token == ANSWERED) continue
+            if (speaks || covered || next.token == ANSWERED) continue
             // The same request, first seen in the thread's status, now with its question: told once.
             if (!unheard && before?.phase == Phase.Asks && before.token == WAITS && next.phase == Phase.Asks) continue
             // An end from before, only now replicated.
@@ -87,6 +94,10 @@ internal class ThreadNews {
     companion object {
         /** The watch these items name: none that Prism keeps. */
         const val WATCH = "all"
+        /** In place of a watch ID: a chat waits for thread [id] ([Waiter]) and tells of it; [asks]: of what it asks. */
+        fun chat(id: String, asks: Boolean) = (if (asks) CHAT_ASKS else CHAT_ENDS) + id
+        private const val CHAT_ASKS = "chat-asks:"
+        private const val CHAT_ENDS = "chat-ends:"
         /** It waits by its status, with no question known: an approval, or a question on its way. */
         private const val WAITS = "waiting"
         private const val ANSWERED = "answered"

@@ -52,7 +52,7 @@ The phone's assistant reaches the owner's accounts through the gateway:
 ## Consequences
 
 - One place connects an account, and every MCP client gets it: T3 agents, the phone and others.
-- New-mail waits and subscriptions are gone until the gateway offers new-mail events. That contract is being designed on the CLIProxy side; Prism adds the triggers back against it.
+- New-mail waits and subscriptions are gone until the gateway offers new-mail events. That contract is being designed on the CLIProxy side; Prism adds the triggers back against it. *The gateway's `mail_changes` feed is that contract; [ADR 0017](0017-chats-go-on-by-themselves.md) brings the waits back.*
 - The gateway's Google server must fill in the owner's address (`user_google_email`) itself. The phone doesn't know it.
 - Prism depends on the gateway's tool names (`<upstream>__<tool>`). Contacts match by suffix (`__list_contacts`), Matrix by `matrix__<tool>`, Google Home by `googlehome__<tool>`, and all rely on the JSON or text their tools answer with. Everything else goes through the model, which searches the tools before each use.
 - Matrix's send takes no transaction ID, so at most one send of an approved SDK message rests on the phone's own sent record (as it already did for encrypted rooms). A room list that comes back empty is treated as the gateway still syncing, never as "no such recipient".

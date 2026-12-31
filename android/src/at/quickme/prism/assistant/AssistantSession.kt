@@ -85,6 +85,8 @@ import java.io.ByteArrayOutputStream
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import at.quickme.prism.assistant.core.Wait
+import at.quickme.prism.assistant.core.Waits
 import at.quickme.prism.shared.Agent
 import at.quickme.prism.shared.CatalogProject
 import at.quickme.prism.shared.PrismClient
@@ -174,11 +176,26 @@ class AssistantSession(
         }
     }
 
+    /** What this chat waits for ([Waiter]), which it shows with a Stop button and its chip with a dot. Compose state. */
+    val waits: List<Wait> get() = Waiter.of(app, conversationId)
+
+    /** The owner stopped wait [id] by hand; the model hears of it in the next turn. */
+    fun stopWait(id: String) {
+        Waiter.stop(app, id)?.let { notes.add("The owner stopped wait $id, which was to: ${it.then} Don't set it again unless they ask.") }
+    }
+
+    /** Whether a screen shows this chat. */
+    internal val shown: Boolean get() = views > 0
+
+    /** The answers of turns that a met wait started: never read aloud by themselves (AssistActivity). */
+    private val unasked = HashSet<String>()
+    internal fun unasked(entryId: String) = entryId in unasked
+
     internal fun liveHistory(): List<Pair<String, String>> = transcript.entries.takeLast(24).mapNotNull { entry ->
         when (entry) {
             // Not said to its end: whoever goes on from here answers it.
             is Entry.Answer if entry.coming -> null
-            is Entry.User -> "user" to entry.text.take(2_000)
+            is Entry.User -> "user" to Waits.said(entry.text).take(2_000)
             is Entry.Answer -> "assistant" to entry.text.take(2_000)
             else -> null
         }?.takeIf { it.second.isNotBlank() }
@@ -286,7 +303,7 @@ class AssistantSession(
         val phone = phoneTools(context, ScreenCapture.None, guard).filterNot { it.name == Tools.SCREENSHOT }
         val delegates = phone + homeTools(app) + matrixTools(m) +
             t3Agents { requestId, start -> coordinator.withLaunchFiles(id, requestId, coordinator.liveFiles(files), start) } + webTools(app) +
-            waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app) + mapTool(MapCheck(app)) + appActions(guard)
+            waitTools(app) { id } + subscriptionTools(app) + gatewayTools(app) + mapTool(MapCheck(app)) + appActions(guard)
         val tools = listOf(prismRunTool(delegates), statusTool()) + appTools(guard) + liveTools + browserTools(app) { context } +
             uiTools(MapCheck(app), { ref -> transcript.modelSurface(ref) }, { ref -> transcript.surface(ref)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
         val harness = Harness(
@@ -477,8 +494,8 @@ class AssistantSession(
                 coordinator.withLaunchFiles(turn.conversation, requestId, coordinator.handoffFiles(turn), start)
             }
             val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + home + chat + t3Agents(launchFiles) + webTools(app) +
-                waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app) + mapTool(MapCheck(app)) + appActions(guard)
-            listOf(prismRunTool(delegates), statusTool()) + appTools(guard) + ThreadTools(app).chatTools() +
+                waitTools(app) { turn.conversation } + subscriptionTools(app) + gatewayTools(app) + mapTool(MapCheck(app)) + appActions(guard)
+            listOf(prismRunTool(delegates), statusTool()) + appTools(guard) + ThreadTools(app).chatTools { turn.conversation } +
                 browserTools(app) { context } +
                 uiTools(MapCheck(app), { id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
         } else {
@@ -493,6 +510,8 @@ class AssistantSession(
                 // appointment and email Papa" is the quick tier's to do,
                 // not something to refuse as read-only.
                 gatewayTools(app) + mapTool(MapCheck(app)) +
+                // "Tell me when Anna answers": it watches, and the chat goes on by itself.
+                waitTools(app) { turn.conversation } +
                 // What the phone's apps offer: "play the one where the boy is
                 // left home alone" is found on the web, then in the app.
                 appActions(guard)
@@ -506,7 +525,7 @@ class AssistantSession(
                 statusTool(),
                 liveModeTool(turn),
                 microphoneTool(turn),
-            ) + appTools(guard) + ThreadTools(app).chatTools()
+            ) + appTools(guard) + ThreadTools(app).chatTools { turn.conversation }
         }
         return Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
@@ -929,7 +948,15 @@ class AssistantSession(
         try {
             val result = harness.run(
                 history, text, attachments,
-                emit = { e -> timing.saw(e); withContext(Dispatchers.Main) { if (conversationId == mine) apply(e) } },
+                emit = { e ->
+                    timing.saw(e)
+                    withContext(Dispatchers.Main) {
+                        if (conversationId == mine) {
+                            apply(e)
+                            if (t.background && e is Event.Answer) transcript.entries.lastOrNull { it is Entry.Answer }?.let { unasked += it.id }
+                        }
+                    }
+                },
                 saved = { if (conversationId == mine) { kept = true; history = it; save() } },
                 note = notes.take(),
                 shown = shown,
@@ -1019,7 +1046,8 @@ class AssistantSession(
     /**
      * Debug builds in sample mode only (Sample.RENDER_COMMAND sent from the
      * overlay): an answer and a sample thread's card and status that show
-     * what the assistant's Markdown renders (math, folds, alerts), and a map.
+     * what the assistant's Markdown renders (math, folds, alerts), a map, and
+     * two watches that nothing meets.
      */
     internal fun showSampleRender() {
         if (!at.quickme.prism.Sample.on(app)) return
@@ -1036,6 +1064,20 @@ class AssistantSession(
         )
         attachStatus(at.quickme.prism.Sample.RENDER_AGENT, "Rendering sample")
         save()
+        val now = System.currentTimeMillis()
+        for (w in listOf(
+            Wait(
+                "w-sample-thread", conversationId, Wait.REPORT, "Tell me what came out", now, now + 3_600_000,
+                agentId = at.quickme.prism.Sample.RENDER_AGENT, agentTitle = "Rendering sample", condition = "the sample is rendered",
+            ),
+            Wait(
+                "w-sample-subscription", conversationId, Wait.SUBSCRIPTION, "Tell me the price", now, now + 3_600_000,
+                subscriptionId = "sample-none", subscriptionTitle = "Ferry tickets",
+            ),
+        )) {
+            Waiter.remove(app, w.id)
+            Waiter.add(app, w)
+        }
     }
 
     private fun apply(e: Event) {
@@ -1419,6 +1461,7 @@ class AssistantSession(
         turns.stop()
         ChatLabeler.forget(app, old)
         StatusThreads.forget(app, old)
+        Waiter.forget(app, old)
         transcript = Transcript()
         waiting = emptyList()
         history = emptyList()

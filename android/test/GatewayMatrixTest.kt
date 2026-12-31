@@ -145,6 +145,13 @@ internal fun gatewayMatrixChecks() {
         val read = client.messages("!anna:example.org", 2)
         check(read.map { it.text } == listOf("at 7", "[a message the gateway couldn't decrypt]"), "the latest messages: ${read.map { it.text }}")
         check(read[0].senderName == "Me", "senders named from the room's members")
+        fun reads() = calls.count { it.first == GatewayMatrix.READ }
+        val was = reads()
+        val new = client.since("!anna:example.org", 1500, emptySet())
+        check(new.map { it.at } == listOf(2000L, 4000L) && new[0].senderName == "Me" && reads() == was + 1, "what came since then, one read back to it: ${new.map { it.at }}")
+        val callsBefore = calls.size
+        check(client.since("!anna:example.org", 1500, new.map { it.eventId }.toSet()).isEmpty() && calls.size == callsBefore + 1, "nothing new costs one read")
+        check(client.since("!anna:example.org", 500, emptySet()).size == 3 && (calls.last { it.first == GatewayMatrix.READ }.second["from"] as? JsonPrimitive)?.content == "t0", "further back page by page, each message once")
         check(client.send("!anna:example.org", "hi") == "\$new" && calls.last() == GatewayMatrix.SEND to GatewayMatrix.sendArguments("!anna:example.org", "hi"), "a message sent")
         client.edit("!anna:example.org", "\$e2", "at 8")
         check(calls.last() == GatewayMatrix.EDIT to GatewayMatrix.editArguments("!anna:example.org", "\$e2", "at 8"), "an edit sent")

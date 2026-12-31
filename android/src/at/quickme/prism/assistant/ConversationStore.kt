@@ -181,6 +181,7 @@ object ConversationStore {
         AssistantSession.deleted(id)
         AssistantMemory(app).forget(id)
         StatusThreads.forget(app, id)
+        Waiter.forget(app, id)
         synchronized(recent) { recent.remove(id) }
         scope.launch {
             files.withLock {
@@ -359,6 +360,7 @@ object ConversationStore {
                 e.status == 410 -> {
                     deleted.add(s.id)
                     StatusThreads.forget(app, s.id)
+                    Waiter.forget(app, s.id)
                     files.withLock {
                         writeText(file(app, s.id, GONE), s.id)
                         f.delete()

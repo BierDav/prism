@@ -981,6 +981,7 @@ own notification from the JSON.
 | `notice` | Something the owner should do (e.g. a T3 session expires soon) | — | Notify quietly. |
 | `app.release` | A new version of an Android package is published | `package`, `versionCode` | The app with that package checks for its update. Don't notify. |
 | `subscription.fired` | A subscription's script called `notify()`, or a machine ran `prism notify`/`prism ring` (see "Subscriptions") | `subscriptionId` (empty for a machine's), `urgency` (`silent`/`normal`/`urgent`/`ring`), `url`, `host` (the machine) | Notify by urgency: `silent` without sound, `normal` as usual, `urgent` heads-up with sound, `ring` rings until dismissed (full screen on the phone). Tap opens `url` if any, else the Subscriptions tab. The `key` is the event's id. |
+| `live.update` | News that ends a watch or needs the owner ([live-watches.md](live-watches.md)): never progress | `watchId`, `threadId`, `state` (the news' kind), `device` (whose watch it is) | Continue what waits for that watch, if anything does. Don't notify. The `key` ends in the inbox row's key and version. |
 
 `title` and `body` are plain text, at most 200 and 1,000 characters. For
 `agent.question`, `agent.finished` and `thread.finished` the message carries what the app needs to

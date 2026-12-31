@@ -83,6 +83,47 @@ class ThreadNewsTest {
     }
 
     @Test
+    fun a_chat_that_went_on_with_a_question_or_an_end_told_it() {
+        fun chat(id: String) = setOf(ThreadNews.chat(id, asks = false), ThreadNews.chat(id, asks = true))
+        val open = listOf("a", "b", "c", "d").associateWith(::chat)
+        see(works("a"), works("b"), works("c"), works("d"), open = open)
+        // a's chat got its question, b's its end; c's went on with an end before c asked; the owner stopped d's.
+        see(
+            asks("a", "q"), ended("b"), asks("c", "q"), ended("d"),
+            reported = setOf(ThreadNews.chat("a", asks = true), ThreadNews.chat("b", asks = false), ThreadNews.chat("c", asks = false)),
+        )
+        assertEquals(listOf("c needs_input", "d ended"), kinds())
+        // Nobody waits any more: a's end is news.
+        see(ended("a"), ended("b", at = now), reported = setOf(ThreadNews.chat("a", asks = true)))
+        assertTrue("a ended" in kinds())
+    }
+
+    @Test
+    fun what_comes_after_a_chat_went_on_is_news() {
+        val both = mapOf("a" to setOf(ThreadNews.chat("a", asks = false), ThreadNews.chat("a", asks = true)))
+        val went = setOf(ThreadNews.chat("a", asks = true))
+        see(works("a"), open = both)
+        // The wait is open until its turn is over, a refresh or two later.
+        see(asks("a", "q1"), open = both, reported = went)
+        see(asks("a", "q1"), open = both, reported = went)
+        see(asks("a", "q1"), reported = went)
+        assertEquals(emptyList(), kinds())
+        see(asks("a", "q2"), reported = went)
+        assertEquals(listOf("a needs_input"), kinds())
+    }
+
+    @Test
+    fun a_chat_that_waits_for_the_end_alone_leaves_questions_to_live() {
+        val open = mapOf("a" to setOf(ThreadNews.chat("a", asks = false)), "b" to setOf(ThreadNews.chat("b", asks = true)))
+        see(works("a"), works("b"), open = open)
+        see(asks("a", "q"), ended("b"), open = open)
+        assertEquals(listOf("a needs_input", "b ended"), kinds())
+        see(works("a"), works("b"), open = open)
+        see(ended("a"), asks("b", "q"), open = open)
+        assertEquals(emptyList(), kinds())
+    }
+
+    @Test
     fun a_closed_watch_hides_no_question_and_a_cancelled_one_nothing() {
         see(works("a"), works("b"), open = mapOf("a" to setOf("w1"), "b" to setOf("w2")))
         // An earlier watch of b did report.

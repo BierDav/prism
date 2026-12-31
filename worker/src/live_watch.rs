@@ -25,6 +25,13 @@
 //!   current state instead ([`reconcile`]) and mark what it finds as
 //!   reconstructed.
 //!
+//! - **Following only.** A watch with mode `observe` sends the thread nothing:
+//!   Prism tells when its turn ends or it asks the owner something. What a
+//!   chat waits for without a condition of its own (`wait_for`) uses it.
+//! - **Waking the phone.** The leader pushes news that ends a watch or needs
+//!   the owner ([`push_news`], `live.update`), since a sleeping phone's
+//!   replica is closed.
+//!
 //! Nothing here speaks to the owner: rows land in `live_inbox`, which
 //! replicates to the phone, and the phone decides what, if anything, to say.
 
@@ -41,7 +48,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use rocky_prism::{
-    INBOX_UNDELIVERABLE, LIVE_WATCH_DEFAULT_SECS, LiveReport, LiveWatchRow, PrismClient, PrismError,
+    INBOX_UNDELIVERABLE, LIVE_WATCH_DEFAULT_SECS, LiveReport, LiveWatchRow, MODE_OBSERVE, Notification, PrismClient, PrismError,
     ReportOutcome, WATCH_PENDING, WATCH_UNDELIVERABLE, clean_text, valid_live_id,
 };
 use serde::Deserialize;
@@ -63,6 +70,8 @@ pub const MILESTONES: [&str; 3] = [
     "thread.needs_input",
     "thread.input_resolved",
 ];
+/// News this old is pushed no more: the phone's own look finds it.
+const NEWS_SECS: i64 = 10 * 60;
 /// Milestones one poll reads at most, and pages one tick follows.
 const POLL_MAX: u32 = 200;
 const POLL_PAGES: usize = 5;
@@ -198,6 +207,8 @@ fn device_of(device: Option<Extension<DeviceIdentity>>) -> Result<String, Respon
 pub(crate) struct WatchRequest {
     watch_id: String,
     thread_id: String,
+    /// What the thread should report on; `observe` has none.
+    #[serde(default)]
     condition: String,
     #[serde(default)]
     announce: bool,
@@ -262,6 +273,18 @@ pub(crate) async fn create_watch(
             Err(e) => return e.into_response(),
         },
     };
+    let observe = req.mode.as_deref() == Some(MODE_OBSERVE);
+    // The turn it follows: the one running now, else the last. One that
+    // ended while the phone asked is told at the first look.
+    let run_id = if observe && existing.is_none() {
+        let args = json!({"threadId": req.thread_id, "view": "messages", "limit": 1, "runLimit": 1, "maxCharsPerItem": 1});
+        match thread_reach::read(&state, &req.thread_id, args).await {
+            Ok((_, raw)) => current_run(&raw),
+            Err(e) => return e.into_response(),
+        }
+    } else {
+        String::new()
+    };
     let row = LiveWatchRow {
         watch_id: req.watch_id,
         device,
@@ -270,8 +293,10 @@ pub(crate) async fn create_watch(
         host,
         client,
         via,
-        condition: req.condition,
+        condition: if observe { "its turn ends or it asks something".into() } else { req.condition },
         announce: req.announce,
+        run_id,
+        detail: if observe { "Prism follows the thread; nothing was sent to it.".into() } else { String::new() },
         mode: req.mode.unwrap_or_else(|| "auto".into()),
         created_at: now,
         expires_at: now + secs,
@@ -297,6 +322,15 @@ pub(crate) async fn create_watch(
         Dispatched::Unknown(_) => StatusCode::CONFLICT,
     };
     (status, Json(json!({"watch": watch_json(&w)}))).into_response()
+}
+
+/// The run a thread is in, else its last one, from a `t3_thread_read`.
+fn current_run(raw: &Value) -> String {
+    raw["thread"]["activeRunId"]
+        .as_str()
+        .or_else(|| raw["recentRuns"][0]["runId"].as_str())
+        .unwrap_or_default()
+        .to_string()
 }
 
 #[derive(Deserialize, Default)]
@@ -902,6 +936,31 @@ pub(crate) async fn run_host(work: std::sync::Arc<crate::host::HostWork>) {
     }
 }
 
+/// Pushes the news of the last [`NEWS_SECS`] that ends a watch or needs the
+/// owner (`live.update`), once per version. It only wakes the phone, which
+/// shows nothing for it: the chat that waits for it goes on.
+pub async fn push_news(client: &PrismClient, pusher: &crate::push::Pusher, now: i64) -> Result<usize, String> {
+    let news: Vec<Notification> = client
+        .live_news(now - NEWS_SECS)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|i| Notification {
+            kind: "live.update".into(),
+            key: format!("live.update:{}:{}", i.key, i.version),
+            time: i.updated_at,
+            title: i.title,
+            body: i.summary,
+            state: i.kind,
+            thread_id: i.thread_id,
+            device: i.device,
+            watch_id: i.watch_id,
+            ..Notification::default()
+        })
+        .collect();
+    pusher.deliver(client, &news, now).await.map_err(|e| e.to_string())
+}
+
 /// The leader's part: dispatch retries and the sweep for every watch, and
 /// milestones for the T3s no live `prism host` scans; a thread reached only
 /// through an environment link (no milestones) is read every
@@ -920,6 +979,10 @@ pub(crate) async fn lead(work: &crate::leader::LeaderWork) {
             if let Err(e) = work.client.prune_live(now).await {
                 eprintln!("prism-worker: live: pruning failed: {e}");
             }
+        }
+        // Also with no watch open: a final report closes the last one.
+        if let Err(e) = push_news(&work.client, &work.pusher, now).await {
+            eprintln!("prism-worker: live: pushing news failed; retrying: {e}");
         }
         let Ok(watches) = work.client.open_live_watches().await else {
             continue;

@@ -20,3 +20,4 @@ Durable decisions that shape Prism's primitives. When adding or superseding an A
 | [0014](0014-t3-requests-are-direct-calls.md) | T3 requests are direct calls, and Rocky keeps the results | accepted | 2026-12-31 |
 | [0015](0015-the-overlay-follows-threads-across-chats.md) | The overlay follows T3 threads across chats | accepted (settled and dismissed threads changed by 0016) | 2026-12-31 |
 | [0016](0016-chats-stay-at-hand-and-keep-their-threads.md) | Chats stay at hand for a day and keep their threads | accepted | 2026-12-31 |
+| [0017](0017-chats-go-on-by-themselves.md) | A chat goes on by itself when what it watches comes | proposed | 2026-12-31 |

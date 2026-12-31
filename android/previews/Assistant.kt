@@ -299,3 +299,34 @@ private fun AssistantFullChatPreview() = Themed {
         )
     }
 }
+
+/** The recent chats' chips, two of them watching something (a dot), and what the shown one watches, each with Stop. */
+@PartPreviews
+@Composable
+private fun AssistantWatchingPreview() = Themed {
+    val label = { word: String, icon: String -> at.quickme.prism.assistant.core.ChatLabel(icon = icon, word = word) }
+    fun wait(id: String, kind: String) = at.quickme.prism.assistant.core.Wait(id = id, conversationId = "a", kind = kind, then = "", createdAt = 0, expiresAt = 0)
+    val watches = listOf(
+        wait("1", at.quickme.prism.assistant.core.Wait.REPORT).copy(agentTitle = "Fix the release build", condition = "The tests pass"),
+        wait("2", at.quickme.prism.assistant.core.Wait.MESSAGE).copy(roomName = "Anna"),
+    )
+    val t = remember {
+        transcript(
+            Event.Said("Tell me when the tests pass, and when Anna answers"),
+            Event.Answer("I'm watching both and will go on here when something comes."),
+        )
+    }
+    at.quickme.prism.GeminiColors {
+        androidx.compose.foundation.layout.Column(Modifier.padding(16.dp)) {
+            AssistantTranscript(t, false, emptyList(), onNew = {}, onAction = null, controls = {}, watches = watches, modifier = Modifier.fillMaxWidth())
+            at.quickme.prism.assistant.RecentChatsStrip(
+                chats = listOf(
+                    at.quickme.prism.assistant.RecentChat("a", label("Tests", "science"), false, 3, waiting = true),
+                    at.quickme.prism.assistant.RecentChat("b", label("Weather", "partly_cloudy_day"), false, 2),
+                    at.quickme.prism.assistant.RecentChat("c", label("Domain", "language"), true, 1, waiting = true),
+                ),
+                shown = "a", onOpen = {},
+            )
+        }
+    }
+}

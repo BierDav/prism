@@ -239,6 +239,10 @@ internal object LiveConversationProtocol {
         append("Do what the owner's latest words ask.")
     }
 
+    /** What Live says of the chat [title], which answered in the background. */
+    fun fromChat(title: String, answer: String): String =
+        "Something you waited for in " + (if (title.isBlank()) "another chat" else "the chat \"${title.take(80)}\"") + " came. " + answer.trim().take(MAX_LIVE_APPEND_CHARS - 200)
+
     /** About 500 tokens, GPT-Live's limit for one append. */
     private const val MAX_LIVE_APPEND_CHARS = 1_800
     /** What Codex sends in one delegation append. */

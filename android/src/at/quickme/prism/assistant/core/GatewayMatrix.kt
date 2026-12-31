@@ -69,10 +69,14 @@ object GatewayMatrix {
     }
 
     /** Enough events for [messages] text messages: a room's events are also reactions, edits and state. */
-    fun readArguments(roomId: String, messages: Int): JsonObject = buildJsonObject {
+    fun readArguments(roomId: String, messages: Int, from: String = ""): JsonObject = buildJsonObject {
         put("room_id", roomId)
-        put("limit", (messages * 3).coerceIn(1, EVENTS_MAX))
+        put("limit", (messages.coerceAtMost(EVENTS_MAX) * 3).coerceIn(1, EVENTS_MAX))
+        if (from.isNotEmpty()) put("from", from)
     }
+
+    /** Where read_recent_messages goes on to older events; null at the room's beginning. */
+    fun older(text: String): String? = parse(text, "the messages").str("end_token")?.takeIf { it.isNotEmpty() }
 
     fun sendArguments(roomId: String, text: String): JsonObject = buildJsonObject {
         put("room_id", roomId)

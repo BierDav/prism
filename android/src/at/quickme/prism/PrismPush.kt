@@ -43,6 +43,8 @@ object PrismPush {
         "spaces", "space_threads",
         // What T3 threads publish through Prism MCP: their status.
         "agent_status",
+        // News on what the assistant waits for.
+        "live_inbox",
     )
 
     const val CHANNEL_CRITICAL = "alerts-critical"
@@ -133,6 +135,7 @@ object PrismPush {
     /** Reads the stream in [scope]; PushService runs it while the service runs and cancels the scope on stop. */
     fun run(c: Context, scope: CoroutineScope) {
         channels(c)
+        Waiter.lookOut(c)
         val prefs = c.getSharedPreferences("prism-push", Context.MODE_PRIVATE)
         val seen = SeenKeys((prefs.getString("keys", "") ?: "").split("\n"), 300) {
             prefs.edit().putString("keys", it.joinToString("\n")).apply()
@@ -171,6 +174,7 @@ object PrismPush {
                 if ("questions" in tables) syncQuestions(c)
                 if ("settings" in tables) Updater.checkSoon(c) // published settings, maybe this phone's
                 if ("call_requests" in tables) Calls.handleDialRequests(c)
+                if ("live_inbox" in tables) Waiter.onInbox(c)
                 if ("agents" in tables) {
                     Waiter.onAgents(c)
                     at.quickme.prism.watch.PhoneHub.agentsChanged(c)
@@ -199,7 +203,7 @@ object PrismPush {
 
     /** One prism-events message (docs/prism-api.md, "Messages"), not seen before. */
     private fun handle(c: Context, m: PushMessage) {
-        // An agent the assistant waits for (wait_for) may be there.
+        // What the assistant waits for (wait_for, watch_thread) may be there.
         Waiter.onPush(c, m)
         val nm = c.getSystemService(NotificationManager::class.java)
         val tag = m.notificationTag
@@ -280,6 +284,8 @@ object PrismPush {
                 return
             }
             "subscription.fired" -> subscriptionFired(c, m, tag, title, text)
+            // Only for what waits for it (Waiter), which shows its answer.
+            "live.update" -> return
             else -> {} // agent.started and anything new: just refresh
         }
         changed()

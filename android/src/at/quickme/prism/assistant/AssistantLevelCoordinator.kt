@@ -16,6 +16,7 @@ import at.quickme.prism.assistant.core.SentFile
 import at.quickme.prism.assistant.core.T3AssistantPrompt
 import at.quickme.prism.assistant.core.ToolCard
 import at.quickme.prism.assistant.core.Transcript
+import at.quickme.prism.assistant.core.Waits
 import at.quickme.prism.assistant.core.assistantRoute
 import at.quickme.prism.assistant.core.localCardEvents
 import at.quickme.prism.shared.PrismError
@@ -473,7 +474,7 @@ internal class AssistantLevelCoordinator(
         internal fun earlierConversation(transcript: Transcript, said: (String) -> String = { it }): String {
             val previous = transcript.entries.takeLast(8).mapNotNull { entry ->
                 when (entry) {
-                    is Entry.User -> "Owner: " + said(entry.text.take(1200))
+                    is Entry.User -> "Owner: " + said(Waits.said(entry.text).take(1200))
                     is Entry.Answer -> "Prism: " + entry.text.take(1200)
                     else -> null
                 }
@@ -483,7 +484,7 @@ internal class AssistantLevelCoordinator(
 
         /** What the owner said in [earlierConversation]'s lines. */
         internal fun ownerWords(transcript: Transcript): List<String> =
-            transcript.entries.takeLast(8).filterIsInstance<Entry.User>().map { it.text.take(1200) }
+            transcript.entries.takeLast(8).filterIsInstance<Entry.User>().map { Waits.said(it.text).take(1200) }
 
         internal fun formatForThread(
             text: String,

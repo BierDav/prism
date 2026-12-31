@@ -164,7 +164,13 @@ internal object Integrations {
     }
 
     /** Runs the MCP tool [name] with [arguments]: its text, cut at [limit] (null: whole, for Prism's own reading). */
-    suspend fun call(app: Context, name: String, arguments: JsonObject, limit: Int? = McpGateway.MAX_CHARS): String {
+    suspend fun call(app: Context, name: String, arguments: JsonObject, limit: Int? = McpGateway.MAX_CHARS): String =
+        run(app, name, arguments) { McpGateway.text(it, limit) }
+
+    /** Runs the MCP tool [name] for Prism's own reading: the data it answers, which its text may only describe. */
+    suspend fun structured(app: Context, name: String, arguments: JsonObject): JsonObject = run(app, name, arguments, McpGateway::structured)
+
+    private suspend fun <T> run(app: Context, name: String, arguments: JsonObject, read: (String) -> T): T {
         val prismRemote = McpGateway.stripUpstream(McpGateway.PRISM_UPSTREAM, name)
         val (endpoint, remoteName) = if (prismRemote != null) {
             prismEndpoint(app) to prismRemote
@@ -172,10 +178,7 @@ internal object Integrations {
             cliproxyEndpoint(app) to name
         }
         return try {
-            McpGateway.text(
-                post(endpoint, "tools/call", McpGateway.callTool(rpcId.incrementAndGet(), remoteName, arguments), tool = remoteName),
-                limit,
-            )
+            read(post(endpoint, "tools/call", McpGateway.callTool(rpcId.incrementAndGet(), remoteName, arguments), tool = remoteName))
         } catch (e: McpGateway.Failure) {
             throw IllegalStateException(e.message)
         }

@@ -260,12 +260,16 @@ primitives:
   - id: live-watches
     group: runtime
     name: Live watches and inbox
-    summary: Owner-requested watches on T3 threads from Android Live, typed thread reports through Prism MCP, a milestone consumer with gap recovery, and the phone's deterministic attention gate over a replicated inbox.
+    summary: What the assistant watches for a chat, which then goes on by itself or in Live (T3 threads, Matrix messages, email, subscriptions), typed thread reports through Prism MCP, a milestone consumer with gap recovery, and the phone's deterministic attention gate over a replicated inbox.
     code:
       - rocky-prism/src/live.rs
       - worker/src/live_watch.rs
       - worker/src/mcp.rs
       - rocky-prism-ffi/src/api.rs
+      - android/src/at/quickme/prism/assistant/Waiter.kt
+      - android/src/at/quickme/prism/assistant/WaitTools.kt
+      - android/src/at/quickme/prism/assistant/WatchRows.kt
+      - android/src/at/quickme/prism/assistant/core/Waits.kt
       - android/src/at/quickme/prism/assistant/ThreadTools.kt
       - android/src/at/quickme/prism/assistant/LiveInbox.kt
       - android/src/at/quickme/prism/assistant/LiveAttention.kt
@@ -277,6 +281,7 @@ primitives:
       - docs/prism-api.md
     adrs:
       - docs/decisions/0005-prism-mcp-replaces-sdk.md
+      - docs/decisions/0017-chats-go-on-by-themselves.md
 
   - id: run-records
     group: runtime

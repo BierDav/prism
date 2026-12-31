@@ -359,22 +359,48 @@ class TurnsTest {
     }
 
     @Test
-    fun aBackgroundTurnTakesNoScreenshotFromASteer() = runBlocking {
+    fun aBackgroundTurnAndTheOwnersNeverTakeEachOthersMessages() = runBlocking {
         val log = Log()
         val gate = CompletableDeferred<Unit>()
-        var seen: AssistAttachment? = AssistAttachment(byteArrayOf(9), "image/png", "unexpected.png")
+        val seen = HashMap<String, AssistAttachment?>()
         val t = turns({ "a" }, log) { turn ->
             gate.await()
-            turn.drain()
-            seen = turn.takeScreenshot()
+            turn.drain().forEach { log.drained += it.text }
+            seen[turn.message.text] = turn.takeScreenshot()
         }
         val waiter = launch(Dispatchers.Default) { t.send(Steering("waiter"), background = true) }
         while (!onMain { t.running }) Thread.yield()
+        // The owner's question gets a turn of its own, whose answer is read aloud, and the next wait's another one, which isn't.
         val steer = launch(Dispatchers.Default) { t.send(Steering("look"), capture = { AssistAttachment(byteArrayOf(1), "image/png", "s.png") }) }
         Thread.sleep(50)
+        val next = launch(Dispatchers.Default) { t.send(Steering("waiter 2"), background = true) }
+        Thread.sleep(50)
         gate.complete(Unit)
-        withTimeout(5_000) { waiter.join(); steer.join() }
-        assertNull(seen)
+        withTimeout(5_000) { waiter.join(); steer.join(); next.join() }
+        assertEquals(listOf("a:waiter", "a:look", "a:waiter 2"), log.turns)
+        assertEquals(emptyList(), log.drained)
+        assertNull(seen["waiter"])
+        assertEquals("s.png", seen["look"]?.name)
+    }
+
+    @Test
+    fun aWaitsMessageHoldsBackNoSteerOfTheOwners() = runBlocking {
+        val log = Log()
+        val gate = CompletableDeferred<Unit>()
+        val t = turns({ "a" }, log) { turn ->
+            gate.await()
+            turn.drain().forEach { log.drained += it.text }
+        }
+        val first = launch(Dispatchers.Default) { t.send(Steering("one")) }
+        while (!onMain { t.running }) Thread.yield()
+        val waiter = launch(Dispatchers.Default) { t.send(Steering("waiter"), background = true) }
+        Thread.sleep(50)
+        val steer = launch(Dispatchers.Default) { t.send(Steering("two")) }
+        Thread.sleep(50)
+        gate.complete(Unit)
+        withTimeout(5_000) { first.join(); waiter.join(); steer.join() }
+        assertEquals(listOf("two"), log.drained)
+        assertEquals(listOf("a:one", "a:waiter"), log.turns)
     }
 
     @Test

@@ -788,3 +788,81 @@ async fn real_t3_watch_dispatch_report_and_milestones() {
     eprintln!("milestone: {}", settled.clone().unwrap_or_default());
     assert!(settled.is_some(), "T3 told the watch's run ending");
 }
+
+/// `wait_for` in a chat: nothing is sent to the thread, and its turn's end
+/// is told at once, not after the grace a report would have.
+#[tokio::test]
+async fn an_observing_watch_sends_nothing_and_tells_the_running_turns_end() {
+    let r = rig().await;
+    r.t3.reads.lock().unwrap().insert(
+        "thread-a".into(),
+        json!({"thread": {"status": "running", "activeRunId": "run-now"},
+               "recentRuns": [{"runId": "run-now", "status": "running", "completedAt": null}], "items": []}),
+    );
+    let body = json!({"watchId": "lw-o", "threadId": "thread-a", "mode": "observe", "minutes": 3 * 24 * 60});
+    let (status, w) = r.call("POST", "/v1/live/watches", &r.phone(), Some(body.clone())).await;
+    assert_eq!((status, w["watch"]["state"].as_str()), (StatusCode::OK, Some("active")), "{w}");
+    assert_eq!(w["watch"]["runId"], "run-now");
+    // The phone's retry is the same watch.
+    let (again, _) = r.call("POST", "/v1/live/watches", &r.phone(), Some(body)).await;
+    assert_eq!(again, StatusCode::OK);
+    assert_eq!(r.watches().await.len(), 1);
+
+    let mut feed = MilestoneFeed::default();
+    let watches = r.watches().await;
+    feed.tick(&r.client, &r.hub, "demo-server", &watches, NOW).await;
+    r.publish(json!({"id": "o1", "type": "thread.needs_input", "threadId": "thread-a", "requestId": "req-1", "kind": "user_input"}));
+    r.publish(json!({"id": "o2", "type": "thread.run_settled", "threadId": "thread-a", "runId": "run-now", "outcome": "completed"}));
+    feed.tick(&r.client, &r.hub, "demo-server", &watches, NOW + 5).await;
+    sweep(&r.client, None, NOW + 5).await;
+    let items = r.inbox().await;
+    let kinds: Vec<_> = items.iter().map(|i| i["kind"].as_str().unwrap().to_string()).collect();
+    assert_eq!(kinds, vec![INBOX_NEEDS_INPUT, INBOX_SETTLED]);
+    assert_eq!(items[1]["summary"], "The thread's turn ended.");
+    assert!(r.t3.sends.lock().unwrap().is_empty(), "the thread got a message");
+}
+
+/// The turn ended while the phone asked: the first look tells it.
+#[tokio::test]
+async fn an_observing_watch_on_a_turn_that_just_ended_isnt_lost() {
+    let r = rig().await;
+    r.t3.reads.lock().unwrap().insert(
+        "thread-a".into(),
+        json!({"thread": {"status": "idle", "activeRunId": null},
+               "recentRuns": [{"runId": "run-last", "status": "completed", "completedAt": "2027-01-15T08:00:00Z"}], "items": []}),
+    );
+    let body = json!({"watchId": "lw-o", "threadId": "thread-a", "mode": "observe"});
+    r.call("POST", "/v1/live/watches", &r.phone(), Some(body)).await;
+    let mut feed = MilestoneFeed::default();
+    feed.tick(&r.client, &r.hub, "demo-server", &r.watches().await, NOW).await;
+    sweep(&r.client, None, NOW).await;
+    let kinds: Vec<_> = r.inbox().await.iter().map(|i| i["kind"].as_str().unwrap().to_string()).collect();
+    assert_eq!(kinds, vec![INBOX_SETTLED]);
+}
+
+/// News that ends a watch or needs the owner wakes the phone once per
+/// version; progress and what it has read already never do.
+#[tokio::test]
+async fn news_is_pushed_once_and_progress_never() {
+    let r = rig().await;
+    let pusher = crate::push::Pusher::deferred(Arc::new(|_: &str| None));
+    r.watch("lw-1", "thread-a", false).await;
+    r.report("demo-server", report_args("lw-1", "thread-a", "progress", "p1")).await;
+    push_news(&r.client, &pusher, NOW).await.unwrap();
+    assert!(r.client.pending_pushes().await.unwrap().is_empty(), "progress woke the phone");
+    r.report("demo-server", report_args("lw-1", "thread-a", "done", "d1")).await;
+    push_news(&r.client, &pusher, NOW + 5).await.unwrap();
+    push_news(&r.client, &pusher, NOW + 10).await.unwrap();
+    let pushes = r.client.pending_pushes().await.unwrap();
+    assert_eq!(pushes.len(), 1, "{pushes:?}");
+    let sent: Value = serde_json::from_str(&pushes[0].message()).unwrap();
+    assert_eq!((sent["type"].as_str(), sent["watchId"].as_str(), sent["state"].as_str()), (Some("live.update"), Some("lw-1"), Some("done")));
+
+    // Read on the phone before the leader looked: nothing to wake it for.
+    r.watch("lw-2", "thread-a", false).await;
+    r.report("demo-server", report_args("lw-2", "thread-a", "failed", "f1")).await;
+    let acks: Vec<_> = r.inbox().await.iter().map(|i| json!({"key": i["key"], "version": i["version"]})).collect();
+    r.call("POST", "/v1/live/inbox/ack", &r.phone(), Some(json!({"acks": acks}))).await;
+    push_news(&r.client, &pusher, NOW + 15).await.unwrap();
+    assert_eq!(r.client.pending_pushes().await.unwrap().len(), 1);
+}

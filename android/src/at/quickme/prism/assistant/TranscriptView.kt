@@ -134,6 +134,7 @@ import at.quickme.prism.assistant.core.Toggles
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.Transcript
 import at.quickme.prism.assistant.core.TranscriptRows
+import at.quickme.prism.assistant.core.Wait
 import at.quickme.prism.assistant.core.Weather
 import at.quickme.prism.assistant.core.WeatherCard
 import at.quickme.prism.geminiChip
@@ -189,6 +190,9 @@ fun AssistantTranscript(
     /** What of the answers coming now shows (AssistantSession.reveals), and whether something is at work for the owner (a turn, or Live). */
     reveals: AnswerReveals? = null,
     working: Boolean = running,
+    /** What the chat watches in the background, and stopping one by its ID (AssistantSession.waits, stopWait). */
+    watches: List<Wait> = emptyList(),
+    onStopWatch: (String) -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < 0.5f
@@ -241,7 +245,7 @@ fun AssistantTranscript(
                     },
                 ),
             ) {
-                transcriptItems(transcript, working, surfaces, statuses, now, seen, waiting, busy, reveals, onward = working && !running)
+                transcriptItems(transcript, working, surfaces, statuses, now, seen, waiting, busy, reveals, onward = working && !running, watches = watches, onStopWatch = onStopWatch)
             }
         }
     }
@@ -386,7 +390,8 @@ class Morph(val container: Modifier = Modifier, val background: Modifier = Modif
  * (TranscriptRows): each entry, and a turn's tools folded into one row,
  * live while [running]. Surfaces are drawn by [host]. After them, the live
  * status of the threads attached to the chat ([statuses]: ThreadView.kt's
- * pager); a thread's card stays where it was started.
+ * pager), then what the chat [watches] (WatchRows.kt); a thread's card stays
+ * where it was started.
  */
 fun androidx.compose.foundation.lazy.LazyListScope.transcriptItems(
     transcript: Transcript,
@@ -403,6 +408,9 @@ fun androidx.compose.foundation.lazy.LazyListScope.transcriptItems(
     reveals: AnswerReveals? = null,
     /** What runs is Live's: it goes on past an answer ("Got it."), as a turn doesn't. */
     onward: Boolean = false,
+    /** What the chat watches in the background, last of all, and stopping one by its ID. */
+    watches: List<Wait> = emptyList(),
+    onStopWatch: (String) -> Unit = {},
 ) {
     val entries = transcript.entries.begun(reveals)
     val said = (entries.lastOrNull() as? Entry.Answer)?.let { reveals?.coming(it.key) } != true
@@ -425,6 +433,10 @@ fun androidx.compose.foundation.lazy.LazyListScope.transcriptItems(
     if (statuses.isNotEmpty()) item(key = "t3-status") {
         val fresh = remember { seen?.add("t3-status") == true }
         ThreadStatusList(statuses, Modifier.animateItem().entrance(fresh, Entrance.CARD))
+    }
+    if (watches.isNotEmpty()) item(key = "watches") {
+        val fresh = remember { seen?.add("watches") == true }
+        WatchRows(watches, onStopWatch, Modifier.animateItem().entrance(fresh, Entrance.CARD))
     }
 }
 
