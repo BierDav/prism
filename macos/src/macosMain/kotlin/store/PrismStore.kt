@@ -179,15 +179,15 @@ class PrismStore(private val config: Config) {
 
     /** Asks the phone to call [number]. */
     fun dial(number: String) {
-        val client = client ?: return log("dial: replica not open yet; cannot dial $number")
+        val client = client ?: return log("dial: replica not open yet")
         mainScope.launch {
             try {
                 client.dialCall(number)
-                log("dial: requested call to $number")
+                log("dial: requested a call")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                log("dial failed for $number: ${e.text}")
+                log("dial failed: ${e.text}")
             }
         }
     }

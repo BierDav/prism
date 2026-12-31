@@ -15,7 +15,9 @@ here. Without one nothing leaves the machine. The lines stay in logcat, the jour
 - Every `eprintln!` in the worker crate goes to Sentry. The words of a line
   decide between "warn" and "info", as it has no level of its own.
 - A line names what it is about, never what was said there. The queries of URLs
-  are cut before a host's line is sent.
+  are cut before a host's or the Mac's line is sent.
+- The Mac's lines are all "info". What its updater says before Sentry starts is
+  only in the log file.
 - `RUST_LOG`'s events from Rocky go to stderr only: there are too many.
 
 ## From a chat to its model requests
