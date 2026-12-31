@@ -1,4 +1,4 @@
-// A conversation as Rocky stores it (rocky-prism/src/assistant.rs): one row
+// A conversation as the phone stores it (ChatFiles.kt): one row
 // per transcript entry and one per message of the model's history, each the
 // JSON the app reads back, at most ROW_BYTES. Images and files never get
 // here: an entry names what was attached, and the harness replaces them in

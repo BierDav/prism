@@ -11,7 +11,7 @@ const TABLES: [&str; 3] = [
     "assistant_history",
     "assistant_conversations",
 ];
-/// Statement parameters per transaction, below Rocky's limit for one intent.
+/// Rows per transaction, so that its intent stays well below Rocky's 128 KiB.
 const BATCH: usize = 200;
 
 /// The longest chat ID, in bytes.
