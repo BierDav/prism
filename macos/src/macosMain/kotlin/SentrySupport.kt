@@ -9,6 +9,10 @@ import sentry.SentryOptions
 import sentry.SentrySDK
 
 object SentrySupport {
+    // SentrySDK's functions are in a Swift extension, which cinterop leaves out.
+    private val sdk get() = interpretObjCPointer<NSObject>(SentrySDK.objcPtr())
+    private var isStarted = false
+
     fun start() {
         val environment = NSProcessInfo.processInfo.environment
         val dsn = (environment["SENTRY_DSN"] as? String)?.takeIf { it.isNotBlank() } ?: return
@@ -17,7 +21,14 @@ object SentrySupport {
         options.setDsn(dsn)
         options.setEnvironment(environment["PRISM_SENTRY_ENV"] as? String ?: if (isDebug) "debug" else "production")
         options.setDebug(isDebug)
-        // SentrySDK's functions are in a Swift extension, which cinterop leaves out.
-        interpretObjCPointer<NSObject>(SentrySDK.objcPtr()).performSelector(sel_registerName("startWithOptions:"), options)
+        sdk.performSelector(sel_registerName("startWithOptions:"), options)
+        isStarted = true
+    }
+
+    /** A line of the app's log, for Sentry's (docs/logs.md). */
+    fun log(text: String) {
+        if (!isStarted) return
+        val logger = sdk.performSelector(sel_registerName("logger")) as? NSObject ?: return
+        logger.performSelector(sel_registerName("info:"), text)
     }
 }

@@ -381,9 +381,10 @@ primitives:
   - id: logs
     group: runtime
     name: Logs
-    summary: What the phone and the hosts log, in Sentry next to logcat and the journal, with the ID of the chat a line is about.
+    summary: What the phone, the Mac app and the hosts log, in Sentry next to their own logs, with the ID of the chat a line is about.
     code:
       - android/src/at/quickme/prism/Log.kt
+      - macos/src/macosMain/kotlin/SentrySupport.kt
       - worker/src/log.rs
     docs:
       - docs/logs.md

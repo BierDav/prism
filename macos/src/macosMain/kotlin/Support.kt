@@ -70,10 +70,11 @@ fun epochNow(): Long = NSDate().timeIntervalSince1970.toLong()
 /** Seconds since 1970 with fractions. */
 fun secondsNow(): Double = NSDate().timeIntervalSince1970
 
-/** launchd keeps standard error in the app's log. */
+/** launchd keeps standard error in the app's log. Sentry gets the line too. */
 fun log(text: String) {
     fputs("${NSDate()} prism: $text\n", stderr)
     fflush(stderr)
+    SentrySupport.log(text)
 }
 
 class Problem(message: String) : Exception(message)
