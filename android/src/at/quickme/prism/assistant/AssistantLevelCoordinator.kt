@@ -484,7 +484,7 @@ internal class AssistantLevelCoordinator(
 
         /** What the owner said in [earlierConversation]'s lines. */
         internal fun ownerWords(transcript: Transcript): List<String> =
-            transcript.entries.takeLast(8).filterIsInstance<Entry.User>().map { it.text.take(1200) }
+            transcript.entries.takeLast(8).filterIsInstance<Entry.User>().map { Waits.said(it.text).take(1200) }
 
         internal fun formatForThread(
             text: String,

@@ -243,7 +243,7 @@ object Waits {
     /** [lines] of what arrived, as many as the prompt has room for; [rest] says where the others are. */
     fun fit(lines: List<String>, rest: String): String {
         var room = EVENT_CHARS - 600
-        val shown = lines.takeWhile { line -> (room >= 0).also { room -= line.length.coerceAtMost(LINE_CHARS) + 1 } }.map { it.take(LINE_CHARS) }
+        val shown = lines.takeWhile { room -= it.length.coerceAtMost(LINE_CHARS) + 1; room >= 0 }.map { it.take(LINE_CHARS) }
         val more = lines.size - shown.size
         return shown.joinToString("\n") + if (more > 0) "\n(And $more more after these: $rest)" else ""
     }

@@ -270,7 +270,10 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (e is PrismError && e.status == 410) StatusThreads.forget(context, id)
+                if (e is PrismError && e.status == 410) {
+                    StatusThreads.forget(context, id)
+                    Waiter.forget(context, id)
+                }
                 openError = e.message ?: "The conversation did not open."
             } finally {
                 opening = false

@@ -102,6 +102,7 @@ internal fun waitsChecks() {
     check(Waits.fit(listOf("Anna: a", "Ben: b"), "x") == "Anna: a\nBen: b", "all that fits")
     val many = Waits.fit((1..500).map { "Anna: message number $it of a long evening" }, "read the chat")
     check(many.length < 8000 && Regex("And \\d+ more after these: read the chat").containsMatchIn(many) && many in Waits.prompt(chat, many), "what doesn't fit is counted, not dropped unsaid")
+    check(listOf(List(12) { "m".repeat(900) }, listOf(4000, 3000, 2500, 50, 50).map { "m".repeat(it) }).all { l -> Waits.fit(l, "read the chat") in Waits.prompt(chat, "New:\n" + Waits.fit(l, "read the chat")) && "more after these" in Waits.fit(l, "read the chat") }, "the count of the rest is never cut off")
     check(Waits.fit(listOf("y".repeat(9000), "z"), "x").let { it.length < 4100 && it.endsWith("\nz") }, "one long message doesn't push out the next")
     check(Waits.said(Waits.shown(chat)).let { "Anna" !in it && "The owner said nothing" in it } && Waits.said("⏰ hi") == "⏰ hi", "another model reads that something came, not the names in it")
     check("\n" !in Waits.what(chat.copy(roomName = "a\nb")), "a name is one line")
