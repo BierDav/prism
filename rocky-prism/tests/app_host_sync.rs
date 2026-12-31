@@ -7,7 +7,10 @@
 //!   app found only through its registration. The app only dials
 //!   (`Options::dialer()`), and no host has a route to it.
 
-use rocky_prism::{HostEntry, HostPeerSync, PrismClient, QuestionRow, RequestTable};
+use rocky_prism::{
+    AlertActionOutcome, AlertActionRequest, AlertFilter, HostEntry, HostPeerSync, PrismClient,
+    QuestionRow,
+};
 use rocky_sdk::Network;
 use std::{
     net::SocketAddr,
@@ -286,7 +289,7 @@ async fn app_round_trip_through_two_hosts_with_the_issuer_offline() {
         })
         .await;
 
-    // 1) Question round trip through h1.
+    // 1) A question from h1.
     h1.upsert_open_question(&QuestionRow {
         question_id: "q-1".into(),
         host: "h1".into(),
@@ -308,74 +311,60 @@ async fn app_round_trip_through_two_hosts_with_the_issuer_offline() {
         })
         .await;
 
-    app.request_question_answer("ans-1", "q-1", r#"{"a":"b"}"#, "demo-pixel", 201)
+    // 2) A fix round trip through each host.
+    let firing = serde_json::json!({"status": "firing", "alerts": [{
+        "labels": {"alertname": "DiskFull", "severity": "critical", "machine": "h1"},
+        "annotations": {"summary": "DiskFull fired"},
+        "startsAt": "2026-11-21T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+    }]});
+    h1.record_alert_webhook(firing.to_string().as_bytes(), 200)
         .await
-        .expect("answer question");
-
+        .expect("fire");
+    let open_alert = async || {
+        let open = app.list_alerts(AlertFilter::Open).await.ok()?;
+        open.first().map(|a| a.key.clone())
+    };
     deadline
-        .wait("h1 claims the answer", || async {
-            h1.claim_question_answer("ans-1", "host:h1", 202, 0)
-                .await
-                .unwrap_or(false)
+        .wait("app sees the alert from h1", || async {
+            open_alert().await.is_some()
         })
         .await;
-
-    h1.finish_question_answer("ans-1", "host:h1", 203, "")
-        .await
-        .expect("finish answer");
-
-    deadline
-        .wait("app sees the answer done", || async {
-            app.request_outcome(RequestTable::QuestionAnswers, "ans-1")
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|o| o.done_at == Some(203))
-        })
-        .await;
-
-    // 2) Agent request round trip through h2.
-    app.request_agent(
-        "agent-req-1",
-        "hello from phone",
-        "h2",
-        "hello from phone",
-        "",
-        "proj-1",
-        "demo-pixel",
-        300,
-    )
-    .await
-    .expect("request agent");
-
-    deadline
-        .wait("h2 claims agent request", || async {
-            h2.claim_agent_request("agent-req-1", "host:h2", 301, 0)
-                .await
-                .unwrap_or(false)
-        })
-        .await;
-
-    h2.finish_agent_request(
-        "agent-req-1",
-        "host:h2",
-        302,
-        "thread-2",
-        "https://t3/thread-2",
-        "",
-    )
-    .await
-    .expect("finish agent request");
-
-    deadline
-        .wait("app sees agent request done", || async {
-            app.request_outcome(RequestTable::AgentRequests, "agent-req-1")
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|o| o.done_at == Some(302) && o.thread_id == "thread-2")
-        })
-        .await;
+    let alert = open_alert().await.expect("the alert");
+    for (id, name, host) in [("fix-1", "h1", &h1), ("fix-2", "h2", &h2)] {
+        let request = AlertActionRequest {
+            request_id: id.into(),
+            alert: alert.clone(),
+            kind: "fix".into(),
+            instruction: String::new(),
+            requested_by: "demo-pixel".into(),
+        };
+        app.request_alert_action(request, 300).await.expect("fix");
+        let claim = format!("host:{name}");
+        deadline
+            .wait("the host claims the fix", || async {
+                host.claim_alert_action(id, &claim, 301, 0)
+                    .await
+                    .unwrap_or(false)
+            })
+            .await;
+        let outcome = AlertActionOutcome {
+            thread_id: "thread-2".into(),
+            ..AlertActionOutcome::default()
+        };
+        host.finish_alert_action(id, &claim, 302, outcome)
+            .await
+            .expect("finish");
+        deadline
+            .wait("app sees the fix done", || async {
+                app.alert_action(id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|o| o.done_at == Some(302) && o.thread_id == "thread-2")
+            })
+            .await;
+    }
 
     for (name, host) in [("h1", &h1), ("h2", &h2)] {
         assert!(

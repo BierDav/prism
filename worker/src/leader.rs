@@ -26,8 +26,9 @@ use tokio::sync::watch;
 pub const CLAIM_TIMEOUT_SECS: i64 = 5 * 60;
 /// How long finished requests and closed questions stay.
 const PHASE3_KEEP_SECS: i64 = 7 * 24 * 60 * 60;
-/// How long forgotten staged picture references stay in `settings` before pruning.
-const MESSAGE_ATTACHMENTS_KEEP_SECS: i64 = 24 * 60 * 60;
+/// What an app from before the direct calls shows for its request.
+const OLD_APP: &str =
+    "This Prism app is too old to reach T3. Update it, then look in T3 before you send this again.";
 const TICK: Duration = Duration::from_secs(2);
 const RECONCILE_EVERY: Duration = Duration::from_secs(60);
 const SCAN_EVERY: Duration = Duration::from_secs(30);
@@ -239,46 +240,24 @@ impl LeaderWork {
         Ok(())
     }
 
-    /// The owner's requests ([`REQUEST_TABLES`]): new agents first, then
-    /// follow-ups, fixes and answers. What a tick runs first, and all that a
-    /// change to those tables wakes ([`Self::lead_requests`]).
+    /// The owner's fixes, and an answer for the apps that still write their
+    /// T3 requests here ([`REQUEST_TABLES`]). What a tick runs first, and all
+    /// that a change to those tables wakes ([`Self::lead_requests`]).
     async fn owner_requests(&self) -> Result<(), String> {
         if let Ok(sessions) = self.client.list_t3_sessions().await {
             self.t3.load_paired_sessions(&sessions);
         }
-        crate::agents::run_agent_requests(
-            &self.client,
-            &self.cfg,
-            &self.t3,
-            &self.pusher,
-            &self.secrets,
-            &self.worker,
-            (self.now)(),
-            CLAIM_TIMEOUT_SECS,
-            &self.retries,
-        )
-        .await?;
-        crate::agents::run_agent_messages(
-            &self.client,
-            &self.t3,
-            &self.worker,
-            (self.now)(),
-            CLAIM_TIMEOUT_SECS,
-            self.event_key.as_deref(),
-        )
-        .await?;
+        let ended = self
+            .client
+            .end_stored_thread_requests(OLD_APP, (self.now)())
+            .await
+            .map_err(|err| format!("an older app's requests: {err}"))?;
+        if ended > 0 {
+            eprintln!("prism-worker: ended {ended} request(s) of an older app");
+        }
         self.run_requests()
             .await
             .map_err(|err| format!("requests: {err}"))?;
-        crate::questions::run_question_answers(
-            &self.client,
-            &self.t3,
-            &self.pusher,
-            &self.worker,
-            (self.now)(),
-            CLAIM_TIMEOUT_SECS,
-        )
-        .await?;
         Ok(())
     }
 
@@ -889,12 +868,6 @@ pub(crate) async fn prune_scans(client: &PrismClient, now: i64) {
     if let Err(err) = client.prune_launches(now - PHASE3_KEEP_SECS).await {
         eprintln!("prism-worker: pruning launch records failed: {err}");
     }
-    if let Err(err) = client
-        .prune_message_attachments(now - MESSAGE_ATTACHMENTS_KEEP_SECS, now)
-        .await
-    {
-        eprintln!("prism-worker: pruning picture references failed: {err}");
-    }
 }
 
 /// Runs one claimed alert action (fix): the leader's, and a host's.
@@ -1476,14 +1449,12 @@ mod tests {
             self.ntfy.posts.lock().expect("posts").clone()
         }
 
+        /// Asks for work on the newest alert that is none of Prism's own.
         async fn request(&self, id: &str, kind: &str, instruction: &str) {
-            let key = self
-                .client
-                .list_alerts(AlertFilter::All)
-                .await
-                .expect("list")[0]
-                .key
-                .clone();
+            let alerts = self.client.list_alerts(AlertFilter::All).await;
+            let alerts = alerts.expect("list");
+            let own = |a: &&rocky_prism::AlertView| a.check == crate::host::REQUESTS_CHECK;
+            let key = alerts.iter().find(|a| !own(a)).expect("one").key.clone();
             self.client
                 .request_alert_action(
                     AlertActionRequest {
@@ -1552,6 +1523,200 @@ mod tests {
                 .expect("get")
                 .is_some()
         );
+    }
+
+    impl Rig {
+        /// A tick by a runner that has just started, `after` seconds later:
+        /// a new MCP session, so T3's own dedupe never helps, and no wait
+        /// left in memory.
+        async fn restarted(&self, after: i64) {
+            self.clock.fetch_add(after, Ordering::SeqCst);
+            self.work("prism-worker-0").tick().await.expect("tick");
+        }
+
+        async fn fix(&self, id: &str) -> AlertActionView {
+            let fix = self.client.alert_action(id).await.expect("get");
+            fix.expect("the fix")
+        }
+
+        async fn launch(&self, id: &str) -> rocky_prism::LaunchRecord {
+            let table = rocky_prism::RequestTable::AlertActions;
+            let record = self.client.launch_record(table, id).await.expect("read");
+            record.expect("its record")
+        }
+
+        async fn asked(&self) -> Vec<String> {
+            let open = self.client.list_open_questions().await.expect("questions");
+            open.into_iter().map(|q| q.question_id).collect()
+        }
+
+        fn fail(&self, tool: &str, code: &str) {
+            self.t3.failing_tools.lock().expect("failing").insert(
+                tool.to_string(),
+                (code.to_string(), format!("{tool} failed")),
+            );
+        }
+
+        fn heal(&self) {
+            self.t3.failing_tools.lock().expect("failing").clear();
+        }
+    }
+
+    /// A launch whose outcome is unknown is never sent again by itself: its
+    /// thread is looked for, and when T3 doesn't list it the owner decides,
+    /// once. Their yes sends the recorded arguments under a key of its own,
+    /// their no ends the fix. Waiting writes nothing.
+    #[tokio::test]
+    async fn a_launch_that_never_reported_back_is_found_or_left_to_the_owner() {
+        use rocky_prism::LaunchState;
+        let rig = rig().await;
+        rig.fire("NodeNotReady").await;
+        rig.restarted(0).await;
+
+        // The reply is lost, and the next run finds the thread.
+        rig.t3.lose_launch_reply.store(true, Ordering::SeqCst);
+        rig.request("r1", "fix", "").await;
+        rig.restarted(0).await;
+        assert_eq!(rig.launch("r1").await.state, LaunchState::Started);
+        rig.t3.lose_launch_reply.store(false, Ordering::SeqCst);
+        rig.restarted(60).await;
+        assert_eq!(rig.fix("r1").await.thread_id, "thread-1");
+        assert_eq!(rig.t3.launch_calls(), 1);
+
+        // T3 doesn't list the next one. While it answers no lookup, nothing
+        // is asked or written.
+        rig.t3.lose_launch_reply.store(true, Ordering::SeqCst);
+        rig.t3.hide_new_threads.store(true, Ordering::SeqCst);
+        rig.request("r2", "fix", "").await;
+        rig.restarted(0).await;
+        rig.t3.lose_launch_reply.store(false, Ordering::SeqCst);
+        rig.t3.list_down.store(true, Ordering::SeqCst);
+        rig.restarted(60).await;
+        let (record, fix) = (rig.launch("r2").await, rig.fix("r2").await);
+        rig.restarted(600).await;
+        assert_eq!((rig.launch("r2").await, rig.fix("r2").await), (record, fix));
+        assert!(rig.asked().await.is_empty());
+
+        // It answers: the owner is asked once.
+        rig.t3.list_down.store(false, Ordering::SeqCst);
+        for _ in 0..3 {
+            rig.restarted(600).await;
+            assert_eq!(rig.asked().await, ["prism.relaunch.alert_actions.r2.1"]);
+        }
+        assert_eq!(rig.launch("r2").await.state, LaunchState::Uncertain);
+        assert_eq!(rig.t3.launch_calls(), 2);
+        let now = rig.clock.load(Ordering::SeqCst);
+        rig.client
+            .answer_relaunch("prism.relaunch.alert_actions.r2.1", true, now)
+            .await
+            .expect("yes");
+        rig.restarted(60).await;
+        assert!(!rig.fix("r2").await.thread_id.is_empty());
+        assert_eq!(rig.launch("r2").await.attempt, 2);
+        let calls = rig.t3.launches.lock().expect("launches").clone();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2]["projectId"], calls[1]["projectId"]);
+        let first = calls[1]["clientRequestId"].as_str().expect("key");
+        assert_eq!(calls[2]["clientRequestId"], format!("{first}:attempt-2"));
+
+        // Their no ends it.
+        rig.t3.lose_launch_reply.store(true, Ordering::SeqCst);
+        rig.request("r3", "fix", "").await;
+        rig.restarted(0).await;
+        rig.t3.lose_launch_reply.store(false, Ordering::SeqCst);
+        rig.restarted(60).await;
+        let now = rig.clock.load(Ordering::SeqCst);
+        rig.client
+            .answer_relaunch("prism.relaunch.alert_actions.r3.1", false, now)
+            .await
+            .expect("no");
+        rig.restarted(60).await;
+        let ended = rig.fix("r3").await;
+        assert!(ended.error.contains("Not launched again"), "{ended:?}");
+        assert_eq!(rig.t3.launch_calls(), 4);
+    }
+
+    /// A proxy's 408 (or 499) can come after T3 ran the launch: an unknown
+    /// outcome, never "unsent".
+    #[tokio::test]
+    async fn a_launch_answered_408_is_never_sent_again_unasked() {
+        use rocky_prism::LaunchState;
+        let rig = rig().await;
+        rig.fire("NodeNotReady").await;
+        rig.restarted(0).await;
+        rig.t3.hide_new_threads.store(true, Ordering::SeqCst);
+        for (n, (id, status)) in [("r1", 408_u16), ("r2", 499)].into_iter().enumerate() {
+            rig.request(id, "fix", "").await;
+            rig.t3.launch_reply_status.store(status, Ordering::SeqCst);
+            rig.restarted(0).await;
+            rig.t3.launch_reply_status.store(0, Ordering::SeqCst);
+            assert_ne!(rig.launch(id).await.state, LaunchState::Unsent, "{status}");
+            for _ in 0..3 {
+                rig.restarted(600).await;
+            }
+            assert_eq!(rig.t3.launch_calls(), n + 1, "{status}: sent again");
+            assert_eq!(rig.launch(id).await.state, LaunchState::Uncertain);
+            assert_eq!(rig.asked().await.len(), n + 1, "{status}: asked");
+        }
+    }
+
+    /// Two runs of one fix in one process launch once: the guard keeps the
+    /// second out while the first runs.
+    #[tokio::test]
+    async fn concurrent_runs_of_one_fix_launch_once() {
+        let rig = rig().await;
+        rig.fire("NodeNotReady").await;
+        rig.restarted(0).await;
+        rig.request("r1", "fix", "").await;
+        let now = rig.clock.load(Ordering::SeqCst);
+        let claimed = rig.client.claim_alert_action("r1", "w0", now, now - 300);
+        assert!(claimed.await.expect("claim"));
+        let fix = rig.fix("r1").await;
+        let (one, two) = (rig.work("w0"), rig.work("w0"));
+        let (a, b) = tokio::join!(
+            run_alert_action(&one.client, &one.t3, &one.pusher, &one.now, "w0", &fix),
+            run_alert_action(&two.client, &two.t3, &two.pusher, &two.now, "w0", &fix),
+        );
+        assert_eq!([&a, &b].iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(rig.t3.launch_calls(), 1);
+        // A later run reuses the thread.
+        run_alert_action(&two.client, &two.t3, &two.pusher, &two.now, "w0", &fix)
+            .await
+            .expect("reused");
+        assert_eq!(rig.t3.launch_calls(), 1);
+    }
+
+    /// Only a refusal ends a fix. A T3 failure that may pass leaves it
+    /// pending, and a thread T3 fails to read is no thread "not found".
+    #[tokio::test]
+    async fn only_a_refusal_ends_a_fix_and_other_t3_failures_are_retried() {
+        use rocky_prism::LaunchState;
+        let rig = rig().await;
+        rig.fire("NodeNotReady").await;
+        rig.restarted(0).await;
+        // T3 has a thread to look through.
+        rig.request("r1", "fix", "").await;
+        rig.restarted(0).await;
+        assert!(rig.fix("r1").await.done_at.is_some());
+
+        rig.request("r2", "fix", "").await;
+        rig.fail("t3_thread_launch", "orchestration_error");
+        rig.restarted(0).await;
+        assert_eq!(rig.launch("r2").await.state, LaunchState::Started);
+        rig.heal();
+        rig.fail("t3_thread_read", "orchestration_error");
+        rig.restarted(60).await;
+        assert!(rig.asked().await.is_empty());
+        rig.heal();
+        rig.restarted(60).await;
+        assert_eq!(rig.asked().await.len(), 1);
+        assert!(rig.fix("r2").await.done_at.is_none());
+
+        rig.request("r3", "fix", "").await;
+        rig.fail("t3_thread_launch", "capability_denied");
+        rig.restarted(0).await;
+        let refused = rig.fix("r3").await;
+        assert!(refused.done_at.is_some() && !refused.error.is_empty());
     }
 
     /// The retired integrations' settings (secrets nobody reads) leave the
@@ -2096,19 +2261,16 @@ mod tests {
         work
     }
 
-    fn outcome(
-        rig: &Rig,
-        id: &str,
-    ) -> impl std::future::Future<Output = rocky_prism::RequestOutcome> {
-        let client = Arc::clone(&rig.client);
-        let id = id.to_string();
-        async move {
-            client
-                .request_outcome(rocky_prism::RequestTable::AgentRequests, &id)
-                .await
-                .expect("get")
-                .expect("written")
+    /// A fix that demo-server's host holds.
+    async fn held_fix(rig: &Rig, id: &str) {
+        let known = rig.client.list_alerts(AlertFilter::All).await;
+        if known.expect("alerts").is_empty() {
+            rig.fire("NodeNotReady").await;
         }
+        rig.request(id, "fix", "").await;
+        let table = rocky_prism::RequestTable::AlertActions;
+        let held = rig.client.handoff_unclaimed(table, id, "demo-server");
+        held.await.expect("hand off");
     }
 
     #[tokio::test]
@@ -2119,19 +2281,7 @@ mod tests {
         let work = rig.work("prism-worker-0");
         let _health = register_host(&rig).await;
         let _other = register_machine(&rig, "demo-mm").await;
-        rig.client
-            .request_agent(
-                "removed",
-                "do",
-                "demo-server",
-                "x",
-                "",
-                "",
-                "demo-phone",
-                NOW,
-            )
-            .await
-            .expect("request");
+        held_fix(&rig, "removed").await;
         let no_route = ("demo-server".into(), Reach::NoRoute { netbird: true });
         let answered = ("demo-mm".into(), Reach::Probe(Probe::Answered));
         let at = |secs: i64| rig.clock.store(NOW + secs, Ordering::SeqCst);
@@ -2161,7 +2311,7 @@ mod tests {
             HostState::Unknown
         );
         assert_eq!(
-            outcome(&rig, "removed").await.claimed_by.as_deref(),
+            rig.fix("removed").await.claimed_by.as_deref(),
             Some("host:demo-server")
         );
 
@@ -2189,7 +2339,7 @@ mod tests {
         work.tick()
             .await
             .expect("take back the removed host's request");
-        let finished = outcome(&rig, "removed").await;
+        let finished = rig.fix("removed").await;
         assert!(
             finished.done_at.is_some() && finished.error.is_empty(),
             "{finished:?}"
@@ -2219,19 +2369,18 @@ mod tests {
     async fn a_hosts_pushes_go_out_through_the_leader_during_and_after_an_outage() {
         let rig = rig().await;
         let work = rig.work("prism-worker-0");
+        rig.fire("NodeNotReady").await;
         work.tick().await.expect("tick");
         let _health = register_host(&rig).await;
         let host = host_work(&rig);
 
-        // The cluster is healthy: the host runs a request of its own (as it
+        // The cluster is healthy: the host runs a fix of its own (as it
         // always does) and leaves the push for the leader.
-        rig.client
-            .request_agent("p1", "do", "demo-server", "x", "", "", "demo-phone", NOW)
-            .await
-            .expect("request");
+        let pushed = rig.client.pushed_keys().await.expect("keys");
+        held_fix(&rig, "p1").await;
         assert_eq!(host.run_held().await.expect("host"), 1);
-        let p1 = outcome(&rig, "p1").await;
-        assert!(rig.client.pushed_keys().await.expect("keys").is_empty());
+        let p1 = rig.fix("p1").await;
+        assert_eq!(rig.client.pushed_keys().await.expect("keys"), pushed);
         assert_eq!(rig.client.pending_pushes().await.expect("pending").len(), 1);
         let before = rig.posts().len();
         work.tick().await.expect("tick");
@@ -2251,22 +2400,10 @@ mod tests {
         assert_eq!(rig.posts().len(), before + 1, "posted once");
 
         // An outage: the host runs another; no leader ticks for two hours.
-        rig.client
-            .request_agent(
-                "p2",
-                "do",
-                "demo-server",
-                "y",
-                "",
-                "",
-                "demo-phone",
-                NOW + 60,
-            )
-            .await
-            .expect("request");
+        held_fix(&rig, "p2").await;
         rig.clock.fetch_add(60, Ordering::SeqCst);
         assert_eq!(host.run_held().await.expect("host"), 1);
-        let p2 = outcome(&rig, "p2").await;
+        let p2 = rig.fix("p2").await;
         // Meanwhile a host from before Prism dropped approvals announced one:
         // that push no longer holds.
         host.client
@@ -2315,10 +2452,7 @@ mod tests {
             rig.clock.store(NOW + secs, Ordering::SeqCst);
         };
         let health = register_host(&rig).await;
-        rig.client
-            .request_agent("w1", "do", "demo-server", "x", "", "", "demo-phone", NOW)
-            .await
-            .expect("request");
+        held_fix(&rig, "w1").await;
         let open = || async {
             rig.client
                 .list_alerts(AlertFilter::Open)
@@ -2331,7 +2465,7 @@ mod tests {
         work.tick().await.expect("tick");
         assert!(open().await.is_empty());
         assert_eq!(
-            outcome(&rig, "w1").await.claimed_by.as_deref(),
+            rig.fix("w1").await.claimed_by.as_deref(),
             Some("host:demo-server")
         );
 
@@ -2366,7 +2500,7 @@ mod tests {
         assert_eq!(probe_hosts(&rig).await, 0);
         work.tick().await.expect("tick");
         assert_eq!(
-            outcome(&rig, "w1").await.claimed_by.as_deref(),
+            rig.fix("w1").await.claimed_by.as_deref(),
             Some("host:demo-server"),
             "not down yet"
         );
@@ -2375,34 +2509,22 @@ mod tests {
         probe_hosts(&rig).await;
         work.tick().await.expect("tick");
         assert_eq!(
-            outcome(&rig, "w1").await.claimed_by.as_deref(),
+            rig.fix("w1").await.claimed_by.as_deref(),
             Some("host:demo-server"),
             "failing for less than HOST_STALE_SECS"
         );
         at(stopped + rocky_prism::HOST_STALE_SECS);
         probe_hosts(&rig).await;
         work.tick().await.expect("tick");
-        let w1 = outcome(&rig, "w1").await;
+        let w1 = rig.fix("w1").await;
         assert_eq!(w1.claimed_by.as_deref(), Some("prism-worker-0"));
         assert!(w1.done_at.is_some());
         assert_eq!(rig.t3.launches.lock().expect("launches").len(), 1);
         work.tick().await.expect("tick");
         assert!(open().await.is_empty(), "resolved");
         // New requests for it are the leader's from the start.
-        rig.client
-            .request_agent(
-                "w2",
-                "do",
-                "demo-server",
-                "x",
-                "",
-                "",
-                "demo-phone",
-                NOW + 2000,
-            )
-            .await
-            .expect("request");
-        assert_eq!(outcome(&rig, "w2").await.claimed_by, None);
+        rig.request("w2", "fix", "").await;
+        assert_eq!(rig.fix("w2").await.claimed_by, None);
 
         // Down for an hour: the leader marks it down, once.
         assert_eq!(
@@ -2460,56 +2582,6 @@ mod tests {
         );
     }
 
-    /// A held request whose run keeps failing (a storage error, say) is
-    /// tried again each claim timeout, then finished as failed with the
-    /// error after HOST_RUN_RETRIES retries, so the host stops rewriting it.
-    #[tokio::test]
-    async fn a_held_request_that_keeps_failing_is_finished_as_failed() {
-        use crate::host::HOST_RUN_RETRIES;
-        use rocky_prism::{RequestTable, host_claim};
-        let rig = rig().await;
-        let _health = register_host(&rig).await;
-        let host = host_work(&rig);
-        rig.client
-            .request_agent("f1", "do", "demo-server", "x", "", "", "demo-phone", NOW)
-            .await
-            .expect("request");
-        let claim = host_claim("demo-server");
-        for _ in 0..HOST_RUN_RETRIES {
-            let line = host
-                .run_failed(RequestTable::AgentRequests, "f1", &claim, NOW, "disk full")
-                .await;
-            assert_eq!(line, "request:f1: disk full");
-            let o = outcome(&rig, "f1").await;
-            assert_eq!(o.done_at, None);
-            assert_eq!(o.claimed_by.as_deref(), Some(claim.as_str()));
-        }
-        let line = host
-            .run_failed(
-                RequestTable::AgentRequests,
-                "f1",
-                &claim,
-                NOW + 60,
-                "disk full",
-            )
-            .await;
-        assert_eq!(line, "request:f1: disk full; gave up after 7 tries");
-        let o = outcome(&rig, "f1").await;
-        assert_eq!(o.done_at, Some(NOW + 60));
-        assert_eq!(
-            o.error,
-            "disk full (prism host on demo-server gave up after 7 tries)"
-        );
-        assert!(
-            rig.client
-                .held_requests(RequestTable::AgentRequests, &claim)
-                .await
-                .expect("held")
-                .is_empty()
-        );
-        assert_eq!(host.run_held().await.expect("run"), 0);
-    }
-
     #[tokio::test]
     async fn an_unknown_host_is_forgotten_after_thirty_days_if_another_answers() {
         let rig = rig().await;
@@ -2517,10 +2589,7 @@ mod tests {
         let at = |secs: i64| rig.clock.store(NOW + secs, Ordering::SeqCst);
         let _health = register_host(&rig).await;
         let other = register_machine(&rig, "demo-mm").await;
-        rig.client
-            .request_agent("u1", "do", "demo-server", "x", "", "", "demo-phone", NOW)
-            .await
-            .expect("request");
+        held_fix(&rig, "u1").await;
         set_host_health(
             &rig,
             "demo-server",
@@ -2534,7 +2603,7 @@ mod tests {
             let state = rig.client.host_state("demo-server", NOW + secs);
             assert_ne!(state, rocky_prism::HostState::Down, "at {secs}");
             assert_eq!(
-                outcome(&rig, "u1").await.claimed_by.as_deref(),
+                rig.fix("u1").await.claimed_by.as_deref(),
                 Some("host:demo-server"),
             );
         }
@@ -2590,7 +2659,7 @@ mod tests {
                 .expect("mark"),
             None
         );
-        let finished = outcome(&rig, "u1").await;
+        let finished = rig.fix("u1").await;
         assert!(
             finished.done_at.is_some() && finished.error.is_empty(),
             "{finished:?}"

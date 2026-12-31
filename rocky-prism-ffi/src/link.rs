@@ -57,7 +57,8 @@ struct Queued {
     at: i64,
     /// The host that may have acted on it.
     host: String,
-    /// It went through the replica instead, and never goes to a host.
+    /// An older version of this app gave it to the replica instead: it never
+    /// goes to a host.
     in_replica: bool,
     /// The final answer: its status and body.
     answer: Option<(i32, String)>,
@@ -69,8 +70,6 @@ pub(crate) enum Sent {
     Answer(ApiResponse),
     /// It waits, for the reason given.
     Waits(String),
-    /// No host that answers takes direct requests from this device.
-    NotTaken,
 }
 
 pub(crate) struct HostLink {
@@ -174,21 +173,10 @@ impl HostLink {
         }
         let mut tried = self.attempt(&key);
         let waits = || Sent::Waits("Prism hasn't answered yet; the request goes on.".into());
-        let sent = match tokio::time::timeout(wait, tried.wait_for(Option::is_some)).await {
+        match tokio::time::timeout(wait, tried.wait_for(Option::is_some)).await {
             Ok(Ok(sent)) => sent.clone().unwrap_or_else(waits),
             _ => waits(),
-        };
-        if sent == Sent::NotTaken
-            && let Some(mut queued) = self.read(&key)
-        {
-            // The caller gives it to the replica: no host gets it as well,
-            // not even one that takes such requests by the next repeat.
-            queued.in_replica = true;
-            if let Err(err) = self.write(&key, &queued) {
-                return Sent::Waits(format!("This device can't keep the request: {err}"));
-            }
         }
-        sent
     }
 
     fn forget(&self, key: &str) {
@@ -223,7 +211,14 @@ impl HostLink {
             return Sent::Answer(ApiResponse { status, body });
         }
         if queued.in_replica {
-            return Sent::NotTaken;
+            let why = serde_json::json!({
+                "error": "An older version of this app sent this. Look whether it was done.",
+                "code": "refused",
+            });
+            return Sent::Answer(ApiResponse {
+                status: 409,
+                body: why.to_string(),
+            });
         }
         let pinned = !queued.host.is_empty();
         let hosts = if pinned {
@@ -232,7 +227,6 @@ impl HostLink {
             self.ready().await
         };
         let mut why = "No Prism host is reachable; the request waits for one.".to_string();
-        let mut not_taken = !hosts.is_empty();
         for host in hosts {
             queued.host.clone_from(&host);
             if let Err(err) = self.write(key, &queued) {
@@ -253,10 +247,7 @@ impl HostLink {
                         Err(_) => (504, String::new()),
                     }
                 }
-                Err(err) if err.is_connect() => {
-                    not_taken = false;
-                    continue;
-                }
+                Err(err) if err.is_connect() => continue,
                 Err(_) => (504, String::new()),
             };
             let said: Value = serde_json::from_str(&body).unwrap_or_default();
@@ -269,7 +260,6 @@ impl HostLink {
                     continue;
                 }
                 (503, "not_started") => {
-                    not_taken = false;
                     why = message.to_string();
                     continue;
                 }
@@ -294,13 +284,9 @@ impl HostLink {
             }
         }
         // One that may have acted before is never given to anyone else.
-        if pinned {
-            return Sent::Waits(why);
-        }
-        queued.host.clear();
-        let _ = self.write(key, &queued);
-        if not_taken {
-            return Sent::NotTaken;
+        if !pinned {
+            queued.host.clear();
+            let _ = self.write(key, &queued);
         }
         Sent::Waits(why)
     }

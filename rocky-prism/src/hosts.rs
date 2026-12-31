@@ -35,12 +35,11 @@
 //! Rocky heard nothing from its node in that time, directly or through the
 //! health reports other admins relay ([`RockyView`]).
 //!
-//! A request addressed to a live host is written already claimed as
+//! An alert fix for a live host whose `/health` says it runs fixes
+//! ([`PrismClient::host_serves`]) is written already claimed as
 //! `host:<machine>` ([`HOST_CLAIM_PREFIX`]), with `claimed_at` equal to
-//! `requested_at`: [`PrismClient::request_agent`] for new agents, and
-//! follow-ups and stops for an agent whose T3 is a registered host. A
-//! writer that never probed the host (unknown) writes it unclaimed, as
-//! before the mesh. The host acknowledges a row when it picks it up
+//! `requested_at`. A writer that never probed the host (unknown) writes it
+//! unclaimed, as before the mesh. The host acknowledges a row when it picks it up
 //! ([`PrismClient::acknowledge_held`]: `claimed_at` moves past
 //! `requested_at`). Then:
 //!
@@ -65,12 +64,7 @@
 //! looked for by the request marker in its first message and never
 //! launched again without the owner's yes. Neither release nor takeover
 //! moves a request whose launch started to another runner while its host
-//! is down; the claim rules above keep two runners apart otherwise. A request whose project is
-//! "auto" is not pre-claimed: picking the project takes the workers' text
-//! generation, which a host doesn't have; the leader hands it on.
-//!
-//! Question answers and alert fixes are pre-claimed too, for a live host whose `/health` says it scans that itself ([`SCAN_T3`],
-//! [`PrismClient::host_serves`]).
+//! is down; the claim rules above keep two runners apart otherwise.
 
 use crate::alerts::HOST_CLAIM_PREFIX;
 use crate::client::{PrismClient, storage_err};
@@ -88,17 +82,6 @@ pub const AUTO_PROJECT: &str = "auto";
 pub fn host_project(id: &str) -> Option<(&str, &str)> {
     let (host, project) = id.strip_prefix("host:")?.split_once('/')?;
     (!project.is_empty()).then_some((host, project))
-}
-
-/// The machine a new agent's request goes to first: its target, or for the
-/// target `auto` the machine its project is listed on. That machine's host
-/// asks its T3 where Auto starts the thread, and hands the request on when
-/// that is elsewhere (`prism_worker::agents`).
-pub fn first_machine<'a>(target: &'a str, project_id: &'a str) -> &'a str {
-    match host_project(project_id) {
-        Some((machine, _)) if normalize_target(target) == AUTO_PROJECT => machine,
-        _ => target,
-    }
 }
 
 /// The `settings` key prefix of the registered hosts.
@@ -222,12 +205,7 @@ pub struct LeaderMark {
 }
 
 /// The request tables a host's claims can hold.
-pub const HOST_TABLES: [crate::RequestTable; 4] = [
-    crate::RequestTable::AlertActions,
-    crate::RequestTable::AgentRequests,
-    crate::RequestTable::AgentMessages,
-    crate::RequestTable::QuestionAnswers,
-];
+pub const HOST_TABLES: [crate::RequestTable; 1] = [crate::RequestTable::AlertActions];
 
 /// One registered `prism host`, as `settings` keeps it. Written only when
 /// it changes: no timestamps that move.
@@ -276,14 +254,6 @@ pub const SCAN_T3: &str = "t3";
 /// P10 step 6 says nothing and runs only agents and follow-ups, so the
 /// leader takes back the rest from it (`prism_worker::host::lead_hosts`).
 pub const RUNS_FIXES: &str = "run:fixes";
-/// See [`RUNS_FIXES`].
-pub const RUNS_QUESTIONS: &str = "run:questions";
-/// A host whose `/health` says it `runs` `launches` reads a request's
-/// launch record before it launches (`crate::launches`). A binary without
-/// it launches an agent request again whatever its record says, so the
-/// leader takes back the agent requests with a record that such a host
-/// holds ([`PrismClient::release_journaled_agents`]).
-pub const RUNS_LAUNCHES: &str = "run:launches";
 /// A host whose `/health` says it `runs` `fixes-anywhere` runs an alert's
 /// fix on its own T3 whatever machine the alert is about
 /// ([`PrismClient::alert_action_host`]). A binary without it refuses a fix
@@ -949,13 +919,6 @@ impl PrismClient {
         self.host_serves(host, SCAN_T3, now) && self.host_scans(&host.machine, RUNS_FIXES)
     }
 
-    /// Whether a new agent launch (an `auto` agent's selection) may be
-    /// handed to `host` now: it serves its T3 and says it runs launches
-    /// ([`RUNS_LAUNCHES`]), which a draining host stops saying.
-    pub fn host_runs_launches(&self, host: &HostEntry, now: i64) -> bool {
-        self.host_serves(host, SCAN_T3, now) && self.host_scans(&host.machine, RUNS_LAUNCHES)
-    }
-
     /// `machine`'s liveness as this process's probes found it.
     pub fn host_state(&self, machine: &str, now: i64) -> HostState {
         self.liveness
@@ -989,47 +952,6 @@ impl PrismClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .other_answered_since(machine, since)
-    }
-
-    /// Whether requests may be left to `host`: it runs requests and is live.
-    pub fn host_live(&self, host: &HostEntry, now: i64) -> bool {
-        host.runs_requests && self.host_state(&host.machine, now) == HostState::Live
-    }
-
-    /// The claim a new request for `target` is written with: `host:<machine>`
-    /// when a live registered host answers to it ([`PrismClient::host_live`]),
-    /// else none.
-    pub(crate) async fn claim_for_target(
-        &self,
-        target: &str,
-        now: i64,
-    ) -> Result<Option<String>, PrismError> {
-        Ok(self
-            .host_for_target(target)
-            .await?
-            .filter(|h| self.host_live(h, now))
-            .map(|h| host_claim(&h.machine)))
-    }
-
-    /// The host an answer to question `id` is routed to: the live host of
-    /// the T3 the question is on that scans its T3 itself.
-    pub async fn question_answer_host(
-        &self,
-        id: &str,
-        now: i64,
-    ) -> Result<Option<HostEntry>, PrismError> {
-        let Some(row) = self.get_open_question(id).await? else {
-            return Ok(None);
-        };
-        let machine = if row.host.is_empty() {
-            &row.client
-        } else {
-            &row.host
-        };
-        Ok(self
-            .host_for_target(machine)
-            .await?
-            .filter(|h| self.host_serves(h, SCAN_T3, now)))
     }
 
     /// The host a fix runs on: of the hosts that may run it
@@ -1193,23 +1115,6 @@ impl PrismClient {
         .await
     }
 
-    /// Publishes an auto selection and assigns it to the host in one write.
-    pub async fn handoff_agent_selection(
-        &self,
-        request_id: &str,
-        worker: &str,
-        machine: &str,
-        target: &str,
-        project_id: &str,
-    ) -> Result<(), PrismError> {
-        let _guard = self.alerts_lock.lock().await;
-        self.exec_one(
-            "UPDATE agent_requests SET target = ?, project_id = ?, claimed_by = ?, claimed_at = requested_at
-             WHERE request_id = ? AND claimed_by = ? AND done_at IS NULL",
-            params![target, project_id, host_claim(machine), request_id, worker],
-        ).await
-    }
-
     /// `holder` (a host's claim, or a worker) gives the unfinished request
     /// it holds to `machine`'s host. No-op once someone else holds it.
     pub async fn hand_over(
@@ -1229,24 +1134,6 @@ impl PrismClient {
             params![host_claim(machine), request_id, holder],
         )
         .await
-    }
-
-    /// The claim a follow-up or stop for `agent_id` is written with: the
-    /// agent's T3 machine (`client`) when it is a live registered host.
-    pub(crate) async fn claim_for_agent(
-        &self,
-        agent_id: &str,
-        now: i64,
-    ) -> Result<Option<String>, PrismError> {
-        let Some(agent) = self.get_agent(agent_id).await? else {
-            return Ok(None);
-        };
-        let machine = if agent.client.is_empty() {
-            agent.target
-        } else {
-            agent.client
-        };
-        self.claim_for_target(&machine, now).await
     }
 
     /// The leader marks that `worker` (this replica) leads: written only when
@@ -1602,11 +1489,7 @@ impl PrismClient {
     ) -> Result<bool, PrismError> {
         // A launch the host started stays with it: only its runner may
         // look for the thread or ask the owner (`crate::launches`).
-        if matches!(
-            table,
-            crate::RequestTable::AgentRequests | crate::RequestTable::AlertActions
-        ) && self.launch_unsettled(table, request_id).await?
-        {
+        if self.launch_unsettled(table, request_id).await? {
             return Ok(false);
         }
         {
@@ -1656,13 +1539,7 @@ impl PrismClient {
                 if held.acknowledged() && held.claimed_at >= acknowledged_since {
                     continue;
                 }
-                if !with_launches
-                    && matches!(
-                        table,
-                        crate::RequestTable::AgentRequests | crate::RequestTable::AlertActions
-                    )
-                    && self.launch_unsettled(table, &held.request_id).await?
-                {
+                if !with_launches && self.launch_unsettled(table, &held.request_id).await? {
                     continue;
                 }
                 let _guard = self.alerts_lock.lock().await;
@@ -1677,40 +1554,6 @@ impl PrismClient {
                 .await?;
                 released += 1;
             }
-        }
-        Ok(released)
-    }
-
-    /// The leader takes back the unfinished agent requests `host:<machine>`
-    /// holds whose launch is recorded (`crate::launches`): the host runs a
-    /// binary that doesn't read launch records ([`RUNS_LAUNCHES`]) and would
-    /// launch them again. The leader then reads the record like any runner:
-    /// it reuses a known thread, looks for an unknown one and asks the
-    /// owner, never launching again unasked. A request the host
-    /// acknowledged at or after `acknowledged_since` stays with it, as in
-    /// [`PrismClient::release_host_claims`]. Returns how many it released.
-    pub async fn release_journaled_agents(
-        &self,
-        machine: &str,
-        acknowledged_since: i64,
-    ) -> Result<usize, PrismError> {
-        let claim = host_claim(machine);
-        let table = crate::RequestTable::AgentRequests;
-        let mut released = 0;
-        for held in self.held_requests(table, &claim).await? {
-            if (held.acknowledged() && held.claimed_at >= acknowledged_since)
-                || self.launch_record(table, &held.request_id).await?.is_none()
-            {
-                continue;
-            }
-            let _guard = self.alerts_lock.lock().await;
-            self.exec_one(
-                "UPDATE agent_requests SET claimed_by = NULL, claimed_at = NULL \
-                 WHERE request_id = ? AND claimed_by = ? AND claimed_at = ? AND done_at IS NULL",
-                params![held.request_id.clone(), claim.clone(), held.claimed_at],
-            )
-            .await?;
-            released += 1;
         }
         Ok(released)
     }

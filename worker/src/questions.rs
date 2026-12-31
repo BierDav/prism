@@ -187,62 +187,6 @@ fn summarize_questions(raw: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// Claims and dispatches pending `question_answers` rows.
-pub async fn run_question_answers(
-    client: &PrismClient,
-    t3: &T3Hub,
-    pusher: &Pusher,
-    worker: &str,
-    now: i64,
-    claim_timeout: i64,
-) -> Result<(), String> {
-    let items = client
-        .claimable_question_answers(now - claim_timeout)
-        .await
-        .map_err(|e| e.to_string())?;
-    // A leader that hasn't probed every host yet leaves unclaimed requests
-    // alone ([`rocky_prism::PrismClient::hosts_unjudged`]).
-    let unjudged = client.hosts_unjudged().await.map_err(|e| e.to_string())?;
-    for item in items {
-        if unjudged && item.claimed_by.is_none() {
-            continue;
-        }
-        if item.claimed_by.is_none()
-            && let Some(host) = client
-                .question_answer_host(&item.question_id, now)
-                .await
-                .map_err(|e| e.to_string())?
-        {
-            client
-                .handoff_unclaimed(
-                    rocky_prism::RequestTable::QuestionAnswers,
-                    &item.request_id,
-                    &host.machine,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            continue;
-        }
-
-        if !client
-            .claim_question_answer(&item.request_id, worker, now, now - claim_timeout)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            continue;
-        }
-        let err_msg = match process_question_answer(client, t3, pusher, &item, now).await {
-            Ok(()) => String::new(),
-            Err(e) => e,
-        };
-        client
-            .finish_question_answer(&item.request_id, worker, now, &err_msg)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
 /// T3's words for a request that is no longer pending (Go's `goneMessages`).
 const GONE_MESSAGES: [&str; 3] = ["was not found", "already answered", "no longer pending"];
 
@@ -270,63 +214,6 @@ pub(crate) async fn close_question_with_push(
     };
     let _ = pusher.deliver(client, &[n], now).await;
     Ok(())
-}
-
-/// Answers a pending question in T3, on the T3 the scanner found it on, as
-/// Go's `AnswerQuestion` does: the app's answers become what T3 takes, a
-/// question T3 no longer lists closes, and an unreachable T3 leaves it open.
-/// The leader runs it, and a device does when the workers are unreachable.
-pub async fn process_question_answer(
-    client: &PrismClient,
-    t3: &T3Hub,
-    pusher: &Pusher,
-    req: &rocky_prism::QuestionAnswerRow,
-    now: i64,
-) -> Result<(), String> {
-    let Some(q) = client
-        .get_open_question(&req.question_id)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Err("Not found.".into());
-    };
-    // Prism's own question: whether to launch a request again whose launch
-    // never reported back (`rocky_prism::launches`). No T3 asked it.
-    if let Some(answer) = rocky_prism::relaunch_answer(&q.question_id, &req.answers_json) {
-        return client
-            .answer_relaunch(&q.question_id, answer?, now)
-            .await
-            .map_err(|e| e.to_string());
-    }
-    let input: serde_json::Map<String, Value> =
-        serde_json::from_str(&req.answers_json).map_err(|_| BAD_ANSWERS.to_string())?;
-    let place = if !q.host.is_empty() {
-        q.host.clone()
-    } else if !q.client.is_empty() {
-        q.client.clone()
-    } else {
-        "the cluster machine".into()
-    };
-    let payload = serde_json::from_str(&q.payload).unwrap_or_default();
-    let (source, via) = t3.thread_route(&q.host, &q.client, &q.via);
-    let answered = answer_in_t3(
-        t3,
-        source,
-        via,
-        &q.thread_id,
-        &q.question_id,
-        payload,
-        &input,
-    );
-    match answered.await {
-        Ok(()) => close_question_with_push(client, pusher, &q, "answered", now).await,
-        Err(NotAnswered::Gone) => {
-            close_question_with_push(client, pusher, &q, "closed", now).await?;
-            Err("Not found.".into())
-        }
-        Err(NotAnswered::Invalid(message)) => Err(message),
-        Err(NotAnswered::T3(err)) => Err(no_answer(&place, &err)),
-    }
 }
 
 pub(crate) const BAD_ANSWERS: &str = "Answers are strings or lists of strings.";
@@ -591,24 +478,14 @@ mod tests {
         }
     }
 
-    fn answer(answers: Value) -> rocky_prism::QuestionAnswerRow {
-        rocky_prism::QuestionAnswerRow {
-            request_id: "r".into(),
-            question_id: "q-1".into(),
-            answers_json: answers.to_string(),
-            requested_by: "demo-pixel".into(),
-            requested_at: NOW,
-            claimed_by: None,
-            claimed_at: None,
-            done_at: None,
-            error: String::new(),
-        }
+    async fn answer(r: &Rig, answers: Value) -> Result<(), NotAnswered> {
+        let input = answers.as_object().unwrap();
+        answer_in_t3(&r.hub, "demo-server", "", "l1", "q-1", Value::Null, input).await
     }
 
     #[tokio::test]
     async fn answers_are_mapped_to_option_values_and_invalid_ones_never_reach_t3() {
         let r = rig().await;
-        assert!(r.client.get_open_question("q-1").await.unwrap().is_some());
         for bad in [
             json!({"color": "Red", "parts": ["A", "C"], "note": "x"}),
             json!({"color": "Green", "parts": ["A"], "note": "x"}),
@@ -616,43 +493,28 @@ mod tests {
             json!({"color": "Red", "parts": ["A"], "note": "x", "extra": "y"}),
             json!({"color": 3, "parts": ["A"], "note": "x"}),
         ] {
-            let err =
-                process_question_answer(&r.client, &r.hub, &r.pusher, &answer(bad.clone()), NOW)
-                    .await
-                    .expect_err(&bad.to_string());
-            assert!(!err.contains("does not answer"), "{bad}: {err}");
+            let answered = answer(&r, bad.clone()).await;
+            assert!(matches!(answered, Err(NotAnswered::Invalid(_))), "{bad}");
         }
         assert!(r.t3.responds.lock().unwrap().is_empty());
 
-        process_question_answer(
-            &r.client,
-            &r.hub,
-            &r.pusher,
-            &answer(json!({"color": "Blue", "parts": ["B", "A", "B"], "note": "  free words  "})),
-            NOW,
-        )
-        .await
-        .expect("answer");
+        let good = json!({"color": "Blue", "parts": ["B", "A", "B"], "note": "  free words  "});
+        answer(&r, good).await.expect("answer");
         let responds = r.t3.responds.lock().unwrap().clone();
         assert_eq!(responds.len(), 1);
         assert_eq!(
             responds[0]["answers"],
             json!({"color": "blue-v", "parts": ["B", "A"], "note": "free words"})
         );
-        assert!(r.client.get_open_question("q-1").await.unwrap().is_none());
     }
 
     #[tokio::test]
-    async fn a_question_t3_answered_meanwhile_closes() {
+    async fn a_question_t3_answered_meanwhile_is_gone() {
         let r = rig().await;
         *r.t3.respond_error.lock().unwrap() =
             Some("The user-input request was already answered.".into());
         let ok = json!({"color": "Red", "parts": ["A"], "note": "ok"});
-        let err = process_question_answer(&r.client, &r.hub, &r.pusher, &answer(ok), NOW)
-            .await
-            .unwrap_err();
-        assert_eq!(err, "Not found.");
-        assert!(r.client.get_open_question("q-1").await.unwrap().is_none());
+        assert!(matches!(answer(&r, ok).await, Err(NotAnswered::Gone)));
     }
 
     #[tokio::test]

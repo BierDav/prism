@@ -318,6 +318,62 @@ async fn only_the_owners_devices_and_dev_hosts_may_ask() {
     assert_eq!(r.t3.launch_calls(), 0);
 }
 
+/// The result of an answer is in Rocky: the question closes on every device,
+/// also when T3 says it is no longer asked.
+#[tokio::test]
+async fn an_answer_closes_the_questions_row() {
+    let r = rig().await;
+    thread(&r.t3, "t1", json!({"status": "running"}));
+    let asks = json!({"requestId": "q-1", "questions": [{"id": "color", "question": "Which?"}]});
+    let pending = vec![("q-1".to_string(), asks.clone())];
+    r.t3.pending.lock().unwrap().insert("t1".into(), pending);
+    for id in ["q-1", "q-gone", "q-other"] {
+        let row = rocky_prism::QuestionRow {
+            question_id: id.into(),
+            thread_id: "t1".into(),
+            payload: asks.to_string(),
+            state: "open".into(),
+            ..Default::default()
+        };
+        r.client.upsert_open_question(&row).await.unwrap();
+    }
+    for (id, status) in [("q-1", 200), ("q-gone", 404)] {
+        let path = format!("/v1/threads/t1/questions/{id}/answer");
+        let body = json!({"answers": {"color": "Blue"}, "requestId": id});
+        assert_eq!(r.post(&path, body).await.0, status);
+    }
+    for _ in 0..100 {
+        let open = r.client.list_open_questions().await.unwrap();
+        if open.len() == 1 {
+            assert_eq!(open[0].question_id, "q-other");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the questions stay open");
+}
+
+/// An `auto` thread starts where T3's Auto puts it, here a machine only this
+/// host's T3 links, marked so that Auto may move it on.
+#[tokio::test]
+async fn an_auto_thread_starts_where_t3_puts_it() {
+    let r = rig().await;
+    *r.t3.place.lock().unwrap() = Some(json!({
+        "environmentId": "env-mini", "label": "demo-mm",
+        "projectId": "project-platform", "autoPlaced": true,
+    }));
+    let mut auto = work("r1");
+    auto["target"] = AUTO_CHOICE.into();
+    auto["projectId"] = "repo:gitea.example.org/x/selfhosted-platform".into();
+    let (status, body) = r.post("/v1/threads/start", auto).await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["agent"]["t3"]["host"], "demo-mm");
+    let sent = r.linked.launches.lock().unwrap().clone();
+    assert_eq!((sent.len(), r.t3.launch_calls()), (1, 0), "{sent:?}");
+    assert_eq!(sent[0]["projectId"], "project-platform");
+    assert_eq!(sent[0]["autoPlaced"], true);
+}
+
 /// The owner's default model and the projects count also while the replica
 /// is stuck. Without them only `auto` waits: a launch must not guess.
 #[tokio::test]

@@ -110,7 +110,7 @@ impl LaunchState {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LaunchRecord {
-    /// `agent_requests` or `alert_actions`.
+    /// `alert_actions` (older records: `agent_requests` too).
     pub table: String,
     pub request_id: String,
     pub state: LaunchState,
@@ -202,7 +202,6 @@ impl LaunchRecord {
 
     fn table(&self) -> Result<RequestTable, PrismError> {
         match self.table.as_str() {
-            "agent_requests" => Ok(RequestTable::AgentRequests),
             "alert_actions" => Ok(RequestTable::AlertActions),
             other => Err(PrismError::InvalidInput(format!(
                 "{other:?} has no launches"
@@ -335,22 +334,17 @@ async fn rows_tx(
             .await?;
         let found = request.next().await?.map(|r| request_keys(&r));
         drop(request);
-        fill_legacy_keys(&mut out, table, request_id, found.as_ref());
+        fill_legacy_keys(&mut out, request_id, found.as_ref());
     }
     Ok(out)
 }
 
 /// The request row fields a legacy record's key comes from.
 fn request_sql(table: RequestTable) -> String {
-    match table {
-        RequestTable::AlertActions => {
-            "SELECT requested_by, instruction FROM alert_actions WHERE request_id = ?".into()
-        }
-        _ => format!(
-            "SELECT requested_by, '' AS instruction FROM {} WHERE request_id = ?",
-            table.name()
-        ),
-    }
+    format!(
+        "SELECT requested_by, instruction FROM {} WHERE request_id = ?",
+        table.name()
+    )
 }
 
 fn request_keys(row: &rocky_sdk::Row) -> (String, String) {
@@ -366,17 +360,13 @@ fn request_keys(row: &rocky_sdk::Row) -> (String, String) {
 /// its marker, so the owner is asked).
 fn fill_legacy_keys(
     rows: &mut [LaunchRecord],
-    table: RequestTable,
     request_id: &str,
     request: Option<&(String, String)>,
 ) {
     let Some((requested_by, instruction)) = request else {
         return;
     };
-    let key = match table {
-        RequestTable::AlertActions => fix_key(instruction, requested_by, request_id),
-        _ => agent_request_key(requested_by, request_id),
-    };
+    let key = fix_key(instruction, requested_by, request_id);
     for r in rows.iter_mut().filter(|r| r.key.is_empty()) {
         r.key = key.clone();
     }
@@ -428,7 +418,6 @@ pub fn relaunch_question(question_id: &str) -> Option<(RequestTable, String, u32
     let (table, rest) = rest.split_once('.')?;
     let (request_id, attempt) = rest.rsplit_once('.')?;
     let table = match table {
-        "agent_requests" => RequestTable::AgentRequests,
         "alert_actions" => RequestTable::AlertActions,
         _ => return None,
     };
@@ -501,7 +490,7 @@ impl PrismClient {
                 .await
                 .map_err(storage_err)?
                 .map(|r| request_keys(&r));
-            fill_legacy_keys(&mut out, table, request_id, found.as_ref());
+            fill_legacy_keys(&mut out, request_id, found.as_ref());
         }
         Ok(winner(out))
     }
@@ -801,7 +790,7 @@ mod tests {
 
     fn record(state: LaunchState, attempt: u32, writer: &str) -> LaunchRecord {
         LaunchRecord {
-            table: "agent_requests".into(),
+            table: "alert_actions".into(),
             request_id: "r1".into(),
             state,
             attempt,
@@ -812,7 +801,7 @@ mod tests {
 
     #[test]
     fn relaunch_answers_read_the_options() {
-        let q = "prism.relaunch.agent_requests.r1.1";
+        let q = "prism.relaunch.alert_actions.r1.1";
         assert_eq!(
             relaunch_answer(q, r#"{"Launch again?": "Launch again"}"#),
             Some(Ok(true))
@@ -926,7 +915,7 @@ mod tests {
         ));
         assert!(client.list_open_questions().await.expect("q").is_empty());
         let w = client
-            .launch_record(RequestTable::AgentRequests, "r1")
+            .launch_record(RequestTable::AlertActions, "r1")
             .await
             .expect("read")
             .expect("some");
@@ -987,7 +976,7 @@ mod tests {
         late.writer = "ffff-late-replica".into();
         client
             .set_setting(
-                &row_key(&late, RequestTable::AgentRequests),
+                &row_key(&late, RequestTable::AlertActions),
                 &serde_json::to_string(&late).expect("json"),
                 400,
             )
@@ -1006,7 +995,7 @@ mod tests {
             .await
             .expect("merged question");
         let now = client
-            .launch_record(RequestTable::AgentRequests, "r1")
+            .launch_record(RequestTable::AlertActions, "r1")
             .await
             .expect("read")
             .expect("some");
@@ -1026,7 +1015,7 @@ mod tests {
     async fn an_uncertain_launch_asks_the_owner_once_and_takes_their_answer() {
         let (_dir, client) = open().await;
         let record = LaunchRecord {
-            table: "agent_requests".into(),
+            table: "alert_actions".into(),
             request_id: "r1".into(),
             runner: "host:demo-tp".into(),
             machine: "demo-tp".into(),
@@ -1046,7 +1035,7 @@ mod tests {
         };
         assert!(
             client
-                .launch_unsettled(RequestTable::AgentRequests, "r1")
+                .launch_unsettled(RequestTable::AlertActions, "r1")
                 .await
                 .expect("unsettled")
         );
@@ -1060,7 +1049,7 @@ mod tests {
         ));
         let open = client.list_open_questions().await.expect("questions");
         assert_eq!(open.len(), 1);
-        assert_eq!(open[0].question_id, "prism.relaunch.agent_requests.r1.1");
+        assert_eq!(open[0].question_id, "prism.relaunch.alert_actions.r1.1");
         assert!(open[0].payload.contains("demo-tp"));
         assert!(
             client
@@ -1084,7 +1073,7 @@ mod tests {
                 .expect("open")
         );
         let now = client
-            .launch_record(RequestTable::AgentRequests, "r1")
+            .launch_record(RequestTable::AlertActions, "r1")
             .await
             .expect("record")
             .expect("some");
@@ -1096,7 +1085,7 @@ mod tests {
             .expect("answer again");
         assert_eq!(
             client
-                .launch_record(RequestTable::AgentRequests, "r1")
+                .launch_record(RequestTable::AlertActions, "r1")
                 .await
                 .expect("record")
                 .expect("some")
@@ -1149,14 +1138,14 @@ mod tests {
         };
         client
             .set_setting(
-                &row_key(&b, RequestTable::AgentRequests),
+                &row_key(&b, RequestTable::AlertActions),
                 &serde_json::to_string(&b).expect("json"),
                 102,
             )
             .await
             .expect("merge");
         let winning = client
-            .launch_record(RequestTable::AgentRequests, "r1")
+            .launch_record(RequestTable::AlertActions, "r1")
             .await
             .expect("read")
             .expect("some");
@@ -1171,7 +1160,7 @@ mod tests {
             other => panic!("expected a lost compare-and-set, got {other:?}"),
         }
         let still = client
-            .launch_record(RequestTable::AgentRequests, "r1")
+            .launch_record(RequestTable::AlertActions, "r1")
             .await
             .expect("read")
             .expect("some");
@@ -1202,11 +1191,15 @@ mod tests {
     async fn a_round_two_record_is_still_read() {
         let (_dir, client) = open().await;
         client
-            .request_agent("r1", "do", "demo-mb", "x", "", "", "demo-pixel", 90)
+            .insert_one(
+                "alert_actions",
+                "INSERT INTO alert_actions (id, request_id, alert, kind, instruction, requested_by, requested_at) VALUES (?, 'r1', 'a', 'fix', '', 'demo-pixel', 90)",
+                params![],
+            )
             .await
             .expect("request");
         let legacy = serde_json::json!({
-            "table": "agent_requests",
+            "table": "alert_actions",
             "requestId": "r1",
             "state": "launched",
             "runner": "host:demo-mb",
@@ -1219,20 +1212,20 @@ mod tests {
             "link": "t3-thread://v2/env/t-legacy",
         });
         client
-            .set_setting("prism.launch.agent_requests.r1", &legacy.to_string(), 100)
+            .set_setting("prism.launch.alert_actions.r1", &legacy.to_string(), 100)
             .await
             .expect("legacy");
         let read = client
-            .launch_record(RequestTable::AgentRequests, "r1")
+            .launch_record(RequestTable::AlertActions, "r1")
             .await
             .expect("read")
             .expect("the legacy record");
         assert_eq!(read.state, LaunchState::Launched);
         assert_eq!(read.thread_id, "t-legacy");
-        assert_eq!(read.key, agent_request_key("demo-pixel", "r1"));
+        assert_eq!(read.key, fix_key("", "demo-pixel", "r1"));
         assert!(
             !client
-                .launch_unsettled(RequestTable::AgentRequests, "r1")
+                .launch_unsettled(RequestTable::AlertActions, "r1")
                 .await
                 .expect("settled")
         );

@@ -233,7 +233,7 @@ async fn the_root_holder_makes_every_pod_and_host_an_admin() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn requests_for_a_registered_host_are_written_claimed_by_it() {
+async fn a_host_registers_once_and_answers_to_its_names() {
     let dir = tempfile::tempdir().expect("tempdir");
     let attachment = loopback().await;
     let client = PrismClient::open_or_create(
@@ -244,18 +244,6 @@ async fn requests_for_a_registered_host_are_written_claimed_by_it() {
     .expect("open");
     let contact = client.contact().await.expect("contact");
     let node = client.node().await.expect("node");
-
-    // Before the host registers, a request for it is the leader's.
-    client
-        .request_agent("r0", "do", "demo-mb", "x", "", "", "demo-pixel", NOW)
-        .await
-        .expect("request");
-    let unclaimed = client
-        .request_outcome(RequestTable::AgentRequests, "r0")
-        .await
-        .expect("read")
-        .expect("r0");
-    assert_eq!(unclaimed.claimed_by, None);
 
     let entry = HostEntry {
         machine: "demo-mb".into(),
@@ -302,153 +290,45 @@ async fn requests_for_a_registered_host_are_written_claimed_by_it() {
     let now_registered = client.hosts().await.expect("hosts");
     assert_eq!(now_registered[0].registered_at, NOW);
     assert_eq!(now_registered[0].health, moved.health);
-    // Registered but never probed by this process: unknown, so nothing is
-    // pre-claimed for it yet. Once a probe answers, it is live.
-    client
-        .request_agent(
-            "r00",
-            "do",
-            "demo-mb",
-            "x",
-            "",
-            "",
-            "demo-pixel",
-            NOW + 60,
-        )
-        .await
-        .expect("request");
-    assert_eq!(
-        client
-            .request_outcome(RequestTable::AgentRequests, "r00")
-            .await
-            .expect("read")
-            .expect("r00")
-            .claimed_by,
-        None
-    );
-    client.note_host_probe("demo-mb", true, NOW + 60);
     // Its own contact is no peer of its own.
     assert!(client.mesh_contacts().await.expect("mesh").is_empty());
-
-    for (id, target) in [("r1", "@Demo-MB"), ("r2", "mb")] {
-        client
-            .request_agent(id, "do", target, "x", "", "", "demo-pixel", NOW + 60)
-            .await
-            .expect("request");
-        let row = client
-            .request_outcome(RequestTable::AgentRequests, id)
-            .await
-            .expect("read")
-            .expect("row");
-        assert_eq!(row.claimed_by.as_deref(), Some("host:demo-mb"), "{id}");
+    for (target, known) in [("@Demo-MB", true), ("mb", true), ("demo-mm", false)] {
+        let host = client.host_for_target(target).await.expect("host");
+        assert_eq!(host.is_some(), known, "{target}");
     }
-    for (id, target, project) in [
-        ("r3", "demo-mm", ""),
-        ("r4", "auto", ""),
-        ("r5", "", ""),
-        // The host can't pick a project: the leader does.
-        ("r6", "demo-mb", "auto"),
-    ] {
-        client
-            .request_agent(id, "do", target, "x", "", project, "demo-pixel", NOW + 60)
-            .await
-            .expect("request");
-    }
-    // Neither the leader nor a device ever takes a host's request, however
-    // old its claim.
-    let claimable: Vec<String> = client
-        .claimable_agent_requests(i64::MAX)
-        .await
-        .expect("claimable")
-        .into_iter()
-        .map(|r| r.request_id)
-        .collect();
-    assert_eq!(claimable, ["r0", "r00", "r3", "r4", "r5", "r6"]);
-    for claimer in ["prism-worker-0", "device:demo-pixel"] {
-        assert!(
-            !client
-                .claim_agent_request("r1", claimer, NOW + 9_999, i64::MAX)
-                .await
-                .expect("claim"),
-            "{claimer}"
-        );
-    }
-    let held: Vec<String> = client
-        .held_requests(RequestTable::AgentRequests, &host_claim("demo-mb"))
-        .await
-        .expect("held")
-        .into_iter()
-        .map(|h| h.request_id)
-        .collect();
-    assert_eq!(held, ["r1", "r2"]);
-
-    // Follow-ups and stops go to the host whose T3 runs the agent.
-    client
-        .save_agent(&rocky_prism::AgentRow {
-            thread_id: "t-mb".into(),
-            target: "demo-mb".into(),
-            client: "demo-mb".into(),
-            host: "demo-mb".into(),
-            state: "active".into(),
-            ..Default::default()
-        })
-        .await
-        .expect("agent");
-    client
-        .save_agent(&rocky_prism::AgentRow {
-            thread_id: "t-cluster".into(),
-            target: "cluster".into(),
-            client: "demo-server".into(),
-            host: "demo-server".into(),
-            state: "active".into(),
-            ..Default::default()
-        })
-        .await
-        .expect("agent");
-    client
-        .request_agent_message("m1", "t-mb", "go on", "demo-pixel", NOW + 60)
-        .await
-        .expect("message");
-    client
-        .request_agent_stop("m2", "t-mb", "demo-pixel", NOW + 60)
-        .await
-        .expect("stop");
-    client
-        .request_agent_message("m3", "t-cluster", "go on", "demo-pixel", NOW + 60)
-        .await
-        .expect("message");
-    let held: Vec<String> = client
-        .held_requests(RequestTable::AgentMessages, &host_claim("demo-mb"))
-        .await
-        .expect("held")
-        .into_iter()
-        .map(|h| h.request_id)
-        .collect();
-    assert_eq!(held, ["m1", "m2"]);
-    let claimable: Vec<String> = client
-        .claimable_agent_messages(i64::MAX)
-        .await
-        .expect("claimable")
-        .into_iter()
-        .map(|r| r.request_id)
-        .collect();
-    assert_eq!(claimable, ["m3"]);
-
-    // The host finishes its own; the row is done everywhere.
-    client
-        .finish_agent_request("r1", "host:demo-mb", NOW + 5, "t1", "link", "")
-        .await
-        .expect("finish");
-    let done = client
-        .request_outcome(RequestTable::AgentRequests, "r1")
-        .await
-        .expect("read")
-        .expect("r1");
-    assert_eq!(done.done_at, Some(NOW + 5));
-    assert_eq!(done.thread_id, "t1");
 
     client.close().await.expect("close");
     attachment.close().await;
+}
+
+/// Asks for a fix of an alert of its own about demo-tp.
+async fn fix(client: &PrismClient, id: &str, now: i64) {
+    let firing = serde_json::json!({"status": "firing", "alerts": [{
+        "labels": {"alertname": id, "severity": "critical", "machine": "demo-tp"},
+        "annotations": {"summary": "It fired"},
+        "startsAt": "2026-11-21T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+    }]});
+    client
+        .record_alert_webhook(firing.to_string().as_bytes(), now)
+        .await
+        .expect("fire");
+    let alerts = client
+        .list_alerts(rocky_prism::AlertFilter::Open)
+        .await
+        .expect("alerts");
+    let alert = alerts.iter().find(|a| a.name == id).expect("the alert");
+    let request = rocky_prism::AlertActionRequest {
+        request_id: id.into(),
+        alert: alert.key.clone(),
+        kind: "fix".into(),
+        instruction: String::new(),
+        requested_by: "demo-pixel".into(),
+    };
+    client
+        .request_alert_action(request, now)
+        .await
+        .expect("fix");
 }
 
 /// A host that stops (retired, crashed, its data directory replaced) stops
@@ -477,6 +357,18 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
     };
     client.register_host(&entry, NOW).await.expect("register");
     client.note_host_probe("demo-tp", true, NOW);
+    client.note_host_scans(
+        "demo-tp",
+        &[rocky_prism::SCAN_T3.into(), rocky_prism::RUNS_FIXES.into()],
+    );
+    client
+        .set_setting(
+            "t3.config",
+            r#"{"cluster_machine": "demo-server", "machines": {"demo-tp": {}}}"#,
+            NOW,
+        )
+        .await
+        .expect("config");
     let claim = host_claim("demo-tp");
     let held = |table| {
         let client = &client;
@@ -492,40 +384,25 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
         }
     };
     for id in ["r1", "r2", "r3"] {
-        client
-            .request_agent(id, "do", "demo-tp", "x", "", "", "demo-pixel", NOW)
-            .await
-            .expect("request");
+        fix(&client, id, NOW).await;
     }
     // The host acknowledges r1 as it picks it up; nobody takes that over
     // while it answers its probes, however late. Acknowledged, it isn't
     // run again until the claim timeout has passed.
     assert!(
         client
-            .acknowledge_held(
-                RequestTable::AgentRequests,
-                "r1",
-                &claim,
-                NOW + 1,
-                NOW - 300
-            )
+            .acknowledge_held(RequestTable::AlertActions, "r1", &claim, NOW + 1, NOW - 300)
             .await
             .expect("ack")
     );
     assert!(
         !client
-            .acknowledge_held(
-                RequestTable::AgentRequests,
-                "r1",
-                &claim,
-                NOW + 2,
-                NOW - 299
-            )
+            .acknowledge_held(RequestTable::AlertActions, "r1", &claim, NOW + 2, NOW - 299)
             .await
             .expect("running")
     );
     assert_eq!(
-        held(RequestTable::AgentRequests).await,
+        held(RequestTable::AlertActions).await,
         [
             ("r1".to_string(), true),
             ("r2".to_string(), false),
@@ -538,7 +415,7 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
         async move {
             client
                 .take_over_host_claim(
-                    RequestTable::AgentRequests,
+                    RequestTable::AlertActions,
                     id,
                     device,
                     now,
@@ -556,7 +433,7 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
     assert!(take("r2", NOW + HOST_ACK_GRACE_SECS + 1, None).await);
     assert!(!take("r1", NOW + 9_999, None).await);
     assert_eq!(
-        held(RequestTable::AgentRequests).await,
+        held(RequestTable::AlertActions).await,
         [("r1".to_string(), true), ("r3".to_string(), false)]
     );
     // Nothing waits long yet.
@@ -576,14 +453,10 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
         client.host_state("demo-tp", later),
         rocky_prism::HostState::Down
     );
-    assert!(!client.host_live(&entry, later));
-    client
-        .request_agent("r4", "do", "demo-tp", "x", "", "", "demo-pixel", later)
-        .await
-        .expect("request");
+    fix(&client, "r4", later).await;
     assert_eq!(
         client
-            .request_outcome(RequestTable::AgentRequests, "r4")
+            .request_outcome(RequestTable::AlertActions, "r4")
             .await
             .expect("read")
             .expect("r4")
@@ -600,7 +473,7 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
         1
     );
     assert_eq!(
-        held(RequestTable::AgentRequests).await,
+        held(RequestTable::AlertActions).await,
         [("r1".to_string(), true)]
     );
     // A device may take over even an acknowledged claim of a host that is
@@ -616,7 +489,7 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
     );
     assert!(client.host_waits().await.expect("waits").is_empty());
     let claimable: Vec<String> = client
-        .claimable_agent_requests(later)
+        .claimable_alert_actions(later)
         .await
         .expect("claimable")
         .into_iter()
@@ -629,7 +502,10 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
     // Back up: it answers its probe, so it is live again, with no write.
     let settings = client.list_settings().await.expect("settings");
     client.note_host_probe("demo-tp", true, later);
-    assert!(client.host_live(&entry, later));
+    assert_eq!(
+        client.host_state("demo-tp", later),
+        rocky_prism::HostState::Live
+    );
     assert!(!client.register_host(&entry, later).await.expect("same"));
     assert_eq!(client.list_settings().await.expect("settings"), settings);
     // A host with no T3 MCP session is a mesh member only.
@@ -641,22 +517,10 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
         .register_host(&mesh_only, later + 1)
         .await
         .expect("register");
-    client
-        .request_agent(
-            "r5",
-            "do",
-            "demo-tp",
-            "x",
-            "",
-            "",
-            "demo-pixel",
-            later + 1,
-        )
-        .await
-        .expect("request");
+    fix(&client, "r5", later + 1).await;
     assert_eq!(
         client
-            .request_outcome(RequestTable::AgentRequests, "r5")
+            .request_outcome(RequestTable::AlertActions, "r5")
             .await
             .expect("read")
             .expect("r5")
@@ -733,17 +597,10 @@ async fn a_draining_host_is_handed_no_new_fix() {
     };
     client.note_host_probe("demo-mb", rocky_prism::Probe::Answered, NOW);
 
-    // Draining: it scans its T3 and runs questions, not fixes or launches.
-    client.note_host_scans(
-        "demo-mb",
-        &[
-            rocky_prism::SCAN_T3.into(),
-            rocky_prism::RUNS_QUESTIONS.into(),
-        ],
-    );
+    // Draining: it scans its T3 and runs no fixes.
+    client.note_host_scans("demo-mb", &[rocky_prism::SCAN_T3.into()]);
     assert!(client.host_serves(&host, rocky_prism::SCAN_T3, NOW));
     assert!(!client.host_runs_fixes(&host, NOW));
-    assert!(!client.host_runs_launches(&host, NOW));
     let row = client
         .alert_by_key(&alert)
         .await
@@ -762,14 +619,9 @@ async fn a_draining_host_is_handed_no_new_fix() {
     // Drained and back to running everything: fixes go to it again.
     client.note_host_scans(
         "demo-mb",
-        &[
-            rocky_prism::SCAN_T3.into(),
-            rocky_prism::RUNS_FIXES.into(),
-            rocky_prism::RUNS_LAUNCHES.into(),
-        ],
+        &[rocky_prism::SCAN_T3.into(), rocky_prism::RUNS_FIXES.into()],
     );
     assert!(client.host_runs_fixes(&host, NOW));
-    assert!(client.host_runs_launches(&host, NOW));
     let written = client
         .request_alert_action(fix("f2"), NOW)
         .await

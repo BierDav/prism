@@ -81,20 +81,12 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   pending T3 agent questions collected by the leader across all reachable T3s,
   and Prism's own "Launch again?" questions (`prism.relaunch.*`, client
   `prism`: no T3 lists or closes them; "Launch records").
-- `question_answers(request_id, question_id, answers_json, requested_by, requested_at, claimed_by, claimed_at, done_at, error)`:
-  owner answers to a pending question. The leader calls `t3_pending_request`
-  (`respond`) and posts a `question.closed` push.
+- `question_answers`, `agent_requests`, `agent_messages`: unused since T3
+  requests are direct calls ([ADR 0014](decisions/0014-t3-requests-are-direct-calls.md)).
+  The leader ends what an older app still writes there with an error that
+  says to update it.
 - `agents(id, alert_id, machine, host, project_id, project_name, thread_id, environment_id, title, prompt, link, state, created_at, updated_at)`:
   Prism-started agents (both alert fixes and ad-hoc assistant runs).
-- `agent_requests(request_id, prompt, machine, project_id, profile, requested_by, requested_at, claimed_by, claimed_at, done_at, agent_id, thread_id, link, error)`:
-  device requests to start a new agent. When `machine` or `project_id` is empty
-  and `text_generation` is configured, the leader picks them automatically
-  (magic picks).
-- `agent_messages(request_id, agent_id, kind, text, requested_by, requested_at, claimed_by, claimed_at, done_at, error)`:
-  `kind` `message` (the default): a follow-up sent into an existing agent
-  thread via `t3_thread_send`; `kind` `stop`: the agent's run is stopped with
-  `t3_thread_interrupt` (`stop: true`), as Go's `StopAgent` did. An agent
-  that is not `active` is left alone.
 - `presence(device, present, reason, last_input_at, changed_at, updated_at)`:
   whether the owner is at each Mac, written by that Mac (`PUT
   /v1/presence`, docs/prism-api.md "Presence").
@@ -184,18 +176,18 @@ or launched ("Launch records").
 The leader forgets finished requests and closed questions
 after a week.
 
-A device asks for anything with a side effect (start an agent, send a follow-up,
-answer a question, fix an alert) by **writing a
-request row**. It never calls a worker directly. Requests become `claimed_by` a
-worker, then `done_at`.
+A device asks for an alert's fix by **writing a request row**. It becomes
+`claimed_by` a runner, then `done_at`. What it asks of T3 (start a thread, a
+message, a stop, an answer) goes to a host over HTTP
+([prism-api.md](prism-api.md#direct-requests)); here only the results are kept.
 
 ### App screen data sources (phases 5 & 6)
 
 | App screen / action | Reads | Writes |
 | --- | --- | --- |
 | Alerts list & detail | `alerts`, `alert_numbers`, `alert_actions`, `agents` | `alert_actions` (`fix`) |
-| Questions | `questions`, `question_answers` | `question_answers` |
-| Agents / Assistant | `agents`, `agent_activity`, `agent_requests`, `agent_messages`, `machines`, `projects` | `agent_requests`, `agent_messages` |
+| Questions | `questions`, the hosts' live ones | a host, over HTTP |
+| Agents / Assistant | `agents`, `agent_activity`, `machines`, `projects`, the hosts' live threads | a host, over HTTP |
 | Machines & metrics | `machines` | — |
 | Settings | `settings` | `settings` |
 | Assistant history (phone) | `assistant_conversations`, `assistant_entries`, `assistant_history` | the same |
@@ -204,10 +196,9 @@ worker, then `done_at`.
 The apps reach all of it through the HTTP API's paths and JSON
 (docs/prism-api.md), answered on the device by `rocky-prism-ffi`'s
 `Replica.call` (`rocky-prism-ffi/src/api.rs`): reads map the rows to the
-API's objects, and an action writes its request row and waits up to 20 s for
+API's objects, and a fix writes its request row and waits up to 20 s for
 the leader's `done_at` to sync back (`RequestOutcome`), answering `202
-pending` otherwise. Stopping an agent is an `agent_messages` row of `kind`
-`stop`.
+pending` otherwise.
 
 ## Rocky's own status
 
@@ -355,8 +346,7 @@ and `since` when the holder or its Rocky node changes (bypassing the 60 s
 anti-oscillation cooldown on a genuine leadership acquisition). Probes and
 steady leadership write no heartbeat.
 
-The leader runs the owner's requests (new agents first, then follow-ups,
-fixes and answers) at the start of every two-second tick, before the rest of
+The leader runs the owner's fixes at the start of every two-second tick, before the rest of
 the tick's work, and at once when one of the request tables changes in its
 replica (Rocky's observe; `crate::leader::Wake`), so a device's request
 waits for no tick. It claims a request by setting `claimed_by` and
@@ -800,9 +790,7 @@ The worker keeps the paths that outside callers use:
   HEIC/HEIF, AVIF), the MIME type's form and file names, enforces a
   per-caller rate limit (`429`, 20 a minute), and answers a worker-signed
   attachment reference (`<rawId>.<hmac>`) with its `type`. The follow-up
-  (`agent_messages`) refers to it through a `settings` row
-  (`agent.message.attachments.<request_id>`, each reference with its
-  `type`; pruned periodically when stale or finished), never the file, and
+  carries it, never the file, and
   the worker verifies the signature against the agent ID before handing the
   raw ID to `t3_thread_send_attachments` with that type. See
   `docs/prism-api.md`.
@@ -1620,10 +1608,8 @@ only when `PRISM_HOST_HEALTH_BIND` says so). It answers `{machine, scans, runs}`
 `scans` lists what this binary scans and answers itself (`t3` with an MCP
 session; left out by a binary from before
 P10 step 6, and while the leader's published config doesn't hand hosts their
-scans, see "Local T3 scans"); `runs` lists what it can run of what it holds
-besides agents and follow-ups, whatever the config says (`fixes`,
-`fixes-anywhere` and `questions` with an MCP session; a binary
-from before P10 step 6 says nothing and runs only agents and follow-ups).
+scans, see "Local T3 scans"); `runs` lists what it can run of what it holds,
+whatever the config says (`fixes` and `fixes-anywhere` with an MCP session).
 Probers keep both in memory with the answer; neither is registered in the
 replica. A host with a config file also answers `leading`: it runs the
 leader's work when `mesh.leader` names it. A host also answers its live
@@ -1631,12 +1617,10 @@ leader's work when `mesh.leader` names it. A host also answers its live
 (`PrismClient::host_load`) like `scans`.
 Every worker pod and every host probes every registered host every 30 seconds;
 the phone and the Macs probe a host when they need to know (before writing a
-request for it, a fix or an answer that may go to it, and before taking one
-over). For a fix the phone probes every host the fix may run on (the alert's
-machine's, or each SSH runner's) at once; for a question's answer,
-the host of its T3. So a phone with nothing probed yet and the cluster down
-still writes them pre-claimed for a live host, which reads only its own
-claims. Each keeps what it found in its own
+fix that may go to it). For a fix the phone probes every host the fix may run
+on (the alert's machine's, or each SSH runner's) at once. So a phone with
+nothing probed yet and the cluster down still writes it pre-claimed for a
+live host, which reads only its own claims. Each keeps what it found in its own
 memory (`rocky_prism::HostLiveness`) and writes nothing. To that process a host
 is **live** when it answered within two minutes and **down** once every
 probe in a two-minute interval has failed. If the probes lack that evidence,
@@ -1673,21 +1657,9 @@ unlinked by the leader at once.
 
 ### Requests for a host: `host:<machine>`
 
-A request addressed to a registered host is written already claimed as
-`host:<machine>`, with `claimed_at` equal to `requested_at`. Pre-claimed are:
+A fix is written already claimed as `host:<machine>`, with `claimed_at` equal
+to `requested_at`:
 
-- a new agent whose target is a live host's name or one of its aliases (any
-  case, with or without `@`), unless its project is `auto`: picking the
-  machine or project takes the workers' text generation, so that request
-  stays the leader's and the leader hands it off once chosen, rewriting
-  target, project and claim (`host:<machine>`) in one write. A target
-  `auto` with a project on one machine (`host:<machine>/<id>`) goes to that
-  machine's host first, which picks the machine ("The machine of an `auto`
-  agent" below): the phone picks a new thread's project itself, so its
-  request skips the leader;
-- a follow-up or stop for an agent whose T3 is a live registered host;
-- a question answer for a question whose T3's host is live to the writer
-  and says `t3`;
 - an alert fix, for the least busy host, which may hand it on (by the `load` in `/health`: a
   lightly used machine first, then the biggest, then the least loaded) that
   is live to the writer, runs requests, says `t3` and `fixes`, and whose T3
@@ -1701,23 +1673,19 @@ A request addressed to a registered host is written already claimed as
   costs it nothing.
 
 Only a live host is ever chosen, so a host that is down, unknown to the
-writer, or runs an older binary gets no answer or fix; the request is written
-unclaimed and the leader routes it by the same rules (and hands it to the
-host with a conditional write, `claimed_by IS NULL`), or runs it itself. A
-leader that just took over leaves unclaimed answers, fixes and agent requests
-alone until it has probed every registered host that runs requests once (at
-most 30 seconds): the leader before it may have handed one to a host in a
-write that hasn't reached its replica, and it routes the request to the same
-live host rather than run it itself. A host that leads never probes itself:
-it notes its own `/health` answer each round instead, or it would wait for
-that first probe forever.
+writer, or draining gets no fix; the request is written unclaimed and the
+leader routes it by the same rules (and hands it to the host with a
+conditional write, `claimed_by IS NULL`), or runs it itself. A leader that
+just took over leaves unclaimed fixes alone until it has probed every
+registered host that runs requests once (at most 30 seconds): the leader
+before it may have handed one to a host in a write that hasn't reached its
+replica, and it routes the request to the same live host rather than run it
+itself. A host that leads never probes itself: it notes its own `/health`
+answer each round instead, or it would wait for that first probe forever.
 
 Every two seconds, and at once when one of the request tables changes in
-its replica (Rocky's observe on `agent_requests`, `agent_messages`,
-`alert_actions` and `question_answers`: a device's
-pre-claimed write or the leader's handoff syncing in), the host runs the
-requests it holds, oldest first: question answers, alert
-fixes, new agents, then follow-ups and stops. It keeps the T3 MCP session of
+its replica (Rocky's observe: a device's pre-claimed write or the leader's
+handoff syncing in), the host runs the fixes it holds, oldest first. It keeps the T3 MCP session of
 its request runs while the published config stays the same, and a launch
 skips its `orchestrator_capabilities` check when that T3 answered a call in
 the last 30 seconds, so a launch is one `t3_thread_launch` call. It
@@ -1726,39 +1694,26 @@ acknowledges each as it picks it up (`claimed_at` moves past
 config, with only its own T3 reachable, through its local sessions. One it
 acknowledged and never finished (it crashed, or the run failed) it runs
 again once the acknowledgement is older than the claim timeout (five
-minutes), acknowledging it afresh; after six failed retries
-(`HOST_RUN_RETRIES`) it finishes the request as failed with the error so it
-stops rewriting every five minutes. A host without `PRISM_HOST_T3_TOKEN`
+minutes), acknowledging it afresh. A host without `PRISM_HOST_T3_TOKEN`
 registers as running no requests, so nothing is claimed for it. The request
 loop runs in a task of its own, apart from `/health`, the local scans, the
 registration and the check.
 
-The leader's ordinary claims skip `host:` as they skip `device:`. Two
-things take one over:
-
-- **The leader**, for a host that is down to it (failed probes and no Rocky
-  activity for two minutes), or isn't registered: it releases the host's
-  claims in every table (fixes and answers as well as agents and
-  follow-ups), and its ordinary pass routes them again, never to that host
-  while it is down, or runs them itself. A host that runs no requests gives
-  back all it holds. A live host whose
-  `/health` doesn't say it runs fixes or questions (rolled back to
-  an older binary) gives those back. It never takes back a request the host
-  acknowledged less than the claim timeout ago: the host may be launching it
-  right now. A down host keeps a request whose launch it started (below);
-  one that is live but can't run it, or isn't registered any more, gives it
-  to the leader, which only looks for its thread.
-- **The leader, for a host that doesn't read launch records**: a live host
-  whose `/health` doesn't say it runs `launches` (an older binary, which
-  would launch a request again whatever its record says) gives back the
-  agent requests it holds whose launch is recorded. The leader reads the
-  record like any runner: it reuses a known thread, looks for an unknown
-  one and asks the owner, never launching again unasked.
-
-Devices take over nothing: they only route.
+The leader's ordinary claims skip `host:` as they skip `device:`. Only the
+leader takes one over, for a host that is down to it (failed probes and no
+Rocky activity for two minutes) or isn't registered: it releases the host's
+claims, and its ordinary pass routes them again, never to that host while it
+is down, or runs them itself. A host that runs no requests gives back all it
+holds. A live host whose `/health` doesn't say it runs fixes (draining, or
+rolled back to an older binary) gives those back. The leader never takes back
+a request the host acknowledged less than the claim timeout ago: the host may
+be launching it right now. A down host keeps a request whose launch it started
+(below); one that is live but can't run it, or isn't registered any more,
+gives it to the leader, which only looks for its thread. Devices take over
+nothing: they only route.
 
 Whoever runs it launches with the same request-keyed `clientRequestId`
-(`prism:agent:sha256(requested_by:request_id)`), on every route, including a
+on every route, including a
 launch through another machine's T3 link. T3 scopes that key to the MCP
 session it arrives on, and a call forwarded through a T3 link arrives
 re-keyed (`fwd:sha256(namespace, key)`), so it deduplicates only the retries
@@ -1771,25 +1726,21 @@ time by itself ("Launch records" below).
 
 T3's own Auto picks it, so an agent Prism starts is spread by the same rule,
 weights and machines as a thread started in T3's apps, and Prism keeps no
-rule of its own. Whoever runs the request (the host of the machine its
-project is listed on, or the leader) asks its T3 with `t3_thread_place`.
+rule of its own. The host the device asks, asks its T3 with `t3_thread_place`.
 When that machine is off, another with a project of the same name is asked.
 No T3 answering, or one too old to know the tool, leaves the agent on its
 project's machine (`pick_machine` in `worker/src/magic.rs`).
 
-A host reaches only its own T3, and a thread launched through another T3's
-link is a restricted one. So a request whose machine is another one is not
-launched but handed over: its launch record is written as attempt 0,
+A fix that belongs on another machine is not launched but handed over, among
+the hosts that can take it: its launch record is written as attempt 0,
 `unsent`, with the route and arguments for that machine, and then its claim
 moves to that machine's host, which sends attempt 1 as it would after any
-unsent one. An alert fix is handed over the same way, among the hosts that
-can take it.
+unsent one.
 
 The launch names the model or profile T3 picked the machine for (another
 machine's default may differ) and says `autoPlaced`, so T3 may move the
 thread to another machine later, as it does its own. A moved thread has a
-new ID there. The runner that finds it moved (`movedTo` in `t3_thread_read`,
-on its scan or before a follow-up or stop) writes a row for the new thread
+new ID there. The scan that finds it moved (`movedTo` in `t3_thread_read`) writes a row for the new thread
 and leaves the old one `done` with a link that names the new thread;
 `get_agent` follows that link, so an ID a phone or a chat's card kept still
 leads to the agent. While T3 says `moving`, a stopped turn is not reported
@@ -1797,7 +1748,8 @@ as the agent's end.
 
 #### Launch records
 
-A request that starts a thread (a new agent, an alert fix) has one launch
+A new agent's launch is a file on its host (`worker/src/device_api.rs`), with
+the same marker and lookup. An alert fix has one launch
 record (`rocky-prism/src/launches.rs`, `worker/src/launches.rs`), the one
 authoritative assignment of the request and the history of its attempts:
 
@@ -1869,9 +1821,8 @@ A request with a record keeps its assignment. No runner other than its
 holder takes it over: the leader leaves it with a host that is down, and a
 host doesn't acknowledge it again (its record keeps it there), so waiting
 writes nothing. A fix the leader took over is handed back only to the host
-that started it, and only once that host runs fixes again; otherwise, and
-for an agent request, the leader looks for the thread itself, through its
-own session with that T3. A request written before any launch started may
+that started it, and only once that host runs fixes again; otherwise the
+leader looks for the thread itself, through its own session with that T3. A request written before any launch started may
 still go to another live host, as before. A request without a record whose
 runner may have launched it without one (an older binary) is looked for by
 its marker before it launches, as before; that lookup failing also leaves
@@ -1880,8 +1831,7 @@ launched without a marker: before the runner claims it (the claim
 overwrites who held it), and without calling T3, it records the attempt
 `uncertain` with no route and no arguments and asks the owner. It is never
 launched unasked, whatever T3 does or however often the runner restarts.
-On the owner's yes the request is planned (an agent's machine and project
-picked) and sent as attempt 2. Records round 2 of this step wrote under the request's one key
+On the owner's yes the request is planned and sent as attempt 2. Records round 2 of this step wrote under the request's one key
 (`prism.launch.<table>.<request_id>`, without arguments) are still read,
 their key derived from the request: a thread they name is reused, the
 owner's `declined` ends the request, and an owner's yes plans the
@@ -1897,7 +1847,7 @@ record, and the other thread is the owner's to close.
 #### Rolling a host back below launch records
 
 A `prism host` from before launch records reads no record and would launch
-a recorded agent request again. Rolling a host back below this version is
+a recorded fix again. Rolling a host back below this version is
 not supported without draining it first:
 
 ```sh
@@ -1906,16 +1856,13 @@ prism host drain   # again, until it says "Drained"
 ```
 
 The first call asks the running host (through `prism-host-drain.json` in
-its data directory) to give back the recorded launches it holds, agents and
-fixes, to the leader, to launch nothing more, and to stop saying it runs
-`launches` and `fixes` in `/health`; the leader reads those records like any
-runner. Fixes and `auto` agents are routed only to a host whose `/health`
-says it runs `fixes` (`launches` for agents), so a draining host, which
-still scans its T3, is handed no new one. The command succeeds once the host holds no recorded launch; only
-then install the older binary. Deleting the file ends the drain. As a
-second line of defence, the leader takes back the recorded agent requests
-of any live host whose `/health` doesn't say it runs `launches` (above),
-from its next probe on.
+its data directory) to give back the recorded fixes it holds to the leader, to
+launch no more of them, and to stop saying it runs `fixes` in `/health`; the
+leader reads those records like any runner. Fixes are routed only to a host
+whose `/health` says it runs `fixes`, so a draining host, which still scans
+its T3, is handed no new one. The command succeeds once the host holds no
+recorded launch; only then install the older binary. Deleting the file ends
+the drain.
 
 When a request has waited ten minutes and the leader leaves it with the
 host, the check `prism-host-requests` fires. The alert resolves once no
@@ -1972,8 +1919,8 @@ Prism CI rolls the cluster workers on merge; fleet updates the hosts
 afterwards. The hosts' new behaviour is gated twice, so an older executor
 never meets a request routed to a host: a host advertises scans only once
 the leader's published config names the current leader in `host_scans_by`
-(a leader of this version leads), and answers and fixes are routed, and `auto` agents handed off, only
-to a host whose live `/health` advertises them. Older workers and apps skip
+(a leader of this version leads), and fixes are routed only to a host whose
+live `/health` advertises them. Older workers and apps skip
 `host:` claims as before. Rolling the workers back makes the hosts stop
 scanning; rolling a host back makes the leader scan its T3 again.
 

@@ -19,7 +19,7 @@ of this contract on the device, from that replica
   Prism host over HTTP, and so do the reads of what T3 runs now. Rocky keeps
   what came of them. See [Direct requests](#direct-requests) and
   [ADR 0014](decisions/0014-t3-requests-are-direct-calls.md). A device without
-  a token for the hosts writes them into the replica like the other actions.
+  hosts or a token for them gets a `503`.
 - **Other actions** (`POST`, and `PUT` of the model settings) write a request
   row into the replica (`alert_actions`, `settings`). The leader claims it,
   runs it (asks T3, ends an alert) and records how it
@@ -158,10 +158,9 @@ their config's `devices`), or a dev host's machine token for the Mac app.
   arrives as text; `call` gives it the server's status (`not_found`,
   `conflict`, `unavailable`, else `invalid`). The
   `error` text is written for the owner and safe to show verbatim.
-- Actions that start agents take some seconds (the leader asks the target's T3
-  first). An action answers `202` with `"pending": true` when the leader's
-  outcome did not sync back in time (above); a pending agent start has an
-  empty agent `id`.
+- Actions that start agents take some seconds (a host asks the target's T3
+  first). An action answers `202` with `"pending": true` when its outcome
+  isn't known in time (above); a pending agent start has an empty agent `id`.
 - Every action takes an optional `requestId` (any string, at most 200
   bytes). The leader performs an action only once per `requestId` and a
   retry waits for the same request. Send a fresh UUID per user tap and reuse
@@ -305,12 +304,6 @@ projects of one name are told apart by the repository's owner
 It answers `201 {"agent": Agent}`. A target that is offline or has no route
 answers `503` with an `error` that says so. No agent is started.
 
-A target that runs `prism host` (a dev host; docs/worker.md, "prism host")
-runs the request itself: unless `projectId` is `"auto"`, the request row is
-written claimed as `host:<machine>`, and so are the agent's follow-ups and
-stops. An `"auto"` target with a folder on one machine goes to that
-machine's host, which hands it on to the host of the machine T3 picks. Only that host runs them, also while the workers are down.
-
 ### The Agent object
 
 ```json
@@ -397,9 +390,7 @@ thread's T3 first through the workers' `POST /v1/agents/{id}/attachments`
 (below), whose answer gives each of them. `type` is T3's attachment type:
 `image` (a JPEG, PNG, WebP or GIF of at most 10 MB) or `file` (any MIME
 type, at most 50 MB); without it, the type the upload would have chosen.
-Rocky stores the worker-signed references in `settings` until the message is
-processed (and periodic pruning expires stale or finished references after
-24 hours so abandoned rows never pile up). The worker verifies each
+The references travel with the message. The worker verifies each
 reference's signature against the agent ID, unwraps its raw T3 attachment ID,
 and sends them with the text as one message (`t3_thread_send_attachments`).
 If the reference does not verify, the thread is linked through another T3, or
@@ -439,8 +430,7 @@ missing or T3 can't stage the file.
 ### Stop it
 
 `POST /v1/agents/{id}/stop` with `{"requestId": "…"}` interrupts the agent's
-run through the T3 that launched it (`t3_thread_interrupt`, `stop: true`;
-an `agent_messages` row of `kind` `stop`). It answers `200 {"ok": true}`,
+run through a T3 that reaches it (`t3_thread_interrupt`, `stop: true`). It answers `200 {"ok": true}`,
 also when the agent is not running (then nothing is sent), `404` for an
 unknown agent and `503` when its T3 does not answer. The watcher records
 the outcome when T3 reports it.

@@ -88,7 +88,7 @@ class PrismReplica private constructor(private val replica: Replica, private val
      * requests over HTTP with its [token]: new threads, messages, stops and answers.
      * [ca] is the PEM certificate their TLS is checked against; empty: the public ones. A
      * request no host can take now waits on this device and goes out by itself. Without
-     * [hosts] or [token] requests go through the replica.
+     * [hosts] or [token] they are refused.
      */
     @Throws(Exception::class)
     suspend fun useHosts(hosts: List<String>, token: String, ca: String = "") = replica.useHosts(hosts, token, ca)

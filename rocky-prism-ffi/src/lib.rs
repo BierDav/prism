@@ -363,8 +363,8 @@ impl Replica {
     /// Has the Prism hosts at `hosts` (origins, the preferred one first) run
     /// this device's T3 requests over HTTP, with its `token`; `ca` is the
     /// PEM certificate their TLS is checked against (empty: the public
-    /// ones). Until then, and without hosts or a token, requests go through
-    /// the replica. What waited since the last time goes out now.
+    /// ones). Until then, and without hosts or a token, T3 requests are
+    /// refused. What waited since the last time goes out now.
     pub async fn use_hosts(
         &self,
         hosts: Vec<String>,
