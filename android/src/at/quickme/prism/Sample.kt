@@ -20,8 +20,7 @@ import at.quickme.prism.shared.AgentOptions
 import at.quickme.prism.shared.ClusterInfo
 import at.quickme.prism.shared.AgentThread
 import at.quickme.prism.shared.Alert
-import at.quickme.prism.shared.AssistantConversation
-import at.quickme.prism.shared.StoredConversation
+import at.quickme.prism.assistant.core.ConversationSnapshot
 import at.quickme.prism.shared.StoredEntry
 import at.quickme.prism.shared.HostMetrics
 import at.quickme.prism.shared.HtmlEmbed
@@ -251,7 +250,7 @@ object Sample {
     )
 
     /** Stored chats, last used 1, 20 and 30 hours ago: the overlay offers the first two as chips. */
-    private fun chats(): List<StoredConversation> = listOf(
+    internal fun chats(): List<ConversationSnapshot> = listOf(
         Triple("sample-weather", 1, "How warm is it in Graz?" to "It is 4 °C and cloudy."),
         Triple("sample-node", 20, "Why is demo-nuc-2 down?" to "Its kubelet crashes. A thread looks into it."),
         Triple("sample-recipe", 30, "A soup for tonight?" to "Pumpkin soup takes 30 minutes."),
@@ -260,9 +259,9 @@ object Sample {
         fun entry(type: String, text: String) = StoredEntry(
             "$id-$type", buildJsonObject { put("type", type); put("id", "$id-$type"); put("text", text); put("at", at * 1000) }.toString(),
         )
-        StoredConversation(
-            AssistantConversation(id, title = said.first, createdAt = at, updatedAt = at, revision = 1),
-            listOf(entry("user", said.first), entry("answer", said.second)),
+        ConversationSnapshot(
+            id, title = said.first, createdAt = at, updatedAt = at,
+            entries = listOf(entry("user", said.first), entry("answer", said.second)), history = emptyList(),
         )
     }
 
@@ -678,9 +677,6 @@ for (const day of plan.days) propose({ key: "alarm:" + day.date, title: "Get up"
                 r.method == "DELETE" && path.startsWith("/v1/subscriptions/") -> {
                     if (subscriptionsNow().removeAll { it.id == subscriptionId(path) }) buildJsonObject { put("ok", true) } else null
                 }
-                r.method == "GET" && path == "/v1/assistant/conversations" -> buildJsonObject { put("conversations", encode(chats().map { it.conversation })) }
-                r.method == "GET" && path.startsWith("/v1/assistant/conversations/") ->
-                    chats().firstOrNull { it.conversation.id == path.substringAfterLast('/') }?.let { encode(it) }
                 r.method == "GET" && path == "/v1/questions" -> buildJsonObject { put("questions", encode(questions())) }
                 r.method == "GET" && path == "/v1/threads" -> buildJsonObject { put("threads", encode(runningThreads())) }
                 r.method == "POST" && path.startsWith("/v1/questions/") && path.endsWith("/answer") -> {

@@ -1,6 +1,6 @@
 // The assistant's chat history (assistant/AssistHistory.kt): the list of
-// conversations by day, with one from another device and one still waiting
-// to sync, and a conversation opened to continue it.
+// conversations by day, with one that is only on the phone yet, and a
+// conversation opened to continue it.
 
 package at.quickme.prism.previews
 
@@ -14,23 +14,20 @@ import at.quickme.prism.assistant.core.HourForecast
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.Transcript
 import at.quickme.prism.assistant.core.WeatherCard
-import at.quickme.prism.shared.AssistantConversation
 
 /** 24 Nov 2026, 18:15 in Vienna, in Unix seconds. */
 private const val NOW_S = 1_795_540_500L
 
-/** Chats from today back to October: one begun on the Mac, one refused by the replica. */
+/** Chats from today back to October. */
 private fun sampleHistory(now: Long): List<HistoryItem> {
-    fun c(id: String, title: String, ago: Long, device: String = "demo-pixel") =
-        HistoryItem(AssistantConversation(id, device, title, now - ago - 600, now - ago))
+    fun c(id: String, title: String, ago: Long) = HistoryItem(id, title, now - ago)
     return listOf(
         c("c-1", "What's the weather in Vienna tonight?", 20 * 60),
         c("c-2", "Text Anna that I'm running ten minutes late", 3 * 3600).copy(waiting = true),
-        c("c-3", "Why is the backup on demo-mm failing?", 26 * 3600, device = "demo-mb"),
+        c("c-3", "Why is the backup on demo-mm failing?", 26 * 3600),
         c("c-4", "Set an alarm for 6:30 on weekdays", 3 * 86400),
         c("c-5", "Summarize the Matrix room Team from today", 4 * 86400),
-        c("c-6", "Deploy the new Prism worker to the cluster", 40 * 86400)
-            .copy(waiting = true, problem = "Changed on another device since; this copy stays on the phone."),
+        c("c-6", "Deploy the new Prism worker to the cluster", 40 * 86400),
     )
 }
 
@@ -39,7 +36,7 @@ private fun sampleHistory(now: Long): List<HistoryItem> {
 @Composable
 private fun HistoryListPreview() = Themed {
     HistoryList(
-        items = sampleHistory(NOW_S), error = null, device = "demo-pixel", now = NOW_S,
+        items = sampleHistory(NOW_S), error = null, now = NOW_S,
         onOpen = {}, onNew = {}, onDelete = {}, onBack = {},
     )
 }
@@ -48,7 +45,7 @@ private fun HistoryListPreview() = Themed {
 @ScreenPreviews
 @Composable
 private fun HistoryEmptyPreview() = Themed {
-    HistoryList(items = emptyList(), error = null, device = "demo-pixel", now = NOW_S, onOpen = {}, onNew = {}, onDelete = {}, onBack = {})
+    HistoryList(items = emptyList(), error = null, now = NOW_S, onOpen = {}, onNew = {}, onDelete = {}, onBack = {})
 }
 
 /** A chat opened from the list, to go on with it. */

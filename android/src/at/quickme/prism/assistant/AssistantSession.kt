@@ -4,7 +4,7 @@
 // tool results included) is kept on the phone for the overlay's resume
 // window, so reopening within a minute continues it; later the overlay begins
 // a new one and offers the last as a chip. Every conversation
-// is also stored in Rocky (ConversationStore), where the history screen
+// is also a file of its own (ConversationStore), from which the history screen
 // (AssistHistory.kt) lists it, opens it and continues it; "New chat" starts
 // another and keeps this one. One session holds a conversation at a time in
 // this process (live): the overlay and the history screen share it, so two
@@ -58,6 +58,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
+import at.quickme.prism.assistant.core.ConversationSnapshot
 import at.quickme.prism.assistant.core.Conversations
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.Event
@@ -373,7 +374,7 @@ class AssistantSession(
         }
     }
 
-    /** The conversation's ID in Rocky (Conversations.newId). */
+    /** The conversation's ID (Conversations.newId). */
     var conversationId: String by mutableStateOf((if (resume) memory.conversation() else null) ?: Conversations.newId())
         private set
     private var createdAt: Long = (if (resume) memory.createdAt() else 0L).takeIf { it > 0 } ?: nowSeconds()
@@ -382,8 +383,6 @@ class AssistantSession(
     /** When it last changed here, Unix s (the recent-chats strip keeps it a day). */
     var activeAt: Long = nowSeconds()
         private set
-    /** The stored revision it was loaded at, which its first save builds on (ConversationStore keeps the later ones). */
-    private var revision = 0L
 
     private var history: List<Message> = if (resume) memory.history() else emptyList()
     /** What the owner did by hand on the cards since the last turn, for the next one. */
@@ -1399,7 +1398,6 @@ class AssistantSession(
         notes.clear()
         conversationId = Conversations.newId()
         createdAt = nowSeconds()
-        revision = 0
         memory.forget()
         hold(old)
     }
@@ -1419,7 +1417,6 @@ class AssistantSession(
         conversationId = s.id
         createdAt = s.createdAt
         activeAt = s.updatedAt.takeIf { it > 0 } ?: activeAt
-        revision = s.revision
         transcript = Conversations.transcript(s.entries.map { it.id to it.body })
         waiting = emptyList()
         history = Harness.decodeEach(s.history)
@@ -1468,7 +1465,6 @@ class AssistantSession(
         notes.clear()
         conversationId = Conversations.newId()
         createdAt = nowSeconds()
-        revision = 0
         memory.forget(old)
         hold(old)
     }
@@ -1501,7 +1497,7 @@ class AssistantSession(
     }
 
     /**
-     * Stores the conversation in Rocky: after a moment's quiet while a turn
+     * Keeps the conversation (ConversationStore): after a moment's quiet while a turn
      * runs (it changes with every step), at once when [now].
      */
     private fun store(now: Boolean = false) {
@@ -1524,7 +1520,6 @@ class AssistantSession(
         title = Conversations.title(transcript).orEmpty(),
         createdAt = createdAt,
         updatedAt = nowSeconds(),
-        revision = revision,
         entries = Conversations.entryRows(transcript).map { (id, body) -> StoredEntry(id, body) },
         history = Conversations.historyRows(Harness.encodeEach(history)),
     )
@@ -1667,7 +1662,7 @@ internal class AssistantMemory(context: Context) {
 
     fun history(): List<Message> = if (!fresh()) emptyList() else Harness.decode(prefs.getString(HISTORY, null) ?: return emptyList())
 
-    /** The conversation's ID in Rocky, within the resume window. */
+    /** The conversation's ID, within the resume window. */
     fun conversation(): String? = if (!fresh()) null else prefs.getString(ID, null)
 
     /** The conversation kept to resume, also past the resume window; null once a new chat was started. */

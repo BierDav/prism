@@ -1,9 +1,9 @@
-// The assistant's chat history, full screen: every conversation stored in
-// Rocky (ConversationStore; those still waiting on the phone too), newest
-// first and grouped by day as Gemini's chat list is; one opens with its
-// transcript (TranscriptView's entries) and goes on with what is typed here,
-// through the same harness (AssistantSession). New chat starts another;
-// Delete removes one everywhere. AssistHistory.open opens the list; the
+// The assistant's chat history, full screen: every chat on the phone
+// (ConversationStore), newest first and grouped by day as Gemini's chat list
+// is; one opens with its transcript (TranscriptView's entries) and goes on
+// with what is typed here, through the same harness (AssistantSession). New
+// chat starts another; Delete removes one and its copy in ClickHouse.
+// AssistHistory.open opens the list; the
 // overlay shows its own conversation full screen with HistoryChat, in its
 // window, in Gemini's app look: a hamburger opens the chats in a drawer
 // (ChatsDrawer), a handle at the top drags it down into the overlay's card,
@@ -123,12 +123,9 @@ import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.offset
 import androidx.lifecycle.compose.LifecycleStartEffect
-import at.quickme.prism.PrismApi
 import at.quickme.prism.Sample
-import at.quickme.prism.Settings
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.Transcript
-import at.quickme.prism.shared.AssistantConversation
 import at.quickme.prism.shared.PrismError
 import at.quickme.prism.ui.EmptyState
 import at.quickme.prism.ui.PageTitle
@@ -183,19 +180,14 @@ class AssistHistoryActivity : ComponentActivity() {
     }
 }
 
-/**
- * A conversation in the list; [waiting]: kept on the phone, not in the
- * replica yet; [problem]: why the replica refused it (it stays on the phone).
- */
-data class HistoryItem(val conversation: AssistantConversation, val waiting: Boolean = false, val problem: String = "")
+/** A chat in the list; [waiting]: ClickHouse doesn't have it as it is now. [updatedAt] in Unix seconds. */
+data class HistoryItem(val id: String, val title: String, val updatedAt: Long, val waiting: Boolean = false)
 
 @Composable
 private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val device = remember { Settings.deviceName(context) }
     var items by remember { mutableStateOf<List<HistoryItem>?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
     val storeProblem by ConversationStore.problem.collectAsState()
     var reload by remember { mutableIntStateOf(0) }
     // The chat shown (null: the list). Its session is the one holding the
@@ -209,14 +201,7 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
     var text by remember { mutableStateOf("") }
 
     LaunchedEffect(reload) {
-        val (loaded, problem) = loadHistory(context, device)
-        items = loaded
-        error = problem
-    }
-    // Synced or written here: the list follows; so it does when the outbox
-    // sent a chat, or the replica refused one.
-    LaunchedEffect(Unit) {
-        PrismApi.changes(listOf("assistant_conversations")).collect { if (!inChat) reload++ }
+        items = loadHistory(context)
     }
     LaunchedEffect(Unit) {
         ConversationStore.changes.drop(1).collect { if (!inChat) reload++ }
@@ -285,12 +270,12 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
 
     fun delete(id: String) {
         ConversationStore.delete(context, id)
-        items = items?.filterNot { it.conversation.id == id }
+        items = items?.filterNot { it.id == id }
     }
 
     if (!inChat) {
         HistoryList(
-            items = items, error = error ?: storeProblem, device = device, now = System.currentTimeMillis() / 1000,
+            items = items, error = storeProblem, now = System.currentTimeMillis() / 1000,
             onOpen = { openConversation(it) }, onNew = { openConversation(null) }, onDelete = ::delete, onBack = onClose,
         )
     } else {
@@ -335,33 +320,11 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
     }
 }
 
-/**
- * Every conversation, newest first: those in Rocky and those still waiting on
- * the phone (marked so), without those deleted here; and why Rocky's list
- * couldn't be read, if it couldn't.
- */
-internal suspend fun loadHistory(context: Context, device: String): Pair<List<HistoryItem>, String?> {
-    if (Sample.on(context)) return emptyList<HistoryItem>() to null
+/** Every chat, newest first. */
+internal suspend fun loadHistory(context: Context): List<HistoryItem> {
+    if (Sample.on(context)) return emptyList()
     ConversationStore.flush(context)
-    val (kept, deleted) = ConversationStore.pending(context)
-    var error: String? = null
-    val stored = try {
-        PrismApi.call(context) { assistantConversations() }
-    } catch (e: PrismError) {
-        error = e.message
-        emptyList()
-    }
-    // Each opens from the phone from now on.
-    ConversationStore.keepAll(context, stored.map { it.id })
-    val byId = LinkedHashMap<String, HistoryItem>()
-    stored.forEach { byId[it.id] = HistoryItem(it) }
-    for (s in kept) {
-        val known = byId[s.id]?.conversation
-        if (known == null || known.updatedAt <= s.updatedAt || s.problem.isNotEmpty()) {
-            byId[s.id] = HistoryItem(s.summary.copy(device = known?.device ?: device), waiting = true, problem = s.problem)
-        }
-    }
-    return byId.values.filter { it.conversation.id !in deleted }.sortedByDescending { it.conversation.updatedAt } to error
+    return ConversationStore.list(context).map { HistoryItem(it.id, it.title, it.updatedAt, waiting = !it.sent) }
 }
 
 /**
@@ -372,16 +335,12 @@ internal suspend fun loadHistory(context: Context, device: String): Pair<List<Hi
 @Composable
 internal fun ChatsDrawer(current: String, onOpen: (String) -> Unit, onNew: () -> Unit, newEnabled: Boolean = true) {
     val context = LocalContext.current
-    val device = remember { Settings.deviceName(context) }
     var items by remember { mutableStateOf<List<HistoryItem>?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
+    val error by ConversationStore.problem.collectAsState()
     var reload by remember { mutableIntStateOf(0) }
     LaunchedEffect(reload) {
-        val (loaded, problem) = loadHistory(context, device)
-        items = loaded
-        error = problem
+        items = loadHistory(context)
     }
-    LaunchedEffect(Unit) { PrismApi.changes(listOf("assistant_conversations")).collect { reload++ } }
     LaunchedEffect(Unit) { ConversationStore.changes.drop(1).collect { reload++ } }
     val now = System.currentTimeMillis() / 1000
     ModalDrawerSheet(drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
@@ -419,15 +378,15 @@ internal fun ChatsDrawer(current: String, onOpen: (String) -> Unit, onNew: () ->
                     if (error != null) item(key = "error") {
                         Text(error.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp))
                     }
-                    for ((day, group) in list.groupBy { dayLabel(it.conversation.updatedAt, now) }) {
+                    for ((day, group) in list.groupBy { dayLabel(it.updatedAt, now) }) {
                         item(key = "day:$day") { SectionHeader(day, Modifier.padding(start = 16.dp, top = 16.dp, bottom = 4.dp)) }
-                        items(group, key = { it.conversation.id }) { item ->
+                        items(group, key = { it.id }) { item ->
                             NavigationDrawerItem(
                                 label = {
-                                    Text(item.conversation.title.ifEmpty { "Untitled" }, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(item.title.ifEmpty { "Untitled" }, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 },
-                                selected = item.conversation.id == current,
-                                onClick = { onOpen(item.conversation.id) },
+                                selected = item.id == current,
+                                onClick = { onOpen(item.id) },
                             )
                         }
                     }
@@ -442,8 +401,6 @@ internal fun ChatsDrawer(current: String, onOpen: (String) -> Unit, onNew: () ->
 internal fun HistoryList(
     items: List<HistoryItem>?,
     error: String?,
-    /** This phone's name: other devices' conversations say where they began. */
-    device: String,
     /** Unix seconds; fixed in previews. */
     now: Long,
     onOpen: (String) -> Unit,
@@ -479,7 +436,7 @@ internal fun HistoryList(
             items == null -> Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) { LoadingIndicator() }
             items.isEmpty() -> EmptyState(
                 PrismIcons.Chat, "No chats yet",
-                error ?: "What you ask Prism appears here, on every device.",
+                error ?: "What you ask Prism appears here.",
                 Modifier.padding(padding),
             )
             else -> LazyColumn(
@@ -492,10 +449,10 @@ internal fun HistoryList(
                         Text(error, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
                     }
                 }
-                for ((day, group) in items.groupBy { dayLabel(it.conversation.updatedAt, now) }) {
+                for ((day, group) in items.groupBy { dayLabel(it.updatedAt, now) }) {
                     item(key = "day:$day") { SectionHeader(day, Modifier.padding(start = 4.dp, top = 12.dp)) }
-                    items(group, key = { it.conversation.id }) { item ->
-                        ConversationRow(item, device, now, onOpen = { onOpen(item.conversation.id) }, onDelete = { confirm = item })
+                    items(group, key = { it.id }) { item ->
+                        ConversationRow(item, now, onOpen = { onOpen(item.id) }, onDelete = { confirm = item })
                     }
                 }
             }
@@ -505,17 +462,16 @@ internal fun HistoryList(
         AlertDialog(
             onDismissRequest = { confirm = null },
             title = { Text("Delete this chat?") },
-            text = { Text("“${item.conversation.title.ifEmpty { "Untitled" }}” is deleted on every device.") },
-            confirmButton = { TextButton(onClick = { onDelete(item.conversation.id); confirm = null }) { Text("Delete") } },
+            text = { Text("“${item.title.ifEmpty { "Untitled" }}” is deleted for good.") },
+            confirmButton = { TextButton(onClick = { onDelete(item.id); confirm = null }) { Text("Delete") } },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } },
         )
     }
 }
 
 @Composable
-private fun ConversationRow(item: HistoryItem, device: String, now: Long, onOpen: () -> Unit, onDelete: () -> Unit) {
+private fun ConversationRow(item: HistoryItem, now: Long, onOpen: () -> Unit, onDelete: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val c = item.conversation
     var menu by remember { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth()
@@ -525,19 +481,14 @@ private fun ConversationRow(item: HistoryItem, device: String, now: Long, onOpen
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(c.title.ifEmpty { "Untitled" }, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            val detail = listOfNotNull(
-                timeLabel(c.updatedAt, now),
-                c.device.takeIf { it.isNotEmpty() && it != device },
-                item.problem.ifEmpty { "Not synced yet" }.takeIf { item.waiting },
-            ).joinToString(" · ")
+            Text(item.title.ifEmpty { "Untitled" }, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
-                detail, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                color = if (item.problem.isNotEmpty()) colors.error else colors.onSurfaceVariant,
+                timeLabel(item.updatedAt, now) + if (item.waiting) " · Only on this phone" else "",
+                style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant,
             )
         }
         Box {
-            IconButton(onClick = { menu = true }) { Icon(Icons.Rounded.MoreVert, "More for ${c.title}") }
+            IconButton(onClick = { menu = true }) { Icon(Icons.Rounded.MoreVert, "More for ${item.title}") }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(
                     text = { Text("Delete") },

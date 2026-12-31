@@ -8,6 +8,17 @@ Prism for Android → PUT /v1/chats/{id} (worker/src/chats.rs) on a Prism host
                   → ClickHouse chats.chats, as the user chats
 ```
 
+## The phone
+
+`ConversationStore.kt` keeps each chat as a file (`core/ChatFiles.kt`). The
+list, opening and saving use only these. A chat that changed is sent whole about
+10 seconds later. While no host takes it, it is sent again after 15 seconds and
+then less and less often, up to every 15 minutes, and also when Prism starts or
+the list opens. Until then the list says "Only on this phone".
+
+A new installation fetches the chats it doesn't have, once. A chat that was
+deleted never comes back.
+
 ## The routes
 
 Each needs the upload token of a device named in `chats.devices`. They are
@@ -50,9 +61,12 @@ SELECT title, updated_at, arrayJoin(entry) FROM chats.chats FINAL WHERE chat_id 
 
 ## Tests
 
-Every test uses made-up chats.
+Every test uses made-up chats. `worker/src/chats/phone-chat.json` ties the two
+sides together: the phone's test must produce it and the worker's test stores
+it.
 
 ```sh
+./gradlew :android:testAndroidHostTest --tests '*ChatFilesTest'
 cargo test -p prism-worker chats
 # With a throwaway ClickHouse, its schema and its user:
 python3 scripts/health_clickhouse.py -- cargo test -p prism-worker chats

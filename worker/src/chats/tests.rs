@@ -187,6 +187,17 @@ async fn end_to_end_with_clickhouse() {
     assert_eq!(put(&unicode).await, StatusCode::OK);
     assert_eq!(read("c-3").await.1, unicode);
 
+    let phone: Value = serde_json::from_str(include_str!("phone-chat.json")).unwrap();
+    assert_eq!(put(&phone).await, StatusCode::OK);
+    assert_eq!(read("c:phone-1").await.1, phone);
+    let gone = call(
+        &app,
+        Method::DELETE,
+        "/v1/chats/c:phone-1?version=1798700060124",
+        String::new(),
+    );
+    assert_eq!(gone.await.0, StatusCode::OK);
+
     let deleted = call(
         &app,
         Method::DELETE,

@@ -150,7 +150,8 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
 
 - `assistant_conversations(conversation_id, device, title, created_at, updated_at, revision, entry_count, history_from, history_to, save_id, deleted)`,
   `assistant_entries(conversation_id, position, revision, entry_id, body)` and
-  `assistant_history(conversation_id, seq, revision, body)`: the phone
+  `assistant_history(conversation_id, seq, revision, body)`: unused since
+  chats left Rocky ([chats.md](chats.md)), and to be removed. The phone
   assistant's conversations (`rocky-prism/src/assistant.rs`), written by the
   devices only. One row per conversation, per transcript entry and per
   message of the model's history, never one that grows with the
@@ -190,7 +191,7 @@ message, a stop, an answer) goes to a host over HTTP
 | Agents / Assistant | `agents`, `agent_activity`, `machines`, `projects`, the hosts' live threads | a host, over HTTP |
 | Machines & metrics | `machines` | — |
 | Settings | `settings` | `settings` |
-| Assistant history (phone) | `assistant_conversations`, `assistant_entries`, `assistant_history` | the same |
+| Assistant history (phone) | the phone's files ([chats.md](chats.md)) | the same, and a copy over HTTP |
 | Android self-update | `GET /v1/android/release`, `GET /v1/android/release.apk` (HTTP, before sync) | — |
 
 The apps reach all of it through the HTTP API's paths and JSON
