@@ -166,9 +166,6 @@ class HealthDataTest {
             put("value", JsonPrimitive(count))
         })
 
-    private fun repoFile(path: String): File =
-        generateSequence(File("").absoluteFile) { it.parentFile }.map { File(it, path) }.first { it.exists() }
-
     @Test
     fun sendsWhatTheWorkersTestStores() {
         val server = FakeServer()
@@ -328,3 +325,7 @@ class HealthDataTest {
         }
     }
 }
+
+/** A file of the repository, wherever the tests run from. */
+internal fun repoFile(path: String): File =
+    generateSequence(File("").absoluteFile) { it.parentFile }.map { File(it, path) }.first { it.exists() }

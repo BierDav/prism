@@ -613,7 +613,7 @@ class Harness(
         fun encode(messages: List<Message>): String = json.encodeToString(listSerializer, light(messages))
 
         /**
-         * The conversation for Rocky, one JSON per message (each a row,
+         * The conversation as it is stored, one JSON per message (each a row,
          * Conversations.historyRows); as [encode], without images and files.
          */
         fun encodeEach(messages: List<Message>): List<String> =

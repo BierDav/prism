@@ -977,23 +977,14 @@ private fun Assist(
     val last = remember(session, session.transcript.isEmpty, session.conversationId) {
         at.quickme.prism.assistant.AssistantMemory(context).last()
     }?.takeIf { it.first != session.conversationId }
-    // Every device's chats, for the recent-chats strip (those in use within a day, ADR 0016).
+    // The phone's chats, for the recent-chats strip (those in use within a day, ADR 0016).
     var storedChats by remember { mutableStateOf<List<at.quickme.prism.assistant.RecentChats.Stored>>(emptyList()) }
-    // Every chat kept on the phone (each opens from it), in the background.
     LaunchedEffect(Unit) {
-        try {
-            val stored = PrismApi.call(context) { assistantConversations() }
-            storedChats = stored.map { at.quickme.prism.assistant.RecentChats.Stored(it.id, it.title, it.createdAt, it.updatedAt) }
-            ConversationStore.keepAll(context, stored.map { it.id })
-        } catch (e: PrismError) {
-            Log.i("PrismAssist", "chats not kept now: ${e.message}")
-        }
+        storedChats = ConversationStore.list(context).map { at.quickme.prism.assistant.RecentChats.Stored(it.id, it.title, it.createdAt, it.updatedAt) }
     }
-    // Its chip opens it at once: loaded ahead (the replica can take seconds).
-    LaunchedEffect(last?.first) { last?.first?.let { ConversationStore.prefetch(context, it) } }
 
-    // The recent-chats strip: this phone's sessions and every device's
-    // stored chats in use within a day or through their threads, each with its label.
+    // The recent-chats strip: this phone's sessions and its stored
+    // chats in use within a day or through their threads, each with its label.
     val shownId = session.conversationId.takeIf { !session.transcript.isEmpty }
     LaunchedEffect(shownId) { shownId?.let { at.quickme.prism.assistant.ChatUse.open(context, it) } }
     val threadsUse = at.quickme.prism.assistant.StatusThreads.inUse(context)
@@ -1034,10 +1025,9 @@ private fun Assist(
             waiting = it.id in waiting,
         )
     }
-    // Chats without a label (another device's, or one whose labeling failed)
-    // get one, asked again each minute until they have it; each opens at once.
+    // Chats without a label (one whose labeling failed) get one, asked again
+    // each minute until they have it.
     LaunchedEffect(recent.map { it.id }) {
-        recent.filter { AssistantSession.live(it.id) == null }.forEach { ConversationStore.prefetch(context, it.id) }
         while (true) {
             val missing = recent.filter { at.quickme.prism.assistant.ChatLabeler.label(context, it.id) == null }
             if (missing.isEmpty()) break

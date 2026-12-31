@@ -10,7 +10,6 @@ class AppTest {
     @Test fun assistant() = assistantChecks()
     @Test fun conversations() = conversationsChecks()
     @Test fun a2ui() = a2uiChecks()
-    @Test fun outbox() = outboxChecks()
     @Test fun hotspot() = hotspotChecks()
     @Test fun portSearch() = portSearchChecks()
     @Test fun shellStart() = shellStartChecks()

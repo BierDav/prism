@@ -1071,9 +1071,9 @@ The phone applies them when `app.settings` names it, when its replica's
 
 ## The assistant's conversations
 
-The phone's assistant keeps every conversation in the replica, so it outlives
-the app and reaches the other devices (the history screen,
-`android/src/.../assistant/AssistHistory.kt`). These routes are only on the
+Nothing uses these any more: chats are files on the phone, with a copy in
+ClickHouse ([chats.md](chats.md)). They go, with their tables, once every chat
+in Rocky is confirmed there. These routes are only on the
 device (`Replica.call`); the workers serve none of them. Times are Unix
 seconds. A conversation is `{"id", "device", "title", "createdAt",
 "updatedAt", "revision"}`; `device` is the one it was started on, `revision`

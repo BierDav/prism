@@ -14,6 +14,7 @@ import at.quickme.overdub.app.OverdubApp
 import at.quickme.overdub.ui.AndroidPreferences
 import at.quickme.overdub.ui.OverdubState
 import at.quickme.overdub.ui.restartApp
+import at.quickme.prism.assistant.ConversationStore
 import at.quickme.prism.assistant.PrismHosts
 import at.quickme.prism.shared.OVERDUB_KEY
 import io.sentry.android.core.SentryAndroid
@@ -41,6 +42,7 @@ class PrismApplication : Application() {
         }, Settings.changedFilter(), Context.RECEIVER_NOT_EXPORTED)
         if (updates.takesUpdates) startUpdates()
         initSentry()
+        ConversationStore.flush(this)
     }
 
     private fun startUpdates() {
