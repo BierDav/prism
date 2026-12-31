@@ -110,6 +110,14 @@ async fn only_a_named_device_gets_to_the_chats() {
     }
 }
 
+#[test]
+fn the_devices_are_not_told_where_chats_are_stored() {
+    let cfg =
+        json!({"chats": {"clickhouse_url": "https://clickhouse.test/", "devices": ["test-phone"]}});
+    let published = crate::direct::device_config(&Config::parse(&cfg.to_string()).unwrap());
+    assert!(!published.contains("clickhouse.test"), "{published}");
+}
+
 #[tokio::test]
 async fn a_chat_that_is_not_stored_is_never_quoted() {
     let off = app("", "p").await;

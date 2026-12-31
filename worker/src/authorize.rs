@@ -330,7 +330,7 @@ fn machine_bearer(
 }
 
 /// The device whose upload token this is, if it is configured and among
-/// `allowed`, the list `setting` in the configuration: it may store `what`.
+/// `allowed`, the list `setting` in the configuration, which gives access to `what`.
 #[allow(clippy::result_large_err)]
 fn named_device(
     state: &AppState,
@@ -342,21 +342,21 @@ fn named_device(
     let Some(key) = state.event_key.as_deref().filter(|key| !key.is_empty()) else {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("Storing {what} needs PRISM_EVENT_KEY."),
+            format!("Access to {what} needs PRISM_EVENT_KEY."),
             "unavailable",
         ));
     };
     let Some(device) = bearer.and_then(|token| verify_device_upload_token(key, token)) else {
         return Err(error(
             StatusCode::UNAUTHORIZED,
-            format!("Storing {what} needs a device's upload token."),
+            format!("Access to {what} needs a device's upload token."),
             "unauthorized",
         ));
     };
     if !state.cfg.devices.contains_key(&device) || !allowed.contains(&device) {
         return Err(error(
             StatusCode::FORBIDDEN,
-            format!("{device} may not store {what} ({setting})."),
+            format!("{device} has no access to {what} ({setting})."),
             "forbidden",
         ));
     }
