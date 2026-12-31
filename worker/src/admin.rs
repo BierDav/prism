@@ -5,6 +5,7 @@
 //! can call them.
 //!
 //! - `POST /v1/t3/pair` `{machine, link, access?}` → `{paired, answer}`
+//! - `POST /v1/t3/unpair` `{machine}` → `{unpaired, answer}`
 //! - `GET /v1/machines` → the machines view (`machines.rs`)
 //! - `GET /v1/rocky/members` → `{members}`, every Rocky member's devices
 //! - `GET /v1/rocky/sync` → `{pass, peers}`: one sync pass now, what it
@@ -102,6 +103,48 @@ pub async fn post_pair(State(state): State<AppState>, body: Bytes) -> Response {
             .into_response(),
         Err(err) => unavailable("pairing", err),
     }
+}
+
+#[derive(Deserialize)]
+struct UnpairBody {
+    machine: String,
+}
+
+/// `POST /v1/t3/unpair`: forgets a machine that is gone for good
+/// ([`rocky_prism::PrismClient::forget_machine`]). One the config still
+/// lists would register itself again, so it is refused, 200 with
+/// `unpaired: false` as `post_pair`'s refusals.
+pub async fn post_unpair(State(state): State<AppState>, body: Bytes) -> Response {
+    let machine = match serde_json::from_slice::<UnpairBody>(&body) {
+        Ok(req) if crate::auth::is_valid_machine_name(&req.machine) => req.machine,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "The request needs a machine's name.",
+                "invalid",
+            );
+        }
+    };
+    let (unpaired, answer) = if state.cfg.machine_by_name(&machine).is_some() {
+        (
+            false,
+            format!("{machine} is still in Prism's config. Remove it there first."),
+        )
+    } else {
+        match state.client.forget_machine(&machine).await {
+            Ok(true) => (
+                true,
+                format!("Prism forgot {machine}: its T3 session and its projects are gone."),
+            ),
+            Ok(false) => (false, format!("Prism knows no machine {machine}.")),
+            Err(err) => return unavailable("unpairing", err),
+        }
+    };
+    (
+        StatusCode::OK,
+        Json(json!({ "unpaired": unpaired, "answer": answer })),
+    )
+        .into_response()
 }
 
 /// `GET /v1/rocky/contact`: returns this worker's Rocky node ID and contact string.
@@ -1373,6 +1416,81 @@ mod tests {
                 .await
                 .expect("sessions")
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn unpair_forgets_only_a_machine_the_config_dropped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (app, client) = app(dir.path(), r#"{"machines": {"demo-mb": {}}}"#).await;
+        for machine in ["demo-mb", "demo-old", "demo-older"] {
+            client
+                .upsert_t3_session(&rocky_prism::T3SessionRow {
+                    machine: machine.into(),
+                    origin: format!("http://{machine}:3773"),
+                    token: "paired".into(),
+                    ..Default::default()
+                })
+                .await
+                .expect("session");
+            client
+                .upsert_t3_client_session(&rocky_prism::T3ClientSessionRow {
+                    machine: machine.into(),
+                    origin: format!("http://{machine}:3773"),
+                    token: "client".into(),
+                    environment_id: String::new(),
+                    expires_at: NOW + 60,
+                })
+                .await
+                .expect("client session");
+            client
+                .upsert_machine(&rocky_prism::MachineRow {
+                    name: machine.into(),
+                    status_json: "{}".into(),
+                    metrics_json: String::new(),
+                    updated_at: NOW,
+                })
+                .await
+                .expect("machine");
+            client
+                .replace_machine_projects(
+                    machine,
+                    &[rocky_prism::ProjectRow {
+                        project_id: format!("host:{machine}/p1"),
+                        name: "fleet".into(),
+                        icon_json: String::new(),
+                        machines_json: json!([machine]).to_string(),
+                        repository: false,
+                        updated_at: NOW,
+                    }],
+                )
+                .await
+                .expect("projects");
+        }
+        let admin = admin_token(KEY).expect("admin");
+        let unpair = async |machine: &str| {
+            let body = json!({"machine": machine});
+            let (status, body) = call(&app, "POST", "/v1/t3/unpair", &admin, body).await;
+            assert_eq!(status, StatusCode::OK);
+            body["unpaired"].as_bool().expect("unpaired")
+        };
+        assert!(!unpair("demo-mb").await, "still configured");
+        assert!(unpair("demo-old").await);
+        assert!(!unpair("demo-old").await, "gone already");
+
+        let left = ["demo-mb", "demo-older"];
+        let sessions = client.list_t3_sessions().await.expect("sessions");
+        assert!(sessions.iter().map(|s| s.machine.as_str()).eq(left));
+        let sessions = client.list_t3_client_sessions(NOW).await.expect("sessions");
+        assert!(sessions.iter().map(|s| s.machine.as_str()).eq(left));
+        let machines = client.list_machines().await.expect("machines");
+        assert!(machines.iter().map(|m| m.name.as_str()).eq(left));
+        let projects = client.list_projects().await.expect("projects");
+        assert!(
+            projects
+                .iter()
+                .map(|p| p.project_id.as_str())
+                .eq(["host:demo-mb/p1", "host:demo-older/p1"])
         );
     }
 

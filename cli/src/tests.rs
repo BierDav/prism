@@ -674,6 +674,21 @@ fn pair_sends_the_link_once_with_the_admin_token() {
 }
 
 #[test]
+fn unpair_fails_when_nothing_was_forgotten() {
+    let (url, seen) = serve(Arc::new(|req: &Seen| {
+        let gone = req.body["machine"] == "demo-old";
+        (200, json!({"unpaired": gone, "answer": "…"}).to_string())
+    }));
+    let e = admin_env(&url);
+    assert_eq!(dispatch(&s(&["prism", "unpair", "demo-old"]), &e), 0);
+    assert_eq!(dispatch(&s(&["prism", "unpair", "demo-mb"]), &e), 1);
+    assert_eq!(dispatch(&s(&["prism", "unpair"]), &e), 1);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].path, "/v1/t3/unpair");
+}
+
+#[test]
 fn machines_render_as_go_did() {
     let view = json!({
         "cluster": {"name": "cluster", "runsOn": "demo-server", "workspace": ""},

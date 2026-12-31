@@ -564,6 +564,11 @@ pub fn admin_routes(state: AppState) -> Router {
             post(crate::admin::post_pair),
         )
         .route(
+            "/v1/t3/unpair",
+            Permission::Admin,
+            post(crate::admin::post_unpair),
+        )
+        .route(
             "/v1/machines",
             Permission::Admin,
             get(crate::admin::get_machines),

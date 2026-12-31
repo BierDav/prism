@@ -720,6 +720,12 @@ impl T3Hub {
 
     pub(crate) fn load_paired_sessions_at(&self, sessions: &[rocky_prism::T3SessionRow], now: i64) {
         let mut clients = self.clients.lock().expect("clients lock");
+        // A machine unpaired since the last load is called no more.
+        clients.retain(|key, _| {
+            key.is_empty()
+                || self.endpoint(key).is_some()
+                || sessions.iter().any(|s| s.machine == *key)
+        });
         for s in sessions {
             if s.machine.is_empty() || s.origin.is_empty() || s.token.is_empty() {
                 continue;
@@ -1970,5 +1976,28 @@ mod tests {
         ));
         hub.load_paired_sessions_at(&[row(NOW)], NOW);
         assert_eq!(token(&hub), "configured");
+    }
+
+    #[tokio::test]
+    async fn an_unpaired_machine_is_called_no_more() {
+        let cfg = Config::parse(
+            r#"{"cluster_machine": "demo-server", "machines": {
+                "demo-server": {"t3_url": "http://10.0.0.1:3773", "t3_token": "T3_ACCESS_TOKEN"}}}"#,
+        )
+        .expect("config");
+        let hub = T3Hub::new(Arc::new(cfg), Arc::new(|_: &str| Some("configured".into())));
+        let row = |machine: &str| rocky_prism::T3SessionRow {
+            machine: machine.into(),
+            origin: format!("http://{machine}:3773"),
+            token: "paired".into(),
+            ..rocky_prism::T3SessionRow::default()
+        };
+        hub.load_paired_sessions(&[row("demo-mb"), row("demo-old")]);
+        assert_eq!(
+            hub.direct_machines().await,
+            ["demo-server", "demo-mb", "demo-old"]
+        );
+        hub.load_paired_sessions(&[row("demo-mb")]);
+        assert_eq!(hub.direct_machines().await, ["demo-server", "demo-mb"]);
     }
 }
