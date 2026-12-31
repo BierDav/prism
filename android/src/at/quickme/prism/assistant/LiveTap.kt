@@ -21,12 +21,12 @@ import at.quickme.prism.AudioContext
 internal class LiveTap(context: Context, private val unmute: () -> Unit) : AutoCloseable {
     private val session = MediaSession(context, "PrismLiveMuted").apply {
         setCallback(object : MediaSession.Callback() {
-            // The key's own handling calls these; a pause comes if a headset thinks that it plays.
+            // Only play, which play/pause is while paused: a pause key, the
+            // assistant's own too (PhoneTools), must not open the microphone.
             override fun onPlay() = tapped()
-            override fun onPause() = tapped()
         }, Handler(Looper.getMainLooper()))
         setPlaybackState(PlaybackState.Builder()
-            .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE)
+            .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PLAY_PAUSE)
             .setState(PlaybackState.STATE_PAUSED, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 0f)
             .build())
         isActive = true

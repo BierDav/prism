@@ -120,10 +120,13 @@ internal class LiveTelecom(
         if (!on && telecomMuted) context.getSystemService(AudioManager::class.java)?.isMicrophoneMute = false
     }
 
-    fun end() {
+    fun end() = end(counted = false)
+
+    /** [counted]: Android may count the call for a moment longer, which [finish] sees to. */
+    private fun end(counted: Boolean) {
         if (ended) return
         ended = true
-        setUp(false)
+        if (counted) up = false else setUp(false)
         // Still being added: onCall ends it as it comes up. Cancelled here
         // instead, core-telecom would leave it dialing in Telecom for as long as
         // Prism runs, and Android would refuse every other call.
@@ -136,13 +139,24 @@ internal class LiveTelecom(
 
     /** [end], and waits until Telecom has let go of the call (also one still being added): it takes another only then. */
     suspend fun finish() {
-        end()
-        if (withTimeoutOrNull(FINISH_MS) { running?.join() ?: Unit } == null) Log.w(TAG, "Telecom still has Live's call")
+        end(counted = true)
+        try {
+            if (withTimeoutOrNull(FINISH_MS) { running?.join() ?: Unit } == null) Log.w(TAG, "Telecom still has Live's call")
+        } finally {
+            // The phone's call state follows Telecom late. Taken for the
+            // phone's own, the call would end the Live that goes on without it.
+            main.launch {
+                delay(COUNTED_MS)
+                setUp(false)
+            }
+        }
     }
 
     private fun setUp(value: Boolean) {
         up = value
-        AudioContext.liveTelecomCall = value
+        if (value) latest = this
+        // (Else Live's next call is up already.)
+        if (latest === this) AudioContext.liveTelecomCall = value
     }
 
     @SuppressLint("MissingPermission") // MANAGE_OWN_CALLS, a normal permission, in the manifest
@@ -255,6 +269,12 @@ internal class LiveTelecom(
         const val TAG = "PrismLive"
         const val SCHEME = "prism"
         const val FINISH_MS = 3_000L
+        /** How long Android may count a call that Telecom has let go of. */
+        const val COUNTED_MS = 1_000L
+        /** Outlasts the call. */
+        val main = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        /** Whose call [AudioContext.liveTelecomCall] tells of. */
+        var latest: LiveTelecom? = null
         const val SPEAKER_TRIES = 20
         const val SPEAKER_RETRY_MS = 250L
     }

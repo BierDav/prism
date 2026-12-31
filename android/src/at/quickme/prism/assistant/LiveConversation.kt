@@ -1261,12 +1261,12 @@ internal class LiveConversation(
     private fun askFocus(forGood: Boolean = false) =
         AssistFocus.take(context, forLiveCall = true, forGood = forGood, lend = if (idle) ::focusLent else null) {
             when {
-                AudioContext.liveTelecomCall -> log("audio focus went to Live's call")
                 // Media the owner plays, most likely: Live makes way for that (LiveCall.heedOwner).
                 idle -> {
                     log("another app took the audio focus while muted")
                     stopAnnouncement()
                 }
+                AudioContext.liveTelecomCall -> log("audio focus went to Live's call")
                 else -> end("Live stopped when another app took audio focus.")
             }
         }
