@@ -1272,9 +1272,9 @@ impl HostWork {
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
-        let status = self
+        let (status, _) = self
             .client
-            .rocky_status()
+            .paced_status()
             .await
             .map_err(|e| e.to_string())?;
         let own = self.client.device_id().await.map_err(|e| e.to_string())?;
@@ -1419,7 +1419,7 @@ pub async fn lead_hosts(client: &PrismClient, now: i64) {
                     },
                 };
                 if view.is_none() {
-                    view = Some(match client.rocky_view(now).await {
+                    view = Some(match client.paced_rocky_view(now).await {
                         Ok(v) => Some(v),
                         Err(err) => {
                             eprintln!(

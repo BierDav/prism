@@ -202,6 +202,8 @@ pub struct PrismClient {
     /// The requests a runner of this process is launching now
     /// ([`PrismClient::launch_guard`]).
     pub(crate) launching: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// The status this process's timers share ([`PrismClient::paced_status`]).
+    pub(crate) status: crate::paced::Paced<Arc<rocky_sdk::DatabaseStatus>>,
 }
 
 /// [`seal_routinely`]'s setting.
@@ -603,6 +605,7 @@ impl PrismClient {
             memories_lock: tokio::sync::Mutex::new(()),
             liveness: std::sync::Mutex::default(),
             launching: std::sync::Mutex::default(),
+            status: crate::paced::Paced::default(),
         }
     }
 
@@ -1008,7 +1011,9 @@ impl PrismClient {
         &self,
         token: rocky_sdk::TransactionToken,
     ) -> Result<(), PrismError> {
-        self.db.acknowledge_drop(token).await.map_err(storage_err)
+        self.db.acknowledge_drop(token).await.map_err(storage_err)?;
+        self.status.forget();
+        Ok(())
     }
 
     /// Sets how many bytes of history Rocky keeps here before it refuses
@@ -1123,6 +1128,9 @@ impl PrismClient {
                 approved.push(checkpoint.to_string());
             }
         }
+        if !approved.is_empty() {
+            self.status.forget();
+        }
         Ok(approved)
     }
 
@@ -1191,6 +1199,17 @@ impl PrismClient {
     /// Rocky's own view of this replica: its alerts, blockers, and sync state.
     pub async fn rocky_status(&self) -> Result<rocky_sdk::DatabaseStatus, PrismError> {
         self.db.status().await.map_err(storage_err)
+    }
+
+    /// Rocky's status for whoever asks on a timer, and how old it is. All of
+    /// them share one read, and a slow read's result stays in use for a
+    /// while ([`crate::paced`]), so watching a replica never keeps it busy.
+    pub async fn paced_status(
+        &self,
+    ) -> Result<(Arc<rocky_sdk::DatabaseStatus>, std::time::Duration), PrismError> {
+        self.status
+            .get(async { self.rocky_status().await.map(Arc::new) })
+            .await
     }
 }
 /// A new owner device waiting for the existing one to approve it

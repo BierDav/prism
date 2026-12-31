@@ -432,7 +432,7 @@ impl LeaderWork {
             .iter()
             .any(|h| self.client.host_state(&h.machine, now) == rocky_prism::HostState::Down)
         {
-            self.client.rocky_view(now).await.ok()
+            self.client.paced_rocky_view(now).await.ok()
         } else {
             None
         };
