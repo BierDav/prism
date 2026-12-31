@@ -6,7 +6,8 @@
 | Mac app (`macos/src/macosMain/kotlin/SentrySupport.kt`) | `prism-macos` | `SENTRY_DSN` in its environment |
 | Hosts and cluster workers (`worker/src/log.rs`) | `prism-hosts` | `SENTRY_DSN` in their environment |
 
-Without a DSN nothing leaves the machine. The lines stay in logcat, the journal,
+This repository is public: the DSNs are in Fleet and in the phone's settings, never
+here. Without one nothing leaves the machine. The lines stay in logcat, the journal,
 `kubectl logs` and the Mac app's log file either way.
 
 - A line about a chat has the chat's ID as `chat.id` ([chats.md](chats.md)).
