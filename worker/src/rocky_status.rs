@@ -162,7 +162,7 @@ pub async fn watch(client: Arc<PrismClient>, data_dir: PathBuf, every: Duration)
     let mut summarized: Option<tokio::time::Instant> = None;
     loop {
         ticker.tick().await;
-        let read = client.rocky_status();
+        let read = client.paced_status();
         tokio::pin!(read);
         // Rocky keeps processing an issued status request after its caller
         // times out. Keep waiting so this loop never queues a second read.
@@ -174,7 +174,7 @@ pub async fn watch(client: Arc<PrismClient>, data_dir: PathBuf, every: Duration)
             }
         };
         let line = match status {
-            Ok(status) => {
+            Ok((status, _)) => {
                 // Use the same snapshot for checkpoint approval and logging.
                 match client.approve_member_checkpoints_from_status(&status).await {
                     Ok(approved) if !approved.is_empty() => {

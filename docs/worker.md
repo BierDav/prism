@@ -208,6 +208,12 @@ changed, and at least hourly (`worker/src/rocky_status.rs`): Rocky's alerts
 the replica's files. `PRISM_ROCKY_STATUS_EVERY` sets the seconds between
 checks; `0` turns them off.
 
+A status read of a replica with a long history can keep Rocky's one thread
+busy for tens of seconds. This log, a host's replica check and the leader's
+look at a host that is down therefore share one read
+(`PrismClient::paced_status`): after a read that took a second or more, all
+of them use its result for 20 times as long as it took, at most 15 minutes.
+
 ```
 prism-worker: rocky status: alerts [...], blockers [...]; replica 912 MiB
 ```

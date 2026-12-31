@@ -9,6 +9,7 @@ pub mod hosts;
 pub mod launches;
 pub mod live;
 pub mod memories;
+mod paced;
 pub mod phase3;
 pub mod presence;
 pub mod recordings;

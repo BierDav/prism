@@ -570,6 +570,8 @@ pub struct RockyView {
     /// Whether it exchanged with any of them in the last
     /// [`PEER_VIEW_SECS`].
     peers_recent: bool,
+    /// How many seconds old the status was ([`PrismClient::paced_rocky_view`]).
+    age: i64,
 }
 
 impl RockyView {
@@ -622,8 +624,11 @@ impl RockyView {
 
     /// Whether `node` showed any sign of life since `since`: heard from, or
     /// linked to this replica now. What keeps the leader from forgetting it.
+    /// A view from an older status can't show what came after it, so it
+    /// answers for a period that ends with that status: a node it last saw
+    /// alive stays alive until the next view.
     pub fn seen_since(&self, node: &str, since: i64) -> bool {
-        self.linked.contains(&node.to_lowercase()) || self.heard_since(node, since)
+        self.linked.contains(&node.to_lowercase()) || self.heard_since(node, since - self.age)
     }
 
     /// Whether this replica's own view of the mesh is clearly broken: it
@@ -817,6 +822,17 @@ impl PrismClient {
     /// `now` ([`RockyView`]). Reads Rocky's status; writes nothing.
     pub async fn rocky_view(&self, now: i64) -> Result<RockyView, PrismError> {
         Ok(RockyView::from_status(&self.rocky_status().await?, now))
+    }
+
+    /// [`PrismClient::rocky_view`] for the leader's timers, from the status
+    /// they share ([`PrismClient::paced_status`]): a host that stays down
+    /// must not cost a status read every tick.
+    pub async fn paced_rocky_view(&self, now: i64) -> Result<RockyView, PrismError> {
+        let (status, age) = self.paced_status().await?;
+        let age = i64::try_from(age.as_secs()).unwrap_or(i64::MAX);
+        let mut view = RockyView::from_status(&status, now.saturating_sub(age));
+        view.age = age;
+        Ok(view)
     }
 
     /// Records what `machine`'s answered probe said it scans itself
@@ -1711,6 +1727,11 @@ mod tests {
         assert!(view.heard_since("AbCd", 100));
         assert!(!view.heard_since("abcd", 101));
         assert!(!view.seen_since("abcd", 101));
+        view.age = 30;
+        assert!(view.seen_since("abcd", 130), "alive when last looked at");
+        assert!(!view.seen_since("abcd", 131));
+        assert!(!view.heard_since("abcd", 101), "no proof of anything newer");
+        view.age = 0;
         view.linked.insert("abcd".into());
         assert!(view.seen_since("abcd", 101));
         assert!(
