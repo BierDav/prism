@@ -196,7 +196,7 @@ private val FORM = """
 private fun Panel(t: Transcript) = Part {
     at.quickme.prism.GeminiColors {
         Box(Modifier.background(BottomSheetDefaults.ScrimColor).padding(12.dp)) {
-            AssistantTranscript(t, false, null, onNew = {}, onAction = null, modifier = Modifier.fillMaxWidth(), now = { AT + 75_000 })
+            AssistantTranscript(t, false, emptyList(), onNew = {}, onAction = null, modifier = Modifier.fillMaxWidth(), now = { AT + 75_000 })
         }
     }
 }

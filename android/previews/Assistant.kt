@@ -256,7 +256,7 @@ private fun OverlaySample(t: Transcript) = Themed {
                     cardInset = 24.dp,
                     selectors = {
                         AssistantTranscript(
-                            t, false, null, onNew = {}, onAction = null, lastChat = "Weather in Vienna", now = { NOW + 75_000 },
+                            t, false, emptyList(), onNew = {}, onAction = null, lastChat = "Weather in Vienna", now = { NOW + 75_000 },
                             modifier = Modifier.fillMaxWidth().onGloballyPositioned { panel = it.boundsInRoot() },
                         )
                     },
@@ -325,7 +325,7 @@ private fun AssistantWatchingPreview() = Themed {
                     at.quickme.prism.assistant.RecentChat("b", label("Weather", "partly_cloudy_day"), false, 2),
                     at.quickme.prism.assistant.RecentChat("c", label("Domain", "language"), true, 1, waiting = true),
                 ),
-                shown = "a", onOpen = {},
+                shown = "a", onOpen = {}, onHide = {},
             )
         }
     }
