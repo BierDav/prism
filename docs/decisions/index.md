@@ -22,3 +22,4 @@ Durable decisions that shape Prism's primitives. When adding or superseding an A
 | [0016](0016-chats-stay-at-hand-and-keep-their-threads.md) | Chats stay at hand for a day and keep their threads | accepted | 2026-12-31 |
 | [0017](0017-chats-go-on-by-themselves.md) | A chat goes on by itself when what it watches comes | proposed | 2026-12-31 |
 | [0018](0018-live-hears-only-the-owner.md) | Live hears only the owner, through a network trained on their voice | proposed | 2026-12-31 |
+| [0019](0019-chats-live-on-the-phone.md) | Chats live on the phone, with a private copy in ClickHouse | accepted | 2026-12-31 |

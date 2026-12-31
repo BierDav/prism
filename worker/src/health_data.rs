@@ -16,7 +16,7 @@
 //!   ClickHouse quotes the values it rejects.
 
 use crate::authorize::DeviceIdentity;
-use crate::config::HealthDataConfig;
+use crate::clickhouse::{self, exception_code, failure};
 use crate::http::AppState;
 use axum::{
     Extension, Json,
@@ -29,8 +29,6 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
-use std::time::Duration;
 
 pub(crate) const WRITE_PASSWORD_SECRET: &str = "PRISM_HEALTH_WRITE_PASSWORD";
 pub(crate) const READ_PASSWORD_SECRET: &str = "PRISM_HEALTH_READ_PASSWORD";
@@ -42,8 +40,6 @@ const MAX_SQL: usize = 8 << 10;
 /// Rows a query's answer holds; it says so when there were more.
 const MAX_ROWS: usize = 400;
 const INSERT: &str = "INSERT INTO health.records FORMAT JSONEachRow";
-/// ClickHouse stops a query at 30 s (health_reader's profile).
-const TIMEOUT: Duration = Duration::from_secs(35);
 
 /// In every answer with health data. The AI gateway's request log keeps whole
 /// conversations, and its exporter drops each request that carries this
@@ -350,36 +346,6 @@ impl HealthRecord {
     }
 }
 
-fn client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(TIMEOUT)
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .expect("an HTTP client")
-    })
-}
-
-/// A request to ClickHouse as `user`, its credentials in headers: an error
-/// that names the URL then names no secret.
-fn clickhouse(cfg: &HealthDataConfig, user: &str, password: &str) -> reqwest::RequestBuilder {
-    client()
-        .post(cfg.clickhouse_url.trim())
-        .header("X-ClickHouse-User", user)
-        .header("X-ClickHouse-Key", password)
-}
-
-/// ClickHouse's exception code, the only part of its error that is logged.
-fn exception_code(resp: &reqwest::Response) -> String {
-    let code = resp.headers().get("x-clickhouse-exception-code");
-    code.and_then(|v| v.to_str().ok())
-        .unwrap_or("none")
-        .chars()
-        .take(8)
-        .collect()
-}
-
 /// `POST /v1/health-data/records`, `{"records": [...]}` → `{"stored": n}`,
 /// once ClickHouse has them: the phone then moves its cursor. The same batch
 /// again changes nothing, so it retries whatever it isn't sure of. 400 means
@@ -439,7 +405,7 @@ pub(crate) async fn post_records(
         }
         rows.push(b'\n');
     }
-    let sent = clickhouse(cfg, &cfg.write_user, &password)
+    let sent = clickhouse::request(&cfg.clickhouse_url, &cfg.write_user, &password)
         .query(&[("query", INSERT)])
         .body(rows)
         .send()
@@ -471,16 +437,6 @@ pub(crate) async fn post_records(
                 "upstream",
             )
         }
-    }
-}
-
-fn failure(err: &reqwest::Error) -> &'static str {
-    if err.is_timeout() {
-        "timed out"
-    } else if err.is_connect() {
-        "can't connect"
-    } else {
-        "the request failed"
     }
 }
 
@@ -644,7 +600,7 @@ async fn select(state: &AppState, sql: &str) -> Result<Value, String> {
     let password = (state.secrets)(READ_PASSWORD_SECRET)
         .filter(|_| cfg.on())
         .ok_or("Health data is not configured on this server.")?;
-    let resp = clickhouse(cfg, &cfg.read_user, &password)
+    let resp = clickhouse::request(&cfg.clickhouse_url, &cfg.read_user, &password)
         .header("X-ClickHouse-Format", "JSONCompact")
         .body(sql.to_string())
         .send()

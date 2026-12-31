@@ -435,6 +435,15 @@ pub fn api_routes(state: AppState) -> Router {
             post(crate::health_data::post_records)
                 .layer(DefaultBodyLimit::max(crate::health_data::MAX_BODY)),
         )
+        .route("/v1/chats", Permission::Chats, get(crate::chats::get_chats))
+        .route(
+            "/v1/chats/{id}",
+            Permission::Chats,
+            get(crate::chats::get_chat)
+                .put(crate::chats::put_chat)
+                .delete(crate::chats::delete_chat)
+                .layer(DefaultBodyLimit::max(crate::chats::MAX_BODY)),
+        )
         .route(
             "/v1/recordings/{id}/audio",
             Permission::RecordingWrite,

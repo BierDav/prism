@@ -88,6 +88,35 @@ impl RecordingsConfig {
     }
 }
 
+/// The owner's chats with the phone's assistant (`chats.rs`, docs/chats.md).
+/// Off until it has a `clickhouse_url`, a named device and the user's password
+/// (PRISM_CHATS_PASSWORD).
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ChatsConfig {
+    pub clickhouse_url: String,
+    /// May only insert into and select from `chats.chats`.
+    pub user: String,
+    /// The devices (of `devices`) whose chats are stored.
+    pub devices: Vec<String>,
+}
+
+impl Default for ChatsConfig {
+    fn default() -> Self {
+        Self {
+            clickhouse_url: String::new(),
+            user: "chats".into(),
+            devices: Vec::new(),
+        }
+    }
+}
+
+impl ChatsConfig {
+    pub(crate) fn on(&self) -> bool {
+        !self.clickhouse_url.trim().is_empty()
+    }
+}
+
 /// The owner's MCP tool gateway (ADR 0004), for subscriptions
 /// (docs/automations.md).
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -269,6 +298,8 @@ pub struct Config {
     pub health_data: HealthDataConfig,
     #[serde(default)]
     pub recordings: RecordingsConfig,
+    #[serde(default)]
+    pub chats: ChatsConfig,
     #[serde(default)]
     pub tool_gateway: ToolGatewayConfig,
     #[serde(default)]
