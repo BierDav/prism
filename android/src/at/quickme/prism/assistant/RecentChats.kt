@@ -1,10 +1,13 @@
-// The overlay's recent chats, above its panel (or its card): every chat of
-// the last 15 minutes as a chip with its icon and one word (ChatLabeler),
+// The overlay's recent chats, above its panel (or its card): every chat in
+// use within the last day (ADR 0016), or longer while a T3 thread of it
+// works or needs the owner, as a chip with its icon and one word (ChatLabeler),
 // the newest at the right, where the right thumb is; older ones run off to
 // the left and scroll. A tap opens a chat, also while it or another is
 // still answering: each keeps running in its own session (AssistantSession),
 // and its chip shimmers while it does. A tap on the chat shown closes it:
-// the field then starts a new one (there is no New chat button).
+// the field then starts a new one (there is no New chat button). Held, a
+// chip offers to hide the chat: its chip stays away until the chat is opened
+// again (the history keeps it).
 //
 // - The chat shown is M3 Expressive's shape change: the chips are pills, the
 //   one shown a rounded box; pressed, a chip is squarer still. Only the
@@ -32,7 +35,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -48,6 +51,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -102,24 +107,32 @@ data class RecentChat(
 )
 
 object RecentChats {
-    /** How long a chat stays in the strip after it was last active. */
-    const val WINDOW_MS = 15 * 60 * 1000L
+    /** How long a chat stays in the strip after it was last in use. */
+    const val WINDOW_MS = 24 * 60 * 60 * 1000L
+
+    /** The same over the lock screen, where anyone sees the strip. */
+    const val LOCKED_WINDOW_MS = 15 * 60 * 1000L
 
     /**
      * The strip's chats from the conversations [live] on this phone and the
-     * [stored] ones (every device's): those active in the last 15 minutes,
-     * the one [shown] and any still running, newest first by when they
-     * began (so chips don't move while a chat answers). Times in Unix s.
+     * [stored] ones (every device's): those in use within [windowMs] (by
+     * what was said, or as [used] says: opened, or through their threads),
+     * the one [shown] and any still running, but none [hidden] (unless
+     * shown), newest first by when they began (so chips don't move while a
+     * chat answers). Times in Unix s.
      */
     fun pick(
         live: List<Live>,
         stored: List<Stored>,
         shown: String?,
         nowSeconds: Long,
+        windowMs: Long = WINDOW_MS,
+        used: (String) -> Long = { 0L },
+        hidden: (String) -> Boolean = { false },
     ): List<Live> {
-        val window = WINDOW_MS / 1000
+        val since = nowSeconds - windowMs / 1000
         val byId = LinkedHashMap<String, Live>()
-        stored.filter { it.id == shown || nowSeconds - it.updatedAt <= window }.forEach { byId[it.id] = Live(it.id, it.title, it.createdAt, it.updatedAt, false) }
+        stored.forEach { byId[it.id] = Live(it.id, it.title, it.createdAt, it.updatedAt, false) }
         live.forEach { l ->
             val s = byId[l.id]
             byId[l.id] = if (s == null) l else l.copy(
@@ -129,7 +142,7 @@ object RecentChats {
             )
         }
         return byId.values
-            .filter { it.running || it.id == shown || nowSeconds - it.updatedAt <= window }
+            .filter { it.id == shown || !hidden(it.id) && (it.running || maxOf(it.updatedAt, used(it.id)) >= since) }
             .sortedByDescending { it.createdAt }
     }
 
@@ -146,13 +159,14 @@ val MaterialSymbols = FontFamily(Font(R.font.material_symbols_rounded, FontWeigh
 /**
  * The strip: [chats] newest first (the first at the right), [shown] the one
  * in the panel. [onOpen] is called with the chat tapped, also with the one
- * shown (which then closes).
+ * shown (which then closes), [onHide] with the one the owner hides.
  */
 @Composable
 fun RecentChatsStrip(
     chats: List<RecentChat>,
     shown: String?,
     onOpen: (String) -> Unit,
+    onHide: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     if (chats.isEmpty()) return
@@ -178,20 +192,25 @@ fun RecentChatsStrip(
             },
     ) {
         items(chats, key = { it.id }) { chat ->
-            ChatChip(
-                chat, chat.id == shown, arrives = chat.id !in first, onClick = { onOpen(chat.id) },
-                modifier = Modifier.animateItem(
+            var menu by remember { mutableStateOf(false) }
+            Box(
+                Modifier.animateItem(
                     fadeInSpec = null,
                     placementSpec = spring(0.78f, 380f, androidx.compose.ui.unit.IntOffset.VisibilityThreshold),
                     fadeOutSpec = tween(180),
                 ),
-            )
+            ) {
+                ChatChip(chat, chat.id == shown, arrives = chat.id !in first, onClick = { onOpen(chat.id) }, onHold = { menu = true })
+                DropdownMenu(menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text("Hide chat") }, onClick = { menu = false; onHide(chat.id) })
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun ChatChip(chat: RecentChat, selected: Boolean, arrives: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+private fun ChatChip(chat: RecentChat, selected: Boolean, arrives: Boolean, onClick: () -> Unit, onHold: () -> Unit, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < 0.5f
     val fg = colors.onSurface
@@ -243,9 +262,11 @@ private fun ChatChip(chat: RecentChat, selected: Boolean, arrives: Boolean, onCl
             .height(ChipHeight)
             .clip(shape)
             .geminiChip(if (dark) Color.Black else Color.White, geminiPalette(), dark, radius)
-            .clickable(
+            .combinedClickable(
                 interactions, ripple(), role = Role.Button,
                 onClickLabel = if (selected) "Close this chat" else "Open this chat",
+                onLongClickLabel = "Hide this chat",
+                onLongClick = onHold,
                 onClick = onClick,
             )
             .semantics {

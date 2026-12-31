@@ -4,7 +4,9 @@
 // the status surface the thread composes (ThreadStatus.surface, display-only,
 // drawn by a renderer of its own that acts on nothing) or else a line with
 // its state, title and latest step or answer. Tapped, a page opens the thread
-// in T3; its × takes it out of the chat; Retry on one whose workspace T3
+// in T3; its × moves it to the chat's history of threads, a folded list below
+// the pager where settled, archived and snoozed ones go too (ADR 0016), as in
+// T3's list of a thread's agents; Retry on one whose workspace T3
 // couldn't prepare has T3 try again, as T3's own does. The chat shows no thread's history:
 // each thread the chat started has its card (Open in T3) where it started.
 
@@ -30,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -38,16 +41,20 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.semantics.Role
@@ -69,7 +76,60 @@ import kotlinx.coroutines.launch
 /** The tool name of a thread's status surface's entry in its own renderer. */
 private const val STATUS_TOOL = "t3_status"
 
-/** The chat's status pager: [pages], one per attached thread; nothing without any. */
+/** The chat's threads: those that go on in the pager, below it the history of the others; nothing without any. */
+@Composable
+internal fun ThreadStatusList(pages: List<ThreadPage>, modifier: Modifier = Modifier) {
+    val (past, open) = pages.partition { it.past }
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        ThreadStatusPager(open)
+        ThreadHistory(past)
+    }
+}
+
+/** How many of the history's threads show at first, and how many more each time, as in T3's own list. */
+private const val HISTORY_FIRST = 6
+private const val HISTORY_MORE = 12
+
+/** The chat's threads that were settled, archived, snoozed or hidden ([pages]), folded; tapped, one opens in T3. */
+@Composable
+private fun ThreadHistory(pages: List<ThreadPage>) {
+    if (pages.isEmpty()) return
+    val colors = MaterialTheme.colorScheme
+    var open by rememberSaveable { mutableStateOf(false) }
+    var count by rememberSaveable { mutableIntStateOf(HISTORY_FIRST) }
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                .clickable(onClickLabel = if (open) "Fold" else "Unfold", role = Role.Button) { open = !open }
+                .padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Thread history", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+            Text("${pages.size}", style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+            Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.padding(start = 4.dp).size(20.dp).rotate(if (open) 180f else 0f), tint = colors.onSurfaceVariant)
+        }
+        if (!open) return@Column
+        for (page in pages.take(count)) {
+            val f = page.fallback()
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    .then(page.onOpen?.let { Modifier.clickable(onClickLabel = "Open in T3", role = Role.Button, onClick = it) } ?: Modifier)
+                    .heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(f.title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    ThreadStatus.past(page.standing, page.activity?.putAway == "archived"),
+                    Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                )
+                page.onShow?.let { TextButton(onClick = it) { Text("Show") } }
+            }
+        }
+        if (pages.size > count) TextButton(onClick = { count += HISTORY_MORE }) { Text("Show ${minOf(pages.size - count, HISTORY_MORE)} more") }
+    }
+}
+
+/** The pager: [pages], one per thread; nothing without any. */
 @Composable
 internal fun ThreadStatusPager(pages: List<ThreadPage>, modifier: Modifier = Modifier) {
     if (pages.isEmpty()) return
@@ -150,10 +210,7 @@ internal fun ThreadStatusView(page: ThreadPage, modifier: Modifier = Modifier) {
                 val host = rememberSurfaceHost(entries, onAction = null, displayOnly = true)
                 A2uiSurface(host, surface.surfaceId)
             } else {
-                // From the scans (not found once the page stopped asking), else the activity or, until either has it, starting.
-                val f = if (page.activity == null && (page.thread != null || page.missing)) ThreadStatus.scanned(page.thread, page.title)
-                else ThreadStatus.last(page.standing, page.title).takeIf { page.activity == null } ?: ThreadStatus.fallback(page.activity, page.title)
-                ThreadFallback(f)
+                ThreadFallback(page.fallback())
             }
             page.onRetry?.let { RetryButton(page.id, it) }
             page.error?.let {
@@ -161,10 +218,15 @@ internal fun ThreadStatusView(page: ThreadPage, modifier: Modifier = Modifier) {
             }
         }
         IconButton(onClick = page.onDismiss, modifier = Modifier.size(40.dp)) {
-            Icon(Icons.Rounded.Close, "Stop showing this thread's status", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Icon(Icons.Rounded.Close, "Move this thread to the history", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
+
+/** From the scans (not found once the page stopped asking), else the activity or, until either has it, how it stood or starting. */
+private fun ThreadPage.fallback(): ThreadStatus.Fallback =
+    if (activity == null && (thread != null || missing)) ThreadStatus.scanned(thread, title)
+    else ThreadStatus.last(standing, title).takeIf { activity == null } ?: ThreadStatus.fallback(activity, title)
 
 /** T3's Retry for thread [id], whose workspace T3 couldn't prepare; below it, why [retry] failed. */
 @Composable

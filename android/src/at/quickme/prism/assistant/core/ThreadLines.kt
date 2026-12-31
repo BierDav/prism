@@ -86,6 +86,13 @@ object ThreadStatus {
         return Fallback(state, title.trim().ifEmpty { "T3 thread" }, "")
     }
 
+    /** Why a thread that stands as [standing] is in its chat's history of threads (ADR 0016). */
+    fun past(standing: Standing, archived: Boolean): String = when (standing) {
+        Standing.GONE -> if (archived) "Archived" else "Settled"
+        Standing.SNOOZED -> "Snoozed"
+        else -> "Hidden"
+    }
+
     /**
      * The fallback for a T3 thread Prism didn't start ([thread], as T3's
      * scans last saw it; null: neither the scans nor Prism's agents list

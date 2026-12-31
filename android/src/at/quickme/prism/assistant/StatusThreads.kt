@@ -10,6 +10,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import at.quickme.prism.assistant.core.Standing
 import at.quickme.prism.assistant.core.StatusThread
 import at.quickme.prism.assistant.core.StatusThreadIndex
+import at.quickme.prism.shared.RunningThread
 
 object StatusThreads {
     private const val PREFS = "assistant_status_threads"
@@ -37,9 +38,29 @@ object StatusThreads {
         return synchronized(this) { read(c).followed(conversationId, System.currentTimeMillis() / 1000) }
     }
 
+    /** The threads of chat [conversationId] that aren't among its cards any more. */
+    fun past(c: Context, conversationId: String): List<StatusThread> {
+        changed.intValue
+        return synchronized(this) { read(c).past(conversationId) }
+    }
+
+    /** Until when each chat was in use through its threads ([StatusThreadIndex.inUse]). */
+    fun inUse(c: Context): Map<String, Long> {
+        changed.intValue
+        return synchronized(this) { read(c).inUse() }
+    }
+
     /** Thread [id] was [read] while a screen shows it: how it stands, from how it stood; null: nothing new. */
     fun note(c: Context, id: String, read: (Standing) -> Standing?) {
         change(c) { it.note(id, System.currentTimeMillis() / 1000, read) }
+    }
+
+    /**
+     * What T3 runs now ([threads]): one put away, or finished a while ago,
+     * that works again or asks is no longer read by a screen, so this says so.
+     */
+    fun running(c: Context, threads: List<RunningThread>) {
+        for (t in threads) for (id in setOf(t.id, t.agentId)) note(c, id) { was -> Standing.of(t, was) }
     }
 
     /** T3 did [action] to thread [id] at the owner's word (organize_thread): what they put away goes from the chats at once. */
@@ -60,7 +81,7 @@ object StatusThreads {
         return change(c) { it.attach(conversationId, id, title) }
     }
 
-    /** No longer shows thread [id]'s status, in any chat. Returns false when none did. */
+    /** Hides thread [id]'s status in every chat; their histories of threads keep it. Returns false when none showed it. */
     fun dismiss(c: Context, id: String): Boolean = change(c) { it.dismiss(id) }
 
     /** Chat [conversationId] was deleted. */

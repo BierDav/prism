@@ -25,8 +25,8 @@
 // the chats in a drawer.
 //
 // Opened within a minute of the last time, the overlay goes on with that
-// conversation; later it begins a new one and offers the last as a chip
-// beside New chat.
+// conversation; later it begins a new one and offers those of
+// the last day as chips (assistant/RecentChats.kt).
 //
 // Predictive Back and a tap beside the card dismiss it (Gemini's entrance,
 // played back: the card goes back into its circle, the chips sink); the
@@ -977,7 +977,7 @@ private fun Assist(
     val last = remember(session, session.transcript.isEmpty, session.conversationId) {
         at.quickme.prism.assistant.AssistantMemory(context).last()
     }?.takeIf { it.first != session.conversationId }
-    // Every device's chats, for the recent-chats strip (those of the last 15 minutes).
+    // Every device's chats, for the recent-chats strip (those in use within a day, ADR 0016).
     var storedChats by remember { mutableStateOf<List<at.quickme.prism.assistant.RecentChats.Stored>>(emptyList()) }
     // Every chat kept on the phone (each opens from it), in the background.
     LaunchedEffect(Unit) {
@@ -993,7 +993,10 @@ private fun Assist(
     LaunchedEffect(last?.first) { last?.first?.let { ConversationStore.prefetch(context, it) } }
 
     // The recent-chats strip: this phone's sessions and every device's
-    // stored chats of the last 15 minutes, each with its label.
+    // stored chats in use within a day or through their threads, each with its label.
+    val shownId = session.conversationId.takeIf { !session.transcript.isEmpty }
+    LaunchedEffect(shownId) { shownId?.let { at.quickme.prism.assistant.ChatUse.open(context, it) } }
+    val threadsUse = at.quickme.prism.assistant.StatusThreads.inUse(context)
     val recent = at.quickme.prism.assistant.RecentChats.pick(
         live = AssistantSession.all().filter { !it.transcript.isEmpty }.map {
             at.quickme.prism.assistant.RecentChats.Live(
@@ -1002,15 +1005,19 @@ private fun Assist(
             )
         },
         stored = storedChats,
-        shown = session.conversationId.takeIf { !session.transcript.isEmpty },
+        shown = shownId,
         nowSeconds = System.currentTimeMillis() / 1000,
+        windowMs = if (locked) at.quickme.prism.assistant.RecentChats.LOCKED_WINDOW_MS else at.quickme.prism.assistant.RecentChats.WINDOW_MS,
+        used = { if (locked) 0L else maxOf(at.quickme.prism.assistant.ChatUse.opened(context, it), threadsUse[it] ?: 0L) },
+        hidden = { at.quickme.prism.assistant.ChatUse.isHidden(context, it) },
     )
-    // Chats that are T3 threads in a project show that project's icon in T3.
+    // Chats that are T3 threads in a project show that project's icon in T3;
+    // one whose thread works again gets its chip back.
     var threadProjects by remember { mutableStateOf<Map<String, at.quickme.prism.shared.ProjectLook>>(emptyMap()) }
     LaunchedEffect(Unit) {
         suspend fun load() {
             threadProjects = try {
-                PrismApi.call(context) { threads() }.mapNotNull { t -> t.projectLook?.let { t.id to it } }.toMap()
+                PrismApi.call(context) { threads() }.also { at.quickme.prism.assistant.StatusThreads.running(context, it) }.mapNotNull { t -> t.projectLook?.let { t.id to it } }.toMap()
             } catch (e: PrismError) {
                 threadProjects
             }
@@ -1610,6 +1617,10 @@ private fun Assist(
                 shown = session.conversationId.takeIf { !session.transcript.isEmpty },
                 // The chat shown, tapped again, closes: the field then starts a new one.
                 onOpen = { id -> if (id == session.conversationId && !session.transcript.isEmpty) newChat() else openChat(id) },
+                onHide = { id ->
+                    at.quickme.prism.assistant.ChatUse.hide(context, id)
+                    if (id == session.conversationId) newChat()
+                },
             )
         }
         val selectors: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit = {

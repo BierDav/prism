@@ -68,7 +68,7 @@ object ChatLabeler {
     /**
      * Asks for conversation [id]'s label unless it has one or is being
      * labeled: from [request] (what the owner first said, or the title),
-     * telling it apart from the labels given in the last 15 minutes. On
+     * telling it apart from the labels given within the last day. On
      * the main thread.
      */
     fun ensure(c: Context, id: String, request: String, tools: List<String> = emptyList()) {
@@ -128,7 +128,7 @@ object ChatLabeler {
         }
     }
 
-    /** The labels given in the last 15 minutes, newest first, with their conversation IDs. */
+    /** The labels given as long ago as the strip shows a chat, newest first, with their conversation IDs. */
     private fun recent(now: Long): List<Pair<String, ChatLabel>> =
         labeledAt.entries.filter { now - it.value <= RecentChats.WINDOW_MS }
             .sortedByDescending { it.value }
