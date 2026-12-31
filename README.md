@@ -239,9 +239,10 @@ its words and steps, from its T3 thread (`AssistConversation.kt`,
 thread (`POST /v1/agents/{id}/messages`); + starts a new request. The
 assistant's conversations are kept in Prism's replica (`assistant_*`
 tables, so on every device and across reinstalls). Above the panel (or
-the card) a strip shows every chat of the last 15 minutes as one Material
-Symbols icon and one word, the newest at the right, where the right thumb
-is (`assistant/RecentChats.kt`): the assistant's model picks the
+the card) a strip shows every chat in use within a day, or whose T3 thread
+still works, as one Material Symbols icon and one word, the newest at the
+right, where the right thumb is (`assistant/RecentChats.kt`, ADR 0016; hold
+one to hide it): the assistant's model picks the
 label once the owner said what a chat is about, from every icon name there
 is and the labels already in the strip (`assistant/ChatLabeler.kt`,
 `assistant/core/ChatLabels.kt`; kept on the phone by conversation). A tap

@@ -1011,12 +1011,13 @@ private fun Assist(
         used = { if (locked) 0L else maxOf(at.quickme.prism.assistant.ChatUse.opened(context, it), threadsUse[it] ?: 0L) },
         hidden = { at.quickme.prism.assistant.ChatUse.isHidden(context, it) },
     )
-    // Chats that are T3 threads in a project show that project's icon in T3.
+    // Chats that are T3 threads in a project show that project's icon in T3;
+    // one whose thread works again gets its chip back.
     var threadProjects by remember { mutableStateOf<Map<String, at.quickme.prism.shared.ProjectLook>>(emptyMap()) }
     LaunchedEffect(Unit) {
         suspend fun load() {
             threadProjects = try {
-                PrismApi.call(context) { threads() }.mapNotNull { t -> t.projectLook?.let { t.id to it } }.toMap()
+                PrismApi.call(context) { threads() }.also { at.quickme.prism.assistant.StatusThreads.running(context, it) }.mapNotNull { t -> t.projectLook?.let { t.id to it } }.toMap()
             } catch (e: PrismError) {
                 threadProjects
             }

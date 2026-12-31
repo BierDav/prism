@@ -10,6 +10,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import at.quickme.prism.assistant.core.Standing
 import at.quickme.prism.assistant.core.StatusThread
 import at.quickme.prism.assistant.core.StatusThreadIndex
+import at.quickme.prism.shared.RunningThread
 
 object StatusThreads {
     private const val PREFS = "assistant_status_threads"
@@ -52,6 +53,14 @@ object StatusThreads {
     /** Thread [id] was [read] while a screen shows it: how it stands, from how it stood; null: nothing new. */
     fun note(c: Context, id: String, read: (Standing) -> Standing?) {
         change(c) { it.note(id, System.currentTimeMillis() / 1000, read) }
+    }
+
+    /**
+     * What T3 runs now ([threads]): one put away, or finished a while ago,
+     * that works again or asks is no longer read by a screen, so this says so.
+     */
+    fun running(c: Context, threads: List<RunningThread>) {
+        for (t in threads) for (id in setOf(t.id, t.agentId)) note(c, id) { was -> Standing.of(t, was) }
     }
 
     /** T3 did [action] to thread [id] at the owner's word (organize_thread): what they put away goes from the chats at once. */

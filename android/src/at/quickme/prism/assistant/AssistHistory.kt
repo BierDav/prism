@@ -228,6 +228,10 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
         onStopOrDispose { shown?.inView(false) }
     }
 
+    // The overlay's strip has the chat opened here, too.
+    val shownId = session?.let { s -> s.conversationId.takeIf { !s.transcript.isEmpty } }
+    LaunchedEffect(shownId) { shownId?.let { ChatUse.open(context, it) } }
+
     fun show(s: AssistantSession) {
         s.attach(context)
         session = s

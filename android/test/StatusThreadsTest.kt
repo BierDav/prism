@@ -81,6 +81,16 @@ class StatusThreadsTest {
             mapOf("chat-works" to Long.MAX_VALUE, "chat-asks" to Long.MAX_VALUE, "chat-done" to 5L, "chat-launch" to 0L, "chat-hidden" to 0L),
             index.inUse(),
         )
+        // Settled or hidden once it was seen finished, its chat still has its day.
+        index.note("done", Standing.GONE, 9)
+        assertEquals(5L, index.inUse()["chat-done"])
+        index.dismiss("done")
+        assertEquals(5L, index.inUse()["chat-done"])
+        // Settled while nobody looked: seen finished now. Continued in T3, as the scans tell: in use again.
+        index.note("works", Standing.GONE, 20)
+        assertEquals(20L, index.inUse()["chat-works"])
+        index.note("works", 30) { Standing.of(RunningThread(id = "works", status = "running"), it) }
+        assertEquals(Long.MAX_VALUE, index.inUse()["chat-works"])
     }
 
     @Test

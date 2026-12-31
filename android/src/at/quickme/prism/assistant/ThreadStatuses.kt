@@ -181,8 +181,8 @@ object ThreadStatuses {
         // Another chat in the overlay goes on with the same threads.
         val screen = if (everyChat) null else cid
         if (shown) for (t in attached) key(screen, t.id) {
-            // Read again too when the owner has it woken.
-            LaunchedEffect(screen, t.id, poke, t.standing == Standing.SNOOZED) {
+            // Read again too when it stands otherwise by another's word (organized, shown again, at work by the scans).
+            LaunchedEffect(screen, t.id, poke, t.standing) {
                 // Scans that didn't list it, and failed reads in a row: only the first say it isn't there.
                 var misses = 0
                 var errors = 0

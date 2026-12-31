@@ -125,12 +125,13 @@ class StatusThreadIndex(private val max: Int = DEFAULT_MAX) {
     /**
      * Until when (s since the epoch) each chat was in use through its
      * threads, for its chip (RecentChats): [Long.MAX_VALUE] while one works
-     * or needs the owner, else when the owner saw the last one finished.
+     * or needs the owner (but one they hid), else when they saw the last one
+     * finished, put away since or not.
      */
     fun inUse(): Map<String, Long> = byChat.mapValues { (_, threads) ->
-        threads.filterNot { it.past }.maxOfOrNull {
-            if (it.standing == Standing.WORKING || it.standing == Standing.ATTENTION) Long.MAX_VALUE else it.seenDone
-        } ?: 0L
+        threads.maxOf {
+            if (!it.hidden && (it.standing == Standing.WORKING || it.standing == Standing.ATTENTION)) Long.MAX_VALUE else it.seenDone
+        }
     }
 
     /**
@@ -176,8 +177,8 @@ class StatusThreadIndex(private val max: Int = DEFAULT_MAX) {
     /** [note], when what was [read] depends on how the thread stood; null: nothing new. */
     fun note(id: String, now: Long, read: (Standing) -> Standing?): Boolean = change(id) {
         val standing = read(it.standing)
-        if (standing == null) it
-        else it.copy(standing = standing, seenDone = if (standing != Standing.DONE) 0 else if (it.seenDone > 0) it.seenDone else now)
+        if (standing == null || standing == it.standing) it
+        else it.copy(standing = standing, seenDone = if (standing != Standing.DONE && standing != Standing.GONE) 0 else if (it.seenDone > 0) it.seenDone else now)
     }
 
     /** Changes thread [id] in every chat, each in its place. Returns true if that changed anything. */

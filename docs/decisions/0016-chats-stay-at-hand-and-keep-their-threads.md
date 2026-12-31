@@ -24,11 +24,11 @@ through Prism.
 **A chat keeps its chip for 24 hours after it was last in use:** something was
 said in it, it was open, or the overlay first showed that a thread of it had
 finished. While a thread of it works or needs the owner it stays, however long
-that takes. One question counts like a long chat: a rule that drops those
+that takes, unless they took that thread's card away. One question counts like a long chat: a rule that drops those
 sooner would save few chips and be hard to foresee.
 
 **The owner can hide a chip:** hold it, then "Hide chat". It stays away until
-the chat is opened again, from the chats drawer. Nothing is deleted.
+the chat is opened again, from the chats drawer or a notification. Nothing is deleted.
 
 **Over the lock screen** a chip still goes after 15 minutes.
 
