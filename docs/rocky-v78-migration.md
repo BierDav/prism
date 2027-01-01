@@ -149,8 +149,10 @@ As in v74. The rollout is done when, on every device:
 - the host and the app no longer use a whole core.
 
 A device that reports `lost compaction` or `seal rebootstrap` hits a known
-limit of beta.43, which a later beta fixes without a new format. Save its logs
-and report it to Rocky; don't reset the device.
+limit of beta.43. Upgrade both the device and its peers to beta.44, which
+repairs missing bases without changing the database or peer protocol. Let
+the device sync and verify a write in each direction. If it stays blocked,
+save the logs for Rocky and preserve the replica.
 
 **Rollback** after step 4 and before step 6: stop the host and the app on every
 device, and move their v78 directories aside. Copy `replica-v74` back to
