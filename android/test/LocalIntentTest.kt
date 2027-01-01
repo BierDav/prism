@@ -154,6 +154,16 @@ class LocalIntentTest {
     }
 
     @Test
+    fun onlyTheGatewaySeesItsKey() {
+        val gateway = "https://ai.example.org/"
+        assertEquals("k", JevClient.keyFor("https://ai.example.org", gateway, "k"))
+        for (other in listOf("https://decide.example.org", "http://ai.example.org", "https://ai.example.org.evil.test", "")) {
+            assertEquals("", JevClient.keyFor(other, gateway, "k"), other)
+        }
+        assertEquals("", JevClient.keyFor("", "", "k"))
+    }
+
+    @Test
     fun smartHomeKindsAreWhatTheGatewayCanChange() {
         val questions = JevProtocol.smartHomeQuestions(listOf("Kitchen", "Desk lamp"))
         val kind = questions.filterIsInstance<JevQuestion.Choice>().single { it.id == "home_kind" }

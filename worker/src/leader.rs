@@ -747,8 +747,13 @@ impl LeaderWork {
         }
     }
 
+    /// From the alerts API, which may want a token (PRISM_ALERTS_READ_TOKEN).
     async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, String> {
-        let resp = self.http.get(url).send().await.map_err(|e| e.to_string())?;
+        let mut request = self.http.get(url);
+        if let Some(token) = (self.secrets)("PRISM_ALERTS_READ_TOKEN").filter(|t| !t.is_empty()) {
+            request = request.bearer_auth(token);
+        }
+        let resp = request.send().await.map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
             return Err(format!("HTTP {}", resp.status().as_u16()));
         }
@@ -1416,6 +1421,7 @@ mod tests {
         fn work(&self, worker: &str) -> LeaderWork {
             let secrets: Secrets = Arc::new(|name: &str| match name {
                 "PRISM_PUSH_TOKEN" => Some("push-token".into()),
+                "PRISM_ALERTS_READ_TOKEN" => Some("alerts-token".into()),
                 "T3_ACCESS_TOKEN" => Some("t3-token".into()),
                 _ => None,
             });
@@ -2183,7 +2189,13 @@ mod tests {
                     "/api/v2/status",
                     get(|| async { Json(json!({"uptime": "2026-11-01T00:00:00Z"})) }),
                 )
-                .route("/api/v2/alerts", get(|| async { Json(json!([])) })),
+                .route(
+                    "/api/v2/alerts",
+                    get(|headers: axum::http::HeaderMap| async move {
+                        assert_eq!(headers["authorization"], "Bearer alerts-token");
+                        Json(json!([]))
+                    }),
+                ),
         )
         .await;
         let mut cfg = (*rig.cfg).clone();
