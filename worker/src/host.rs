@@ -1840,6 +1840,16 @@ pub async fn main() -> Result<(), Failure> {
             "Prism owner state import is incomplete. Run prism-state-import before startup.".into(),
         );
     }
+    if owner.is_local() {
+        let closed = client
+            .recover_imported_fixes(chrono::Utc::now().timestamp())
+            .await?;
+        if closed > 0 {
+            eprintln!(
+                "prism-worker: closed {closed} unsent fixes for resolved alerts after import"
+            );
+        }
+    }
     let advertised: SharedHealth = Arc::new(std::sync::Mutex::new({
         let mut answer = HealthAnswer::new(&settings.machine, &settings.t3);
         answer.leading = owner.is_local();

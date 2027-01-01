@@ -438,6 +438,50 @@ impl Drop for LaunchGuard<'_> {
 }
 
 impl PrismClient {
+    /// Close imported, unacknowledged host assignments whose only attempt
+    /// was planned but never sent. Preserve ambiguous and instructed work.
+    pub async fn recover_imported_fixes(&self, now: i64) -> Result<u64, PrismError> {
+        let _guard = self.alerts_lock.lock().await;
+        self.db.write(move |tx| {
+            if tx.query("SELECT 1 FROM local_metadata WHERE key='imported' AND value='1'", params![])?.next()?.is_none() {
+                return Ok(0);
+            }
+            let mut pending = tx.query(
+                "SELECT a.id, a.request_id, a.claimed_by FROM alert_actions a
+                 WHERE a.done_at IS NULL AND a.kind='fix' AND a.instruction=''
+                 AND a.thread_id='' AND a.link='' AND a.claimed_by LIKE 'host:%'
+                 AND a.claimed_at=a.requested_at
+                 AND (SELECT count(*) FROM alert_actions b WHERE b.request_id=a.request_id)=1
+                 AND (SELECT count(*) FROM alerts e WHERE e.key=a.alert)=1
+                 AND EXISTS (SELECT 1 FROM alerts e WHERE e.key=a.alert AND e.state='resolved' AND e.resolved_at IS NOT NULL)",
+                params![],
+            )?;
+            let mut closed = 0;
+            while let Some(row) = pending.next()? {
+                let id: Vec<u8> = row.get("id")?;
+                let request: String = row.get("request_id")?;
+                let claim: String = row.get("claimed_by")?;
+                let table = RequestTable::AlertActions;
+                let (from, to) = prefix_range(&request_prefix(table, &request));
+                let mut records = tx.query(ROWS_SQL, params![from, to, legacy_key(table, &request)])?;
+                let Some(record) = records.next()? else { continue };
+                if records.next()?.is_some() { continue; }
+                let Ok(launch) = serde_json::from_str::<LaunchRecord>(&record.get::<String>("value")?) else { continue };
+                if launch.table != "alert_actions" || launch.request_id != request
+                    || launch.runner != claim || launch.state != LaunchState::Unsent
+                    || launch.attempt != 0 || !launch.args.is_object()
+                    || !launch.thread_id.is_empty() || !launch.link.is_empty() {
+                    continue;
+                }
+                closed += tx.execute(
+                    "UPDATE alert_actions SET done_at=?, error='The alert is no longer open. The pending fix was never launched.' WHERE id=? AND done_at IS NULL",
+                    params![now, id],
+                )?;
+            }
+            Ok(closed)
+        }).await
+    }
+
     /// The guard of a launch of `request_id` in this process, or None while
     /// another runner of this process (the leader, a host, a test's second
     /// call) launches it: only one attempt is in flight per request and node.

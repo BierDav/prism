@@ -1240,6 +1240,54 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn imported_resolved_fix_closes_only_when_definitely_unsent() {
+        use prism_state::{LaunchRecord, LaunchState, RequestTable};
+        let rig = rig().await;
+        rig.fire("NodeNotReady").await;
+        for (id, instruction, state, attempt) in [
+            ("unsent", "", LaunchState::Unsent, 0),
+            ("instructed", "Investigate anyway", LaunchState::Unsent, 0),
+            ("unknown", "", LaunchState::Started, 1),
+            ("uncertain", "", LaunchState::Uncertain, 1),
+            ("retried", "", LaunchState::Unsent, 1),
+        ] {
+            rig.request(id, "fix", instruction).await;
+            rig.client
+                .handoff_unclaimed(RequestTable::AlertActions, id, "demo-mb")
+                .await
+                .unwrap();
+            let record = LaunchRecord {
+                table: "alert_actions".into(),
+                request_id: id.into(),
+                runner: "host:demo-mb".into(),
+                host: "demo-mb".into(),
+                client: "demo-mb".into(),
+                state,
+                attempt,
+                started_at: NOW,
+                key: id.into(),
+                args: json!({"message":"fixture"}),
+                ..LaunchRecord::default()
+            };
+            rig.client.advance_launch(None, &record, NOW).await.unwrap();
+        }
+        assert_eq!(rig.client.recover_imported_fixes(NOW + 1).await.unwrap(), 0);
+        rig.recover("NodeNotReady").await;
+        assert_eq!(rig.client.recover_imported_fixes(NOW + 2).await.unwrap(), 0);
+        rig.client.mark_import_complete().await.unwrap();
+        assert_eq!(rig.client.recover_imported_fixes(NOW + 3).await.unwrap(), 1);
+        assert_eq!(rig.client.recover_imported_fixes(NOW + 4).await.unwrap(), 0);
+        let closed = rig.fix("unsent").await;
+        assert_eq!(closed.done_at, Some(NOW + 3));
+        assert!(closed.error.contains("never launched"));
+        assert_eq!(rig.launch("unsent").await.state, LaunchState::Unsent);
+        for id in ["instructed", "unknown", "uncertain", "retried"] {
+            assert!(rig.fix(id).await.done_at.is_none(), "{id}");
+        }
+        assert_eq!(rig.t3.launch_calls(), 0);
+    }
+
     /// Round-3 finding 5: a fix whose thread started before its alert
     /// resolved is recorded with that thread once its runner finds it, not
     /// discarded because the alert is no longer open.
