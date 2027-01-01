@@ -434,6 +434,25 @@ object Shell {
         return keys to (if (nb.tunnelUp()) nb.ip() else "")
     }
 
+    // The remote filter and the shell server can start in either order. Main thread only.
+    private var repeatVolume = false
+
+    internal fun volumeRepeat(enabled: Boolean) {
+        repeatVolume = enabled
+        val s = server ?: return
+        val data = Parcel.obtain()
+        try {
+            data.writeInterfaceToken(Protocol.DESCRIPTOR)
+            data.writeStrongBinder(TOKEN)
+            data.writeInt(if (enabled) 1 else 0)
+            s.transact(Protocol.PRISM_VOLUME_REPEAT, data, null, IBinder.FLAG_ONEWAY)
+        } catch (e: RemoteException) {
+            Log.w(TAG, "volumeRepeat", e)
+        } finally {
+            data.recycle()
+        }
+    }
+
     private var adbSent: Pair<String, String>? = null // main thread
 
     /** Hands the server the endpoint's configuration when it changed (main thread). */
@@ -507,7 +526,10 @@ object Shell {
         changed()
         val d = ShellApps.decisions(context)
         val adb = adbConfig(context)
-        main.post { adbSent = adb }
+        main.post {
+            adbSent = adb
+            if (repeatVolume) volumeRepeat(true)
+        }
         return Bundle().apply {
             putString(Protocol.RESULT_ADB_KEYS, adb.first)
             putString(Protocol.RESULT_ADB_ADDRESS, adb.second)

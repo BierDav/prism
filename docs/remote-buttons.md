@@ -17,10 +17,14 @@ nothing is remapped and the service below is off.
 Android hands these buttons (its "global keys") to the maker's app after the
 accessibility key filter. `RemoteButtonsService`
 (`android/src/at/quickme/prism/remote/RemoteButtons.kt`) is an accessibility
-service with that filter and nothing else: no events, no window content. It
+service with that filter, no events and no window content. It
 keeps a mapped button's press and opens the app. A button whose app isn't
 installed, and every other button, goes on to the TV. Prism switches
 the service on itself with `WRITE_SECURE_SETTINGS`, which enrollment grants.
+
+While such a filter is bound, Android no longer repeats a held volume key.
+The service has Prism Shell repeat it instead
+([TV volume keys](../android/shizuku/README.md#tv-volume-keys)).
 
 From standby a button does what the maker made it do: Android's filter
 doesn't see keys while the TV sleeps.

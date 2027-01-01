@@ -3,7 +3,7 @@
 //
 // Android broadcasts such a button (a "global key") to the maker's app, but
 // an accessibility service that filters keys sees it first and may keep it.
-// RemoteButtonsService is one, and does nothing else: it asks for no events
+// RemoteButtonsService also starts volume repeat in Prism Shell. It asks for no events
 // and can neither read nor touch the screen. RemoteButtons.apply switches it
 // on in Android's settings only while remote_buttons names a button.
 
@@ -19,7 +19,9 @@ import at.quickme.prism.Log
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import at.quickme.prism.Settings
+import at.quickme.prism.Tv
 import at.quickme.prism.core.RemoteButtonMap
+import at.quickme.prism.shell.Shell
 import at.quickme.prism.wake.A11ySetting
 
 private const val TAG = "PrismRemoteButtons"
@@ -27,6 +29,17 @@ private const val TAG = "PrismRemoteButtons"
 class RemoteButtonsService : AccessibilityService() {
     /** The scan codes whose press opened an app: their repeats and release are kept too. */
     private val held = HashSet<Int>()
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        if (Tv.on(this)) Shell.volumeRepeat(true)
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        if (Tv.on(this)) Shell.volumeRepeat(false)
+        held.clear()
+        return super.onUnbind(intent)
+    }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
         val scan = event.scanCode
