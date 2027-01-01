@@ -1,5 +1,6 @@
 package at.quickme.prism.assistant.core
 
+import at.quickme.prism.assistant.JevClient
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse

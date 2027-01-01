@@ -74,4 +74,12 @@
         android:title="@string/decision_url" android:description="@string/decision_url_about" />
     <restriction android:key="sentry_dsn" android:restrictionType="string"
         android:title="@string/sentry_dsn" android:description="@string/sentry_dsn_about" />
+    <restriction android:key="recordings_url" android:restrictionType="string"
+        android:title="@string/recordings_url" android:description="@string/recordings_url_about" />
+    <restriction android:key="recordings_key_id" android:restrictionType="string"
+        android:title="@string/recordings_key_id" android:description="@string/recordings_key_id_about" />
+    <restriction android:key="recordings_secret" android:restrictionType="string"
+        android:title="@string/recordings_secret" android:description="@string/recordings_secret_about" />
+    <restriction android:key="voice_filter" android:restrictionType="string"
+        android:title="@string/voice_filter" android:description="@string/voice_filter_about" />
 </restrictions>

@@ -1,7 +1,8 @@
 // The owner's dictations and Live conversations on their way to their own S3
 // bucket (docs/recordings.md). A recording waits here, in Prism's private
-// storage and out of Android's backups, until the Prism server has it: the
-// audio first, then what it is, and only then it is deleted here.
+// storage and out of Android's backups, until the bucket has it: the audio
+// first, then what it is, then Prism's database says where, and only then it is
+// deleted here. The same job fetches the voice filter from that bucket.
 //
 // Nothing that was said is ever logged.
 
@@ -17,12 +18,13 @@ import android.net.ConnectivityManager
 import android.text.format.Formatter
 import at.quickme.prism.Log
 import androidx.core.content.edit
+import at.quickme.prism.PrismApi
 import at.quickme.prism.Settings
-import at.quickme.prism.assistant.PrismHosts
-import at.quickme.prism.assistant.Http
 import at.quickme.prism.assistant.HttpException
+import at.quickme.prism.assistant.LiveVoiceFilter
 import at.quickme.prism.core.MicInfo
 import at.quickme.prism.jobThread
+import at.quickme.prism.shared.PrismError
 import at.quickme.prism.ui.Health
 import at.quickme.prism.watch.Watch
 import java.io.File
@@ -40,8 +42,6 @@ internal object Recordings {
     private const val PREFS = "recordings"
     /** What may wait here: about a day of Live. More isn't recorded until some of it is gone. */
     const val MAX_WAITING = 5_000_000_000L
-    /** The phone's update can come before the server's, which then refuses what it doesn't know yet. */
-    private const val REFUSED_MS = 3 * 24 * 60 * 60_000L
     /** A file without its description is left from a process that ended; none is written for this long. */
     private const val STALE_MS = 24 * 60 * 60_000L
 
@@ -129,9 +129,9 @@ internal object Recordings {
         }
     }
 
-    /** Uploads what waits as soon as there is Wi-Fi: an hour of Live is about 200 MB. [now]: without waiting for more, or after a failure. */
+    /** Uploads what waits, and fetches the voice filter, as soon as there is Wi-Fi: an hour of Live is about 200 MB. [now]: without waiting for more, or after a failure. */
     fun schedule(c: Context, now: Boolean = false) {
-        if (!available(c) || waiting(c).isEmpty()) return
+        if ((!available(c) || waiting(c).isEmpty()) && !LiveVoiceFilter.missing(c)) return
         val scheduler = c.getSystemService(JobScheduler::class.java)
         // Do not keep moving the first upload back during repeated dictation.
         // One from before FLAC may still take any network.
@@ -152,55 +152,38 @@ internal object Recordings {
 
     /** Sends what waits; true once nothing is left to try again. */
     suspend fun upload(c: Context): Boolean {
+        // What a Prism host refused before the phone had its own way to the bucket.
+        files(c).filter { it.extension == "refused" }.forEach { it.renameTo(File(it.parentFile, it.nameWithoutExtension)) }
         val old = System.currentTimeMillis() - STALE_MS
         files(c).filter { it.lastModified() < old }.forEach { file ->
             val meta = File(file.parentFile, "${file.nameWithoutExtension}.json")
-            if (file.extension == "tmp" ||
-                file.extension in listOf("flac", "ogg") && !meta.exists() && !File(meta.path + ".refused").exists()
-            ) file.delete()
+            if (file.extension == "tmp" || file.extension in listOf("flac", "ogg") && !meta.exists()) file.delete()
         }
-        val auth = "Authorization" to "Bearer ${Settings.uploadToken(c)}"
         var problem = ""
-        var later = false
         val network = c.getSystemService(ConnectivityManager::class.java)
+        val s3 = S3.of(c)
         for (described in waiting(c)) {
             // The job's network needn't be the one in use now.
             if (network.isActiveNetworkMetered) break
             try {
-                // Keep the audio and its description on one host for this attempt.
-                val base = PrismHosts.current.ready() + "/v1/recordings"
-                uploadRecording(described) { path, data, type ->
-                    Http.requestBytes("PUT", "$base/$path", data, mapOf(auth, "Content-Type" to type), readMs = 75_000)
+                if (s3 == null) throw IOException("no bucket")
+                uploadRecording(described, Settings.deviceName(c), s3.bucket, s3::put) { id, reference ->
+                    PrismApi.call(c) { addRecording(id, reference) }
                 }
-                prefs(c).edit { remove("refused:${described.name}") }
             } catch (e: HttpException) {
                 Log.w(TAG, "a recording wasn't taken: HTTP ${e.status}")
-                when {
-                    e.status == 400 && System.currentTimeMillis() - refusedSince(c, described.name) < REFUSED_MS -> later = true
-                    // Sending this one again won't help: it stays here, out of the way of the others.
-                    e.status == 400 || e.status == 413 -> if (!described.renameTo(File(described.path + ".refused"))) {
-                        problem = "Couldn't set aside a refused recording"
-                    }
-                    e.status == 401 || e.status == 403 -> problem = "The Prism server doesn't take recordings from this phone"
-                    e.status == 503 -> problem = "Recordings aren't set up on the Prism server"
-                    else -> problem = "The Prism server couldn't store them, trying again"
-                }
+                problem = if (e.status == 403) "Your S3 archive refuses this phone's key" else "Your S3 archive couldn't store them, trying again"
             } catch (e: IOException) {
-                problem = "Prism can't be reached, trying again"
+                problem = if (s3 == null) "This phone has no key to your S3 archive yet" else "Your S3 archive can't be reached, trying again"
+            } catch (e: PrismError) {
+                Log.w(TAG, "a recording's reference wasn't written: ${e.message}")
+                problem = "Prism's database didn't take them, trying again"
             }
             if (problem.isNotEmpty()) break
         }
-        if (later && problem.isEmpty()) problem = "The Prism server doesn't take some of them yet, trying again"
         prefs(c).edit { putString("problem", problem) }
         changes.update { it + 1 }
         return problem.isEmpty() && waiting(c).isEmpty()
-    }
-
-    /** When the server first refused [name]. */
-    private fun refusedSince(c: Context, name: String): Long {
-        val first = prefs(c).getLong("refused:$name", 0)
-        if (first > 0) return first
-        return System.currentTimeMillis().also { now -> prefs(c).edit { putLong("refused:$name", now) } }
     }
 
     /** The Phone tab's line; null where nothing is recorded. */
@@ -208,12 +191,10 @@ internal object Recordings {
         if (!available(c)) return null
         val files = files(c)
         val count = files.count { it.extension == "json" }
-        val refused = files.count { it.extension == "refused" }
         val problem = prefs(c).getString("problem", "").orEmpty()
         val on = Kind.entries.filter { enabled(c, it) }
         return when {
             files.sumOf { it.length() } >= MAX_WAITING -> Health.Bad to "Paused: ${Formatter.formatShortFileSize(c, MAX_WAITING)} waiting for Wi-Fi"
-            refused > 0 -> Health.Bad to "The server refused ${recordings(refused)}, kept on this phone"
             count > 0 && problem.isNotEmpty() -> Health.Bad to "$problem ($count waiting)"
             count > 0 -> Health.Busy to "${recordings(count)} waiting for Wi-Fi"
             on.isEmpty() -> Health.Off to "Off"
@@ -230,7 +211,8 @@ class RecordingsJob : JobService() {
 
     override fun onStartJob(params: JobParameters): Boolean {
         worker = jobThread(params, "recordings", Recordings.TAG, after = { Recordings.schedule(this) }) {
-            runBlocking { Recordings.upload(this@RecordingsJob) }
+            val fetched = LiveVoiceFilter.fetch(this)
+            runBlocking { Recordings.upload(this@RecordingsJob) } && fetched
         }
         return true
     }

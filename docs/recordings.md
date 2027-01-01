@@ -80,54 +80,40 @@ is known. An hour of dictation is estimated at 140 to 175 MB, an hour of Live at
 The phone stages completed files under `noBackupFilesDir/recordings`. Renaming
 the description to `.json` makes the pair eligible for a job that waits for an
 unmetered network. New capture pauses when the queue reaches 5 GB. An app crash can lose an
-unfinished part. Check the page for pending uploads and refusals. **Upload now** skips
-the wait after a failure, not the one for Wi-Fi.
-HTTP 413, or 400 for three days, leaves a `.json.refused` file and its audio
-on the device. The app can be newer than the host for a while, so a 400 is
-retried at first.
-Other failures retry with backoff.
+unfinished part. Check the page for pending uploads and what keeps them.
+**Upload now** skips the wait after a failure, not the one for Wi-Fi.
 
-The phone authenticates with its device upload token. It repeats the same
-two PUTs with the same ID after a lost response.
+The phone stores each recording in the bucket itself
+([S3](../android/src/at/quickme/prism/recordings/S3.kt)) and deletes it only
+after the last step. Each step may be repeated, and failures retry with backoff.
 
-1. `PUT /v1/recordings/{id}/audio` sends the FLAC or Ogg Opus file (up to 64 MiB).
-2. `PUT /v1/recordings/{id}` sends the [description](../worker/src/recordings/phone-recording.json)
-   (up to 4 MiB). The host checks the audio length with HEAD, stores the JSON,
-   then inserts the reference and returns its S3 URI. A 409 asks for the
-   audio again. There is no recording download route.
+1. `PUT <device>/YYYY/MM/DD/<id>.flac`, the audio (`.ogg` for Opus). The
+   request's signature covers the SHA-256, so S3 refuses damaged audio.
+2. `PUT <device>/YYYY/MM/DD/<id>.json`, the description with `id`, `device` and
+   `audio` added, so the index can be written again from the bucket alone.
+3. `PUT /v1/recordings/{id}` on the phone's own replica of Prism's database
+   inserts the reference, which syncs to the hosts.
 
-Rocky schema 17 adds `recordings`. Each row contains `recording_id`, `kind`,
-`device`, `conversation_id`, `started_ms`, `duration_ms`, `object` and `bytes`.
+An ID is `YYYYMMDDTHHMMSSZ-<12 hex digits>` in UTC. Rocky schema 17 adds
+`recordings`. Each row contains `recording_id`, `kind`, `device`,
+`conversation_id`, `started_ms`, `duration_ms`, `object` and `bytes`.
 Find rows with `PrismClient::recordings(from_ms, to_ms, limit)`. The start
-is inclusive and the end exclusive. The object URI ends in
-`<device>/YYYY/MM/DD/YYYYMMDDTHHMMSSZ-<12 hex digits>.flac` in UTC (`.ogg` for
-Opus). The description has the same name with `.json`. The host adds `id`,
-`device` and `audio` so the index can be recovered from the bucket.
-A partial upload can leave objects without a row.
+is inclusive and the end exclusive. `object` is the audio's
+`s3://<bucket>/<key>`. A partial upload can leave objects without a row.
 
 ## Deployment
 
-Follow the [schema rollout](worker.md#schema-changes). Configure each
-[private host](prism-api.md#private-connections) with the same private
-path-style S3 endpoint, bucket and list of devices allowed to upload.
-Here is a sample host configuration.
+Give the phone these [settings](prism-api.md):
 
-```json
-{
-  "recordings": {
-    "s3_url": "https://s3.example.org",
-    "bucket": "prism-recordings",
-    "devices": ["phone"]
-  }
-}
-```
+| Setting | Value |
+|---|---|
+| `recordings_url` | The bucket, path-style and over HTTPS: `https://s3.example.org/voice` |
+| `recordings_key_id`, `recordings_secret` | An S3 key of this phone's own |
 
-Set `PRISM_RECORDINGS_S3_KEY_ID_FILE` and `PRISM_RECORDINGS_S3_SECRET_FILE`
-on each host. Give the identity read and write access to this bucket only.
-The phone never receives S3 credentials. Forward both PUT routes over NetBird
-HTTPS. The phone chooses one ready host for both PUTs and can choose another
-when the job retries.
-The server rejects uploads if the device or storage is unconfigured.
+Limit the key to writing below `<device>/` and reading below `voice-filter/`
+(the [voice filter](voice-filter.md)). Then a lost phone can't read the archive
+or touch another device's recordings. Writing includes overwriting and, on most
+servers, deleting its own. Without these settings recordings wait on the phone.
 
 There is no automatic expiration. The owner's continuous off-site mirror
 copies new objects and deletions to Google Drive. Removing a chat or toggling

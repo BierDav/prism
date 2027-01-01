@@ -323,9 +323,6 @@ primitives:
     summary: The phone archives dictations and Live audio with transcripts in private S3 storage. Rocky holds a reference per file.
     code:
       - android/src/at/quickme/prism/recordings/
-      - android/src/at/quickme/prism/assistant/PrismHosts.kt
-      - worker/src/recordings.rs
-      - worker/src/s3.rs
       - rocky-prism/src/recordings.rs
     docs:
       - docs/recordings.md
@@ -335,7 +332,7 @@ primitives:
   - id: voice-filter
     group: clients
     name: Live's voice filter
-    summary: A network trained on the owner's voice leaves everyone else out of what Live hears, on the phone. Its file is private and copied to the phone, never in a build.
+    summary: A network trained on the owner's voice leaves everyone else out of what Live hears, on the phone. The phone fetches the private file from the recordings bucket and verifies its SHA-256.
     code:
       - android/src/at/quickme/prism/assistant/LiveVoiceFilter.kt
       - android/src/at/quickme/prism/assistant/core/VoiceFilter.kt

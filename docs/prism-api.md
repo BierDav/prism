@@ -39,11 +39,9 @@ in parallel. The first ready host can also supply metrics.
 
 Android connects to the HTTPS listeners in `prism_hosts` on port 7414.
 If configured, `prism_ca` authenticates these listeners. `PrismHosts`
-probes them in order before dispatch. Health uploads, health queries and
-recordings require a private host even with a custom API origin.
-The phone keeps both parts of a recording on
-one host per attempt. After a transient write failure, the upload job
-retries later with the same record IDs and can choose a different host.
+probes them in order before dispatch. Health uploads and health queries
+require a private host even with a custom API origin. [Recordings](recordings.md)
+go to the owner's S3 bucket instead.
 The A2UI catalog ID is a stable identifier and is never fetched.
 
 Change this contract only together with both apps. New fields may appear in any

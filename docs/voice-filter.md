@@ -26,16 +26,15 @@ gives Live a second recorder.
 
 ## The file
 
-It is trained on the owner's voice, so it is in no repository, release or
-backup of Prism's. The private Voice Lab repository makes it
-(`separation/README.md` there) and copies it:
-
-```sh
-adb push voice.tflite /sdcard/Android/data/at.quickme.prism/files/voice-filter/voice.tflite
-```
-
-Other apps can't read that folder. Prism takes the file at the next Live.
-Removing it, or uninstalling Prism, removes the filter.
+It is trained on the owner's voice, so it is in no repository or release of
+Prism's, but in the private [recordings bucket](recordings.md#deployment) as
+`voice-filter/<SHA-256>.tflite`. The setting `voice_filter` names it by that
+SHA-256. The phone fetches it on an unmetered network, checks it and uses it
+from the next Live on. Until a new one is there, it keeps the one before.
+During an upgrade the filter previously installed by Fleet stays in use until
+the first verified download replaces it. Once the bucket is configured,
+removing the filter setting turns it off. The private Voice Lab repository
+makes and uploads the file (`separation/README.md` there).
 
 LiteRT, 32-bit floats, fixed sizes, the owner's voice samples baked in:
 

@@ -1,18 +1,23 @@
 // The voice filter's network on the phone (docs/voice-filter.md). It was
 // trained on the owner's voice, so it is not in the APK, whose source and
-// builds anyone can read, but copied into Prism's own folder on the phone.
-// Without it Live hears the microphone as it is.
+// builds anyone can read, but in the owner's private bucket, from where the
+// phone fetches it. Without it Live hears the microphone as it is.
 
 package at.quickme.prism.assistant
 
 import android.content.Context
 import android.os.Process
 import at.quickme.prism.Log
+import at.quickme.prism.Settings
 import androidx.core.content.edit
 import at.quickme.prism.assistant.core.VoiceFilter
 import at.quickme.prism.assistant.core.VoiceNetwork
+import at.quickme.prism.recordings.Recordings
+import at.quickme.prism.recordings.S3
+import kotlinx.coroutines.flow.update
 import org.tensorflow.lite.Interpreter
 import java.io.File
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -94,11 +99,52 @@ internal class LiveVoiceFilter private constructor(private val file: File) : Aut
 
         private fun prefs(c: Context) = c.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-        /** Where adb can put it and no other app can read it; null while Android has no such storage. */
-        private fun file(c: Context): File? = c.applicationContext.getExternalFilesDir("voice-filter")?.let { File(it, "voice.tflite") }
+        private val SHA256 = Regex("[0-9a-f]{64}")
 
-        /** Whether this phone has the network. Touches the disk. */
-        fun available(c: Context): Boolean = file(c)?.canRead() == true
+        private fun dir(c: Context) = File(c.applicationContext.noBackupFilesDir, "voice-filter")
+
+        /** The network this phone should have, which the setting `voice_filter` names by its SHA-256. */
+        private fun wanted(c: Context): File? =
+            Settings.value(c, "voice_filter").takeIf(SHA256::matches)?.let { File(dir(c), "$it.tflite") }
+
+        private fun legacy(c: Context) = c.getExternalFilesDir(null)?.resolve("voice-filter/voice.tflite")
+
+        /** The app can update before Fleet publishes the new settings. Keep the installed filter through both steps. */
+        private fun file(c: Context): File? = installed(
+            wanted(c), legacy(c), Settings.value(c, "recordings_url").isNotEmpty(),
+        )
+
+        internal fun installed(wanted: File?, legacy: File?, provisioned: Boolean): File? {
+            if (wanted == null && provisioned) return null
+            return wanted?.takeIf { it.isFile }
+                ?: wanted?.parentFile?.listFiles()?.firstOrNull { it.extension == "tflite" && it.isFile }
+                ?: legacy?.takeIf { it.isFile && it.canRead() }
+        }
+
+        /** Whether this phone has a network. Touches the disk. */
+        fun available(c: Context): Boolean = file(c) != null
+
+        /** Whether [fetch] has something to do. */
+        fun missing(c: Context): Boolean = wanted(c)?.exists() == false && S3.of(c) != null
+
+        /** Fetches the network from the bucket if it isn't here yet; false to try again later. */
+        fun fetch(c: Context): Boolean {
+            if (!missing(c)) return true
+            val file = wanted(c) ?: return true
+            val s3 = S3.of(c) ?: return true
+            return try {
+                file.parentFile?.mkdirs()
+                s3.get("voice-filter/${file.name}", file, file.nameWithoutExtension)
+                dir(c).listFiles().orEmpty().filter { it != file && it.extension == "tflite" }.forEach { it.delete() }
+                legacy(c)?.delete()
+                Log.i(TAG, "voice filter fetched")
+                Recordings.changes.update { it + 1 }
+                true
+            } catch (e: IOException) {
+                Log.w(TAG, "the voice filter wasn't fetched: ${e.message}")
+                false
+            }
+        }
 
         fun enabled(c: Context): Boolean = prefs(c).getBoolean("enabled", true)
 
@@ -106,6 +152,6 @@ internal class LiveVoiceFilter private constructor(private val file: File) : Aut
         fun setEnabled(c: Context, on: Boolean) = prefs(c).edit { putBoolean("enabled", on) }
 
         /** Null when it is switched off or not there. */
-        fun open(c: Context): LiveVoiceFilter? = if (enabled(c) && available(c)) LiveVoiceFilter(file(c)!!) else null
+        fun open(c: Context): LiveVoiceFilter? = if (enabled(c)) file(c)?.let { LiveVoiceFilter(it) } else null
     }
 }

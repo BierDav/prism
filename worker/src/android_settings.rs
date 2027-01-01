@@ -65,6 +65,12 @@ const SETTING_KEYS: &[&str] = &[
     // Click'n'Load into Ferry on 127.0.0.1:9666 (docs/click-n-load.md).
     "ferry_url",
     "ferry_token",
+    // The owner's private bucket: the phone's own key to it, and the voice
+    // filter it fetches from there (docs/recordings.md, docs/voice-filter.md).
+    "recordings_url",
+    "recordings_key_id",
+    "recordings_secret",
+    "voice_filter",
 ];
 
 /// A device's settings as the phone reads them (Go's `AndroidSettings`).
@@ -223,6 +229,10 @@ mod tests {
             "exa_api_key",
             "ferry_url",
             "ferry_token",
+            "recordings_url",
+            "recordings_key_id",
+            "recordings_secret",
+            "voice_filter",
         ] {
             let body = PutBody {
                 device: "demo-pixel".into(),

@@ -248,6 +248,12 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
         if (e.status == 404) null else throw e
     }
 
+    /** PUT /v1/recordings/{id}: where a recording of this device is in the owner's bucket (docs/recordings.md). Once: repeats change nothing. */
+    @Throws(Exception::class)
+    suspend fun addRecording(id: String, reference: JsonObject) {
+        send("PUT", "/v1/recordings/${T3Links.encode(id)}", reference)
+    }
+
     // --- Live's watches and inbox (docs/live-watches.md) ---
 
     /** This device's unread Live inbox after [cursor] ("" from the start), oldest first. */

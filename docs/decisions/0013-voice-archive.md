@@ -20,10 +20,9 @@ take 16 kHz of it. Only Live has a second recorder for the archive, without
 Android's processing, and what Live listens to doesn't change. A Live recording
 has the microphone on the left and Prism on the right.
 
-The Prism host accepts uploads from the configured phone. It writes the audio
-and a JSON description to private S3 storage, verifies the audio size before
-writing the description and adds a small reference in Rocky. The phone only
-deletes the pair after the host acknowledges that reference.
+The phone writes the audio and then a JSON description to private S3 storage
+itself, with a key of its own that can't read them back, and adds a small
+reference to its replica of Rocky. Only then it deletes the pair.
 
 ## Alternatives
 
@@ -36,6 +35,10 @@ deletes the pair after the host acknowledges that reference.
   with software of ours, and Live could take its own voice for an interruption.
 - **A second recorder next to dictation** was the first FLAC version. Its audio
   had to be laid over dictation's afterwards, and it began later than the words.
+
+- **Uploading through a Prism host** was the first version. It kept the S3 key
+  off the phone, but every file crossed the network twice and waited for a host.
+  A key limited to the phone's own folder protects the archive as well.
 
 ## Consequences
 

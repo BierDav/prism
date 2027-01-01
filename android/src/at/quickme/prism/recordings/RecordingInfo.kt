@@ -1,5 +1,5 @@
-// What Prism says about a recording: the JSON the server checks and keeps next
-// to the audio (worker/src/recordings.rs, docs/recordings.md).
+// What Prism says about a recording: the JSON next to the audio in the
+// bucket (docs/recordings.md).
 // No Android here (android/test/RecordingsTest.kt).
 
 package at.quickme.prism.recordings
@@ -55,9 +55,12 @@ internal data class RecordingInfo(
     companion object {
         private val TIME = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC)
 
-        /** A new recording's ID, which begins with when it began: the server files it by that day. */
+        /** A new recording's ID, which begins with when it began: [key] files it by that day. */
         fun id(startedMs: Long): String =
             TIME.format(Instant.ofEpochMilli(startedMs)) + "-" + UUID.randomUUID().toString().replace("-", "").takeLast(12)
+
+        /** Where recording [id] of [device] is in the bucket, without its extension. */
+        fun key(device: String, id: String): String = "$device/${id.take(4)}/${id.substring(4, 6)}/${id.substring(6, 8)}/$id"
     }
 }
 

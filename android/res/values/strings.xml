@@ -7,7 +7,7 @@
     <string name="t3_url">T3 Code URL</string>
     <string name="t3_url_about">T3 Code\'s web app, for Open in T3</string>
     <string name="prism_url">Prism API URL</string>
-    <string name="prism_url_about">Optional API override. Health data and recordings always use private Prism hosts.</string>
+    <string name="prism_url_about">Optional API override. Health data always uses private Prism hosts.</string>
     <string name="rocky_provisioning">Rocky provisioning</string>
     <string name="rocky_provisioning_about">This phone\'s provisioning for its replica of Prism\'s database (prism-device-v1:…)</string>
     <string name="rocky_peers">Rocky peers</string>
@@ -72,4 +72,12 @@
     <string name="decision_url_about">Optional System One routing API origin</string>
     <string name="sentry_dsn">Crash reporting</string>
     <string name="sentry_dsn_about">Optional Sentry DSN, effective on restart</string>
+    <string name="recordings_url">Recordings bucket</string>
+    <string name="recordings_url_about">The private S3 bucket for voice recordings and the voice filter, e.g. https://s3.example.org/voice (docs/recordings.md)</string>
+    <string name="recordings_key_id">Recordings key ID</string>
+    <string name="recordings_key_id_about">This phone\'s own S3 access key ID for that bucket</string>
+    <string name="recordings_secret">Recordings key</string>
+    <string name="recordings_secret_about">The secret of that S3 access key</string>
+    <string name="voice_filter">Voice filter</string>
+    <string name="voice_filter_about">The SHA-256 of the network that lets Live hear only the owner, which Prism fetches from the bucket (docs/voice-filter.md); unset, there is none</string>
 </resources>

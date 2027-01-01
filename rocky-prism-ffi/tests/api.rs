@@ -523,6 +523,18 @@ async fn bad_requests_get_the_servers_errors() {
         body["model"],
         json!({"instanceId": "codex", "provider": "Codex", "model": "gpt-6"})
     );
+    // The phone says once where it stored a recording.
+    let recording = json!({
+        "kind": "dictation", "started_ms": 1, "duration_ms": 2, "bytes": 3,
+        "object": "s3://voice/demo-pixel/a.flac",
+    });
+    for added in [true, false] {
+        let (status, body) =
+            call(&replica, "PUT", "/v1/recordings/a", Some(recording.clone())).await;
+        assert_eq!((status, body), (200, json!({"added": added})));
+    }
+    let (status, _) = call(&replica, "PUT", "/v1/recordings/b", Some(json!({}))).await;
+    assert_eq!(status, 400);
     replica.shutdown().await.expect("shutdown");
 }
 
