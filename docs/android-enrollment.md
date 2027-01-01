@@ -29,7 +29,8 @@ python3 android/enroll.py --settings-only \
 - `wake_hosts` lists DNS names and IP addresses, one per line. Only
   NetBird addresses receive shell wake packets.
 - Set `assistant_url`, `assistant_api_key` and `assistant_model` together.
-  The optional `decision_url` points to the System One proxy origin.
+  The optional `decision_url` points to the System One proxy origin. On the
+  same host as `assistant_url`, requests carry `assistant_api_key`.
   Without it, requests needing classification fall through to the next tier.
 - Set `telemetry_url` and `telemetry_password` to send metrics. To enable
   Sentry at next startup, for crashes and the app's log, set `sentry_dsn`. The
