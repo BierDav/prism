@@ -3,6 +3,7 @@
 
 package at.quickme.prism
 
+import at.quickme.prism.assistant.LiveVoiceFilter
 import at.quickme.prism.core.Narrow
 import at.quickme.prism.recordings.FlacHeader
 import at.quickme.prism.recordings.RecordingInfo
@@ -199,6 +200,25 @@ class RecordingsTest {
             File(dir, "$id.ogg").writeText("OggS")
             upload(fails = -1)
             assertEquals("$key.ogg audio/ogg OggS", sent.first())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun anUpgradeKeepsTheInstalledFilterUntilTheDownloadIsComplete() {
+        val dir = createTempDirectory().toFile()
+        try {
+            val legacy = File(dir, "voice.tflite").apply { writeText("installed") }
+            val wanted = File(dir, "private/new.tflite")
+            wanted.parentFile!!.mkdirs()
+            File(wanted.path + ".part").writeText("incomplete")
+            assertEquals(legacy, LiveVoiceFilter.installed(null, legacy, false))
+            assertEquals(legacy, LiveVoiceFilter.installed(wanted, legacy, true))
+            val previous = File(wanted.parentFile, "previous.tflite").apply { writeText("previous") }
+            assertEquals(previous, LiveVoiceFilter.installed(wanted, legacy, true))
+            wanted.writeText("verified")
+            assertEquals(wanted, LiveVoiceFilter.installed(wanted, legacy, true))
+            assertEquals(null, LiveVoiceFilter.installed(null, legacy, true))
         } finally {
             dir.deleteRecursively()
         }

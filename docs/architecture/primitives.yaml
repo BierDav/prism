@@ -332,7 +332,7 @@ primitives:
   - id: voice-filter
     group: clients
     name: Live's voice filter
-    summary: A network trained on the owner's voice leaves everyone else out of what Live hears, on the phone. Its file is private and copied to the phone, never in a build.
+    summary: A network trained on the owner's voice leaves everyone else out of what Live hears, on the phone. The phone fetches the private file from the recordings bucket and verifies its SHA-256.
     code:
       - android/src/at/quickme/prism/assistant/LiveVoiceFilter.kt
       - android/src/at/quickme/prism/assistant/core/VoiceFilter.kt

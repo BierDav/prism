@@ -107,10 +107,18 @@ internal class LiveVoiceFilter private constructor(private val file: File) : Aut
         private fun wanted(c: Context): File? =
             Settings.value(c, "voice_filter").takeIf(SHA256::matches)?.let { File(dir(c), "$it.tflite") }
 
-        /** The one it has: until a new one is there, the one before. Touches the disk. */
-        private fun file(c: Context): File? {
-            val wanted = wanted(c) ?: return null
-            return wanted.takeIf { it.exists() } ?: dir(c).listFiles().orEmpty().firstOrNull { it.extension == "tflite" }
+        private fun legacy(c: Context) = c.getExternalFilesDir(null)?.resolve("voice-filter/voice.tflite")
+
+        /** The app can update before Fleet publishes the new settings. Keep the installed filter through both steps. */
+        private fun file(c: Context): File? = installed(
+            wanted(c), legacy(c), Settings.value(c, "recordings_url").isNotEmpty(),
+        )
+
+        internal fun installed(wanted: File?, legacy: File?, provisioned: Boolean): File? {
+            if (wanted == null && provisioned) return null
+            return wanted?.takeIf { it.isFile }
+                ?: wanted?.parentFile?.listFiles()?.firstOrNull { it.extension == "tflite" && it.isFile }
+                ?: legacy?.takeIf { it.isFile && it.canRead() }
         }
 
         /** Whether this phone has a network. Touches the disk. */
@@ -127,9 +135,8 @@ internal class LiveVoiceFilter private constructor(private val file: File) : Aut
             return try {
                 file.parentFile?.mkdirs()
                 s3.get("voice-filter/${file.name}", file, file.nameWithoutExtension)
-                dir(c).listFiles().orEmpty().filter { it != file }.forEach { it.delete() }
-                // Where adb put it before.
-                c.getExternalFilesDir(null)?.let { File(it, "voice-filter").deleteRecursively() }
+                dir(c).listFiles().orEmpty().filter { it != file && it.extension == "tflite" }.forEach { it.delete() }
+                legacy(c)?.delete()
                 Log.i(TAG, "voice filter fetched")
                 Recordings.changes.update { it + 1 }
                 true
@@ -145,6 +152,6 @@ internal class LiveVoiceFilter private constructor(private val file: File) : Aut
         fun setEnabled(c: Context, on: Boolean) = prefs(c).edit { putBoolean("enabled", on) }
 
         /** Null when it is switched off or not there. */
-        fun open(c: Context): LiveVoiceFilter? = if (enabled(c) && available(c)) LiveVoiceFilter(file(c)!!) else null
+        fun open(c: Context): LiveVoiceFilter? = if (enabled(c)) file(c)?.let { LiveVoiceFilter(it) } else null
     }
 }

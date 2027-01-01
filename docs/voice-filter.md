@@ -31,7 +31,9 @@ Prism's, but in the private [recordings bucket](recordings.md#deployment) as
 `voice-filter/<SHA-256>.tflite`. The setting `voice_filter` names it by that
 SHA-256. The phone fetches it on an unmetered network, checks it and uses it
 from the next Live on. Until a new one is there, it keeps the one before.
-Removing the setting turns the filter off. The private Voice Lab repository
+During an upgrade the filter previously installed by Fleet stays in use until
+the first verified download replaces it. Once the bucket is configured,
+removing the filter setting turns it off. The private Voice Lab repository
 makes and uploads the file (`separation/README.md` there).
 
 LiteRT, 32-bit floats, fixed sizes, the owner's voice samples baked in:

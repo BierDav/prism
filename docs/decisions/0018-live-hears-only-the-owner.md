@@ -15,7 +15,7 @@ The published separator that Voice Lab uses (VoxLock's long-call student, Apache
 - **Fine-tune the network on the owner** instead of guarding it. It alone decides, 160 ms at a time.
 - **Filter after the echo canceller, in front of both models.** Every recorder of Live goes through the same filter (`core/VoiceFilter.kt`), so the switch from one to the next isn't heard. Mute, interruption and the chat work on what they did before.
 - **On the phone's CPU, in LiteRT,** which the wake word already brings. Nothing is sent anywhere for it.
-- **The network is private.** It holds what the owner's voice is like, and Prism's source and builds are public. It is made in the private Voice Lab repository and copied to the phone into Prism's own folder. Prism without it works as before.
+- **The network is private.** It holds what the owner's voice is like, and Prism's source and builds are public. Voice Lab uploads it to the private recordings bucket. The phone verifies the configured SHA-256 before switching to a new file. Prism without it works as before.
 - **When in doubt, the microphone.** If the network fails or is too slow, Live hears the microphone unfiltered.
 
 ## Results
