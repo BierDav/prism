@@ -1,7 +1,7 @@
 // System One client for fast local intent routing, through the cluster's
 // decision proxy (selfhosted-platform manifests/decisions), which forwards to
-// TypeSafe Jev. The proxy holds the TypeSafe key, logs each call and admits
-// only the owner's NetBird devices.
+// TypeSafe Jev. The proxy holds the TypeSafe key and logs each call. On the
+// assistant's gateway it takes the gateway's key.
 // - Call 1 (router): the utterance (after the exchange just before it, when
 //   there was one: JevProtocol.state) and one choice question; for `multi`,
 //   a second call with the capability yes/no questions.
@@ -11,6 +11,7 @@ package at.quickme.prism.assistant
 
 import android.content.Context
 import at.quickme.prism.Log
+import at.quickme.prism.Settings
 import at.quickme.prism.assistant.core.JevProtocol
 import at.quickme.prism.assistant.core.JevQuestion
 import at.quickme.prism.assistant.core.JevResponse
@@ -22,11 +23,12 @@ internal data class JevCall(val elapsedMs: Long, val response: JevResponse?)
 
 internal class JevClient(
     private val baseUrl: String,
+    private val apiKey: String = "",
     private val transport: suspend (url: String, body: String, headers: Map<String, String>) -> String = { url, body, headers ->
         Http.request("POST", url, body, headers)
     },
 ) {
-    constructor(c: Context) : this(at.quickme.prism.Settings.value(c, "decision_url"))
+    constructor(c: Context) : this(Settings.value(c, "decision_url"), keyFor(Settings.value(c, "decision_url"), Settings.assistantUrl(c), Settings.assistantApiKey(c)))
 
     /**
      * Call 1 (router): sends the utterance as `state`, after [earlier] (the
@@ -63,7 +65,8 @@ internal class JevClient(
         var response: JevResponse? = null
         try {
             val body = JevProtocol.encodeRequest(state = state, questions = questions)
-            val headers = mapOf("Accept" to "application/json")
+            val headers = mapOf("Accept" to "application/json") +
+                if (apiKey.isEmpty()) emptyMap() else mapOf("Authorization" to "Bearer $apiKey")
             val raw = transport("${baseUrl.trimEnd('/')}/v1/systemone", body, headers)
             return JevProtocol.decodeResponse(raw).also { response = it }
         } finally {
@@ -85,5 +88,11 @@ internal class JevClient(
 
     companion object {
         private const val TAG = "JevClient"
+
+        /** The gateway's [key], if the proxy at [url] is on it: no other server gets to see it. */
+        internal fun keyFor(url: String, gateway: String, key: String): String {
+            fun origin(of: String) = of.takeIf { it.startsWith("https://") }?.removePrefix("https://")?.substringBefore('/')
+            return if (origin(url) != null && origin(url) == origin(gateway)) key else ""
+        }
     }
 }

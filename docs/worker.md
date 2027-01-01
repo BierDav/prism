@@ -422,8 +422,8 @@ a subscription, even while it can't reach the workers.
 ### Alertmanager
 
 Alerts still arrive via the `POST /alerts/cluster` webhook and reconcile against
-`alertmanager_url` as on `main`. Moving alerts out of Prism's leader logic onto
-the cluster's authenticated alerts API is tracked for a follow-up PR. Local host
+`alertmanager_url`, which can be an authenticated API in front of it
+(`PRISM_ALERTS_READ_TOKEN`). Local host
 checks, Fork Kit, CI and subscription alerts keep their own resolution paths.
 
 ## Run records
@@ -2090,7 +2090,7 @@ over requests.
 
 | Host config | Values |
 | --- | --- |
-| `alertmanager_url` | Worker's internal Alertmanager URL (alerts move to the cluster alerts API in a follow-up). |
+| `alertmanager_url` | Alertmanager, or an API in front of it with the same `/api/v2` paths. That one may want `PRISM_ALERTS_READ_TOKEN`. |
 | `push.url`, `push.topic` | Set the server URL to enable push. The topic defaults to `prism-events`. |
 | `text_generation.url`, `text_generation.model` | `https://ai.example.org/v1` and the model for project selection and for the texts of subscriptions (`write`, [automations.md](automations.md)). |
 | `metrics_url`, `metrics_user` | The host-reachable ClickHouse HTTP endpoints and `telemetry_reader`. |
@@ -2173,6 +2173,7 @@ Beyond the network settings above:
 | `PRISM_PUSH_TOKEN(_FILE)` | ntfy's publish token. |
 | `PRISM_PROXY_TOKEN(_FILE)` | Bearer credential for the credential proxy. |
 | `PRISM_ALERTS_TOKEN(_FILE)` | Optional: the bearer token Alertmanager's webhook must carry. |
+| `PRISM_ALERTS_READ_TOKEN(_FILE)` | Optional: the bearer token the leader sends to `alertmanager_url`, for an alerts API that wants one. |
 | `PRISM_METRICS_PASSWORD(_FILE)` | Password of `metrics_user` (ClickHouse's `telemetry_reader`), for host metrics (PromQL, `metrics_url`). |
 | `PRISM_TEXT_GENERATION_KEY(_FILE)` | API key for OpenAI-compatible text generation (magic picks). |
 | `PRISM_TELEMETRY_PASSWORD(_FILE)` | The password for `telemetry_user` (default `prism_phone`). Used for phone metrics and assistant routing decisions (SQL at `placement_log_url`), and run records and workload records (`run_records_url`). |
