@@ -118,7 +118,7 @@ async fn a_thread_starts_once_however_often_it_is_asked_for() {
     );
     assert_eq!(r.t3.launch_calls(), 1);
 
-    // The result is in Rocky, for every device.
+    // The host saves the result to its local database.
     save_agents(&r.state).await;
     let id = first["agent"]["id"].as_str().unwrap();
     let saved = r.client.get_agent(id).await.unwrap().expect("the agent");
@@ -129,15 +129,15 @@ async fn a_thread_starts_once_however_often_it_is_asked_for() {
 }
 
 #[tokio::test]
-async fn everything_works_while_rocky_refuses_every_read_and_write() {
-    let r = rig().await;
+async fn direct_requests_survive_unavailable_local_storage() {
+    let mut r = rig().await;
     r.client.refuse_storage().await.unwrap();
     let (status, started) = r.post("/v1/threads/start", work("r1")).await;
     assert_eq!(status, 201, "{started}");
     save_agents(&r.state).await;
     assert!(
         !r.state.device_requests.saved.load(Ordering::SeqCst),
-        "it is written once the replica takes it"
+        "the journal must remain pending while SQLite is unavailable"
     );
 
     thread(&r.t3, "t1", json!({"status": "running", "title": "Docs"}));
@@ -172,6 +172,24 @@ async fn everything_works_while_rocky_refuses_every_read_and_write() {
         r.post("/v1/threads/t1/questions/q-1/answer", body).await.0,
         404
     );
+    // Restore storage and restart with only the persisted journal available.
+    let file = file_of(&r.state, &agent_request_key("demo-pixel", "r1"));
+    let pending = read_entry(&file).unwrap().unwrap();
+    assert!(!pending.saved);
+    let thread_id = pending.agent.unwrap().thread_id;
+    r.client = Arc::new(
+        PrismClient::open_or_create(r._dirs.0.path().display().to_string(), None)
+            .await
+            .unwrap(),
+    );
+    r.restart();
+    save_agents(&r.state).await;
+    assert!(read_entry(&file).unwrap().unwrap().saved);
+    assert!(r.client.get_agent(&thread_id).await.unwrap().is_some());
+    let (status, replay) = r.post("/v1/threads/start", work("r1")).await;
+    assert_eq!(status, 201);
+    assert_eq!(replay["agent"]["id"], thread_id);
+    assert_eq!(r.t3.launch_calls(), 1);
 }
 
 /// T3 started the thread and its answer got lost: the repeat finds it, also

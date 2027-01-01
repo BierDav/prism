@@ -87,7 +87,9 @@ struct Entry {
 pub struct DeviceRequests {
     /// One run at a time per request.
     running: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Every agent T3 started is in the replica, as far as this process knows.
+    /// Serialize scans of the request journal, including retries after a failed write.
+    saving: tokio::sync::Mutex<()>,
+    /// Every completed launch has been copied to local SQLite.
     saved: AtomicBool,
 }
 
@@ -508,6 +510,7 @@ fn finish(
 /// Writes the agents T3 started to the replica, those it hasn't taken yet,
 /// and forgets old requests.
 async fn save_agents(state: &AppState) {
+    let _saving = state.device_requests.saving.lock().await;
     // Set first: a launch that ends meanwhile clears it again.
     if state.device_requests.saved.swap(true, Ordering::SeqCst) {
         return;
@@ -515,10 +518,30 @@ async fn save_agents(state: &AppState) {
     let now = (state.now_fn)();
     let pusher = Pusher::deferred(Arc::clone(&state.secrets));
     let mut left = false;
-    let files = std::fs::read_dir(state.data_dir.join(DIR));
-    for file in files.into_iter().flatten().flatten().map(|f| f.path()) {
-        let Ok(Some(mut entry)) = read_entry(&file) else {
+    let files = match std::fs::read_dir(state.data_dir.join(DIR)) {
+        Ok(files) => files,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {
+            state.device_requests.saved.store(false, Ordering::SeqCst);
+            return;
+        }
+    };
+    for file in files {
+        let Ok(file) = file else {
+            left = true;
             continue;
+        };
+        let file = file.path();
+        if file.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let mut entry = match read_entry(&file) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => continue,
+            Err(_) => {
+                left = true;
+                continue;
+            }
         };
         let waits = entry.agent.is_some() && !entry.saved;
         if let Some(agent) = entry.agent.as_ref().filter(|_| waits) {
@@ -535,7 +558,9 @@ async fn save_agents(state: &AppState) {
             let started = agents::started(agent, now);
             let _ = timeout(STORAGE_WAIT, pusher.deliver(&state.client, &[started], now)).await;
             entry.saved = true;
-            let _ = write_entry(&file, &entry);
+            if write_entry(&file, &entry).is_err() {
+                left = true;
+            }
         } else if now - entry.at > KEEP_SECS {
             let _ = std::fs::remove_file(&file);
         }

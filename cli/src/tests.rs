@@ -410,13 +410,14 @@ fn an_http_error_keeps_retries_on_the_answering_url() {
 /// notification and for a POST without a key.
 #[test]
 fn a_post_that_may_have_arrived_is_never_sent_again() {
-    let slow_handler = || {
-        Arc::new(|seen: &Seen| {
-            std::thread::sleep(Duration::from_millis(600));
-            events(seen)
-        })
-    };
-    let (slow, slow_seen) = serve(slow_handler());
+    // The server only replies after the caller has observed its timeout.
+    // A bounded wait also releases the server if the test aborts.
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let (slow, slow_seen) = serve(Arc::new(move |seen| {
+        let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
+        events(seen)
+    }));
     let (backup, backup_seen) = serve(Arc::new(events));
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("client.json");
@@ -436,7 +437,7 @@ fn a_post_that_may_have_arrived_is_never_sent_again() {
     let err = client.report(&report).unwrap_err();
     assert!(err.contains("not sent again"), "{err}");
     // Let the slow server finish what it took.
-    std::thread::sleep(Duration::from_millis(500));
+    release.send(()).unwrap();
     {
         let slow_seen = slow_seen.lock().unwrap();
         assert_eq!(slow_seen.len(), 1, "exactly one POST in total");
@@ -456,13 +457,21 @@ fn a_post_that_may_have_arrived_is_never_sent_again() {
     slow_seen.lock().unwrap().clear();
     let err = client.send("POST", path, Some(&body)).unwrap_err();
     assert!(err.contains("not sent again"), "{path}: {err}");
-    std::thread::sleep(Duration::from_millis(500));
+    release.send(()).unwrap();
     assert_eq!(slow_seen.lock().unwrap().len(), 1, "{path}: one POST");
     assert!(backup_seen.lock().unwrap().is_empty(), "{path}");
     let err = client
         .notify(&json!({"id": "n-2", "title": "t"}))
         .unwrap_err();
     assert!(err.contains("not sent again"), "{err}");
+    release.send(()).unwrap();
+    let requests = slow_seen.lock().unwrap();
+    assert_eq!(requests.len(), 2, "one POST per notification");
+    assert_eq!(requests[1].idempotency_key, "n-2");
+    assert!(
+        backup_seen.lock().unwrap().is_empty(),
+        "no uncertain POST reaches a backup"
+    );
 }
 
 /// A POST whose connection was refused reached nobody: it goes to the next

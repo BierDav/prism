@@ -1615,7 +1615,7 @@ impl PrismClient {
         Ok(out)
     }
 
-    /// Requests, one per request id (the smallest Rocky id), oldest first.
+    /// Keep the smallest opaque row ID per request ID. Order by time and request ID.
     async fn alert_actions_where(
         &self,
         filter: &str,
@@ -1651,7 +1651,7 @@ impl PrismClient {
         out.sort_by(|a, b| {
             a.1.requested_at
                 .cmp(&b.1.requested_at)
-                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.request_id.cmp(&b.1.request_id))
         });
         Ok(out.into_iter().map(|(_, a)| a).collect())
     }
