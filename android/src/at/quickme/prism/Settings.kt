@@ -31,12 +31,13 @@ object Settings {
     @JvmField
     val KEYS: List<String> = listOf(
         "prism_hosts", "prism_ca", "wake_hosts", "decision_url", "sentry_dsn", "exa_api_key",
-        "relay_url", "relay_token", "t3_url", "prism_url", "rocky_provisioning", "rocky_peers", "device_name",
+        "relay_url", "relay_token", "t3_url", "prism_url", "device_name",
         "telemetry_url", "telemetry_user", "telemetry_password", "upload_token", "netbird_setup_key", "netbird_management_url",
         "background_restricted", "background_charging_only", "activity_recognition_denied", "background_exempt", "hotspot_key",
         "assistant_url", "assistant_api_key", "assistant_model", "dictation_model", "dictation_language",
         "call_mac", "watch_name", "adb_keys", "ferry_url", "ferry_token", "remote_buttons",
         "recordings_url", "recordings_key_id", "recordings_secret", "voice_filter",
+        "settings_key", "settings_signer",
     )
 
     /** Sent inside the app after provisioned settings changed. */
@@ -106,7 +107,23 @@ object Settings {
      */
     @JvmStatic
     @Synchronized
-    fun provision(c: Context, values: Map<String, String?>): List<String> {
+    fun provision(c: Context, values: Map<String, String?>): List<String> =
+        storeSettings(c, values, null)
+
+    private const val BUNDLE_REVISION = "_fleet_revision"
+
+    fun bundleRevision(c: Context): Long = maxOf(
+        provisioned(c).getLong(BUNDLE_REVISION, 0L),
+        c.getSharedPreferences("server-settings", Context.MODE_PRIVATE).getLong("revision", 0L),
+    )
+
+    @Synchronized
+    fun provisionBundle(c: Context, values: Map<String, String?>, revision: Long): List<String> {
+        require(revision > bundleRevision(c)) { "stale settings revision" }
+        return storeSettings(c, values, revision)
+    }
+
+    private fun storeSettings(c: Context, values: Map<String, String?>, revision: Long?): List<String> {
         for (key in values.keys) require(key in KEYS) { "unknown setting $key" }
         val prefs = provisioned(c)
         val edit = prefs.edit()
@@ -118,6 +135,8 @@ object Settings {
             if (now == null) edit.remove(key) else edit.putString(key, now)
             changed.add(key)
         }
+        // A restart must see the settings and their rollback protection together.
+        if (revision != null) edit.putLong(BUNDLE_REVISION, revision)
         // Synchronously: enrollment reads the status right after.
         check(edit.commit()) { "could not store the settings" }
         return changed
@@ -147,14 +166,6 @@ object Settings {
     /** General API origin. Health data uses the private hosts and recordings use the configured bucket. */
     @JvmStatic
     fun prismUrl(c: Context): String = PrismHosts.current.origin(get(c, "prism_url"))
-
-    /** This phone's Rocky provisioning (`prism-device-v1:…`), which enrolls its replica (PrismApi). */
-    @JvmStatic
-    fun rockyProvisioning(c: Context): String = get(c, "rocky_provisioning")
-
-    /** The workers' Rocky contacts (`prism-worker peer`), one per line. */
-    @JvmStatic
-    fun rockyPeers(c: Context): String = get(c, "rocky_peers")
 
     /**
      * This device's name: the Prism device and the metrics' instance label;
@@ -187,7 +198,7 @@ object Settings {
     @JvmStatic
     fun telemetryPassword(c: Context): String = get(c, "telemetry_password")
 
-    /** This phone's per-device bearer token for staging agent pictures (`POST /v1/agents/{id}/attachments`). */
+    /** This phone's credential for its private Prism hosts. */
     @JvmStatic
     fun uploadToken(c: Context): String = get(c, "upload_token")
 

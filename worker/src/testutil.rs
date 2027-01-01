@@ -2,7 +2,7 @@
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -32,8 +32,7 @@ pub struct FakeHealth {
     pub url: String,
     scans: Arc<Mutex<Vec<String>>>,
     runs: Arc<Mutex<Vec<String>>>,
-    load: Arc<Mutex<Option<rocky_prism::HostLoad>>>,
-    election: Arc<Mutex<Option<crate::mesh::Health>>>,
+    load: Arc<Mutex<Option<prism_state::HostLoad>>>,
 }
 
 impl FakeHealth {
@@ -48,24 +47,17 @@ impl FakeHealth {
         let flag = Arc::clone(&up);
         let said = Arc::clone(&scans);
         let can = Arc::clone(&runs);
-        let load: Arc<Mutex<Option<rocky_prism::HostLoad>>> = Arc::default();
+        let load: Arc<Mutex<Option<prism_state::HostLoad>>> = Arc::default();
         let reports = Arc::clone(&load);
         let machine = machine.to_string();
-        let election: Arc<Mutex<Option<crate::mesh::Health>>> = Arc::default();
-        let state = Arc::clone(&election);
         let app = Router::new().route(
             "/health",
             get(move || {
-                let leading = state
-                    .lock()
-                    .expect("election")
-                    .as_ref()
-                    .is_some_and(|h| h.answer(machine.clone()).leading);
                 let answer = crate::host::HealthAnswer {
                     machine: machine.clone(),
                     scans: said.lock().expect("scans").clone(),
                     runs: can.lock().expect("runs").clone(),
-                    leading,
+                    leading: false,
                     load: reports.lock().expect("load").clone(),
                 };
                 let up = flag.load(std::sync::atomic::Ordering::SeqCst);
@@ -84,18 +76,13 @@ impl FakeHealth {
             scans,
             runs,
             load,
-            election,
         }
     }
 
     /// The live load it answers ([`crate::host::HealthAnswer::load`]): None
     /// is a binary from before slice 3, or no sample yet.
-    pub fn set_load(&self, load: Option<rocky_prism::HostLoad>) {
+    pub fn set_load(&self, load: Option<prism_state::HostLoad>) {
         *self.load.lock().expect("load") = load;
-    }
-
-    pub fn publish(&self, election: &crate::leader::Leader) {
-        *self.election.lock().expect("election") = Some(election.health.clone());
     }
 
     pub fn set(&self, up: bool) {
@@ -113,121 +100,6 @@ impl FakeHealth {
     pub fn set_runs(&self, runs: &[&str]) {
         *self.runs.lock().expect("runs") = runs.iter().map(|s| s.to_string()).collect();
     }
-}
-
-/// A Lease API with optimistic concurrency on `metadata.resourceVersion`.
-#[derive(Clone, Default)]
-pub struct FakeLeases {
-    pub lease: Arc<Mutex<Option<Value>>>,
-    pub version: Arc<Mutex<u64>>,
-    /// While true every request fails with 500.
-    pub broken: Arc<Mutex<bool>>,
-}
-
-impl FakeLeases {
-    pub fn holder(&self) -> Option<String> {
-        self.lease
-            .lock()
-            .expect("lease")
-            .as_ref()
-            .and_then(|l| l.pointer("/spec/holderIdentity"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    }
-
-    /// Someone else takes the lease behind the holder's back.
-    pub fn steal(&self, identity: &str) {
-        let mut lease = self.lease.lock().expect("lease");
-        let l = lease.as_mut().expect("a lease");
-        l["spec"]["holderIdentity"] = identity.into();
-        l["spec"]["renewTime"] = chrono::Utc::now()
-            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
-            .into();
-        l["spec"]["leaseDurationSeconds"] = 3600.into();
-        let mut v = self.version.lock().expect("version");
-        *v += 1;
-        l["metadata"]["resourceVersion"] = v.to_string().into();
-    }
-
-    pub fn router(&self) -> Router {
-        Router::new()
-            .route(
-                "/apis/coordination.k8s.io/v1/namespaces/{ns}/leases",
-                post(create_lease),
-            )
-            .route(
-                "/apis/coordination.k8s.io/v1/namespaces/{ns}/leases/{name}",
-                get(read_lease).put(update_lease),
-            )
-            .with_state(self.clone())
-    }
-
-    fn check(&self, headers: &HeaderMap) -> Option<Response> {
-        if *self.broken.lock().expect("broken") {
-            return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
-        }
-        if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer sa-token") {
-            return Some(StatusCode::UNAUTHORIZED.into_response());
-        }
-        None
-    }
-}
-
-async fn create_lease(
-    State(f): State<FakeLeases>,
-    headers: HeaderMap,
-    Json(mut body): Json<Value>,
-) -> Response {
-    if let Some(r) = f.check(&headers) {
-        return r;
-    }
-    let mut lease = f.lease.lock().expect("lease");
-    if lease.is_some() {
-        return StatusCode::CONFLICT.into_response();
-    }
-    let mut v = f.version.lock().expect("version");
-    *v += 1;
-    body["metadata"]["resourceVersion"] = v.to_string().into();
-    *lease = Some(body.clone());
-    (StatusCode::CREATED, Json(body)).into_response()
-}
-
-async fn read_lease(
-    State(f): State<FakeLeases>,
-    headers: HeaderMap,
-    Path(_): Path<(String, String)>,
-) -> Response {
-    if let Some(r) = f.check(&headers) {
-        return r;
-    }
-    match f.lease.lock().expect("lease").clone() {
-        Some(l) => Json(l).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
-}
-
-async fn update_lease(
-    State(f): State<FakeLeases>,
-    headers: HeaderMap,
-    Path(_): Path<(String, String)>,
-    Json(mut body): Json<Value>,
-) -> Response {
-    if let Some(r) = f.check(&headers) {
-        return r;
-    }
-    let mut lease = f.lease.lock().expect("lease");
-    let mut v = f.version.lock().expect("version");
-    if body
-        .pointer("/metadata/resourceVersion")
-        .and_then(Value::as_str)
-        != Some(&v.to_string())
-    {
-        return StatusCode::CONFLICT.into_response();
-    }
-    *v += 1;
-    body["metadata"]["resourceVersion"] = v.to_string().into();
-    *lease = Some(body.clone());
-    Json(body).into_response()
 }
 
 /// ntfy: records every published JSON body with its Authorization header.
@@ -823,15 +695,15 @@ fn tool_error(text: &str) -> Response {
 }
 
 /// A fix that `machine`'s host holds, of an alert of its own.
-pub async fn held_fix(client: &rocky_prism::PrismClient, id: &str, machine: &str, now: i64) {
+pub async fn held_fix(client: &prism_state::PrismClient, id: &str, machine: &str, now: i64) {
     unheld_fix(client, id, machine, now).await;
-    let table = rocky_prism::RequestTable::AlertActions;
+    let table = prism_state::RequestTable::AlertActions;
     let held = client.handoff_unclaimed(table, id, machine).await;
     held.expect("hand off");
 }
 
 /// A fix of an alert of its own about `machine`.
-pub async fn unheld_fix(client: &rocky_prism::PrismClient, id: &str, machine: &str, now: i64) {
+pub async fn unheld_fix(client: &prism_state::PrismClient, id: &str, machine: &str, now: i64) {
     let firing = json!({"status": "firing", "alerts": [{
         "labels": {"alertname": id, "severity": "critical", "machine": machine},
         "annotations": {"summary": "It fired"},
@@ -841,13 +713,13 @@ pub async fn unheld_fix(client: &rocky_prism::PrismClient, id: &str, machine: &s
     let firing = firing.to_string();
     let fired = client.record_alert_webhook(firing.as_bytes(), now).await;
     fired.expect("fire");
-    let open = client.list_alerts(rocky_prism::AlertFilter::Open).await;
+    let open = client.list_alerts(prism_state::AlertFilter::Open).await;
     let open = open.expect("alerts");
     let alert = open.iter().find(|a| a.name == id).expect("the alert");
-    let request = rocky_prism::AlertActionRequest {
+    let request = prism_state::AlertActionRequest {
         request_id: id.into(),
         alert: alert.key.clone(),
-        kind: rocky_prism::ACTION_FIX.into(),
+        kind: prism_state::ACTION_FIX.into(),
         instruction: String::new(),
         requested_by: "demo-pixel".into(),
     };

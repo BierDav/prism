@@ -3,9 +3,8 @@
 // (reconnects, catch-up, parsing) is shared/'s RelayStream; this keeps where
 // it resumes and the keys it has handled in the "prism-push" preferences, and
 // turns its messages into Android notifications. PushService keeps it
-// running. Push only notifies and wakes the app; the phone's replica
-// (PrismApi) is the source of truth and syncs on its own, and screens also
-// reload when it changes, so a lost message is repaired by the next sync.
+// running. A push hints that the client should refresh. A reconnect
+// refreshes the screens even if a notification was lost.
 
 package at.quickme.prism
 
@@ -34,10 +33,10 @@ import kotlinx.coroutines.launch
 
 @OptIn(FlowPreview::class)
 object PrismPush {
-    /** The replica's tables the screens show (rocky-prism's schema). */
+    /** Changes that should refresh the screens. */
     private val REFRESH_TABLES = listOf(
         "alerts", "alert_actions", "agents", "agent_activity", "questions", "machines", "projects",
-        "profiles", "profile_entries", "actions", "policy", "settings", "call_requests",
+        "settings", "call_requests",
         "subscriptions", "subscription_state", "subscription_events", "subscription_options", "subscription_actions", "running_threads",
         // Garden's Spaces and their threads.
         "spaces", "space_threads",
@@ -164,15 +163,12 @@ object PrismPush {
             }
         }
         scope.launch {
-            // What the push announced arrives by Rocky's sync, a moment later
-            // or before it: screens reload when the replica changes, too.
             // Every table changed in the window, not only the last change's.
             val changedTables = HashSet<String>()
             PrismApi.changes(REFRESH_TABLES).onEach { synchronized(changedTables) { changedTables += it } }.debounce(300).collect {
                 val tables = synchronized(changedTables) { changedTables.toSet().also { changedTables.clear() } }
                 changed()
                 if ("questions" in tables) syncQuestions(c)
-                if ("settings" in tables) Updater.checkSoon(c) // published settings, maybe this phone's
                 if ("call_requests" in tables) Calls.handleDialRequests(c)
                 if ("live_inbox" in tables) Waiter.onInbox(c)
                 if ("agents" in tables) {
@@ -184,14 +180,14 @@ object PrismPush {
         scope.launch {
             relay.messages.collect { m ->
                 // A message carries its text, and the screens catch up when the
-                // screen comes on (PrismApi), so it doesn't open the replica
+                // screen comes on (PrismApi), so it doesn't open the client
                 // (tens of pushes an hour while agents work).
                 if (seen.firstTime(m.key)) handle(c, m)
             }
         }
     }
 
-    /** The open questions from the replica, for their sticky notifications. */
+    /** The open questions from the hosts, for their sticky notifications. */
     private suspend fun syncQuestions(c: Context) {
         if (!PrismApi.enrolled(c)) return
         try {

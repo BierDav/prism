@@ -1,5 +1,5 @@
 //! Finished T3 threads for the phone (`thread.finished`), sent only while the
-//! owner is away from their Macs (rocky-prism's `presence.rs`).
+//! owner is away from their Macs (prism-state's `presence.rs`).
 //!
 //! Every scan lists the active threads on every T3 Prism reaches (the
 //! question scanner reads the same listing) and keeps a `thread_finishes`
@@ -9,7 +9,7 @@
 //! one among the last threads to end that the scans never saw running (a
 //! turn shorter than a scan). The leader reads the turn's end and final
 //! message from T3 and holds it; every tick then asks
-//! [`rocky_prism::finish_decision`] whether to send it now, keep holding it
+//! [`prism_state::finish_decision`] whether to send it now, keep holding it
 //! while the owner is at a Mac, or drop it because they used a Mac after it
 //! ended.
 //!
@@ -19,7 +19,7 @@
 
 use crate::push::Pusher;
 use crate::t3::T3Hub;
-use rocky_prism::{
+use prism_state::{
     FinishDecision, Notification, PROJECT_ICON_CHECK_SECS, PROJECT_ICON_MAX_BYTES, PrismClient,
     ProjectIconRow, RUNNING_THREAD_REFRESH_SECS, RunningThreadRow, T3ClientSessionRow,
     THREAD_ACTIVE, THREAD_CLEARED, THREAD_HELD, THREAD_SEEN, THREAD_SENT, THREAD_SKIPPED,
@@ -1068,7 +1068,7 @@ async fn prepare_again(
         ));
     }
     let now = (state.now_fn)();
-    let unavailable = |err: rocky_prism::PrismError| {
+    let unavailable = |err: prism_state::PrismError| {
         eprintln!("prism-worker: retrying thread {id}: storage failed: {err}");
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1374,14 +1374,14 @@ pub async fn deliver_thread_finishes(
 }
 
 /// Forgets threads that ended, or stopped changing, a week ago, and running
-/// threads nobody confirmed for [`rocky_prism::RUNNING_THREAD_STALE_SECS`].
+/// threads nobody confirmed for [`prism_state::RUNNING_THREAD_STALE_SECS`].
 pub async fn prune_thread_finishes(client: &PrismClient, now: i64) -> Result<(), String> {
     client
         .prune_thread_finishes(now - KEEP_SECS)
         .await
         .map_err(|e| e.to_string())?;
     client
-        .prune_running_threads(now - rocky_prism::RUNNING_THREAD_STALE_SECS)
+        .prune_running_threads(now - prism_state::RUNNING_THREAD_STALE_SECS)
         .await
         .map_err(|e| e.to_string())
 }
@@ -1391,7 +1391,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::testutil::{FakeNtfy, FakeT3, serve};
-    use rocky_prism::{AgentRow, PRESENCE_IDLE_SECS};
+    use prism_state::{AgentRow, PRESENCE_IDLE_SECS};
     use std::sync::Arc;
 
     const NOW: i64 = 1_800_000_000;
@@ -1763,7 +1763,7 @@ mod tests {
         r.scan(NOW + 30).await;
         assert_eq!(r.state("t1").await, THREAD_HELD);
 
-        let hb = NOW + rocky_prism::PRESENCE_HEARTBEAT_SECS;
+        let hb = NOW + prism_state::PRESENCE_HEARTBEAT_SECS;
         r.mac(true, NOW + 25, hb).await;
         r.tick(hb + 1).await;
         assert_eq!(r.state("t1").await, THREAD_SEEN);
@@ -1783,7 +1783,7 @@ mod tests {
         r.scan(NOW + 30).await;
         assert!(r.sent().is_empty());
         // The lid closed and the Mac slept before its last write synced.
-        r.tick(NOW + 30 + rocky_prism::PRESENCE_FRESH_SECS).await;
+        r.tick(NOW + 30 + prism_state::PRESENCE_FRESH_SECS).await;
         let sent = r.sent();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["title"], "Failed: Title t1 · demo-server");
@@ -2012,7 +2012,7 @@ mod tests {
             r.client.list_running_threads(NOW + 60).await.unwrap().len(),
             1
         );
-        let later = NOW + rocky_prism::RUNNING_THREAD_STALE_SECS + 1;
+        let later = NOW + prism_state::RUNNING_THREAD_STALE_SECS + 1;
         assert!(
             r.client
                 .list_running_threads(later)

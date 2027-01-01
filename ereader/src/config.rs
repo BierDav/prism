@@ -9,16 +9,9 @@ use std::net::SocketAddr;
 pub struct Config {
     /// This device's name (`demo-eb`): who requested an action.
     pub device: String,
-    /// The replica's directory.
+    /// The client's local state directory.
     pub directory: String,
-    /// The file holding the device's invitation (`prism-device-v1:...`),
-    /// read on every start, as the Mac's `rocky.provisioningFile`.
-    pub provisioning_file: String,
-    /// The contacts to dial: the workers' `wss://` routes and the dev hosts'
-    /// (`rocky_peers` in fleet).
-    #[serde(default)]
-    pub peers: Vec<String>,
-    /// The Prism hosts that run this device's T3 requests (origins, the
+    /// The Prism hosts that answer this device's requests (origins, the
     /// preferred one first), the file with its token there, and the PEM
     /// file their TLS is checked against (empty: the public certificates).
     #[serde(default)]
@@ -30,11 +23,10 @@ pub struct Config {
     /// Where the API listens; loopback only.
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
-    /// The workers' public URL: while it doesn't answer, an action answers
-    /// `202` at once instead of waiting for the leader (`ApiRequest`).
+    /// The Prism server's public URL (for host metrics).
     #[serde(default)]
     pub prism_url: String,
-    /// The T3 host agents start on by default; empty: the leader's.
+    /// The T3 host agents start on by default; empty: the host's default.
     #[serde(default)]
     pub cluster_machine: String,
 }
@@ -54,8 +46,8 @@ impl Config {
         if config.device.trim().is_empty() {
             return Err("device is empty".into());
         }
-        if config.directory.is_empty() || config.provisioning_file.is_empty() {
-            return Err("directory and provisioningFile are required".into());
+        if config.directory.is_empty() {
+            return Err("directory is required".into());
         }
         // Anyone who reaches the port acts as the owner: never off the device.
         if !config.listen.ip().is_loopback() {
@@ -75,21 +67,21 @@ mod tests {
     #[test]
     fn reads_fleets_config() {
         let config = Config::parse(
-            r#"{"device": "demo-eb", "directory": "/var/local/prism/rocky",
-                "provisioningFile": "/var/local/prism/provisioning",
-                "peers": ["wss://prism.example.org/rocky/0"],
+            r#"{"device": "demo-eb", "directory": "/var/local/prism/client",
+                "hosts": ["https://demo-mm.netbird.cloud:7414"],
+                "tokenFile": "/var/local/prism/token",
                 "prismUrl": "https://prism.example.org"}"#,
         )
         .unwrap();
         assert_eq!(config.device, "demo-eb");
         assert_eq!(config.listen.to_string(), "127.0.0.1:7413");
-        assert_eq!(config.peers.len(), 1);
+        assert_eq!(config.hosts.len(), 1);
     }
 
     #[test]
     fn refuses_a_listener_off_the_device() {
         let err = Config::parse(
-            r#"{"device": "demo-eb", "directory": "d", "provisioningFile": "p",
+            r#"{"device": "demo-eb", "directory": "d",
                 "listen": "0.0.0.0:7413"}"#,
         )
         .unwrap_err();
@@ -98,17 +90,8 @@ mod tests {
 
     #[test]
     fn refuses_unknown_fields_and_missing_ones() {
-        assert!(
-            Config::parse(
-                r#"{"device": "x", "directory": "d", "provisioningFile": "p", "port": 1}"#
-            )
-            .is_err()
-        );
-        assert!(
-            Config::parse(r#"{"device": "", "directory": "d", "provisioningFile": "p"}"#).is_err()
-        );
-        assert!(
-            Config::parse(r#"{"device": "x", "directory": "", "provisioningFile": "p"}"#).is_err()
-        );
+        assert!(Config::parse(r#"{"device": "x", "directory": "d", "port": 1}"#).is_err());
+        assert!(Config::parse(r#"{"device": "", "directory": "d"}"#).is_err());
+        assert!(Config::parse(r#"{"device": "x", "directory": ""}"#).is_err());
     }
 }

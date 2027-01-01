@@ -344,9 +344,9 @@ object Metrics {
             "phone_metrics_batterystats_fallback" to if (batterystatsMode == "-c") 1.0 else 0.0,
             "phone_metrics_shell_available" to if (Shell.available()) 1.0 else 0.0,
             "phone_prism_cpu_seconds_total" to selfCpuSeconds(),
-            "phone_prism_replica_open" to if (PrismApi.isOpen()) 1.0 else 0.0,
-            "phone_prism_replica_opens_total" to PrismApi.opens.toDouble(),
-            "phone_prism_replica_closes_total" to PrismApi.closes.toDouble(),
+            "phone_prism_client_open" to if (PrismApi.isOpen()) 1.0 else 0.0,
+            "phone_prism_client_opens_total" to PrismApi.opens.toDouble(),
+            "phone_prism_client_closes_total" to PrismApi.closes.toDouble(),
             "phone_metrics_collect_duration_seconds" to (SystemClock.elapsedRealtime() - collectStart) / 1000.0,
         )
         // The scans for its own wireless-debugging port, which once took most of its battery.

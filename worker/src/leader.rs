@@ -4,14 +4,11 @@
 //! as leadership ends.
 
 use crate::config::Config;
-use crate::health::Eligibility;
 use crate::launches::Prior;
-use crate::lease::{LeaseClient, LeaseConfig};
-use crate::mesh::{Election, Health, Timing};
 use crate::push::Pusher;
 use crate::t3::{LaunchError, Secrets, T3Hub};
 use chrono::Utc;
-use rocky_prism::{
+use prism_state::{
     ACTION_FIX, AlertActionOutcome, AlertActionView, Notification, PrismClient, PrismError,
     check_action, label_fingerprint, parse_time,
 };
@@ -66,13 +63,11 @@ pub(crate) enum Woke {
     Change,
 }
 
-/// A loop's next turn: every `every`, and at once when the replica's
-/// `tables` change (Rocky's observe; written here or synced). The phone's
-/// request reaches the leader or its host within moments instead of at the
-/// next two-second tick. Without a change stream (it failed, or the replica
-/// closed) it ticks only.
+/// A loop's next turn: every `every`, and at once when the local SQLite store's
+/// `tables` change (`PrismClient::observe`). Without a change stream (it failed,
+/// or the store closed) it ticks only.
 pub(crate) struct Wake {
-    events: Option<rocky_sdk::TableEvents>,
+    events: Option<prism_state::TableEvents>,
     ticker: tokio::time::Interval,
     last_change: Option<tokio::time::Instant>,
 }
@@ -403,9 +398,9 @@ impl LeaderWork {
 
     /// The T3 scans for every T3 no `prism host` scans itself. A host
     /// scans its own when its last answer to this replica's probes says so
-    /// ([`rocky_prism::PrismClient::host_scans`], from its `/health`, never
+    /// ([`prism_state::PrismClient::host_scans`], from its `/health`, never
     /// from the replica) and it isn't down (its probes failed for
-    /// [`rocky_prism::HOST_STALE_SECS`] and Rocky heard nothing from it in
+    /// [`prism_state::HOST_STALE_SECS`] and Rocky heard nothing from it in
     /// that time). A host rolled back to an older binary answers without
     /// them, so the leader scans its T3 again from its next probe.
     ///
@@ -421,8 +416,8 @@ impl LeaderWork {
         };
         hosts
             .iter()
-            .filter(|h| self.client.host_state(&h.machine, now) != rocky_prism::HostState::Down)
-            .filter(|h| self.client.host_scans(&h.machine, rocky_prism::SCAN_T3))
+            .filter(|h| self.client.host_state(&h.machine, now) != prism_state::HostState::Down)
+            .filter(|h| self.client.host_scans(&h.machine, prism_state::SCAN_T3))
             .flat_map(|h| std::iter::once(h.machine.clone()).chain(h.aliases.clone()))
             .collect()
     }
@@ -436,27 +431,16 @@ impl LeaderWork {
                 return;
             }
         };
-        let rocky = if hosts
-            .iter()
-            .any(|h| self.client.host_state(&h.machine, now) == rocky_prism::HostState::Down)
-        {
-            self.client.paced_rocky_view(now).await.ok()
-        } else {
-            None
+        let available = |h: &&prism_state::HostEntry| {
+            self.client.host_state(&h.machine, now) != prism_state::HostState::Down
         };
-        let available = |h: &&rocky_prism::HostEntry| {
-            self.client.host_state(&h.machine, now) != rocky_prism::HostState::Down
-                || rocky
-                    .as_ref()
-                    .is_none_or(|v| v.seen_since(&h.node, now - rocky_prism::HOST_STALE_SECS))
-        };
-        let names = |h: &rocky_prism::HostEntry| {
+        let names = |h: &prism_state::HostEntry| {
             std::iter::once(h.machine.clone()).chain(h.aliases.clone())
         };
         let owned: BTreeSet<String> = hosts
             .iter()
             .filter(available)
-            .filter(|h| self.client.host_scans(&h.machine, rocky_prism::SCAN_T3))
+            .filter(|h| self.client.host_scans(&h.machine, prism_state::SCAN_T3))
             .flat_map(names)
             .collect();
         let t3 = &self.t3;
@@ -542,9 +526,6 @@ impl LeaderWork {
     /// launch waits is tried again after a backoff, with no new claim.
     pub async fn run_requests(&self) -> Result<(), PrismError> {
         let now = (self.now)();
-        // Not before this leader has probed every host: the one before it
-        // may have handed an unclaimed fix to a host already.
-        let unjudged = self.client.hosts_unjudged().await?;
         let mut items = self
             .client
             .claimable_alert_actions(now - CLAIM_TIMEOUT_SECS)
@@ -553,14 +534,14 @@ impl LeaderWork {
         // `retries` paces them.
         for own in self.client.held_alert_actions(&self.worker).await? {
             let waits = self.retries.waiting(&crate::launches::retry_key(
-                rocky_prism::RequestTable::AlertActions,
+                prism_state::RequestTable::AlertActions,
                 &own.request_id,
             ));
             if !items.iter().any(|r| r.request_id == own.request_id)
                 && (waits
                     || self
                         .client
-                        .launch_record(rocky_prism::RequestTable::AlertActions, &own.request_id)
+                        .launch_record(prism_state::RequestTable::AlertActions, &own.request_id)
                         .await?
                         .is_some())
             {
@@ -568,54 +549,26 @@ impl LeaderWork {
             }
         }
         for req in items {
-            if unjudged && req.claimed_by.is_none() {
-                continue;
-            }
             let key = crate::launches::retry_key(
-                rocky_prism::RequestTable::AlertActions,
+                prism_state::RequestTable::AlertActions,
                 &req.request_id,
             );
             if !self.retries.due(&key, now) {
                 continue;
             }
-            // A request can replicate before its alert does: wait for it.
+            // Keep imported requests pending until their alert is available.
             let Some(row) = self.client.alert_by_key(&req.alert).await? else {
                 continue;
             };
             let record = self
                 .client
-                .launch_record(rocky_prism::RequestTable::AlertActions, &req.request_id)
+                .launch_record(prism_state::RequestTable::AlertActions, &req.request_id)
                 .await?;
             if record
                 .as_ref()
-                .is_some_and(|r| r.state == rocky_prism::LaunchState::Uncertain)
+                .is_some_and(|r| r.state == prism_state::LaunchState::Uncertain)
             {
                 continue;
-            }
-            if req.claimed_by.is_none() {
-                let host = match &record {
-                    None => self.client.alert_action_host(&row, now).await?,
-                    // Back to the host that started it, if it runs fixes
-                    // again; else the leader looks for it itself.
-                    Some(r) => match r.runner.strip_prefix(rocky_prism::HOST_CLAIM_PREFIX) {
-                        Some(machine) => self
-                            .client
-                            .host_for_target(machine)
-                            .await?
-                            .filter(|h| self.client.host_runs_fixes(h, now)),
-                        None => None,
-                    },
-                };
-                if let Some(host) = host {
-                    self.client
-                        .handoff_unclaimed(
-                            rocky_prism::RequestTable::AlertActions,
-                            &req.request_id,
-                            &host.machine,
-                        )
-                        .await?;
-                    continue;
-                }
             }
             let now = (self.now)();
             // An older app's stale claim: the owner decides, recorded before
@@ -623,7 +576,7 @@ impl LeaderWork {
             if record.is_none()
                 && let Some(device) = crate::launches::device_claim(req.claimed_by.as_deref())
             {
-                let held = rocky_prism::LaunchRecord {
+                let held = prism_state::LaunchRecord {
                     table: "alert_actions".into(),
                     request_id: req.request_id.clone(),
                     runner: self.worker.clone(),
@@ -631,7 +584,7 @@ impl LeaderWork {
                     started_at: now,
                     attempt: 1,
                     key: crate::t3::fix_key(&req.instruction, &req.requested_by, &req.request_id),
-                    ..rocky_prism::LaunchRecord::default()
+                    ..prism_state::LaunchRecord::default()
                 };
                 let why = crate::launches::hold_for_owner(&self.client, &held, device, now).await;
                 eprintln!("prism-worker: fix {} waits: {why}", req.request_id);
@@ -760,43 +713,6 @@ impl LeaderWork {
         resp.json().await.map_err(|e| e.to_string())
     }
 
-    /// Works while `leading` is true; stops at once when it turns false.
-    pub async fn run_while_leading(self, mut health: Health, idle: watch::Sender<bool>) {
-        loop {
-            if health.leading(true).await.is_err() {
-                return;
-            }
-            idle.send_replace(false);
-            tokio::select! {
-                _ = self.lead() => {}
-                _ = health.leading(false) => {}
-            }
-            idle.send_replace(true);
-        }
-    }
-
-    /// Works while the Kubernetes Lease `leading` channel is
-    /// `Some(generation)`; stops at once when it turns `None` or changes
-    /// generation.
-    async fn run_while_lease_leading(
-        self,
-        mut leading: watch::Receiver<Option<u64>>,
-        idle: watch::Sender<bool>,
-    ) {
-        loop {
-            if leading.wait_for(|l| l.is_some()).await.is_err() {
-                return;
-            }
-            let generation = *leading.borrow();
-            idle.send_replace(false);
-            tokio::select! {
-                _ = self.lead() => {}
-                _ = leading.wait_for(|l| *l != generation) => {}
-            }
-            idle.send_replace(true);
-        }
-    }
-
     async fn lead(&self) {
         // Bypass the 60 s anti-oscillation cooldown on a genuine leadership
         // acquisition so the new leader publishes its mark immediately.
@@ -853,7 +769,7 @@ pub(crate) async fn scan_threads(
     t3: &T3Hub,
     pusher: &Pusher,
     listing: &[crate::threads::SourceThreads],
-    sessions: &[rocky_prism::T3ClientSessionRow],
+    sessions: &[prism_state::T3ClientSessionRow],
     now: i64,
 ) {
     if let Err(err) =
@@ -908,7 +824,7 @@ pub async fn run_alert_action(
         Err(err) => return Ok(failed(storage_failure(err))),
     };
     let Some(_launching) =
-        client.launch_guard(rocky_prism::RequestTable::AlertActions, &req.request_id)
+        client.launch_guard(prism_state::RequestTable::AlertActions, &req.request_id)
     else {
         return Err("another runner of this process launches it".into());
     };
@@ -919,7 +835,7 @@ pub async fn run_alert_action(
     let prior = crate::launches::prior(
         client,
         t3,
-        rocky_prism::RequestTable::AlertActions,
+        prism_state::RequestTable::AlertActions,
         &req.request_id,
         clock(),
     )
@@ -929,7 +845,7 @@ pub async fn run_alert_action(
             return Ok(failed(err.to_string()));
         }
         if req.kind != ACTION_FIX {
-            return Ok(failed(rocky_prism::unknown_action(&req.kind)));
+            return Ok(failed(prism_state::unknown_action(&req.kind)));
         }
     }
     let launched = match prior {
@@ -941,18 +857,12 @@ pub async fn run_alert_action(
         // The owner said to launch again, or it never reached T3: the
         // recorded route and arguments, never resolved again.
         Prior::Again(record) if !record.args.is_null() => {
-            // Its hand-over didn't get through ([`crate::launches::hand_over`]).
-            if record.client == record.host && !t3.reaches(&record.client) {
-                client
-                    .hand_over(
-                        rocky_prism::RequestTable::AlertActions,
-                        &req.request_id,
-                        runner,
-                        &record.host,
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                return Err(format!("handed to {}", record.host));
+            // An accepted or ambiguous launch stays pinned to its recorded environment.
+            if !t3.reaches(&record.client) {
+                return Err(format!(
+                    "Waiting for the recorded T3 environment {}",
+                    record.client
+                ));
             }
             crate::launches::launch_again(client, t3, &record, runner, clock()).await
         }
@@ -991,15 +901,11 @@ pub async fn run_alert_action(
                             if let Some(there) =
                                 place_fix_attempt(client, t3, &row, req, &first, clock()).await
                             {
-                                if there.host != first.host
-                                    && runner != rocky_prism::host_claim(&there.host)
-                                {
-                                    let host = there.host.clone();
-                                    crate::launches::hand_over(client, there, runner, clock())
-                                        .await?;
-                                    return Err(format!("handed to {host}"));
+                                // The owner retains the request journal. Only select a
+                                // placement it can address through its own T3 sessions.
+                                if t3.reaches(&there.client) {
+                                    first = there;
                                 }
-                                first = there;
                             }
                             match crate::launches::device_claim(req.claimed_by.as_deref()) {
                                 Some(device) => Err(crate::launches::ask_before_launch(
@@ -1045,11 +951,11 @@ pub async fn run_alert_action(
 /// sent.
 async fn plan_fix_attempt(
     t3: &T3Hub,
-    row: &rocky_prism::AlertRow,
+    row: &prism_state::AlertRow,
     req: &AlertActionView,
     runner: &str,
     now: i64,
-) -> Result<rocky_prism::LaunchRecord, LaunchError> {
+) -> Result<prism_state::LaunchRecord, LaunchError> {
     let mut first = t3
         .plan_fix(row, &req.instruction, &req.requested_by, &req.request_id)
         .await?;
@@ -1066,11 +972,11 @@ async fn plan_fix_attempt(
 async fn place_fix_attempt(
     client: &PrismClient,
     t3: &T3Hub,
-    row: &rocky_prism::AlertRow,
+    row: &prism_state::AlertRow,
     req: &AlertActionView,
-    first: &rocky_prism::LaunchRecord,
+    first: &prism_state::LaunchRecord,
     now: i64,
-) -> Option<rocky_prism::LaunchRecord> {
+) -> Option<prism_state::LaunchRecord> {
     let machines = client.fix_anywhere_hosts(row, now).await.ok()?;
     if machines.is_empty() || !t3.reaches(&first.client) {
         return None;
@@ -1086,7 +992,7 @@ async fn place_fix_attempt(
         )
         .await;
     match placed {
-        Ok(there) => there.map(|there| rocky_prism::LaunchRecord {
+        Ok(there) => there.map(|there| prism_state::LaunchRecord {
             table: first.table.clone(),
             request_id: first.request_id.clone(),
             runner: first.runner.clone(),
@@ -1112,7 +1018,7 @@ async fn fix_launched(
     pusher: &Pusher,
     clock: &Clock,
     req: &AlertActionView,
-    row: &rocky_prism::AlertRow,
+    row: &prism_state::AlertRow,
     launch: crate::t3::Launch,
     title: String,
     target: &crate::t3::Target,
@@ -1126,7 +1032,7 @@ async fn fix_launched(
         .is_none()
     {
         let _ = client
-            .save_agent(&rocky_prism::AgentRow {
+            .save_agent(&prism_state::AgentRow {
                 thread_id: launch.thread_id.clone(),
                 kind: if req.instruction.trim().is_empty() {
                     "investigate".into()
@@ -1182,177 +1088,24 @@ fn storage_failure(err: PrismError) -> String {
     "The worker could not run this request. Try again.".into()
 }
 
-/// The running election, leader duties and this node's replica probe.
+/// Running background jobs on the configured job owner host.
 pub struct Leader {
     stop: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    pub eligible: watch::Receiver<Eligibility>,
-    pub health: Health,
 }
 
 impl Leader {
-    /// Starts campaigning for the Kubernetes Lease (or leads at once outside
-    /// a cluster) when `mesh_leader` is false.
-    pub fn start_lease(work: LeaderWork, lease: Option<LeaseConfig>) -> Result<Self, String> {
-        let (stop, stop_rx) = watch::channel(false);
-        let mut tasks = Vec::new();
-        let (eligible_tx, eligible) = watch::channel(Eligibility::Unknown);
-        let probed = Arc::clone(&work.client);
-        let (candidate, health) = Health::new();
-        tasks.push(tokio::spawn(crate::health::watch_replica(
-            move || {
-                let client = Arc::clone(&probed);
-                async move { client.leader_ready().await }
-            },
-            eligible_tx,
-            crate::health::PROBE_EVERY,
-            stop_rx.clone(),
-        )));
-        let (idle_tx, mut idle_rx) = watch::channel(true);
-        let leading_rx = match lease {
-            Some(cfg) => {
-                let client = LeaseClient::new(cfg)?;
-                let (leading_tx, leading_rx) = watch::channel(None);
-                tasks.push(tokio::spawn(crate::lease::campaign_with_mesh_switch(
-                    client,
-                    Some(Arc::clone(&work.client)),
-                    Some(idle_rx),
-                    leading_tx,
-                    eligible.clone(),
-                    stop_rx.clone(),
-                )));
-                leading_rx
-            }
-            None => {
-                eprintln!("prism-worker: not in a cluster; leading without a lease");
-                let (leading_tx, leading_rx) = watch::channel(None);
-                let mut stop_rx = stop_rx.clone();
-                let prism = Arc::clone(&work.client);
-                let identity = work.worker.clone();
-                tasks.push(tokio::spawn(async move {
-                    let mut ticker = tokio::time::interval(Duration::from_secs(5));
-                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                    loop {
-                        tokio::select! {
-                            _ = async { let _ = stop_rx.wait_for(|s| *s).await; } => {
-                                leading_tx.send_replace(None);
-                                break;
-                            }
-                            _ = ticker.tick() => {
-                                match prism.mesh_leader_state().await {
-                                    Ok(state) if state.leader == rocky_prism::MESH_LEADER_LEASE => {
-                                        // Outside a cluster there is no Lease: generation 1.
-                                        let want = state.epoch_acked().then_some(1);
-                                        if *leading_tx.borrow() != want {
-                                            leading_tx.send_replace(want);
-                                        }
-                                    }
-                                    Ok(state) => {
-                                        if leading_tx.borrow().is_some() {
-                                            leading_tx.send_replace(None);
-                                        }
-                                        // Only a handoff away from the Lease is ours to ack.
-                                        if !state.should_ack(rocky_prism::MESH_LEADER_LEASE) {
-                                            continue;
-                                        }
-                                        tokio::select! {
-                                            _ = idle_rx.wait_for(|&is_idle| is_idle) => {}
-                                            _ = stop_rx.wait_for(|s| *s) => {
-                                                leading_tx.send_replace(None);
-                                                break;
-                                            }
-                                        }
-                                        if let Err(err) = prism
-                                            .ack_mesh_idle(
-                                                state.epoch,
-                                                &identity,
-                                                Utc::now().timestamp(),
-                                            )
-                                            .await
-                                        {
-                                            eprintln!(
-                                                "prism-worker: could not write mesh.idle ack for epoch {}: {err}",
-                                                state.epoch
-                                            );
-                                        }
-                                    }
-                                    Err(_) => {
-                                        if leading_tx.borrow().is_some() {
-                                            leading_tx.send_replace(None);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }));
-                leading_rx
-            }
-        };
-        let mut health_leading = leading_rx.clone();
-        let mut health_stop = stop_rx.clone();
-        tasks.push(tokio::spawn(async move {
-            loop {
-                let is_leading = health_leading.borrow_and_update().is_some();
-                candidate.send_replace(crate::mesh::Candidacy::from_leading(is_leading));
-                tokio::select! {
-                    biased;
-                    _ = async { let _ = health_stop.wait_for(|s| *s).await; } => break,
-                    changed = health_leading.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            candidate.send_replace(crate::mesh::Candidacy::default());
-        }));
-        tasks.push(tokio::spawn(
-            work.run_while_lease_leading(leading_rx, idle_tx),
-        ));
-        Ok(Self {
-            stop,
-            tasks,
-            eligible,
-            health,
-        })
-    }
-
     pub fn start(work: LeaderWork) -> Self {
-        Self::start_probing(work, crate::health::PROBE_EVERY, Timing::default())
-    }
-
-    pub(crate) fn start_probing(work: LeaderWork, probe_every: Duration, timing: Timing) -> Self {
-        let (stop, stop_rx) = watch::channel(false);
-        let (eligible_tx, eligible) = watch::channel(Eligibility::Unknown);
-        let (idle_tx, idle_rx) = watch::channel(true);
-        let probed = Arc::clone(&work.client);
-        let (candidate, health) = Health::new();
-        let election = Election {
-            client: Arc::clone(&work.client),
-            own: work.worker.clone(),
-            timing,
-        };
-        let mut tasks = vec![
-            tokio::spawn(crate::health::watch_replica(
-                move || {
-                    let client = Arc::clone(&probed);
-                    async move { client.leader_ready().await }
-                },
-                eligible_tx,
-                probe_every,
-                stop_rx.clone(),
-            )),
-            tokio::spawn(election.run(candidate, eligible.clone(), idle_rx, stop_rx.clone())),
-        ];
-        tasks.push(tokio::spawn(
-            work.run_while_leading(health.clone(), idle_tx),
-        ));
+        let (stop, mut stop_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                _ = work.lead() => {}
+                _ = async { let _ = stop_rx.wait_for(|s| *s).await; } => {}
+            }
+        });
         Self {
             stop,
-            tasks,
-            eligible,
-            health,
+            tasks: vec![task],
         }
     }
 
@@ -1369,7 +1122,7 @@ mod tests {
     use super::*;
     use crate::t3::launch_key;
     use crate::testutil::{FakeNtfy, FakeT3, serve};
-    use rocky_prism::{AlertActionRequest, AlertFilter, sha256_hex};
+    use prism_state::{AlertActionRequest, AlertFilter, sha256_hex};
     use serde_json::{Value, json};
     use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -1469,7 +1222,7 @@ mod tests {
         async fn request(&self, id: &str, kind: &str, instruction: &str) {
             let alerts = self.client.list_alerts(AlertFilter::All).await;
             let alerts = alerts.expect("list");
-            let own = |a: &&rocky_prism::AlertView| a.check == crate::host::REQUESTS_CHECK;
+            let own = |a: &&prism_state::AlertView| a.check == crate::host::REQUESTS_CHECK;
             let key = alerts.iter().find(|a| !own(a)).expect("one").key.clone();
             self.client
                 .request_alert_action(
@@ -1555,8 +1308,8 @@ mod tests {
             fix.expect("the fix")
         }
 
-        async fn launch(&self, id: &str) -> rocky_prism::LaunchRecord {
-            let table = rocky_prism::RequestTable::AlertActions;
+        async fn launch(&self, id: &str) -> prism_state::LaunchRecord {
+            let table = prism_state::RequestTable::AlertActions;
             let record = self.client.launch_record(table, id).await.expect("read");
             record.expect("its record")
         }
@@ -1584,7 +1337,7 @@ mod tests {
     /// their no ends the fix. Waiting writes nothing.
     #[tokio::test]
     async fn a_launch_that_never_reported_back_is_found_or_left_to_the_owner() {
-        use rocky_prism::LaunchState;
+        use prism_state::LaunchState;
         let rig = rig().await;
         rig.fire("NodeNotReady").await;
         rig.restarted(0).await;
@@ -1656,7 +1409,7 @@ mod tests {
     /// outcome, never "unsent".
     #[tokio::test]
     async fn a_launch_answered_408_is_never_sent_again_unasked() {
-        use rocky_prism::LaunchState;
+        use prism_state::LaunchState;
         let rig = rig().await;
         rig.fire("NodeNotReady").await;
         rig.restarted(0).await;
@@ -1706,7 +1459,7 @@ mod tests {
     /// pending, and a thread T3 fails to read is no thread "not found".
     #[tokio::test]
     async fn only_a_refusal_ends_a_fix_and_other_t3_failures_are_retried() {
-        use rocky_prism::LaunchState;
+        use prism_state::LaunchState;
         let rig = rig().await;
         rig.fire("NodeNotReady").await;
         rig.restarted(0).await;
@@ -1803,11 +1556,11 @@ mod tests {
         assert_eq!(rig.t3.launch_calls(), 0, "nothing launched unasked");
         let record = rig
             .client
-            .launch_record(rocky_prism::RequestTable::AlertActions, "r1")
+            .launch_record(prism_state::RequestTable::AlertActions, "r1")
             .await
             .expect("read")
             .expect("record");
-        assert_eq!(record.state, rocky_prism::LaunchState::Uncertain);
+        assert_eq!(record.state, prism_state::LaunchState::Uncertain);
         let questions = rig.client.list_open_questions().await.expect("questions");
         assert_eq!(questions.len(), 1);
         assert_eq!(
@@ -1838,12 +1591,12 @@ mod tests {
         assert!(!done.thread_id.is_empty());
         let record = rig
             .client
-            .launch_record(rocky_prism::RequestTable::AlertActions, "r1")
+            .launch_record(prism_state::RequestTable::AlertActions, "r1")
             .await
             .expect("read")
             .expect("record");
         assert_eq!(record.attempt, 2);
-        assert_eq!(record.state, rocky_prism::LaunchState::Launched);
+        assert_eq!(record.state, prism_state::LaunchState::Launched);
         rig.clock.fetch_add(600, Ordering::SeqCst);
         work.tick().await.expect("tick");
         assert_eq!(rig.t3.launch_calls(), 1);
@@ -2034,7 +1787,7 @@ mod tests {
         let rig = rig().await;
         let work = rig.work("prism-worker-0");
         rig.client
-            .put_android_release(&rocky_prism::AndroidReleaseRow {
+            .put_android_release(&prism_state::AndroidReleaseRow {
                 package: "at.quickme.prism".into(),
                 version_code: 42,
                 version_name: "1.4.2".into(),
@@ -2061,107 +1814,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_to_host_fenced_handoff() {
-        let rig = rig().await;
-        let host_a = "demo-server";
-        let host_b = "demo-mb";
-        // Register both hosts on the local Rocky node (same rig client in test).
-        let node = rig.client.node().await.expect("node");
-        for name in [host_a, host_b] {
-            let entry = rocky_prism::HostEntry {
-                machine: name.into(),
-                contact: format!("rocky://peer/{name}"),
-                node: node.clone(),
-                registered_at: NOW,
-                ..Default::default()
-            };
-            rig.client
-                .set_setting(
-                    &format!("{}{name}", rocky_prism::HOST_SETTING_PREFIX),
-                    &serde_json::to_string(&entry).expect("json"),
-                    NOW,
-                )
-                .await
-                .expect("register host");
-        }
-        rig.client
-            .set_mesh_leader(host_a, true, NOW)
-            .await
-            .expect("set initial mesh leader");
-        let start = |name| {
-            Leader::start_probing(
-                rig.work(name),
-                Duration::from_millis(75),
-                Timing {
-                    every: Duration::from_millis(50),
-                },
-            )
-        };
-        let leader_a = start(host_a);
-        let leader_b = start(host_b);
-        async fn leads(leader: &Leader, want: bool) {
-            tokio::time::timeout(Duration::from_secs(5), leader.health.clone().leading(want))
-                .await
-                .expect("leader state")
-                .expect("election running");
-        }
-        async fn marked(client: &PrismClient, want: &str) {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if client
-                        .leader_mark()
-                        .await
-                        .unwrap()
-                        .is_some_and(|mark| mark.worker == want)
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await
-            .expect("leader mark");
-        }
-        leads(&leader_a, true).await;
-        marked(&rig.client, host_a).await;
-        assert!(!leader_b.health.answer(String::new()).leading);
-        // Graceful handoff host A -> host B: host A stops and acks, then host B starts.
-        rig.client
-            .set_mesh_leader(host_b, false, NOW + 10)
-            .await
-            .expect("switch to host B");
-        leads(&leader_a, false).await;
-        leads(&leader_b, true).await;
-        marked(&rig.client, host_b).await;
-
-        leader_a.shutdown().await;
-        leader_b.shutdown().await;
-    }
-
-    #[tokio::test]
     async fn an_unreachable_t3_does_not_hold_up_alert_pushes() {
         let rig = rig().await;
         let now = Utc::now().timestamp();
         rig.clock.store(now, Ordering::SeqCst);
-        let entry = rocky_prism::HostEntry {
+        let entry = prism_state::HostEntry {
             machine: "local".into(),
-            contact: "rocky://peer/local".into(),
+            contact: String::new(),
             node: rig.client.node().await.expect("node"),
             registered_at: now,
             ..Default::default()
         };
         rig.client
             .set_setting(
-                &format!("{}local", rocky_prism::HOST_SETTING_PREFIX),
+                &format!("{}local", prism_state::HOST_SETTING_PREFIX),
                 &serde_json::to_string(&entry).expect("json"),
                 now,
             )
             .await
             .expect("register local host");
-        rig.client
-            .set_mesh_leader("local", true, now)
-            .await
-            .expect("mesh leader set");
         rig.t3.stalled.store(true, Ordering::SeqCst);
         let work = rig.work("local");
         let leader = Leader::start(work);
@@ -2237,9 +1908,9 @@ mod tests {
     /// replica has no network, so no contact of its own: the entry as a
     /// host's registration leaves it.
     async fn set_host_health(rig: &Rig, machine: &str, health: &str) {
-        let entry = rocky_prism::HostEntry {
+        let entry = prism_state::HostEntry {
             machine: machine.into(),
-            contact: "rocky://peer/test".into(),
+            contact: String::new(),
             health: health.into(),
             runs_requests: true,
             registered_at: NOW,
@@ -2247,7 +1918,7 @@ mod tests {
         };
         rig.client
             .set_setting(
-                &format!("{}{machine}", rocky_prism::HOST_SETTING_PREFIX),
+                &format!("{}{machine}", prism_state::HOST_SETTING_PREFIX),
                 &serde_json::to_string(&entry).expect("json"),
                 NOW,
             )
@@ -2290,7 +1961,7 @@ mod tests {
             rig.fire("NodeNotReady").await;
         }
         rig.request(id, "fix", "").await;
-        let table = rocky_prism::RequestTable::AlertActions;
+        let table = prism_state::RequestTable::AlertActions;
         let held = rig.client.handoff_unclaimed(table, id, "demo-server");
         held.await.expect("hand off");
     }
@@ -2298,7 +1969,7 @@ mod tests {
     #[tokio::test]
     async fn a_missing_netbird_route_counts_as_down_only_with_a_working_netbird_route() {
         use crate::host::{Reach, note_round};
-        use rocky_prism::{HOST_STALE_SECS, HostState, Probe};
+        use prism_state::{HOST_STALE_SECS, HostState, Probe};
         let rig = rig().await;
         let work = rig.work("prism-worker-0");
         let _health = register_host(&rig).await;
@@ -2430,7 +2101,7 @@ mod tests {
         // that push no longer holds.
         host.client
             .queue_push(
-                &rocky_prism::Notification {
+                &prism_state::Notification {
                     kind: "approval.pending".into(),
                     key: "approval.pending:old".into(),
                     time: NOW + 60,
@@ -2492,7 +2163,7 @@ mod tests {
         );
 
         // Ten minutes on, the host is alive but hasn't run it: a warning.
-        at(rocky_prism::HOST_WAIT_ALERT_SECS);
+        at(prism_state::HOST_WAIT_ALERT_SECS);
         assert_eq!(probe_hosts(&rig).await, 1);
         work.tick().await.expect("tick");
         let alerts = open().await;
@@ -2502,14 +2173,14 @@ mod tests {
 
         // The alert's text doesn't count minutes, so the next tick writes
         // nothing new.
-        let text = |alerts: Vec<rocky_prism::AlertView>| {
+        let text = |alerts: Vec<prism_state::AlertView>| {
             alerts
                 .into_iter()
                 .map(|a| (a.key, a.summary, a.updated_at))
                 .collect::<Vec<_>>()
         };
         let settled = text(open().await);
-        at(rocky_prism::HOST_WAIT_ALERT_SECS + 60);
+        at(prism_state::HOST_WAIT_ALERT_SECS + 60);
         work.tick().await.expect("tick");
         assert_eq!(text(open().await), settled);
 
@@ -2517,7 +2188,7 @@ mod tests {
         // leader takes the request back and runs it through its own config,
         // and the check ends by itself.
         health.set(false);
-        let stopped = rocky_prism::HOST_WAIT_ALERT_SECS + 90;
+        let stopped = prism_state::HOST_WAIT_ALERT_SECS + 90;
         at(stopped);
         assert_eq!(probe_hosts(&rig).await, 0);
         work.tick().await.expect("tick");
@@ -2527,7 +2198,7 @@ mod tests {
             "not down yet"
         );
         // Down counts from the first failed probe after the last answer.
-        at(stopped + rocky_prism::HOST_STALE_SECS - 1);
+        at(stopped + prism_state::HOST_STALE_SECS - 1);
         probe_hosts(&rig).await;
         work.tick().await.expect("tick");
         assert_eq!(
@@ -2535,7 +2206,7 @@ mod tests {
             Some("host:demo-server"),
             "failing for less than HOST_STALE_SECS"
         );
-        at(stopped + rocky_prism::HOST_STALE_SECS);
+        at(stopped + prism_state::HOST_STALE_SECS);
         probe_hosts(&rig).await;
         work.tick().await.expect("tick");
         let w1 = rig.fix("w1").await;
@@ -2623,7 +2294,7 @@ mod tests {
             assert_eq!(probe_hosts(&rig).await, 1);
             work.tick().await.expect("tick");
             let state = rig.client.host_state("demo-server", NOW + secs);
-            assert_ne!(state, rocky_prism::HostState::Down, "at {secs}");
+            assert_ne!(state, prism_state::HostState::Down, "at {secs}");
             assert_eq!(
                 rig.fix("u1").await.claimed_by.as_deref(),
                 Some("host:demo-server"),
@@ -2644,7 +2315,7 @@ mod tests {
 
         // An outage affecting all peers cannot retire anything.
         other.set(false);
-        at(before + rocky_prism::HOST_STALE_SECS + 1);
+        at(before + prism_state::HOST_STALE_SECS + 1);
         assert_eq!(probe_hosts(&rig).await, 0);
         work.tick().await.expect("tick without a live host");
         assert_eq!(rig.client.hosts().await.expect("hosts").len(), 2);
@@ -2667,9 +2338,9 @@ mod tests {
         assert_eq!(
             rig.client.host_state(
                 "demo-server",
-                NOW + before + rocky_prism::HOST_STALE_SECS + 1
+                NOW + before + prism_state::HOST_STALE_SECS + 1
             ),
-            rocky_prism::HostState::Unknown
+            prism_state::HostState::Unknown
         );
         let hosts = rig.client.hosts().await.expect("hosts");
         assert_eq!(hosts.len(), 1);

@@ -8,8 +8,8 @@ import at.quickme.prism.mac.ferry.ferryDownloadsSelfTest
 import at.quickme.prism.mac.trackpad.gestureSelfTest
 import at.quickme.prism.mac.wifi.Hotspot
 import at.quickme.prism.mac.wifi.WiFiSelfTest
+import at.quickme.prism.shared.HostClient
 import at.quickme.prism.shared.ModelChoice
-import at.quickme.prism.shared.PrismReplica
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import platform.Foundation.NSFileManager
@@ -17,7 +17,7 @@ import platform.Foundation.NSTemporaryDirectory
 import platform.Foundation.NSUUID
 
 fun selfTest(): Boolean = listOf(
-    test("Rocky replica", ::replica),
+    test("Prism client", ::clientStore),
     Hotspot.selfTest(),
     WiFiSelfTest.run(),
     CallProtocol.selfTest(),
@@ -40,10 +40,10 @@ private fun test(part: String, run: suspend (directory: String) -> List<String>)
 }
 
 /** The Rust in the app: what a new database is told, it still knows. */
-private suspend fun replica(directory: String): List<String> {
-    val replica = PrismReplica.open(directory, dial = false, clusterMachine = "")
+private suspend fun clientStore(directory: String): List<String> {
+    val hostClient = HostClient.open(directory, clusterMachine = "")
     val model = ModelChoice("claudeAgent", "Claude", "self-test")
-    val saved = replica.client("self-test", waitSeconds = 0, prismUrl = "").setModel(model)
-    replica.close()
+    val saved = hostClient.client("self-test", waitSeconds = 0, prismUrl = "").setModel(model)
+    hostClient.close()
     return if (saved.model == model) emptyList() else listOf("${saved.model}")
 }

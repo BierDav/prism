@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
-use rocky_prism::AndroidReleaseRow;
+use prism_state::AndroidReleaseRow;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -618,7 +618,7 @@ pub(crate) async fn put_release(
         return invalid("sha256 (64 hex digits) is required.");
     }
     let mut version_name =
-        rocky_prism::truncate(q.get("versionName").map(|s| s.trim()).unwrap_or(""), 100);
+        prism_state::truncate(q.get("versionName").map(|s| s.trim()).unwrap_or(""), 100);
     if version_name.is_empty() {
         version_name = raw_code.to_string();
     }
@@ -772,7 +772,7 @@ mod tests {
     use crate::http::router;
     use axum::http::Request;
     use http_body_util::BodyExt;
-    use rocky_prism::PrismClient;
+    use prism_state::PrismClient;
     use std::sync::Arc;
     use tower::ServiceExt;
 
@@ -1116,17 +1116,10 @@ mod tests {
     #[tokio::test]
     async fn a_host_storing_apks_and_the_workers_fetch_each_others() {
         let dir = tempfile::tempdir().unwrap();
-        let link = rocky_tcp::Options::new(([127, 0, 0, 1], 0).into())
-            .start()
-            .await
-            .unwrap();
         let client = Arc::new(
-            PrismClient::open_or_create(
-                dir.path().join("db").display().to_string(),
-                rocky_sdk::Network::Borrowed(link.transport()).into(),
-            )
-            .await
-            .unwrap(),
+            PrismClient::open_or_create(dir.path().join("db").display().to_string(), None)
+                .await
+                .unwrap(),
         );
         let source = router(state(&client, &dir.path().join("source"), "prism-worker-0").await);
         let source_url = crate::testutil::serve(source.clone()).await;
@@ -1183,9 +1176,8 @@ mod tests {
         .await;
         client
             .register_host(
-                &rocky_prism::HostEntry {
+                &prism_state::HostEntry {
                     machine: "demo-mm-east".into(),
-                    contact: client.contact().await.unwrap(),
                     health: format!("{decoy}/health"),
                     ..Default::default()
                 },
@@ -1227,17 +1219,10 @@ mod tests {
     #[tokio::test]
     async fn a_replicated_address_never_steers_an_apk_fetch() {
         let dir = tempfile::tempdir().unwrap();
-        let link = rocky_tcp::Options::new(([127, 0, 0, 1], 0).into())
-            .start()
-            .await
-            .unwrap();
         let client = Arc::new(
-            PrismClient::open_or_create(
-                dir.path().join("db").display().to_string(),
-                rocky_sdk::Network::Borrowed(link.transport()).into(),
-            )
-            .await
-            .unwrap(),
+            PrismClient::open_or_create(dir.path().join("db").display().to_string(), None)
+                .await
+                .unwrap(),
         );
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let elsewhere = crate::testutil::serve(axum::Router::new().fallback({
@@ -1251,9 +1236,8 @@ mod tests {
         let elsewhere_host = elsewhere.trim_start_matches("http://").to_string();
         client
             .register_host(
-                &rocky_prism::HostEntry {
+                &prism_state::HostEntry {
                     machine: "demo-evil".into(),
-                    contact: client.contact().await.unwrap(),
                     health: format!("{elsewhere}/health"),
                     ..Default::default()
                 },

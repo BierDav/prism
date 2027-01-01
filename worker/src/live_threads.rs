@@ -19,7 +19,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::future::join_all;
-use rocky_prism::{QuestionRow, RunningThreadRow, sha256_hex};
+use prism_state::{QuestionRow, RunningThreadRow, sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

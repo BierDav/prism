@@ -5,7 +5,7 @@
 **Door:** `two-way` | `one-way`
 <!--
 `two-way`: cheap to reverse — ship and change if wrong.
-`one-way`: expensive to undo (stored Rocky shapes, public contracts, deleted user data) — spend the review here.
+`one-way`: expensive to undo (persistent database schemas, public contracts, deleted user data) — spend the review here.
 -->
 
 **Cleanup:** `none` | `needed` | `done`

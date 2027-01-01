@@ -68,7 +68,7 @@ fun MachinesTab(store: PrismStore, popout: PopoutState) {
     val metrics = store.hostMetrics
     val error = store.metricsError
     when {
-        metrics == null && ReplicaState(store.connection) -> Unit
+        metrics == null && ClientState(store.connection) -> Unit
         metrics == null && error != null -> EmptyState("No metrics", error, "exclamationmark.icloud", colors.orange)
         metrics == null -> EmptyState("Loading…")
         metrics.hosts.isEmpty() -> EmptyState("No metrics", "No machine has reported metrics in the last week.", "server.rack")

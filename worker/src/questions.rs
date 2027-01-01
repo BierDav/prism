@@ -4,7 +4,7 @@
 use crate::push::Pusher;
 use crate::t3::T3Hub;
 use crate::threads::SourceThreads;
-use rocky_prism::{Notification, PrismClient, QuestionRow};
+use prism_state::{Notification, PrismClient, QuestionRow};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;

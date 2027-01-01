@@ -1,17 +1,17 @@
 // Whether the owner is at this Mac, for the phone's notifications of finished
-// T3 threads: the worker leading the cluster tells the phone that a thread
-// finished only while the owner is at no Mac, and holds it while they are, until
-// this Mac either sees input (they were there after it finished: nothing to
-// send) or goes away without any (sent then). The rows and the decision are
-// rocky-prism's (presence.rs); this only watches the Mac.
+// T3 threads: the host tells the phone that a thread finished only while the
+// owner is at no Mac, and holds it while they are, until this Mac either sees
+// input (they were there after it finished: nothing to send) or goes away
+// without any (sent then). The rows and the decision are prism-state's
+// (presence.rs); this only watches the Mac.
 //
 // The owner is away while the Mac sleeps or is about to, its screen is locked or
 // another user's session is in front, its lid is closed (unless it runs in
 // clamshell mode, closed with an external display, where input decides), its
 // displays sleep, or there was no keyboard or mouse input for a minute. Every
-// change is written to the replica at once, and every 10 minutes while present,
-// so a Mac that slept before its last write synced counts as away once its row
-// is older than 15 minutes (PRESENCE_FRESH_SECS).
+// change is sent to the host at once, and every 10 minutes while present, so a
+// Mac that slept before its last update counts as away once its row is older
+// than 15 minutes (PRESENCE_FRESH_SECS).
 
 package at.quickme.prism.mac
 
@@ -119,7 +119,7 @@ class PresenceMonitor(private val report: suspend (isPresent: Boolean, reason: S
     }
 
     companion object {
-        /** rocky-prism's PRESENCE_IDLE_SECS and PRESENCE_HEARTBEAT_SECS. */
+        /** prism-state's PRESENCE_IDLE_SECS and PRESENCE_HEARTBEAT_SECS. */
         private const val IDLE_SECONDS = 60
         private const val HEARTBEAT_SECONDS = 600
 

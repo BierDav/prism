@@ -67,7 +67,7 @@ private fun objectTests() {
     check(failed.again(99) && !failed.again(100) && failed.copy(expiresAt = 0).again(100)) { "too late to do it again" }
     val expired = failed.copy(state = "expired")
     check(!expired.troubled && expired.copy(error = "Too late.").troubled && !expired.again(99)) { "only an approved one is missed" }
-    // GET /v1/threads (rocky-prism-ffi's api.rs).
+    // GET /v1/threads (prism-client's api.rs).
     val threads = json.decodeFromString(
         RunningThreadList.serializer(),
         """{"threads":[{"id":"t1","environmentId":"65bb","host":"demo-mb","projectId":"repo:x/prism","project":"prism",

@@ -233,14 +233,13 @@ fun segmentShape(index: Int, count: Int): Shape {
     )
 }
 
-/** Shown until the phone has its Rocky provisioning (PrismApi). */
+/** Shown until Fleet configures the hosts and device token. */
 @Composable
 internal fun EnrollCard() {
     EmptyState(
         PrismIcons.Fingerprint,
         "Not connected to Prism",
-        "This phone needs its replica of Prism's database: fleet's prism-phone-enroll sets rocky_provisioning " +
-            "(prism-worker provision with this phone's name) and rocky_peers over USB.",
+        "Use Fleet’s prism-phone-enroll to configure this phone’s hosts and device token.",
     )
 }
 

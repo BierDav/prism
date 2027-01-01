@@ -35,7 +35,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use rocky_prism::{
+use prism_state::{
     AGENT_STATUS_MIN_INTERVAL_SECS, Access, AgentStatusRow, MAX_SCRIPT_BYTES, MAX_STATE_BYTES,
     PrismError, StatusWrite, SubscriptionActionRow, SubscriptionRow, SubscriptionView,
     check_options, check_subscription, retry_unavailable, sha256_hex,
@@ -217,7 +217,11 @@ pub(crate) async fn handle_post(
     else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(jsonrpc_error(err_id(), -32600, "Invalid Request: missing method")),
+            Json(jsonrpc_error(
+                err_id(),
+                -32600,
+                "Invalid Request: missing method",
+            )),
         )
             .into_response();
     };
@@ -329,9 +333,7 @@ fn validate_mcp_headers(headers: &HeaderMap, method: &str, params: &Value) -> Re
         }
         let body_name = params.get("name").and_then(Value::as_str);
         if hdr_name.is_empty() || body_name != Some(hdr_name) {
-            return Err(
-                "Mcp-Name header does not match tools/call params.name".to_string(),
-            );
+            return Err("Mcp-Name header does not match tools/call params.name".to_string());
         }
     }
     Ok(())
@@ -833,8 +835,7 @@ fn opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str
 }
 
 fn req_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
-    opt_str(args, key)?
-        .ok_or_else(|| format!("missing required argument \"{key}\""))
+    opt_str(args, key)?.ok_or_else(|| format!("missing required argument \"{key}\""))
 }
 
 fn opt_i64(args: &Map<String, Value>, key: &str) -> Result<Option<i64>, String> {
@@ -1005,7 +1006,7 @@ async fn dry_run(state: &AppState, dry: DryRun, fixtures: Option<&Value>) -> Res
     use crate::subscriptions::{WorkerHost, actions, run_script, runtime};
     let text = |e: PrismError| e.to_string();
     let mut existing = std::collections::BTreeMap::new();
-    let mut options = rocky_prism::SubscriptionOptions::default();
+    let mut options = prism_state::SubscriptionOptions::default();
     let mut state_json = dry.state_json;
     let mut timezone = dry.timezone;
     if let Some(sub) = &dry.saved {
@@ -1359,7 +1360,9 @@ async fn tool_status_clear(
 
 async fn tool_report(state: &AppState, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
     let Some(machine) = caller.dev_host() else {
-        return ToolResult::err("report is only available to the dev host running the watched thread.");
+        return ToolResult::err(
+            "report is only available to the dev host running the watched thread.",
+        );
     };
     const ALLOWED: [&str; 5] = ["watchId", "threadId", "kind", "summary", "idempotencyKey"];
     // A sender can't set how loud a report is or who may act on it.
@@ -1381,7 +1384,13 @@ async fn tool_report(state: &AppState, caller: &Caller, args: &Map<String, Value
     let (status, body) = crate::live_watch::report(
         state,
         machine,
-        crate::live_watch::ReportArgs { watch_id, thread_id, kind, summary, idempotency_key },
+        crate::live_watch::ReportArgs {
+            watch_id,
+            thread_id,
+            kind,
+            summary,
+            idempotency_key,
+        },
     )
     .await;
     if status.is_success() {
@@ -1516,7 +1525,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
-    use rocky_prism::PrismClient;
+    use prism_state::PrismClient;
     use std::sync::Arc;
     use std::sync::atomic::AtomicI64;
     use tower::ServiceExt;
@@ -1696,7 +1705,10 @@ mod tests {
             &h,
             Some(&phone),
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
-            &[("MCP-Protocol-Version", "2026-07-28"), ("Mcp-Method", "tools/list")],
+            &[
+                ("MCP-Protocol-Version", "2026-07-28"),
+                ("Mcp-Method", "tools/list"),
+            ],
         )
         .await;
         assert_eq!(s, StatusCode::OK);
@@ -1724,7 +1736,7 @@ mod tests {
 
         // Register a thread owned by demo-mm.
         h.client
-            .save_agent(&rocky_prism::AgentRow {
+            .save_agent(&prism_state::AgentRow {
                 thread_id: "thread-mcp".into(),
                 kind: "do".into(),
                 title: "MCP work".into(),
@@ -2066,7 +2078,7 @@ mod tests {
         assert!(tool(&host, "subscriptions_save", bad).await.0);
 
         // Neither a dev host nor the phone's assistant has a tool that
-        // approves or allows: that takes the owner's tap (rocky-prism-ffi).
+        // approves or allows: that takes the owner's tap (prism-client).
         for token in [&host, &phone] {
             let list = json!({"jsonrpc": "2.0", "id": 61, "method": "tools/list", "params": {}});
             let (_, tools) = post_mcp(&h, Some(token), list, &[]).await;
@@ -2146,7 +2158,10 @@ mod tests {
             &h,
             Some(&dev),
             json!({"jsonrpc": "2.0", "id": "req-1", "method": "ping", "params": {}}),
-            &[("MCP-Protocol-Version", "2026-07-28"), ("Mcp-Method", "ping")],
+            &[
+                ("MCP-Protocol-Version", "2026-07-28"),
+                ("Mcp-Method", "ping"),
+            ],
         )
         .await;
         assert_eq!(st, StatusCode::OK);

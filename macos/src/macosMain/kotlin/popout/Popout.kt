@@ -176,8 +176,8 @@ private fun subtitle(host: String, store: PrismStore): String {
 @Composable
 private fun ServerStatus(store: PrismStore) {
     val (tint, text) = when (val connection = store.connection) {
-        Connection.NotConfigured -> colors.secondary to "No Rocky provisioning configured"
-        Connection.Connecting -> colors.yellow to "Opening Prism's replica…"
+        Connection.NotConfigured -> colors.secondary to "No Prism hosts configured"
+        Connection.Connecting -> colors.yellow to "Connecting to Prism…"
         is Connection.Failed -> colors.orange to "Prism: ${connection.problem}"
         Connection.Connected -> when (store.serverHealth) {
             ServerHealth.REACHABLE -> colors.green to "Connected to a Prism host"

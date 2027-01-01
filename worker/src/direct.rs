@@ -4,7 +4,7 @@
 //! The devices (the phone and the Macs) never run a request themselves
 //! (P10 step 6, round 3): they only route it. A request for a machine
 //! running a live `prism host` is written pre-claimed `host:<machine>`
-//! (`rocky_prism::hosts`, after a probe of that host when the device has no
+//! (`prism_state::hosts`, after a probe of that host when the device has no
 //! answer from it yet); anything else is written unclaimed for the leader.
 //! A `device:<name>` claim an older app wrote is released to the leader
 //! once it is a claim timeout old.
@@ -18,7 +18,7 @@
 //! the phone use them for T3's own UI, not to run Prism's requests.
 
 use crate::config::Config;
-use rocky_prism::{PrismClient, PrismError};
+use prism_state::{PrismClient, PrismError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

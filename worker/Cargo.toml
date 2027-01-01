@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+ring = "0.17"
 axum = { version = "0.8", features = ["ws"] }
 chrono.workspace = true
 data-encoding = "2"
@@ -20,11 +21,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
-rocky-prism = { path = "../rocky-prism", features = ["history-limit"] }
-rocky-sdk.workspace = true
-rocky-tcp.workspace = true
-# Reads Rocky's retained-history counter (`secure_retained`) read-only
-# (the version Rocky's own SQLite pulls in).
+prism-state = { path = "../prism-state" }
 rusqlite = { version = "=0.43.0", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
@@ -32,12 +29,10 @@ sha2 = "0.10"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "fs", "process"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
-# Rocky's `tracing` events, only with `RUST_LOG` set (main.rs `init_tracing`).
-tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
 toml = "0.5"
 url = "2"
 # Subscriptions (src/subscriptions/): the owner's scripts, run by the leader
-# in QuickJS. Not in the apps' build (rocky-prism-ffi takes no default
+# in QuickJS. Not in the apps' build (prism-client takes no default
 # features).
 rquickjs = { version = "0.15", optional = true }
 chrono-tz = { workspace = true, optional = true }
@@ -50,8 +45,6 @@ sentry = ["dep:sentry"]
 scripts = ["dep:rquickjs", "dep:chrono-tz"]
 
 [dev-dependencies]
-rocky-prism = { path = "../rocky-prism", features = ["test-support"] }
-rocky-core = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.44" }
 axum = { version = "0.8", features = ["ws"] }
 http-body-util = "0.1"
 tempfile = "3"

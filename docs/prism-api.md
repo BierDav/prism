@@ -5,29 +5,26 @@ document is the contract between the apps and **Prism's data**: the paths,
 the JSON and the errors the apps' shared client (`shared/`'s `PrismClient`)
 speaks.
 
-Since phase 6 of the move to Rocky there is no server behind it. Every
-device holds a full replica of Prism's Rocky database (`rocky-prism`,
-docs/worker.md), and `rocky-prism-ffi`'s `Replica.call` answers each request
-of this contract on the device, from that replica
-(`rocky-prism-ffi/src/api.rs`):
+Prism hosts are independent daemons with local SQLite state (`prism-state`,
+docs/worker.md). `prism-client`'s `Client.call` (`prism-client/src/api.rs`)
+serves this contract for the apps over authenticated HTTP:
 
-- **Reads** (`GET`) come from the replica's tables, which the worker leading
-  the cluster keeps current: alerts from Alertmanager and `prism run`, the
-  agents it started and their latest steps, the questions waiting
-  in every T3 it reaches, machines, metrics, projects.
-- **T3 requests** (starting a thread, messages, stops, answers) go to a
-  Prism host over HTTP, and so do the reads of what T3 runs now. Rocky keeps
-  what came of them. See [Direct requests](#direct-requests) and
+- **Reads** (`GET`) and **owner actions** (`POST` alert fixes, subscriptions,
+  presence, calls, model settings) are sent to a configured Prism host via
+  `POST /v1/device/api` (`worker/src/owner.rs`, `worker/src/client_api.rs`).
+  The configured job owner (`PRISM_JOB_OWNER`, defaulting to `cluster_machine`)
+  serves them from its local SQLite database; non-owner hosts forward
+  `POST /v1/device/api` to `PRISM_OWNER_URL` with loop protection and preserve
+  the caller's `Authorization` header.
+- **T3 requests** (starting a thread, messages, stops, answers) go directly to
+  a Prism host over `/v1/threads/*`, and so do live thread polls. See
+  [Direct requests](#direct-requests) and
   [ADR 0014](decisions/0014-t3-requests-are-direct-calls.md). A device without
   hosts or a token for them gets a `503`.
-- **Other actions** (`POST`, and `PUT` of the model settings) write a request
-  row into the replica (`alert_actions`, `settings`). The leader claims it,
-  runs it (asks T3, ends an alert) and records how it
-  ended; `call` waits for that outcome to sync back and answers with it, as
-  the server did. While no worker is reachable it answers **`202`** with
-  `"pending": true` after about 20 s, and the request stays queued: the
-  leader runs it once the device syncs again. A retry with the same
-  `requestId` waits for the same request. See [request routing](direct-fix.md).
+- **Queued actions** (`alert_actions`, subscription dry runs) return **`202`**
+  with `"pending": true` when the outcome is not yet finished within
+  `wait_seconds`; a retry with the same `requestId` waits for the same request.
+  See [request routing](direct-fix.md).
 
 ## Private connections
 
@@ -52,10 +49,11 @@ field needs a new version (`/v2`).
 
 | What | Where |
 | --- | --- |
-| API | On the device: `PrismReplica.client(device)` (`shared/`), no network call per request |
-| Sync | Rocky contacts on the hosts' NetBird addresses, TCP 7411 |
+| API | `HostClient.client(device)` (`shared/`), calling `POST /v1/device/api` and `/v1/threads/*` on configured Prism hosts |
+| Transport | Authenticated HTTP on loopback / NetBird port 7412 (hosts/Macs) and private HTTPS port 7414 (Android) |
 | Push | ntfy topic `prism-events` on `relay_url`, read with your existing relay token; it wakes the app |
-| Identity | Rocky invitation from the owner host, set by Fleet |
+| Identity | Per-device token (`prism token --device <name>`) or dev-host machine token |
+| Settings updates (Android) | Signed P-256 + AES-256-GCM bundles via `PUT`/`GET /v1/android/settings` |
 | Updates (Android) | [GitHub Releases and Overdub](android-updates.md) |
 | Phone metrics | Prometheus remote write to `telemetry_url` over NetBird |
 | Open a thread on the Mac | `t3code://threads/<environmentId>/<threadId>` |
@@ -63,7 +61,7 @@ field needs a new version (`/v2`).
 
 ## Direct requests
 
-`Replica.use_hosts` gives a device its hosts (origins, the preferred one
+`Client.use_hosts` gives a device its hosts (origins, the preferred one
 first), its token there and the certificate their TLS is checked against. The
 phone takes them from `prism_hosts`, `upload_token` and `prism_ca`, a Mac from
 `/etc/prism/client.json`, which fleet writes for the `prism` CLI, and the
@@ -126,24 +124,18 @@ reach the apps through the same stream as the replica's.
 
 ## Identity and enrollment
 
-Each replica joins with a Rocky invitation and dials the seed contact.
-It discovers additional peers from registered hosts. HTTP uploads use
-separate credentials.
+Devices authenticate directly to Prism hosts over HTTP(S) with a bearer token:
 
-| Device | Invitation | Peers | Where from |
+| Device | Hosts | Token | Where from |
 | --- | --- | --- | --- |
-| Phone | setting `rocky_provisioning` | setting `rocky_peers` (one per line) | `prism-phone-enroll` over USB (`--settings-only` to rotate) |
-| Mac | `rocky.provisioningFile` in the app's config (a file only the owner reads) | `rocky.peers` | fleet's Prism config (`--config FILE`) |
+| Phone | `prism_hosts` (+ optional `prism_ca`) | `upload_token` (`prism token --device <name>`) | `prism-phone-enroll` over USB; rotated via signed/encrypted `/v1/android/settings` |
+| Mac | `urls` in `/etc/prism/client.json` | `token_file` in `/etc/prism/client.json` | fleet (`traits/prism-client`) |
+| E-reader | `hosts` (+ optional `caFile`) in `config.json` | `tokenFile` in `config.json` | fleet (`hosts/david-eb`) |
 
-Phones and Macs only dial (`Options::dialer()`), so no worker lists them in
-`PRISM_WORKER_PEERS`; an old dial-only contact (route `tcp://127.0.0.1:9`)
-there is skipped.
-
-The device name is also who requested an action (`requestedBy`).
-
-A device's identity in Rocky is its replica's provisioning. At the hosts it is
-its device token (`prism token --device <name>`, valid while `<name>` is in
-their config's `devices`), or a dev host's machine token for the Mac app.
+The verified token determines the caller's identity on the host (never a field
+in the request body). The device name is also who requested an action
+(`requestedBy`). A device token is valid while `<name>` is in the host config's
+`devices`; dev-host machine tokens are valid for hosts in `publish.machines`.
 
 ## Conventions
 

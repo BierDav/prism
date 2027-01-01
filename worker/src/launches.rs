@@ -1,10 +1,10 @@
 //! What a runner does with a request that launches a thread (a new agent,
 //! an alert fix) before it launches: its launch record decides
-//! (`rocky_prism::launches`). The leader and the hosts run the same code;
+//! (`prism_state::launches`). The leader and the hosts run the same code;
 //! the apps never launch.
 
 use crate::t3::{Launch, LaunchError, T3Hub};
-use rocky_prism::{Advance, LaunchRecord, LaunchState, PrismClient, RequestTable};
+use prism_state::{Advance, LaunchRecord, LaunchState, PrismClient, RequestTable};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -155,51 +155,12 @@ pub async fn launch_again_from(
         .await
 }
 
-/// Gives the request of `first` (planned, not sent) to the host it is planned
-/// for. The record goes first, as an attempt that was never sent: that host
-/// sends its next one, with these arguments on this route, and so does
-/// whoever finds the request before the claim moved.
-pub async fn hand_over(
-    client: &PrismClient,
-    first: LaunchRecord,
-    holder: &str,
-    now: i64,
-) -> Result<(), String> {
-    let planned = LaunchRecord {
-        state: LaunchState::Unsent,
-        attempt: 0,
-        runner: rocky_prism::host_claim(&first.host),
-        ..first
-    };
-    // Lost: another runner planned it, and its record says where it goes.
-    let recorded = client
-        .advance_launch(None, &planned, now)
-        .await
-        .map_err(|e| e.to_string())?;
-    if matches!(recorded, Advance::Lost(_)) {
-        return Ok(());
-    }
-    eprintln!(
-        "prism-worker: {} {} goes to {}, where T3's Auto starts it",
-        planned.table, planned.request_id, planned.host
-    );
-    client
-        .hand_over(
-            RequestTable::AlertActions,
-            &planned.request_id,
-            holder,
-            &planned.host,
-        )
-        .await
-        .map_err(|e| e.to_string())
-}
-
 /// The device whose older app held a request (`device:<name>`), when
 /// `claimed_by` is such a claim. This version's apps never launch; older
 /// ones launched without the marker a launch is looked for by
 /// ([`T3Hub::find_earlier`]), so not finding their thread proves nothing.
 pub fn device_claim(claimed_by: Option<&str>) -> Option<&str> {
-    claimed_by?.strip_prefix(rocky_prism::DEVICE_CLAIM_PREFIX)
+    claimed_by?.strip_prefix(prism_state::DEVICE_CLAIM_PREFIX)
 }
 
 /// The first attempt `first` (planned, not sent) of a request an older

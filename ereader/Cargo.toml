@@ -1,6 +1,6 @@
 [package]
 name = "prism-ereader"
-description = "Prism on the owner's e-reader: its Rocky replica, and the Prism API on loopback for the KOReader plugin (ereader/koreader/)"
+description = "Prism on the owner's e-reader: local cache, and the Prism API on loopback for the KOReader plugin (ereader/koreader/)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
-rocky-prism-ffi = { path = "../rocky-prism-ffi" }
+prism-client = { path = "../prism-client" }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "time", "sync"] }

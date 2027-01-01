@@ -33,7 +33,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use rocky_prism::{
+use prism_state::{
     AgentRequestRow, AgentRow, LaunchRecord, MessageAttachment, ProjectRow, agent_request_key,
     sha256_hex,
 };
@@ -278,7 +278,7 @@ fn check_request_id(id: &str) -> Result<(), Failure> {
 }
 
 /// The outcome of `read` on the replica, or None when it doesn't answer.
-async fn stored<T>(read: impl Future<Output = Result<T, rocky_prism::PrismError>>) -> Option<T> {
+async fn stored<T>(read: impl Future<Output = Result<T, prism_state::PrismError>>) -> Option<T> {
     timeout(STORAGE_WAIT, read).await.ok()?.ok()
 }
 

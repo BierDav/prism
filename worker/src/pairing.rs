@@ -8,7 +8,7 @@
 use crate::auth::is_valid_machine_name;
 use crate::config::{CLUSTER_TARGET, Config};
 use data_encoding::BASE64URL_NOPAD;
-use rocky_prism::{PrismClient, T3SessionRow};
+use prism_state::{PrismClient, T3SessionRow};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -545,7 +545,7 @@ pub async fn host_session_state(
     cfg: &Config,
     machine: &str,
     now: i64,
-) -> Result<Value, rocky_prism::PrismError> {
+) -> Result<Value, prism_state::PrismError> {
     if let Some(reason) = host_session_refusal(cfg, machine) {
         return Ok(json!({"machine": machine, "wanted": false, "reason": reason}));
     }

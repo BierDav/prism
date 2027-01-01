@@ -40,13 +40,8 @@ const USAGE: &str = r#"Usage:
   prism ping
       Check that the Prism server accepts this machine's token.
   prism host [check]
-      Run this dev host's part of the Prism mesh until stopped: a replica of
-      Prism's database with a listener on NetBird, which runs the requests
-      addressed to this machine through its T3 and scans its T3 while the
-      cluster is unreachable. It is prism-worker host (PRISM_WORKER, default
-      prism-worker on PATH); settings are its PRISM_HOST_* variables. With
-      check, print the host's replica check and fail while it is bad, for
-      prism run prism-host-replica -- prism host check.
+      Serve this machine's T3 and local state on NetBird and loopback.
+      With check, probe the running host's local HTTP health endpoint.
   prism token <machine>
       Print a machine's token (needs PRISM_EVENT_KEY or PRISM_EVENT_KEY_FILE).
   prism register-t3 <origin> < session.json
@@ -244,18 +239,10 @@ fn t3_command(env: Env) -> devices::T3Command {
     )
 }
 
-/// `prism host [check]`: becomes `prism-worker host [check]`, which holds
-/// the replica (the CLI itself has no Rocky in it, so every fleet host keeps
-/// a small `prism`).
+/// Delegate to the host service binary.
 fn host_command(args: &[String], env: Env) -> i32 {
-    if !matches!(args, [] | [_])
-        || args
-            .first()
-            .is_some_and(|a| !matches!(a.as_str(), "check" | "drain" | "create"))
-    {
-        return fail(
-            "usage: prism host [check | drain | create] (settings come from PRISM_HOST_* variables)",
-        );
+    if !matches!(args, [] | [_]) || args.first().is_some_and(|a| a != "check") {
+        return fail("usage: prism host [check] (settings come from PRISM_HOST_* variables)");
     }
     let worker = env("PRISM_WORKER")
         .filter(|w| !w.is_empty())

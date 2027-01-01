@@ -28,7 +28,7 @@ use axum::{
 };
 use futures_util::future::join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use rocky_prism::{PrismError, T3SessionRow};
+use prism_state::{PrismError, T3SessionRow};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

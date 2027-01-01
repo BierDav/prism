@@ -1,5 +1,5 @@
 //! The loopback HTTP API: each allowed request (`routes.rs`) goes to the
-//! replica as the apps' `Replica.call` (rocky-prism-ffi), and its status and
+//! client as the apps' `Client.call` (prism-client), and its status and
 //! JSON come back as they are.
 //!
 //! Loopback alone doesn't keep the Kindle's own web browser out: a page it
@@ -15,7 +15,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use rocky_prism_ffi::{ApiRequest, Replica};
+use prism_client::{ApiRequest, Client};
 use serde_json::json;
 use std::sync::{Arc, RwLock};
 
@@ -29,7 +29,7 @@ pub struct App {
     device: String,
     cluster_machine: String,
     prism_url: String,
-    replica: RwLock<Option<Arc<Replica>>>,
+    client: RwLock<Option<Arc<Client>>>,
     starting_error: RwLock<String>,
 }
 
@@ -39,23 +39,23 @@ impl App {
             device: config.device.clone(),
             cluster_machine: config.cluster_machine.clone(),
             prism_url: config.prism_url.clone(),
-            replica: RwLock::new(None),
+            client: RwLock::new(None),
             starting_error: RwLock::new(String::new()),
         }
     }
 
-    pub fn replica(&self) -> Option<Arc<Replica>> {
-        self.replica
+    pub fn client(&self) -> Option<Arc<Client>> {
+        self.client
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    pub fn set_replica(&self, replica: Arc<Replica>) {
+    pub fn set_client(&self, client: Arc<Client>) {
         *self
-            .replica
+            .client
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(replica);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(client);
     }
 
     pub fn set_starting_error(&self, err: String) {
@@ -110,7 +110,7 @@ async fn handle(
         Ok(text) => Some(text.to_owned()),
         Err(_) => return error(StatusCode::BAD_REQUEST, "invalid", "the body is not UTF-8"),
     };
-    let Some(replica) = app.replica() else {
+    let Some(client) = app.client() else {
         let detail = app.starting_error();
         let text = if detail.is_empty() {
             "Prism is starting".to_owned()
@@ -119,7 +119,7 @@ async fn handle(
         };
         return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", &text);
     };
-    let response = replica
+    let response = client
         .call(ApiRequest {
             method: method.as_str().to_owned(),
             path,
@@ -165,9 +165,7 @@ mod tests {
     use tower::ServiceExt as _;
 
     fn app() -> Arc<App> {
-        let config =
-            Config::parse(r#"{"device": "demo-eb", "directory": "d", "provisioningFile": "p"}"#)
-                .unwrap();
+        let config = Config::parse(r#"{"device": "demo-eb", "directory": "d"}"#).unwrap();
         Arc::new(App::new(&config))
     }
 
@@ -227,14 +225,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn answers_from_the_replica() {
+    async fn answers_from_the_client() {
         let dir = tempfile::tempdir().unwrap();
-        let replica =
-            rocky_prism_ffi::open_replica(dir.path().join("rocky").display().to_string(), false)
-                .await
-                .unwrap();
+        let client = prism_client::open_client(dir.path().join("client").display().to_string())
+            .await
+            .unwrap();
         let app = app();
-        app.set_replica(Arc::clone(&replica));
+        app.set_client(Arc::clone(&client));
         let request = get("/v1/alerts")
             .header(CLIENT_HEADER, "koreader")
             .body(Body::empty())
@@ -242,7 +239,7 @@ mod tests {
         let (status, body) = send(Arc::clone(&app), request).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body["alerts"].is_array(), "{body}");
-        replica.shutdown().await.unwrap();
+        client.shutdown().await.unwrap();
     }
 
     #[test]

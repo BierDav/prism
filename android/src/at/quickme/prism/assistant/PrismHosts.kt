@@ -1,6 +1,6 @@
 package at.quickme.prism.assistant
 
-import at.quickme.prism.shared.PrismReplica
+import at.quickme.prism.shared.HostClient
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
@@ -26,13 +26,13 @@ internal class PrismHosts(configured: String = "", private val ca: String = "") 
         }
     }
 
-    private val peers = configured.lineSequence().map { it.trim().trimEnd('/') }
+    val peers = configured.lineSequence().map { it.trim().trimEnd('/') }
         .filter { it.isNotEmpty() }.distinct().toList()
         .takeIf { entries -> entries.all(listener::matches) }.orEmpty()
     val owner = peers.firstOrNull().orEmpty()
 
-    /** Has [replica] send this phone's T3 requests to these hosts, the preferred one first. */
-    suspend fun linkTo(replica: PrismReplica, token: String) = replica.useHosts(peers, token, ca)
+    /** Has [connection] send this phone's T3 requests to these hosts, the preferred one first. */
+    suspend fun linkTo(connection: HostClient, token: String) = connection.useHosts(peers, token, ca)
 
     private val transport = lazy { Http.meshClient(ca) }
     fun client() = transport.value

@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use futures_util::{SinkExt, StreamExt};
-use rocky_prism::{PrismClient, T3ClientSessionRow};
+use prism_state::{PrismClient, T3ClientSessionRow};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;

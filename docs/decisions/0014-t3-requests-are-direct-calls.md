@@ -1,6 +1,6 @@
 # ADR 0014 — T3 requests are direct calls, and Rocky keeps the results
 
-- **Status** accepted
+- **Status** direct calls accepted, storage superseded by [ADR 0020](0020-independent-prism-hosts.md)
 - **Date** 2026-12-31
 
 ## Context

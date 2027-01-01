@@ -4,7 +4,7 @@
 //! uniffi-bindgen LIBRARY OUT_DIR [CONFIG]
 //! ```
 //!
-//! reads the UniFFI metadata out of `LIBRARY` (librocky_prism_ffi, a cdylib
+//! reads the UniFFI metadata out of `LIBRARY` (libprism_client, a cdylib
 //! or staticlib of any target) and writes the Kotlin sources (`commonMain`,
 //! `jvmMain`, `androidMain`, `nativeMain`) and the C header for Kotlin/Native's
 //! cinterop (`nativeInterop`) under `OUT_DIR`. `CONFIG` is the crate's
@@ -21,7 +21,7 @@ struct Config(Option<Utf8PathBuf>);
 
 impl BindgenCrateConfigSupplier for Config {
     fn get_toml(&self, crate_name: &str) -> anyhow::Result<Option<toml::value::Table>> {
-        let Some(path) = self.0.as_ref().filter(|_| crate_name == "rocky_prism_ffi") else {
+        let Some(path) = self.0.as_ref().filter(|_| crate_name == "prism_client") else {
             return Ok(None);
         };
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;

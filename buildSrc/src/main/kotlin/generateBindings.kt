@@ -67,7 +67,7 @@ fun generateBindings(
         cache
     } else {
         val cargo = findTool("cargo") ?: error("cargo is not on PATH: install Rust (rustup.rs)")
-        // Rocky's SQLite is the bundled one, with the preupdate hook it needs.
+        // Build SQLite for the target instead of linking a host system library.
         val env = mapOf("LIBSQLITE3_SYS_USE_PKG_CONFIG" to "0")
         run(listOf(cargo, "build", "--release", "-p", crate, "-p", bindgen), root, env)
         val built = cargoTargetDir(cargo, root) / "release"

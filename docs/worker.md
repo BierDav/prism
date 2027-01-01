@@ -1,46 +1,46 @@
-# Prism worker: Prism on Rocky
+# Prism host daemon
 
-Fleet runs the Rust host daemon on the dev hosts. Each has a Rocky replica.
-The elected leader coordinates work across hosts. References below to worker
-pods, Kubernetes leases and ingress describe the retired deployment.
-See the [private API](prism-api.md#private-connections) for client routing.
+Fleet runs the Rust host daemon (`prism-worker` / `prism host`) on the dev
+hosts. Each host keeps its own local SQLite database (`prism-state`) with no
+replicated mesh. One configured host (`PRISM_JOB_OWNER`, defaulting to
+`cluster_machine`, e.g. `david-server`) owns single-owner background jobs and
+device API state; other hosts forward `POST /v1/device/api` to
+`PRISM_OWNER_URL`. See [prism-without-rocky.md](proposals/prism-without-rocky.md)
+and the [private API](prism-api.md#private-connections).
 
 ## Decisions
 
 | Question | Decision |
 | --- | --- |
 | Who decides placement | Each T3 server, from its own placement profiles (docs/placement.md). Prism passes a named profile through. |
-| Scaling | Workers scale horizontally: any number, each a full replica. |
-| Permissions | None inside the database. Every enrolled device can read and write everything. |
-| HTTP | Loopback and NetBird. Alertmanager sends directly to demo-server. |
+| Storage | Independent local SQLite (`prism-state`, WAL mode) per host. |
+| Single-owner jobs | Configured owner (`PRISM_JOB_OWNER`); non-owners forward `POST /v1/device/api` to `PRISM_OWNER_URL`. |
+| HTTP | Loopback and NetBird port 7412 (private HTTPS port 7414 for Android). Alertmanager sends directly to the owner host. |
 | Notifications | ntfy stays as the wake-up path to the phone (see below). |
-| Enrollment | Automatic. Every device joins with an invitation from pod 0, which worker pods ask for themselves and fleet gets for the other devices; no QR codes or pairing codes. |
-| Dev hosts | Each runs `prism host`, a replica of its own that runs the requests addressed to it, with or without the cluster. |
-| Data from Postgres | Dropped. |
+| Identity | Per-device tokens (`prism token --device <name>`) and dev-host machine tokens (`PRISM_EVENT_KEY_FILE`). |
+| Dev hosts | Each runs `prism host`, serving its own T3 and forwarding device API calls to the owner host. |
+| Android settings | Signed P-256 + AES-256-GCM bundles published to all hosts (`PUT`/`GET /v1/android/settings`); hosts verify `PRISM_SETTINGS_SIGNER` and never hold decryption keys. |
 | Frontends | Kotlin with Compose on Android and the Mac ([ADR 0012](decisions/0012-the-mac-app-is-kotlin-and-compose.md)). Both use the KMP `shared/` module for logic only. |
-| Transport | Rocky over TCP on NetBird port 7411 |
 
 ## Pieces
 
 ```
 cli/               Rust: the `prism` command (packages.<system>.prism; also /prism in the worker image)
-worker/            Rust: the prism worker (HTTP + Rocky peer + leader loop)
-rocky-prism/       Rust: the schema and the client API, shared by the worker and the apps
-rocky-prism-ffi/   Rust: rocky-prism's UniFFI surface for the apps (cdylib for JNA, staticlib for the Mac)
+worker/            Rust: the prism host daemon (HTTP + local SQLite + single-owner job loop)
+prism-state/       Rust: the local SQLite schema and client API (`PrismClient`)
+prism-client/      Rust: the UniFFI HTTP client surface for the apps (`open_client`, `Client`)
 uniffi-bindgen/    Rust: gobley's bindgen, generating the Kotlin Multiplatform bindings
                    (Android and the JVM through JNA, macOS through Kotlin/Native's cinterop)
-shared/            KMP logic: view models and state on top of rocky-prism, no UI
+shared/            KMP logic: view models and state on top of prism-client (`HostClient`), no UI
 android/           Compose UI
 macos/             Compose UI on Kotlin/Native
 overdub-ui/        Overdub's page and bar, for both
 ```
 
-`rocky-prism` owns the Rocky `Schema` and typed reads and writes, so the
-worker and the apps can't disagree on tables. The apps reach it through
-`shared/`'s `PrismReplica` (`shared/README.md`, "The Rocky replica"): gobley's
-bindgen without its Gradle plugins, because this project builds without
-Gradle. The apps never speak HTTP to
-Prism for their data; they read and write their local replica.
+`prism-state` owns the local SQLite schema and typed reads and writes. The apps
+reach the Prism hosts through `shared/`'s `HostClient` (`shared/README.md`),
+backed by `prism-client` over authenticated HTTP (`POST /v1/device/api` and
+`/v1/threads/*`).
 
 ## Data model
 

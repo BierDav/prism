@@ -88,7 +88,7 @@ fun buildNatives(
 /**
  * [library]'s cdylib for [abis], built by cargo in [root] (a workspace) for the package [select] picks (none: the
  * workspace's own), into `[into]/<abi>/`. Only a [cached] one is taken from and put into PRISM_ANDROID_NATIVES_CACHE,
- * which CI keys by Rocky's sources.
+ * which CI keys by the native client's sources.
  */
 private fun buildRust(
     root: Path,
@@ -124,7 +124,7 @@ private fun buildRust(
         val variable = target.rust.replace('-', '_')
         val clang = (toolchain / "bin" / "${target.clang}$minSdk-clang").toString()
         val env = mapOf(
-            // Rocky's SQLite is the bundled one, with the preupdate hook it needs.
+            // Build SQLite for the target instead of linking a host system library.
             "LIBSQLITE3_SYS_USE_PKG_CONFIG" to "0",
             // The NDK's clang compiles the C parts (SQLite, ring) and links.
             "CC_$variable" to clang,

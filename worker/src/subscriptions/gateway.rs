@@ -127,7 +127,7 @@ fn read_answer(status: u16, body: &str) -> Result<Value, CallError> {
         .filter(|e| !e.is_null());
     let said = rpc_error
         .and_then(|e| e["message"].as_str())
-        .map(|m| rocky_prism::truncate(m, 1_000))
+        .map(|m| prism_state::truncate(m, 1_000))
         .unwrap_or_default();
     if status >= 300 {
         let message = if said.is_empty() {
@@ -167,7 +167,7 @@ fn read_answer(status: u16, body: &str) -> Result<Value, CallError> {
         return Err(CallError::Refused(if text.is_empty() {
             "The tool failed.".into()
         } else {
-            rocky_prism::truncate(&text, 1_000)
+            prism_state::truncate(&text, 1_000)
         }));
     }
     match result.get("structuredContent").filter(|s| !s.is_null()) {

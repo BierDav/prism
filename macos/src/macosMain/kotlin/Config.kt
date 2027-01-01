@@ -16,7 +16,7 @@ private val json = Json { ignoreUnknownKeys = true }
  * @property hotspotKeyFile the key that asks the phone for its hotspot (docs/hotspot.md) and pairs
  *   its calls. Without it the Mac does neither.
  * @property calls the phone's calls on this Mac (docs/calls.md)
- * @property rocky this Mac's replica of Prism's database. Without it nothing is connected.
+ * @property clusterMachine the T3 host that agents start on. The hosts name one without it.
  * @property ferry Click'n'Load, captchas and browser downloads for Ferry
  */
 @Serializable
@@ -26,7 +26,7 @@ data class Config(
     val relayTokenFile: String,
     val hotspotKeyFile: String? = null,
     val calls: Boolean? = null,
-    val rocky: RockyConfig? = null,
+    val clusterMachine: String? = null,
     val ferry: FerryConfig? = null,
 ) {
     companion object {
@@ -35,20 +35,15 @@ data class Config(
 }
 
 /**
- * @property provisioningFile this Mac's provisioning (`prism-device-v1:…`), readable by the owner
- *   only. It enrolls the replica on its first open.
- * @property peers the workers' Rocky contacts (`prism-worker peer`)
- * @property clusterMachine the T3 host that agents start on. The workers name one without it.
+ * This Mac's settings of the `prism` CLI, which fleet writes: the Prism hosts it reaches over NetBird,
+ * its token there, and an optional CA certificate PEM file.
  */
 @Serializable
-data class RockyConfig(val provisioningFile: String, val peers: List<String>, val clusterMachine: String? = null)
-
-/**
- * This Mac's settings of the `prism` CLI, which fleet writes: the Prism hosts it reaches over NetBird
- * and its token there. The app sends its T3 requests to them.
- */
-@Serializable
-data class ClientConfig(val urls: List<String> = emptyList(), @SerialName("token_file") val tokenFile: String = "") {
+data class ClientConfig(
+    val urls: List<String> = emptyList(),
+    @SerialName("token_file") val tokenFile: String = "",
+    @SerialName("ca_file") val caFile: String = "",
+) {
     companion object {
         private const val PATH = "/etc/prism/client.json"
 

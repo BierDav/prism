@@ -6,7 +6,7 @@
 //! alone). Admin requests must connect over loopback.
 
 use crate::config::Config;
-use crate::host::{SharedHealth, host_health_router};
+use crate::host::{SharedHealth, health_router};
 use crate::http::AppState;
 use axum::{
     Json, Router,
@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
     serve::IncomingStream,
 };
-use rocky_prism::PrismClient;
+use prism_state::PrismClient;
 use serde_json::json;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -120,26 +120,13 @@ pub(crate) fn host_token(machine: &str, env: impl Fn(&str) -> Option<String>) ->
 
 /// The host's health, machine and device routes, and loopback admin API.
 pub fn host_router(state: AppState, answer: SharedHealth) -> Router {
-    host_router_with_mesh(state, answer, None)
-}
-
-/// [`host_router`] whose `/health` answers the mesh election's view
-/// (`mesh_health`) when the host takes part in it.
-pub fn host_router_with_mesh(
-    state: AppState,
-    answer: SharedHealth,
-    mesh_health: Option<crate::mesh::Health>,
-) -> Router {
     let mut public = crate::http::api_routes(state.clone());
     if state.alerts_token.is_some() {
         public = public.merge(crate::http::alertmanager_routes(state.clone()));
     }
-    let admin = crate::http::admin_routes(state.clone())
-        .merge(crate::admin::internal_router(state))
-        .route_layer(middleware::from_fn(loopback_only));
-    host_health_router(answer, mesh_health)
-        .merge(public)
-        .merge(admin)
+    let admin =
+        crate::http::admin_routes(state.clone()).route_layer(middleware::from_fn(loopback_only));
+    health_router(answer).merge(public).merge(admin)
 }
 
 #[derive(Clone)]

@@ -11,7 +11,7 @@ use axum::{
     routing::post,
 };
 use http_body_util::BodyExt;
-use rocky_prism::PrismClient;
+use prism_state::PrismClient;
 use std::sync::Arc;
 use tower::ServiceExt;
 

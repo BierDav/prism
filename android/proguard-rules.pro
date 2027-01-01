@@ -47,12 +47,12 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 
-# shared/'s Rocky replica: JNA binds the generated bindings'
-# (at.quickme.prism.rocky) native methods and structures by name, and its own
+# shared/'s native client: JNA binds the generated bindings'
+# (at.quickme.prism.client) native methods and structures by name, and its own
 # classes are called from libjnidispatch.
 -keep class com.sun.jna.** { *; }
 -keep class * implements com.sun.jna.** { *; }
--keep class at.quickme.prism.rocky.** { *; }
+-keep class at.quickme.prism.client.** { *; }
 -dontwarn java.awt.**
 
 # The assistant's harness (assistant/Harness.kt) on JetBrains Koog: its

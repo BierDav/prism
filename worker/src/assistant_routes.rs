@@ -189,7 +189,7 @@ mod tests {
         routing::post,
     };
     use data_encoding::BASE64;
-    use rocky_prism::PrismClient;
+    use prism_state::PrismClient;
     use serde_json::{Value, json};
     use std::{sync::Arc, time::Duration};
     use tokio::{

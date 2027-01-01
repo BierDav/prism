@@ -15,8 +15,8 @@ on:
       - cli/**
       - ereader/**
       - examples/**
-      - rocky-prism/**
-      - rocky-prism-ffi/**
+      - prism-state/**
+      - prism-client/**
       - uniffi-bindgen/**
       - worker/**
       - shared/**

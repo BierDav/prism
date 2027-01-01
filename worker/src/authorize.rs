@@ -23,6 +23,7 @@ pub(crate) enum SurfacePermission {
     DevHost,
     ReleasePublisher,
     SettingsPublisher,
+    SettingsReader,
     Admin,
     ProxyFetch,
     MemoryRead,
@@ -193,6 +194,26 @@ pub(crate) fn authorize(
                 "The telemetry credential is wrong.",
                 "unauthorized",
             ))
+        }
+        Permission::SettingsReader => {
+            let device = key
+                .zip(bearer)
+                .and_then(|(key, token)| verify_device_upload_token(key, token))
+                .ok_or_else(|| {
+                    error(
+                        StatusCode::UNAUTHORIZED,
+                        "A device token is required.",
+                        "unauthorized",
+                    )
+                })?;
+            if !state.cfg.devices.contains_key(&device) {
+                return Err(error(
+                    StatusCode::FORBIDDEN,
+                    "This device has no access.",
+                    "forbidden",
+                ));
+            }
+            Ok(Grant::Device(DeviceIdentity(device)))
         }
         Permission::DeviceUpload => {
             let key = key.ok_or_else(|| {
@@ -449,7 +470,7 @@ async fn enforce(
 mod tests {
     use super::*;
     use crate::auth::{admin_token, machine_token};
-    use rocky_prism::PrismClient;
+    use prism_state::PrismClient;
 
     #[tokio::test]
     async fn permissions_require_their_own_credentials() {

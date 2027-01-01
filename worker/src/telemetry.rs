@@ -111,7 +111,7 @@ mod tests {
         routing::post,
     };
     use data_encoding::BASE64;
-    use rocky_prism::PrismClient;
+    use prism_state::PrismClient;
     use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
 

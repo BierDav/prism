@@ -10,7 +10,7 @@ use crate::leader::LeaderWork;
 use crate::t3::Secrets;
 use crate::testutil::{FakeNtfy, serve};
 use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::post};
-use rocky_prism::{Access, PrismClient, SubscriptionActionRow, SubscriptionRow};
+use prism_state::{Access, PrismClient, SubscriptionActionRow, SubscriptionRow};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -184,7 +184,7 @@ impl Rig {
             updated_at: now,
             ..Default::default()
         };
-        rocky_prism::check_subscription(&mut sub).expect("a valid subscription");
+        prism_state::check_subscription(&mut sub).expect("a valid subscription");
         client.put_subscription(&sub).await.expect("save");
         let access: Vec<Access> = serde_json::from_value(spec["access"].clone()).expect("access");
         client

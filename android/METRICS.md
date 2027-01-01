@@ -128,10 +128,10 @@ restarts keeps counting. Only the top ones by total go out, without an
 | Metric | Labels | Meaning |
 |---|---|---|
 | `phone_process_cpu_seconds_total` | `process` | CPU time of every process of that name (an app's is its package, maybe `:service`), top 30; needs the shell server |
-| `phone_prism_thread_cpu_seconds_total` | `thread` | CPU time of Prism's own threads by name, numbers as `N` (`tokio-runtime-w`: Rocky; `DefaultDispatch`: coroutines …), top 20 |
+| `phone_prism_thread_cpu_seconds_total` | `thread` | CPU time of Prism's own threads by name, numbers as `N` (`tokio-runtime-w`: host client; `DefaultDispatch`: coroutines …), top 20 |
 | `phone_prism_cpu_seconds_total` | | Prism's whole process, ended threads included (resets when it restarts) |
-| `phone_prism_replica_open` | | 1 while the Rocky replica is open and syncing (PrismApi: screen on, charging, or shortly after a push or a call) |
-| `phone_prism_replica_opens_total`, `phone_prism_replica_closes_total` | | How often it opened and closed since Prism's process started |
+| `phone_prism_client_open` | | 1 while the native client is open (PrismApi: screen on, charging, or shortly after a push or a call) |
+| `phone_prism_client_opens_total`, `phone_prism_client_closes_total` | | How often it opened and closed since Prism's process started |
 | `phone_prism_adbd_port_scans_total` | | On the watch: scans for its own wireless-debugging port since Prism's process started (`core/PortSearch.kt`). Each costs seconds of CPU; more than a few a day means something is wrong |
 | `phone_prism_tasks_by_phone_total`, `phone_prism_tasks_by_watch_total` | | On the watch: the costly work the phone did for it, and what it did itself because no phone answered (`core/PhoneFirst.kt`) |
 

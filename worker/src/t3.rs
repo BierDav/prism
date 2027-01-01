@@ -10,7 +10,7 @@
 //! ([`request_marker`]). A runner resolves a request's launch once
 //! ([`T3Hub::plan_agent`], [`T3Hub::plan_fix`]) and records each attempt
 //! before it reaches T3 ([`T3Hub::launch_recorded`],
-//! `rocky_prism::launches`); a later run of a request whose launch never
+//! `prism_state::launches`); a later run of a request whose launch never
 //! reported back looks for its thread by the marker
 //! ([`T3Hub::find_launch`]) and never launches again unless the owner says
 //! so (`crate::launches`). T3's failures keep their code: only a refusal
@@ -19,7 +19,7 @@
 
 use crate::config::{CLUSTER_TARGET, Config, MachineConfig};
 use crate::magic::{DEFAULT_PROJECT, Placed, host_project};
-use rocky_prism::{Advance, AlertRow, LaunchRecord, LaunchState, PrismClient, truncate, with_id};
+use prism_state::{Advance, AlertRow, LaunchRecord, LaunchState, PrismClient, truncate, with_id};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -728,11 +728,11 @@ impl T3Hub {
     /// host (`prism register-t3-mcp`), so its unexpired session takes the
     /// place of the configured credential (`T3_ACCESS_TOKEN`), which stays
     /// the fallback until the first registration and after an expiry.
-    pub fn load_paired_sessions(&self, sessions: &[rocky_prism::T3SessionRow]) {
+    pub fn load_paired_sessions(&self, sessions: &[prism_state::T3SessionRow]) {
         self.load_paired_sessions_at(sessions, chrono::Utc::now().timestamp());
     }
 
-    pub(crate) fn load_paired_sessions_at(&self, sessions: &[rocky_prism::T3SessionRow], now: i64) {
+    pub(crate) fn load_paired_sessions_at(&self, sessions: &[prism_state::T3SessionRow], now: i64) {
         let mut clients = self.clients.lock().expect("clients lock");
         // A machine unpaired since the last load is called no more.
         clients.retain(|key, _| {
@@ -1147,7 +1147,7 @@ impl T3Hub {
 
     /// Where agents for an alert run. A `prism host` runs what it was given
     /// on its own T3, whatever the alert is about
-    /// (`rocky_prism::PrismClient::alert_action_host` picked it); the leader
+    /// (`prism_state::PrismClient::alert_action_host` picked it); the leader
     /// on the machine of its `machine` label, or the cluster's.
     pub async fn alert_target(&self, row: &AlertRow) -> Result<Target, T3Error> {
         if let Some(local) = &self.local_machine {
@@ -1163,7 +1163,7 @@ impl T3Hub {
     /// agent runs on `host`'s own T3. It asks T3 nothing: the project lookup
     /// that follows shows whether T3 answers.
     fn alert_target_on(&self, host: &str, machine: &str) -> Result<Target, T3Error> {
-        let machine = rocky_prism::normalize_target(machine);
+        let machine = prism_state::normalize_target(machine);
         let mut target = self.cluster_target();
         target.client = host.into();
         target.host = host.into();
@@ -1190,7 +1190,7 @@ impl T3Hub {
             .machines
             .iter()
             .map(|(name, m)| (name.as_str(), m.workspace.as_str()));
-        target.workspace = rocky_prism::fix_workspace("", of, workspaces).to_string();
+        target.workspace = prism_state::fix_workspace("", of, workspaces).to_string();
         Ok(target)
     }
 
@@ -1474,7 +1474,7 @@ impl T3Hub {
         } else {
             "cluster alert".into()
         };
-        let id = match rocky_prism::alert_id(row.number) {
+        let id = match prism_state::alert_id(row.number) {
             id if id.is_empty() => "unnumbered".to_string(),
             id => id,
         };
@@ -1772,12 +1772,12 @@ impl T3Hub {
                     // Its path on this host, else the project of that name:
                     // the hosts keep it in different places.
                     let root = |p: &Value| p["workspaceRoot"].as_str().map(str::to_owned);
-                    let name = rocky_prism::folder_name(&t.workspace);
+                    let name = prism_state::folder_name(&t.workspace);
                     ps.iter()
                         .find(|p| root(p).as_deref() == Some(t.workspace.as_str()))
                         .or_else(|| {
                             ps.iter().find(|p| {
-                                root(p).is_some_and(|r| rocky_prism::folder_name(&r) == name)
+                                root(p).is_some_and(|r| prism_state::folder_name(&r) == name)
                             })
                         })
                         .or_else(|| ps.iter().find(|p| p["title"].as_str() == Some(name)))
@@ -1908,7 +1908,7 @@ pub fn retry_since(
     (tried || now - requested_at >= RETRY_LOOKUP_AFTER_SECS).then_some(requested_at - 60)
 }
 
-pub use rocky_prism::{agent_request_key, fix_key};
+pub use prism_state::{agent_request_key, fix_key};
 
 /// Whether a message carries `marker` as one of its lines.
 fn carries_marker(text: &str, marker: &str) -> bool {
@@ -1930,7 +1930,7 @@ fn with_marker(prompt: &str, marker: &str) -> String {
     }
 }
 
-pub use rocky_prism::launch_key;
+pub use prism_state::launch_key;
 
 #[cfg(test)]
 mod tests {
@@ -1967,12 +1967,12 @@ mod tests {
             Arc::new(|name: &str| (name == "T3_ACCESS_TOKEN").then(|| "configured".to_string()));
         let hub = T3Hub::new(Arc::new(cfg), secrets);
         let token = |hub: &T3Hub| (hub.client("demo-server").expect("client").token)();
-        let row = |expires_at: i64| rocky_prism::T3SessionRow {
+        let row = |expires_at: i64| prism_state::T3SessionRow {
             machine: "demo-server".into(),
             origin: "http://10.0.0.1:3773".into(),
             token: "renewed".into(),
             expires_at,
-            ..rocky_prism::T3SessionRow::default()
+            ..prism_state::T3SessionRow::default()
         };
 
         assert_eq!(token(&hub), "configured");
@@ -2000,11 +2000,11 @@ mod tests {
         )
         .expect("config");
         let hub = T3Hub::new(Arc::new(cfg), Arc::new(|_: &str| Some("configured".into())));
-        let row = |machine: &str| rocky_prism::T3SessionRow {
+        let row = |machine: &str| prism_state::T3SessionRow {
             machine: machine.into(),
             origin: format!("http://{machine}:3773"),
             token: "paired".into(),
-            ..rocky_prism::T3SessionRow::default()
+            ..prism_state::T3SessionRow::default()
         };
         hub.load_paired_sessions(&[row("demo-mb"), row("demo-old")]);
         assert_eq!(

@@ -90,16 +90,15 @@ after the last step. Each step may be repeated, and failures retry with backoff.
 1. `PUT <device>/YYYY/MM/DD/<id>.flac`, the audio (`.ogg` for Opus). The
    request's signature covers the SHA-256, so S3 refuses damaged audio.
 2. `PUT <device>/YYYY/MM/DD/<id>.json`, the description with `id`, `device` and
-   `audio` added, so the index can be written again from the bucket alone.
-3. `PUT /v1/recordings/{id}` on the phone's own replica of Prism's database
-   inserts the reference, which syncs to the hosts.
+   `audio` added, written **last** as the completion marker so readers can list
+   completed recordings directly from the bucket without a separate database
+   index.
 
-An ID is `YYYYMMDDTHHMMSSZ-<12 hex digits>` in UTC. Rocky schema 17 adds
-`recordings`. Each row contains `recording_id`, `kind`, `device`,
-`conversation_id`, `started_ms`, `duration_ms`, `object` and `bytes`.
-Find rows with `PrismClient::recordings(from_ms, to_ms, limit)`. The start
-is inclusive and the end exclusive. `object` is the audio's
-`s3://<bucket>/<key>`. A partial upload can leave objects without a row.
+An ID is `YYYYMMDDTHHMMSSZ-<12 hex digits>` in UTC. Local SQLite (`prism-state`)
+also retains the `recordings` table (`recording_id`, `kind`, `device`,
+`conversation_id`, `started_ms`, `duration_ms`, `object`, `bytes`) for older
+rows (`PrismClient::recordings(from_ms, to_ms, limit)`), while new uploads go
+directly to S3 with `.json` as the completion marker.
 
 ## Deployment
 
@@ -117,4 +116,4 @@ servers, deleting its own. Without these settings recordings wait on the phone.
 
 There is no automatic expiration. The owner's continuous off-site mirror
 copies new objects and deletions to Google Drive. Removing a chat or toggling
-recording off leaves archived objects and Rocky references in place.
+recording off leaves archived S3 objects in place.

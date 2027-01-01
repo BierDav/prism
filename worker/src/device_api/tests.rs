@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::testutil::{FakeT3, serve};
 use axum::{Router, body::Body, http::Request};
 use http_body_util::BodyExt;
-use rocky_prism::PrismClient;
+use prism_state::PrismClient;
 use tower::ServiceExt;
 
 const NOW: i64 = 1_800_000_000;
@@ -408,7 +408,7 @@ async fn an_answer_closes_the_questions_row() {
     let pending = vec![("q-1".to_string(), asks.clone())];
     r.t3.pending.lock().unwrap().insert("t1".into(), pending);
     for id in ["q-1", "q-gone", "q-other"] {
-        let row = rocky_prism::QuestionRow {
+        let row = prism_state::QuestionRow {
             question_id: id.into(),
             thread_id: "t1".into(),
             payload: asks.to_string(),

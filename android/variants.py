@@ -1,11 +1,11 @@
 """The APKs Prism ships, each cut from the one release APK Gradle builds
 (build.py). Each has its own update channel on GitHub Releases.
 
-- phone: arm64-v8a only. The only one with Rocky's library
-  (librocky_prism_ffi, the replica), which is built for arm64 alone
+- phone: arm64-v8a only. The only one with the native client
+  (libprism_client), which is built for arm64 alone
   (build.gradle.kts, the natives task).
 - tv: armeabi-v7a, for 32-bit TVs (a 64-bit SoC with a 32-bit userspace).
-  NetBird, no replica.
+  NetBird, no native client.
 - watch: armeabi-v7a (the Pixel Watch's userspace is 32-bit), without
   NetBird's library either: the phone is the watch's hub (watch/Watch.kt).
 - universal: all of it. Only for devices whose Prism predates the channels:
@@ -21,7 +21,7 @@ Android requires. zipalign does the aligning.
 An entry that didn't change between two versions has the same bytes in
 both, so a device downloads only what changed (Updater's delta download).
 
-CI (.github/workflows/android.yaml) builds the APK and Rocky's library in
+CI (.github/workflows/android.yaml) builds the APK and the native client in
 parallel jobs: the APK holds a stand-in for the library, and the variants
 get the real one (--lib), so
 
@@ -50,7 +50,7 @@ WAKE_WORD_LIBS = ["libtensorflowlite_jni.so"]
 VARIANTS = {
     "phone": (PACKAGE + ".phone", ["arm64-v8a"], [], ()),
     "tv": (PACKAGE + ".tv", ["armeabi-v7a"], WAKE_WORD_LIBS, ("assets/wake/",)),
-    "watch": (PACKAGE + ".watch", ["armeabi-v7a"], ["libgojni.so", "librocky_prism_ffi.so"] + WAKE_WORD_LIBS, ("assets/wake/",)),
+    "watch": (PACKAGE + ".watch", ["armeabi-v7a"], ["libgojni.so", "libprism_client.so"] + WAKE_WORD_LIBS, ("assets/wake/",)),
     "universal": (PACKAGE, ["arm64-v8a", "armeabi-v7a"], [], ()),
 }
 

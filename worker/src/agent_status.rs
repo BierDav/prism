@@ -19,7 +19,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use rocky_prism::{
+use prism_state::{
     AGENT_STATUS_MAX_BYTES, AGENT_STATUS_MIN_INTERVAL_SECS, AGENT_STATUS_THREAD_MAX,
     AgentStatusRow, PrismError, StatusWrite,
 };
@@ -790,10 +790,11 @@ pub(crate) fn status_surface_from_summary(
         .ok_or_else(|| "\"title\" must be a non-empty string".to_string())?;
     let mut components: Vec<Value> = Vec::new();
     let mut children: Vec<String> = Vec::new();
-    let add = |children: &mut Vec<String>, components: &mut Vec<Value>, id: &str, component: Value| {
-        children.push(id.to_owned());
-        components.push(component);
-    };
+    let add =
+        |children: &mut Vec<String>, components: &mut Vec<Value>, id: &str, component: Value| {
+            children.push(id.to_owned());
+            components.push(component);
+        };
     add(
         &mut children,
         &mut components,
@@ -833,14 +834,19 @@ pub(crate) fn status_surface_from_summary(
         {
             comp.insert("label".into(), json!(label));
         }
-        add(&mut children, &mut components, "progress", Value::Object(comp));
+        add(
+            &mut children,
+            &mut components,
+            "progress",
+            Value::Object(comp),
+        );
     }
     if let Some(metrics_val) = obj.get("metrics")
         && !metrics_val.is_null()
     {
-        let list = metrics_val
-            .as_array()
-            .ok_or_else(|| "\"metrics\" must be an array of {label, value, unit?, caption?, tone?}".to_string())?;
+        let list = metrics_val.as_array().ok_or_else(|| {
+            "\"metrics\" must be an array of {label, value, unit?, caption?, tone?}".to_string()
+        })?;
         if !list.is_empty() {
             let mut tile_ids = Vec::with_capacity(list.len());
             let mut tiles = Vec::with_capacity(list.len());
@@ -999,11 +1005,13 @@ pub(crate) async fn check_owned_thread(
 /// credential would need T3 to hand each thread its own.
 #[allow(clippy::result_large_err)]
 async fn owned_thread(state: &AppState, id: &str, machine: &str) -> Result<KnownThread, Response> {
-    check_owned_thread(state, id, machine).await.map_err(|err| match err {
-        OwnedThreadError::Forbidden(msg) => error(StatusCode::FORBIDDEN, msg, "forbidden"),
-        OwnedThreadError::NotFound(msg) => error(StatusCode::NOT_FOUND, msg, "not_found"),
-        OwnedThreadError::Storage(e) => storage(e),
-    })
+    check_owned_thread(state, id, machine)
+        .await
+        .map_err(|err| match err {
+            OwnedThreadError::Forbidden(msg) => error(StatusCode::FORBIDDEN, msg, "forbidden"),
+            OwnedThreadError::NotFound(msg) => error(StatusCode::NOT_FOUND, msg, "not_found"),
+            OwnedThreadError::Storage(e) => storage(e),
+        })
 }
 
 pub(crate) fn status_json(row: &AgentStatusRow) -> Value {

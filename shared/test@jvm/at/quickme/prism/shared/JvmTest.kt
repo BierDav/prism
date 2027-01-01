@@ -12,8 +12,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
 // The JVM's runner for test/ (`./gradlew :shared:jvmTest`): the
-// JDK's HTTP server on loopback for the Ktor call. JNA loads the host's librocky_prism_ffi for
-// the replica from the resources the uniffi plugin adds.
+// JDK's HTTP server on loopback for the Ktor call. JNA loads the host's libprism_client for
+// the client from the resources the uniffi plugin adds.
 class JvmTest {
     @Test
     fun sharedChecks() = runChecks()
@@ -44,8 +44,8 @@ private fun runChecks() {
         runBlocking {
             hostFormatTests()
             apiTests("http://127.0.0.1:${server.address.port}")
-            // librocky_prism_ffi from the resources (buildSrc/src/main/kotlin/generateBindings.kt).
-            replicaTests(Files.createTempDirectory("replica-test").resolve("prism").toString())
+            // libprism_client from the resources (buildSrc/src/main/kotlin/generateBindings.kt).
+            hostClientTests(Files.createTempDirectory("client-test").resolve("prism").toString())
         }
     } finally {
         server.stop(0)

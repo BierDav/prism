@@ -66,16 +66,16 @@ import at.quickme.prism.shared.Agent
 import at.quickme.prism.shared.Alert
 import at.quickme.prism.shared.Severity
 
-/** What a tab shows while the replica has nothing for it, or null once it is open. */
+/** What a tab shows while the client has nothing for it, or false once it is connected. */
 @Composable
-fun ReplicaState(connection: Connection): Boolean {
+fun ClientState(connection: Connection): Boolean {
     when (connection) {
         Connection.NotConfigured -> EmptyState(
-            "Not connected to Prism", "fleet sets this Mac's Rocky provisioning and the workers in its Prism configuration (rocky).",
+            "Not connected to Prism", "fleet configures this Mac's Prism hosts and token in /etc/prism/client.json.",
             "antenna.radiowaves.left.and.right.slash",
         )
-        Connection.Connecting -> EmptyState("Opening Prism's replica…")
-        is Connection.Failed -> EmptyState("Prism's replica did not open", connection.problem, "exclamationmark.icloud", colors.orange)
+        Connection.Connecting -> EmptyState("Connecting to Prism…")
+        is Connection.Failed -> EmptyState("Prism client did not open", connection.problem, "exclamationmark.icloud", colors.orange)
         Connection.Connected -> return false
     }
     return true
@@ -86,7 +86,7 @@ fun InboxTab(store: PrismStore, popout: PopoutState) {
     val events = store.subscriptions?.events.orEmpty()
     Column {
         when {
-            store.alerts.isEmpty() && ReplicaState(store.connection) -> Unit
+            store.alerts.isEmpty() && ClientState(store.connection) -> Unit
             store.alerts.isEmpty() && store.tasks.isEmpty() && events.isEmpty() ->
                 EmptyState("All clear", "No open alerts, machine events or notifications.", "checkmark.seal.fill", colors.green)
             else -> ScrollColumn(Modifier.weight(1f, fill = false)) {

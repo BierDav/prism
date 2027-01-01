@@ -388,7 +388,7 @@ mod tests {
     use crate::config::Config;
     use crate::testutil::serve;
     use axum::{Router, body, http::Request, routing::get};
-    use rocky_prism::PrismClient;
+    use prism_state::PrismClient;
     use serde_json::json;
     use std::sync::{
         Arc,
