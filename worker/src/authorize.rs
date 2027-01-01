@@ -421,7 +421,11 @@ impl HttpRoutes {
         permission: SurfacePermission,
         methods: MethodRouter<AppState>,
     ) -> Self {
-        let state = (Arc::clone(&self.state), permission);
+        let state = (
+            Arc::clone(&self.state),
+            permission,
+            crate::owner::shared_route(path),
+        );
         let methods = match &self.replays {
             Some(replays) => methods.route_layer(middleware::from_fn_with_state(
                 replays.clone(),
@@ -442,7 +446,7 @@ impl HttpRoutes {
 }
 
 async fn enforce(
-    State((state, permission)): State<(Arc<AppState>, SurfacePermission)>,
+    State((state, permission, shared)): State<(Arc<AppState>, SurfacePermission, bool)>,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -462,6 +466,9 @@ async fn enforce(
             request.extensions_mut().insert(credential);
         }
         Err(response) => return response,
+    }
+    if shared && !state.owner.is_local() {
+        return crate::owner::forward_shared(&state, request).await;
     }
     next.run(request).await
 }

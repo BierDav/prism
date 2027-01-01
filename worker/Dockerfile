@@ -1,6 +1,4 @@
-# The prism worker (worker/) and the `prism` CLI (cli/), whose admin
-# commands (pair, machines) run in the worker's
-# pod: `kubectl exec prism-worker-0 -- /prism machines`.
+# Prism host daemon and CLI. Fleet also installs these binaries directly.
 #
 # Two ways to build it:
 # - From source (the default target), with the repository root as the
@@ -10,7 +8,7 @@
 #   builds natively on an x64 and an arm64 runner, outside Docker, with a
 #   cargo cache (.github/workflows/worker.yaml).
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2 AS runtime
-EXPOSE 7412 8080
+EXPOSE 7412
 ENTRYPOINT ["/prism-worker"]
 
 FROM runtime AS prebuilt
@@ -18,7 +16,7 @@ COPY prism-worker prism /
 
 FROM docker.io/library/rust:1.99-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS chef
 # Bundled SQLite / QuickJS C build tools.
-RUN apt-get update && apt-get install -y --no-install-recommends libclang-dev clang \
+RUN apt-get update && apt-get install -y --no-install-recommends clang \
     && rm -rf /var/lib/apt/lists/*
 RUN cargo install cargo-chef --locked --version 0.1.77
 WORKDIR /src

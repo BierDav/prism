@@ -20,6 +20,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use prism_state::{PrismClient, PrismError};
+#[cfg(test)]
 use serde_json::json;
 use std::time::Duration;
 
@@ -142,7 +143,14 @@ pub(crate) async fn device_api(
     };
 
     if !state.owner.is_local() {
-        return forward_to_owner(&state, &headers, body).await;
+        return forward(
+            &state,
+            axum::http::Method::POST,
+            "/v1/device/api",
+            &headers,
+            body,
+        )
+        .await;
     }
 
     if !matches!(state.owner.ready_for_jobs(&state.client).await, Ok(true)) {
@@ -168,11 +176,54 @@ pub(crate) async fn device_api(
     (StatusCode::OK, Json(answer)).into_response()
 }
 
-async fn forward_to_owner(state: &AppState, headers: &HeaderMap, body: Bytes) -> Response {
+/// Only explicitly shared routes use the owner. Direct T3 operations,
+/// encrypted settings, telemetry and attachment uploads stay on this host.
+pub(crate) fn shared_route(route: &str) -> bool {
+    matches!(
+        route,
+        "/v1/events"
+            | "/v1/notify"
+            | "/v1/memories"
+            | "/v1/memories/{key}"
+            | "/v1/threads/{id}/status"
+            | "/v1/threads/{id}/reports"
+            | "/v1/spaces"
+            | "/v1/spaces/{id}"
+            | "/v1/spaces/{id}/suspend"
+            | "/v1/spaces/{id}/wake"
+            | "/v1/spaces/{id}/threads"
+            | "/v1/spaces/{id}/threads/{thread}"
+            | "/v1/live/watches"
+            | "/v1/live/watches/{id}"
+            | "/v1/live/inbox"
+            | "/v1/live/inbox/ack"
+    )
+}
+
+pub(crate) async fn forward_shared(state: &AppState, request: axum::extract::Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    let Ok(body) = axum::body::to_bytes(body, 2 << 20).await else {
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Could not read the shared request body.",
+            "invalid",
+        );
+    };
+    forward(state, parts.method, path, &parts.headers, body).await
+}
+
+pub(crate) async fn forward(
+    state: &AppState,
+    method: axum::http::Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
     if headers.contains_key(FORWARDED_HEADER) {
         return error(
             StatusCode::BAD_GATEWAY,
-            "Device API forwarding loop detected.",
+            "Owner forwarding loop detected.",
             "loop",
         );
     }
@@ -186,32 +237,52 @@ async fn forward_to_owner(state: &AppState, headers: &HeaderMap, body: Bytes) ->
     let mut out = state
         .owner
         .http
-        .post(format!("{base}/v1/device/api"))
-        .header(header::CONTENT_TYPE, "application/json")
+        .request(method, format!("{base}{path}"))
         .header(FORWARDED_HEADER, "1")
         .body(body);
-    if let Some(auth) = headers.get(header::AUTHORIZATION) {
-        out = out.header(header::AUTHORIZATION, auth);
-    }
-    match out.send().await {
-        Ok(resp) => {
-            let status =
-                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            let bytes = resp.bytes().await.unwrap_or_default();
-            (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
-        }
-        Err(err) => {
-            eprintln!("prism-worker: forwarding /v1/device/api to {base} failed: {err}");
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({
-                    "error": "Owner host is unreachable.",
-                    "code": "unavailable",
-                })),
-            )
-                .into_response()
+    // Reauthenticate at the owner and keep the original replay scope. Never
+    // forward arbitrary hop-by-hop headers or a caller-provided destination.
+    for name in [
+        "authorization",
+        "content-type",
+        "accept",
+        "idempotency-key",
+        "x-prism-agent",
+        "mcp-protocol-version",
+        "mcp-method",
+        "mcp-name",
+    ] {
+        if let Some(value) = headers.get(name) {
+            out = out.header(name, value);
         }
     }
+    let Ok(response) = out.send().await else {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            "Owner host is unreachable.",
+            "unavailable",
+        );
+    };
+    let mut result = Response::builder().status(response.status());
+    for name in [
+        header::CONTENT_TYPE,
+        header::RETRY_AFTER,
+        header::CACHE_CONTROL,
+    ] {
+        if let Some(value) = response.headers().get(&name) {
+            result = result.header(name, value);
+        }
+    }
+    let Ok(bytes) = response.bytes().await else {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            "The owner response was interrupted.",
+            "unknown",
+        );
+    };
+    result
+        .body(axum::body::Body::from(bytes))
+        .expect("valid owner response headers")
 }
 
 #[cfg(test)]
@@ -396,6 +467,95 @@ mod tests {
         assert_eq!(answer.status, 200);
         assert_eq!(owner_client.list_presence().await.unwrap().len(), 1);
         assert!(follower_client.list_presence().await.unwrap().is_empty());
+
+        // The machine API and MCP share the same authoritative memory store.
+        let memory_request = |method: &str, path: &str, body: String| {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {dev}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let res = follower_app
+            .clone()
+            .oneshot(memory_request(
+                "PUT",
+                "/v1/memories/demo.owner",
+                json!({"content":"Owner routing check"}).to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        assert!(
+            owner_client
+                .get_memory("demo.owner")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            follower_client
+                .get_memory("demo.owner")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let res = follower_app.clone().oneshot(memory_request("POST", "/mcp",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_get","arguments":{"key":"demo.owner"}}}).to_string())).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&bytes).contains("Owner routing check"));
+        for _ in 0..2 {
+            let mut req = memory_request(
+                "POST",
+                "/v1/notify",
+                json!({"title":"Routing test","body":"Only once","id":"owner-test"}).to_string(),
+            );
+            req.headers_mut()
+                .insert("idempotency-key", "owner-test".parse().unwrap());
+            let res = follower_app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::ACCEPTED);
+        }
+        assert_eq!(
+            owner_client.subscription_events(0, 10).await.unwrap().len(),
+            1
+        );
+        assert!(
+            follower_client
+                .subscription_events(0, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Spaces created through another host appear in the same store the apps read.
+        let res = follower_app
+            .clone()
+            .oneshot(memory_request(
+                "POST",
+                "/v1/spaces",
+                json!({"id":"sp-demo","name":"demo"}).to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let space = owner_client.get_space("sp-demo").await.unwrap().unwrap();
+        assert_eq!(space.host, "demo-mb");
+        assert!(
+            follower_client
+                .get_space("sp-demo")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let res = follower_app
+            .clone()
+            .oneshot(memory_request("GET", "/v1/spaces/sp-demo", String::new()))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
 
         // Loop guard: a request that already carries X-Prism-Forwarded is refused.
         let res = follower_app

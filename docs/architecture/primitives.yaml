@@ -486,10 +486,10 @@ primitives:
 
   - id: cluster-deploy
     group: infra
-    name: Cluster deployment manifests
-    summary: Kubernetes manifests and jobs for prism-worker (to be retired under P10).
+    name: ClickHouse deployment definitions
+    summary: ClickHouse schemas and user definitions for Prism health and chat storage.
     code:
-      - deploy/
+      - deploy/clickhouse/
     docs:
       - docs/worker.md
     adrs: []

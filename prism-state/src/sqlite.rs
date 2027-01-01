@@ -137,12 +137,7 @@ impl Rows {
 }
 fn read(conn: &Connection, sql: &str, args: Vec<SqlValue>) -> rusqlite::Result<Rows> {
     let mut stmt = conn.prepare_cached(sql)?;
-    let names = Arc::new(
-        stmt.column_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>(),
-    );
+    let names = Arc::new(stmt.column_names().map(str::to_owned).collect::<Vec<_>>());
     let rows = stmt
         .query_map(params_from_iter(args), |row| {
             let values = (0..names.len())

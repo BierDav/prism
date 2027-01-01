@@ -55,18 +55,18 @@ impl Bundle {
     }
 }
 
-async fn stored(state: &AppState, device: &str) -> Result<Option<Bundle>, Response> {
+async fn stored(state: &AppState, device: &str) -> Result<Option<Bundle>, String> {
     let value = state
         .client
         .get_setting(&format!("{SETTINGS_KEY}{device}"))
         .await
-        .map_err(|e| unavailable("android settings", e))?;
+        .map_err(|e| e.to_string())?;
     value
         .map(|s| {
             serde_json::from_str::<Bundle>(&s)
                 .ok()
                 .filter(|b| b.device == device)
-                .ok_or_else(|| unavailable("android settings", "bad stored bundle"))
+                .ok_or_else(|| "bad stored bundle".to_owned())
         })
         .transpose()
 }
@@ -83,7 +83,7 @@ pub(crate) async fn get_settings(
             "No settings for this device.",
             "not_found",
         ),
-        Err(r) => r,
+        Err(r) => unavailable("android settings", r),
     }
 }
 
@@ -115,7 +115,7 @@ pub(crate) async fn put_settings(
     let _guard = WRITER.lock().await;
     let current = match stored(&state, &bundle.device).await {
         Ok(c) => c,
-        Err(r) => return r,
+        Err(r) => return unavailable("android settings", r),
     };
     if current
         .as_ref()

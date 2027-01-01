@@ -261,11 +261,13 @@ fn is_standard_home_credential_path(canonical: &Path) -> bool {
         _ => None,
     };
 
-    match rest {
-        Some([".ssh", ..]) | Some([".gnupg", ..]) | Some([".aws", ..]) => true,
-        Some([".config", "sops", ..]) => true,
-        _ => false,
-    }
+    matches!(
+        rest,
+        Some([".ssh", ..])
+            | Some([".gnupg", ..])
+            | Some([".aws", ..])
+            | Some([".config", "sops", ..])
+    )
 }
 
 /// Builds a pinned Nix devshell command (`nix develop <flake_ref> --command ...`)
@@ -283,17 +285,9 @@ pub fn nix_develop_command(flake_ref: &str, work_path: &Path, args: &[&str]) -> 
 
 /// Manages Space worktree lifecycle operations (`create`, `suspend`, `wake`,
 /// `delete`) under `work_root` while enforcing [`SpacePolicy`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SpaceLifecycle {
     pub policy: SpacePolicy,
-}
-
-impl Default for SpaceLifecycle {
-    fn default() -> Self {
-        Self {
-            policy: SpacePolicy::default(),
-        }
-    }
 }
 
 impl SpaceLifecycle {

@@ -93,20 +93,9 @@ An error's `code` says whether the request may be sent again:
 | `unknown` (504) | It may have been done. Only this host is asked again, with the same `requestId`. |
 | any other | Final |
 
-The device keeps each request in a file (`<replica>.outbox`) until it has a
-final answer. While no host can take it, or the answer is out, the call answers
-`202` with `"pending": true` and a `detail`, and the device tries again by
-itself, up to once a minute. The same `requestId` again gives that request's
-answer, for six days. A request no host took in six days ends as `expired`.
-The file names the host before the request goes out, so a request the app's
-end cut off goes to the same host again. A host whose replica is stuck
-(`/v1/health` says `ok: false`) takes requests too, after the others.
+The device records pending requests in `client.outbox` before dispatch. An upgrade preserves the previous outbox, including pinned destinations and completed receipts. While a request is pending, the client returns `202` with `pending` and a detail message. It retries at most once per minute and retains answers for six days.
 
-The host keeps a launch in `<data>/device-requests/` before T3 gets it, and
-writes the agent to Rocky once the replica takes it. For when the replica
-refuses reads it also keeps the paired T3 sessions, the projects and the
-default model, in `<data>/t3-sessions.json`, `projects.json` and
-`default-model.json`.
+The accepting host records the launch arguments and outcome in `<data>/device-requests/`. An ambiguous response keeps the request pinned to that host. The host also retains local T3 session, project and model information in `t3-sessions.json`, `projects.json` and `default-model.json`. Preserve these files with their original host during [migration](prism-state-migration.md).
 
 ### Live threads
 
@@ -117,10 +106,7 @@ didn't answer. With `since` (a `revision`) and `wait` (at most 25 seconds) it
 answers as soon as something changed. The host asks T3 every 5 seconds, and only
 while a device waits.
 
-While a device's replica is open it follows one host. `GET /v1/threads`,
-`/v1/questions`, `/v1/agents` and an agent's activity then show T3's word for
-every machine that answered, and the replica's rows for the others. Changes
-reach the apps through the same stream as the replica's.
+The open client follows a reachable host. Thread, question and agent views use live T3 information for environments that answered. The client exposes live changes through `Client.changes` alongside committed local SQLite changes.
 
 ## Identity and enrollment
 
@@ -363,7 +349,7 @@ answers:
 | `items[].status` | `running`, `completed` or `failed`. |
 | `items[].title`, `items[].text` | Untrusted. Messages are Markdown, at most 4,000 characters; every other step's text is cut to 300. `truncated` says the text was cut. |
 | `items[].embed` | Optional, only on a step that showed a page with T3's `html_render` (a chart, a diagram, a mockup); left out on every other step and by workers before it. `{"title", "height", "state", "html"}`: `height` the frame height T3 was asked for in CSS pixels (80 to 2,000); `state` `ok` with `html` (untrusted, at most 64 KB), `too_large` (over 64 KB: point the owner to T3) or `unavailable` (the worker couldn't read it, or it is one of the thread's older pages: only the newest three carry their HTML). Show it sandboxed as T3 does: scripts may run, but no storage, files, app bridge or navigation (Android: assistant/HtmlPage.kt, core/PageSandbox.kt). |
-| `putAway` | How the owner put the thread away in T3: `snoozed`, `settled` or `archived`. Empty when they didn't. Left out when T3 wasn't asked now and the replica answers. |
+| `putAway` | How the owner put the thread away in T3: `snoozed`, `settled` or `archived`. Empty when they didn't. Left out when T3 wasn't asked now and the stored view answers. |
 | `statusSurface` | Optional. The thread's own status, which it published via Prism MCP (`status_set`, docs/prism-mcp.md "Thread status") and can replace at any time: an A2UI v1.0 surface `{surfaceId, catalogId, components, dataModel}` in Prism's catalog, display-only (no actions). Left out while the thread has published none. Untrusted, like `items`. Android's overlay accepts display-only components (`Text`, `Icon`, `Row`, `Column`, `List`, `Card`, `Divider`, `Progress`, `Metric`, `Checklist`). It shows links as text, draws icons locally, and blocks network fetches and actions from the surface. Other components, including `Image` and `Tabs`, trigger the fallback with the state, title and latest line. |
 
 The prompt Prism launched the agent with is not shown: the thread's first
@@ -394,7 +380,7 @@ first. A T3 that does not answer gives `503` and nothing is sent.
 ### Stage an attachment for a follow-up (workers)
 
 `POST /v1/agents/{id}/attachments?name=<file name>` on the workers (or `prism
-host`, not the local replica), with the original file itself as the body (a
+host`), with the original file itself as the body (a
 photo at full resolution, a PDF, any file; `Content-Type` its MIME type, at
 most 50 MB; whatever says it is an image, JPEG, PNG, WebP, GIF, HEIC/HEIF or
 AVIF, is verified against the body's magic bytes; `.` and `..` file names
@@ -406,8 +392,7 @@ a JPEG, PNG, WebP or GIF of at most 10 MB as an `image`, anything else as a
 where `id` is a worker-signed reference (`<rawId>.<hmac>`) binding the T3
 attachment ID to `{id}`. It attaches nothing by itself. It takes a per-device
 upload bearer token (`device:<name>.<sig>`, minted with `prism token --device
-<name>` and delivered to the phone as `upload_token` through its replicated
-`android.settings.<device>` row, so every replica can read it; it is valid
+<name>` and delivered to the phone as `upload_token` at enrollment and through signed settings updates; it is valid
 only while `<name>` is in the worker config's `devices`, and removing the
 device revokes it once the workers and `prism host`s restart or roll out
 with the new config, since they read it once at start; a worker or host
@@ -460,10 +445,7 @@ started as threads of their own, never subagents (`parentThreadId`) or
 delegated work (`delegatedFrom`). Prism's own agents are among them. The
 scans that collect questions (below) list them every 30 seconds: the
 leader for the T3s no `prism host` scans, each `prism host` for its own
-(docs/worker.md, "Running threads"). The list is read from the replica, so
-it is fast and lags T3 by up to half a minute; a thread no scan confirmed
-for 15 minutes (its host and the leader both lost its T3) is left out.
-Reload it when the replica's `running_threads` or `project_icons` change.
+(docs/worker.md, "Running threads"). Live snapshots refresh the view for environments that answered. Stored thread rows expire from the active list after 15 minutes without confirmation. Refresh the view when live thread or project icon information changes.
 
 `GET /v1/threads/recent` lists up to 200 top-level threads that Prism
 observed finish outside its agent list over the last seven days. It uses
@@ -497,10 +479,10 @@ For a thread started directly in T3, Prism Live uses
 status and up to eight recent user or assistant messages. The worker calls
 the T3 that the running-thread or thread-finish records name. When they name
 none, name a machine it has no session with, or can't be read because the
-replica is busy, and when that T3 doesn't answer a read, it asks every T3 it
+local store is busy, and when that T3 doesn't answer a read, it asks every T3 it
 reaches: this host's own, the paired ones, and those they link
 (`worker/src/thread_reach.rs`). So a thread opens by its ID however old it is,
-and a busy replica doesn't make reads fail. `404` means every T3 answered and
+and direct reads can continue while the local store is busy. `404` means every T3 answered and
 none has the thread; `502` names the machines that didn't answer.
 
 Send a follow-up with `POST /v1/threads/{id}/conversation` and a JSON body containing `text`
@@ -595,7 +577,7 @@ for a thread without either, the app's own icon. `GET
 /v1/projects/{projectId}/favicon` (percent-encode the ID) answers
 `{"projectId", "revision", "mime", "data"}`: the file as T3 served it
 (`image/png`, `image/x-icon`, `image/svg+xml`, …), base64 in `data`, or
-`404` when Prism keeps none. It comes from the replica too, so keep the
+`404` when Prism keeps none. Keep the
 decoded picture per project and revision rather than on disk.
 
 Start a thread with `POST /v1/agents` (`"target": "auto"`, `"projectId":
@@ -716,7 +698,7 @@ It answers:
 | `openAlerts` | IDs of its open machine events. |
 | `t3WebOrigin` | Where its T3 web app is over NetBird, or `""` without T3. |
 
-From the replica, a machine has the fields the leader records in its
+The owner returns a machine with the fields the leader records in its
 `machines` row (`name`, `aliases`, `description`, `t3`, `reachable`,
 `t3WebOrigin`) and `openAlerts`; `cluster`, `route`, `via`, `state`,
 `detail` and `sshRunner` are absent (the apps default them). The leader
@@ -724,7 +706,7 @@ refreshes the rows every 30 s; the call itself is local and cheap.
 
 The worker serves the same view at `GET /v1/machines` to the admin token only
 (`prism machines` in a worker pod prints it as text); the apps read machines
-from their Rocky replica.
+through the authenticated device API.
 
 ### Metrics
 
@@ -781,7 +763,7 @@ from node-exporter through the cluster's metrics store (ClickHouse's
 | `battery` | A laptop's charge (0–1) and whether it charges, or `null`. |
 | `history` | CPU and memory use (0–1) over the last two hours, one value per `step` seconds from `start`; `null` where the host reported nothing. |
 
-From the replica, `hosts` are the metrics the leader stored in each
+In the stored view, `hosts` are the metrics the leader stored in each
 `machines` row and `time` is when it last stored them; a host without
 metrics is left out.
 
@@ -802,7 +784,7 @@ metrics is left out.
 reports, and T3 owns it now (docs/placement.md).
 
 - `PUT /v1/settings/model` `{"instanceId": "codex", "provider": "codex", "model": "codex-demo/gpt-6.1-sol"}`
-  stores the model (the replica's `settings`, key `model`) that agent
+  stores the model (the owner's `settings`, key `model`) that agent
   launches omitting `model` start with; `instanceId` and `model` are
   required. Alert fixes name no model or profile: T3 places them with its
   own default. It returns the same object as the GET.
@@ -812,7 +794,7 @@ reports, and T3 owns it now (docs/placement.md).
   the same object as the GET.
 
 `GET /v1/agent-options?target=` answers the machine, the `model` setting as
-`defaultModel`, and the machine's projects from the replica's `projects` plus
+`defaultModel`, and the machine's projects from the host's `projects` plus
 the scratch folder.
 
 ## Placement profiles
@@ -827,7 +809,7 @@ owner ("tell me when Theo updates t3skills", "ring my phone when the
 ticket sale opens"), which the leading worker runs on a cron schedule in a
 sandbox (`worker/src/subscriptions.rs`). When it finds what the owner waits
 for, it calls `notify()`, and the apps notify with the subscription's
-urgency. Rocky tables: `subscriptions` (what devices write),
+urgency. The owner stores these tables in SQLite. `subscriptions` (what devices write),
 `subscription_state` (what the leader writes after each run),
 `subscription_events` (what they sent) and `subscription_tests` (dry runs).
 Scripts can also read with the owner's tools and propose actions, kept in
@@ -982,7 +964,7 @@ questions, one per line.
 
 The phone's Prism is its own Device Owner (`android/src/.../Dpc.kt`;
 enrollment in [Android enrollment](android-enrollment.md)). The phone reads
-settings from its replica. The publisher writes them to the host on loopback.
+signed settings from its configured hosts.
 
 **Publishers** are the machines listed in `android_publishers` in the
 workers' config. They authenticate with their machine event token (`prism token
@@ -998,7 +980,7 @@ Each Android package has its own channel, named by `?package=`
 release app updates from its own. The release app has one channel per kind
 of device, each with its own APK cut from the same build
 (`android/variants.py`): `at.quickme.prism.phone` (arm64, the only one with
-Rocky's library), `.tv` (32-bit) and `.watch` (32-bit, without NetBird).
+the native Prism client), `.tv` (32-bit) and `.watch` (32-bit, without NetBird).
 `at.quickme.prism` has the universal APK, for a Prism from before the
 channels and for a device whose channel has nothing published yet.
 
@@ -1023,27 +1005,12 @@ that the APK is signed with its own key before it installs it.
 
 ### Settings
 
-A phone's settings are the keys of `android/res/xml/app_restrictions.xml`.
-`prism-phone-enroll` writes them over USB (`--settings-only` rotates them),
-and fleet's publisher may change most of them later:
+Fleet provisions the device identity, trusted host addresses, bearer token, pinned verification key and per-device encryption key at enrollment. See [Android enrollment](android-enrollment.md).
 
-- `PUT /v1/android/settings` (publisher only, on the workers):
-  `{"device": "demo-pixel", "settings": {"relay_token": "…", "t3_url": null}}`.
-  It replaces the device's settings and returns `{"device", "changed"}`. A
-  string sets a key on the phone, `null` removes it (its default applies
-  again), and a key left out stays as the phone has it. The workers keep them
-  in the replicated `settings` table (`android.settings.<device>`), and the
-  leader pushes `app.settings` (with `"device"`) once per change. They may
-  set every key except how the phone reaches Prism and NetBird's enrollment
-  (`prism_url`, `rocky_provisioning`, `rocky_peers`, `netbird_setup_key`,
-  `netbird_management_url`) and `remote_buttons`.
-- `GET /v1/android/settings` returns the calling device's own settings,
-  `{"device", "settings", "updatedAt", "updatedBy"}`, or `404`. The phone
-  asks its replica (`Replica.call`, for its `device_name`), so it needs no
-  token. The workers don't serve it over HTTP.
+- `PUT /v1/android/settings` accepts an authenticated publisher’s signed envelope containing `device`, `revision`, `bundle` and `signature`. Each host verifies the signature and stores the encrypted envelope locally. Publishing the same envelope again is idempotent.
+- `GET /v1/android/settings` authenticates the device and returns only its own envelope, with `Cache-Control: no-store`. A missing envelope returns `404`. This endpoint is independent of the job owner.
 
-The phone applies them when `app.settings` names it, when its replica's
-`settings` change, every 6 hours and after a boot. Values are never logged.
+The phone verifies the recipient and P-256 signature, decrypts the AES-256-GCM payload and selects the highest valid revision above its persisted revision. It commits the values and revision together. An absent value leaves the current setting unchanged. A JSON null removes its provisioned override. Enrollment-only keys cannot be changed through publication. Hosts do not expose the previous plaintext settings through the generic device API.
 
 ### Metrics
 
@@ -1099,42 +1066,13 @@ after 15 minutes it is sent anyway (docs/worker.md, "Finished threads").
 
 ## Health
 
-`GET /v1/health` returns `200 {"ok": true}` from the device's replica.
-
-## Admin routes
-
-The apps never call these. A host accepts them on loopback only with an
-admin token derived from `PRISM_EVENT_KEY`. Owner operations also require
-the root key in the body.
-
-- `GET /v1/rocky/admins` → `{self: {person, node, admin, owner}, pending,
-  stale, superseded}`: whether this worker is a Rocky admin, the persons (hex) of the
-  live worker pods (`prism-worker-*`) and `prism host`s (`prism-host-*`)
-  that aren't admins yet, of the gone ones (no live device) that still
-  are, and (`superseded`) of those a later member with the same label
-  replaced. All are `null` on a worker that can't list the members.
-- `POST /v1/rocky/admins` `{root, people?, demote?}` → `{promotions,
-  demotions}`, each `[{person, outcome, error?}]`: makes `people`, or
-  without them every pending member, Rocky admins, and then demotes every
-  stale one, signed with the database's root key phrase `root`. With
-  `demote`, it demotes exactly those persons first and then promotes
-  `people` or every pending member not among them, and demotes no one else. `outcome` is `promoted`,
-  `alreadyAdmin`, `demoted`, `notAdmin`, `unknownPerson` or `refused` (with
-  Rocky's `error`). `400 invalid` when `root` is not a root key phrase; `403
-  not_admin` on a worker that isn't an admin. The root key is used for this
-  one call and never stored, logged or returned.
-
-`prism-worker make-admins` and `deploy/jobs/rocky-make-admins.yaml` call the
-`POST` route (docs/worker.md, "Admin promotion").
+`GET /v1/health` checks the selected host. The client also supports `GET /v1/mesh/health` for compatibility with existing screens. A healthy host can serve direct T3 calls while the shared job owner is unavailable.
 
 ## Sources and rollout
 
-- The contract on the device: `rocky-prism-ffi/src/api.rs` (`Replica.call`),
-  with `shared/`'s `PrismReplica.client` and `PrismClient`.
-- The leader that runs the requests and keeps the tables: `worker/`
-  (docs/worker.md).
-- Fleet runs `prism host` on dev hosts (docs/worker.md).
-- The `prism` command (`cli/`, Rust) is packages.<system>.prism in this
-  flake, which fleet installs, and `/prism` in the worker image.
+- The native client implements the device contract in `prism-client/src/api.rs`. Kotlin uses `HostClient` and `PrismClient`.
+- The owner routes shared requests in `worker/src/owner.rs` and handles them in `worker/src/client_api.rs`.
+- Fleet installs `prism host` on development machines. Follow the [migration procedure](prism-state-migration.md) before changing an existing installation.
+
 - Fleet machines report with `prism run` to `/v1/events` over loopback or
   NetBird using per-machine tokens.

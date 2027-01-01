@@ -2060,7 +2060,7 @@ impl Api {
             .filter(|v| !v.is_null())
             .map(|v| serde_json::from_value::<Vec<prism_state::Access>>(v.clone()))
             .transpose()
-            .map_err(|e| ApiError::invalid(&format!("access: {e}")))?;
+            .map_err(|e| ApiError::invalid(format!("access: {e}")))?;
         let c = &self.client;
         retrying(|| c.put_subscription_options(&id, config.clone(), access.clone(), now)).await?;
         retrying(|| c.put_subscription(&row)).await?;

@@ -969,7 +969,7 @@ impl PrismClient {
         self.db
             .write(move |tx| {
                 for (sql, args) in &writes {
-                    tx.execute(*sql, args.clone())?;
+                    tx.execute(sql, args.clone())?;
                 }
                 Ok::<_, crate::sqlite::Error>(())
             })
@@ -1408,7 +1408,12 @@ mod tests {
         let old = (have["a"].id.clone(), have["a"].revision.clone());
         let b = have["b"].id.clone();
         let d = client
-            .decide_subscription_actions(&[old.clone()], &[b.clone()], "phone", NOW + 2)
+            .decide_subscription_actions(
+                std::slice::from_ref(&old),
+                std::slice::from_ref(&b),
+                "phone",
+                NOW + 2,
+            )
             .await
             .unwrap();
         assert_eq!(

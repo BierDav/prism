@@ -337,7 +337,6 @@ async fn start(state: &AppState, by: String, body: StartBody) -> Answer {
                 project_id: body.project_id.unwrap_or_else(|| DEFAULT_PROJECT.into()),
                 requested_by: by,
                 requested_at: now,
-                ..AgentRequestRow::default()
             },
             ..Entry::default()
         },

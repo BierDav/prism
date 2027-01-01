@@ -241,6 +241,19 @@ pub(crate) async fn handle_post(
         return StatusCode::ACCEPTED.into_response();
     };
 
+    // Discovery and health queries work even when the job owner is offline.
+    if !state.owner.is_local()
+        && method == "tools/call"
+        && let Some(name) = params.get("name").and_then(Value::as_str)
+        && (name.starts_with("subscriptions_")
+            || name.starts_with("memory_")
+            || name.starts_with("status_")
+            || matches!(name, "notify" | "report"))
+    {
+        return crate::owner::forward(&state, axum::http::Method::POST, "/mcp", &headers, body)
+            .await;
+    }
+
     let response = match method {
         "initialize" => {
             let requested = params

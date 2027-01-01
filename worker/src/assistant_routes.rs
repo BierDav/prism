@@ -88,7 +88,7 @@ struct RouteObject {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RouteBatch {
-    One(RouteObject),
+    One(Box<RouteObject>),
     Many(Vec<RouteObject>),
 }
 
@@ -100,7 +100,7 @@ pub(crate) async fn post_routes(
     let bad_request =
         |message| crate::admin::error(StatusCode::BAD_REQUEST, message, "invalid_assistant_routes");
     let rows = match serde_json::from_slice::<RouteBatch>(&body) {
-        Ok(RouteBatch::One(row)) => vec![row],
+        Ok(RouteBatch::One(row)) => vec![*row],
         Ok(RouteBatch::Many(rows)) if !rows.is_empty() => rows,
         _ => {
             return bad_request(
