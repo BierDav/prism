@@ -26,7 +26,7 @@ use crate::{ReplicaError, now_unix, retrying};
 use prism_worker::live_threads::Live;
 use rocky_prism::{
     ACTION_FIX, AgentRow, AlertActionRequest, AlertFilter, AlertView, PrismClient, PrismError,
-    QuestionRow, RequestOutcome, RequestTable, SubscriptionRow, SubscriptionView,
+    QuestionRow, RecordingRow, RequestOutcome, RequestTable, SubscriptionRow, SubscriptionView,
     check_subscription, percent_decode, sha256_hex,
 };
 use serde_json::{Map, Value, json};
@@ -699,6 +699,25 @@ impl Api {
                 retrying(|| c.report_presence(&self.device, present, &reason, last_input, now))
                     .await?;
                 ok(json!({"ok": true}))
+            }
+            // Where a recording is, once the device has stored it in the
+            // owner's bucket itself (docs/recordings.md).
+            ("PUT", ["v1", "recordings", id]) => {
+                self.need_device()?;
+                let number = |key: &str| body.get(key).and_then(Value::as_i64).unwrap_or(0);
+                let recording = RecordingRow {
+                    recording_id: id.to_string(),
+                    kind: str_field(&body, "kind"),
+                    device: self.device.clone(),
+                    conversation_id: str_field(&body, "conversation_id"),
+                    started_ms: number("started_ms"),
+                    duration_ms: number("duration_ms"),
+                    object: str_field(&body, "object"),
+                    bytes: number("bytes"),
+                };
+                let c = &self.client;
+                let added = retrying(|| c.add_recording(&recording)).await?;
+                ok(json!({"added": added}))
             }
             // Live's watches and inbox (docs/live-watches.md): read and
             // acknowledged on this device's replica, so neither needs the

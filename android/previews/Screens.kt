@@ -164,7 +164,7 @@ private fun ModelsPreview() = Themed {
 @Composable
 private fun RecordingsPreview() = Themed {
     RecordingsContent(
-        RecordingsState(Recordings.Kind.entries.toSet(), "prism.example", Health.Busy to "3 recordings waiting for Wi-Fi", waiting = 3, size = 412_000_000, onlyMe = true),
+        RecordingsState(Recordings.Kind.entries.toSet(), Health.Busy to "3 recordings waiting for Wi-Fi", waiting = 3, size = 412_000_000, onlyMe = true),
         onKind = { _, _ -> }, onOnlyMe = {}, onUpload = {}, onBack = {},
     )
 }

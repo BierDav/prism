@@ -35,7 +35,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import at.quickme.prism.assistant.LiveVoiceFilter
-import at.quickme.prism.assistant.PrismHosts
 import at.quickme.prism.assistant.LiveCall
 import at.quickme.prism.ui.Health
 import at.quickme.prism.ui.PageTitle
@@ -63,10 +62,9 @@ class RecordingsActivity : ComponentActivity() {
 /** What the page shows; the activity and the previews pass it in. */
 internal data class RecordingsState(
     val kinds: Set<Recordings.Kind>,
-    val destination: String,
     val status: Pair<Health, String>,
     val waiting: Int,
-    /** In bytes, what the server refused included. */
+    /** In bytes. */
     val size: Long,
     /** Whether Live hears only the owner's voice; null without the network for it. */
     val onlyMe: Boolean? = null,
@@ -79,7 +77,6 @@ private fun RecordingsScreen(onBack: () -> Unit) {
     val state = remember(changes) {
         RecordingsState(
             Recordings.Kind.entries.filter { Recordings.enabled(context, it) }.toSet(),
-            PrismHosts.current.destinations,
             Recordings.status(context) ?: (Health.Off to "This device doesn't record"),
             Recordings.waiting(context).size,
             Recordings.size(context),
@@ -135,8 +132,7 @@ internal fun RecordingsContent(
             item {
                 Panel {
                     Text(
-                        "Prism sends the lossless 48 kHz audio and transcript over NetBird to one of your Prism hosts " +
-                            "(${s.destination}) for storage in your S3 archive.",
+                        "Prism stores the lossless audio and transcript in your private S3 archive.",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Text(

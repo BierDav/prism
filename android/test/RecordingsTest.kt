@@ -6,6 +6,7 @@ package at.quickme.prism
 import at.quickme.prism.core.Narrow
 import at.quickme.prism.recordings.FlacHeader
 import at.quickme.prism.recordings.RecordingInfo
+import at.quickme.prism.recordings.S3
 import at.quickme.prism.recordings.SaidLine
 import at.quickme.prism.recordings.SaidLines
 import at.quickme.prism.recordings.ToRate
@@ -13,6 +14,7 @@ import at.quickme.prism.recordings.TwoTracks
 import at.quickme.prism.recordings.uploadRecording
 import java.io.File
 import java.io.IOException
+import java.net.URI
 import kotlin.io.path.createTempDirectory
 import kotlin.math.PI
 import kotlin.math.abs
@@ -149,50 +151,71 @@ class RecordingsTest {
         assertEquals(PHONE.said, said.all())
     }
 
-    @Test fun theServerTakesWhatThePhoneSays() {
-        // worker/src/recordings/tests.rs stores this very file.
-        val file = generateSequence(File("").absoluteFile) { it.parentFile }
-            .map { File(it, "worker/src/recordings/phone-recording.json") }.first { it.exists() }
-        val json = Json
-        assertEquals(json.parseToJsonElement(file.readText()), json.parseToJsonElement(json.encodeToString(RecordingInfo.serializer(), PHONE)))
-        // The server files it by the day in its ID.
-        assertTrue(Regex("20261228T191500Z-[0-9a-f]{12}").matches(RecordingInfo.id(PHONE.startedMs)))
+    /** The archive keeps these names for good (docs/recordings.md). */
+    @Test fun aDescriptionSaysWhatTheArchiveKeeps() {
+        val kept = """{"kind":"live","source":"phone","started_ms":1798485300000,"duration_ms":61500,"channels":["owner","prism"],""" +
+            """"bytes":42,"sample_rate":48000,"capture":"unprocessed","input":"builtin","device_rate":48000,"raw_from_ms":240,"codec":"flac",""" +
+            """"language":"","model":"gpt-live","conversation_id":"chat-1","call_id":"call-1","part":1,"said":[""" +
+            """{"who":"owner","text":"Wie spät ist es?","at_ms":1200},{"who":"prism","text":"It is a quarter past eight.","at_ms":3400}]}"""
+        assertEquals(Json.parseToJsonElement(kept), Json.parseToJsonElement(Json.encodeToString(RecordingInfo.serializer(), PHONE)))
+        val id = RecordingInfo.id(PHONE.startedMs)
+        assertTrue(Regex("20261228T191500Z-[0-9a-f]{12}").matches(id))
+        assertEquals("phone/2026/12/28/$id", RecordingInfo.key("phone", id))
     }
 
-    @Test fun onlyAnAcknowledgedRowRemovesTheLocalPair() = runBlocking {
+    @Test fun onlyAStoredAndIndexedPairLeavesThePhone() = runBlocking {
         val dir = createTempDirectory().toFile()
         try {
-            val meta = File(dir, "test.json").apply { writeText("{}") }
-            val flac = File(dir, "test.flac").apply { writeText("fLaC") }
-            val size = """{"bytes":4}"""
-            for (reply in listOf(null, "OK", """{"object":"s3://voice/another.ogg"}""")) {
-                assertFailsWith<IOException> {
-                    uploadRecording(meta) { path, _, _ ->
-                        if (path == "test/audio") size else reply ?: throw IOException("lost reply")
-                    }
+            val id = "20261228T191500Z-0123456789ab"
+            val key = "phone/2026/12/28/$id"
+            val meta = File(dir, "$id.json").apply { writeText("""{"kind":"dictation","started_ms":1,"duration_ms":2,"bytes":4,"said":[]}""") }
+            val flac = File(dir, "$id.flac").apply { writeText("fLaC") }
+            val sent = mutableListOf<String>()
+            suspend fun upload(fails: Int) {
+                sent.clear()
+                fun step(what: String) {
+                    if (sent.size == fails) throw IOException("lost")
+                    sent += what
                 }
+                uploadRecording(meta, "phone", "voice", { to, data, type -> step("$to $type ${data.decodeToString()}") }) { at, row -> step("$at $row") }
+            }
+            for (fails in 0..2) {
+                assertFailsWith<IOException> { upload(fails) }
                 assertTrue(meta.exists() && flac.exists())
             }
-            val sent = mutableListOf<String>()
-            uploadRecording(meta) { path, data, type ->
-                sent += "$path $type ${data.decodeToString()}"
-                if (path == "test/audio") size else """{"object":"s3://voice/test.flac"}"""
-            }
-            assertEquals(listOf("test/audio audio/flac fLaC", "test application/json {}"), sent)
+            upload(fails = -1)
+            assertEquals(
+                listOf(
+                    "$key.flac audio/flac fLaC",
+                    """$key.json application/json {"id":"$id","device":"phone","audio":"$key.flac","kind":"dictation","started_ms":1,"duration_ms":2,"bytes":4,"said":[]}""",
+                    """$id {"kind":"dictation","started_ms":1,"duration_ms":2,"bytes":4,"object":"s3://voice/$key.flac"}""",
+                ),
+                sent,
+            )
             assertFalse(meta.exists() || flac.exists())
 
             // From before FLAC, still waiting.
             meta.writeText("{}")
-            File(dir, "test.ogg").writeText("OggS")
-            sent.clear()
-            uploadRecording(meta) { path, _, type ->
-                sent += type
-                if (path == "test/audio") size else """{"object":"s3://voice/test.ogg"}"""
-            }
-            assertEquals(listOf("audio/ogg", "application/json"), sent)
+            File(dir, "$id.ogg").writeText("OggS")
+            upload(fails = -1)
+            assertEquals("$key.ogg audio/ogg OggS", sent.first())
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    /** As a signer that reproduces the examples in AWS's documentation signs it. */
+    @Test fun aRequestIsSignedForS3() {
+        val s3 = S3("https://s3.example.org/voice/", "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+        assertEquals("voice", s3.bucket)
+        val url = URI("https://s3.example.org/voice/phone/2026/12/28/a.flac")
+        val signed = s3.signature("PUT", url, S3.sha256("fLaC".encodeToByteArray()), "20130524T000000Z")
+        assertEquals(
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request," +
+                "SignedHeaders=host;x-amz-content-sha256;x-amz-date," +
+                "Signature=8560531fa8d25846f6ece3f4a59c2cb693968383f5ab30f801643f797a0c1622",
+            signed["Authorization"],
+        )
     }
 
     private companion object {

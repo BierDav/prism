@@ -37,9 +37,6 @@ pub(crate) enum SurfacePermission {
     /// Storing health records (`health_data.rs`): the upload token of a
     /// device that is configured and named in `health_data.export_devices`.
     HealthWrite,
-    /// Storing recordings (`recordings.rs`): the upload token of a device that
-    /// is configured and named in `recordings.devices`.
-    RecordingWrite,
     /// Storing, reading and deleting the assistant's chats (`chats.rs`): the
     /// upload token of a device that is configured and named in `chats.devices`.
     Chats,
@@ -232,13 +229,6 @@ pub(crate) fn authorize(
             "health records",
             "health_data.export_devices",
             &state.cfg.health_data.export_devices,
-        ),
-        Permission::RecordingWrite => named_device(
-            state,
-            bearer,
-            "recordings",
-            "recordings.devices",
-            &state.cfg.recordings.devices,
         ),
         Permission::Chats => named_device(
             state,

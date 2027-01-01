@@ -36,6 +36,7 @@ object Settings {
         "background_restricted", "background_charging_only", "activity_recognition_denied", "background_exempt", "hotspot_key",
         "assistant_url", "assistant_api_key", "assistant_model", "dictation_model", "dictation_language",
         "call_mac", "watch_name", "adb_keys", "ferry_url", "ferry_token", "remote_buttons",
+        "recordings_url", "recordings_key_id", "recordings_secret", "voice_filter",
     )
 
     /** Sent inside the app after provisioned settings changed. */
@@ -67,6 +68,8 @@ object Settings {
             PushService.start(c)
             Metrics.schedule(c)
             Updater.schedule(c)
+            // Now: what waited for the bucket's key may not be tried again for hours.
+            at.quickme.prism.recordings.Recordings.schedule(c, now = true)
             Netbird.start(c)
         } catch (e: RuntimeException) {
             // Not the Device Owner, so no service starts from the background:

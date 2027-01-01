@@ -1,6 +1,6 @@
 //! The owner's recordings (docs/recordings.md): one row for each dictation or
 //! piece of a Live conversation, saying where its audio is. The audio and what
-//! was said are in the bucket (worker/src/recordings.rs), never here: every row
+//! was said are in the bucket, never here: every row
 //! replicates to every device, and its history stays for a while.
 
 use crate::client::{PrismClient, storage_err};
@@ -112,7 +112,7 @@ impl PrismClient {
         let mut out: Vec<RecordingRow> = Vec::new();
         while let Some(r) = rows.next().await.map_err(storage_err)? {
             let next = row(&r);
-            // Two servers may each have added it before they synced.
+            // The phone may have added it on two replicas before they synced.
             if out.last().map(|l| &l.recording_id) != Some(&next.recording_id) {
                 out.push(next);
             }
