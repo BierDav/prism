@@ -31,6 +31,14 @@ shizuku-bootstrap key). Prism makes no adb connection of its own; for pairing
 it only hands the hosts the pairing port and code (below), and a host pairs
 the shared key.
 
+## TV volume keys
+
+While the TV's [remote button filter](../../docs/remote-buttons.md) is bound,
+Android sends volume straight to audio before its repeat timer. The server
+watches physical presses locally with `getevent` and sends extra steps after
+400 ms. It discards unrelated input and stops on unbind or manager death.
+Once the server is running this needs no adb connection.
+
 ## Contract with the cluster
 
 ### Start

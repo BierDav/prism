@@ -201,6 +201,7 @@ class Server private constructor() : Binder() {
     private var packagesSequence = 0 // worker thread only
 
     internal val userServices = UserServices(this)
+    private val volume = VolumeRepeat { message -> Log.w(TAG, message) }
 
     /** The adb endpoint on NetBird (shell/adb/AdbEndpoint.kt), made once Prism hands over keys. */
     private var adb: AdbEndpoint? = null // guarded by this
@@ -266,6 +267,7 @@ class Server private constructor() : Binder() {
     }
 
     private fun exit(code: Int, why: String) {
+        volume.enable(false)
         Log.i(TAG, "exiting ($code): $why")
         System.exit(code)
     }
@@ -324,6 +326,7 @@ class Server private constructor() : Binder() {
 
     /** Prism's process ended: give the binder to the next one (this starts it). */
     private fun prismDied() {
+        volume.enable(false)
         prismToken = null
         val now = SystemClock.elapsedRealtime()
         // Repeated deaths (a crash loop) back off; a single one is answered at once.
@@ -621,6 +624,15 @@ class Server private constructor() : Binder() {
             Protocol.PRISM_SET_ADB -> {
                 enforcePrism("setAdb")
                 configureAdb(data.readString() ?: "", data.readString() ?: "")
+            }
+            Protocol.PRISM_VOLUME_REPEAT -> {
+                enforcePrism("volumeRepeat")
+                val owner = data.readStrongBinder()
+                val enabled = data.readInt() != 0
+                worker.post {
+                    // deliver finishes on this worker before the new manager's requests.
+                    if (owner != null && owner === prismToken) volume.enable(enabled)
+                }
             }
             Protocol.PRISM_LIST_APPS -> {
                 enforcePrism("listApps")

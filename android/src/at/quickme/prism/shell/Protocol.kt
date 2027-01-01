@@ -106,6 +106,9 @@ internal object Protocol {
     /** oneway; in: String adbKeys (the setting adb_keys), String address (the NetBird address, "" while it is down; the watch: its loopback). */
     const val PRISM_SET_ADB = 20004
 
+    /** oneway; in: manager token, whether the TV's remote key filter is bound. */
+    const val PRISM_VOLUME_REPEAT = 20005
+
     const val DECISION_NONE = 0
     const val DECISION_ALLOWED = 1
     const val DECISION_DENIED = 2

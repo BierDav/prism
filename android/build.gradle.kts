@@ -12,10 +12,10 @@ plugins {
 
 overdub {
     release = providers.gradleProperty("prism.versionCode").orElse("dev")
-    // Server.kt is the shell server, a process of its own that never loads an
-    // update. An update contains the whole app, and this class can't be in one.
+    // Server.kt and VolumeRepeat.kt run in a separate process that never
+    // loads Overdub updates. Ship changes to them in a full APK.
     // The updater and the adb caller check must also stay in the installed APK.
-    keep = """ProvisionProvider\.kt|PrismApplication\.kt|Updater\.kt|Server\.kt"""
+    keep = """ProvisionProvider\.kt|PrismApplication\.kt|Updater\.kt|Server\.kt|VolumeRepeat\.kt"""
 }
 
 abstract class NativeLibraries : DefaultTask() {
