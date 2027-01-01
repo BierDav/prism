@@ -6,6 +6,10 @@ Use a maintenance window. The old installation and the new job owner must never 
 
 1. Identify the active writer and compare outstanding requests, grants, approvals, deliveries and launch records across hosts. Resolve divergent records before selecting the source. A complete table manifest alone cannot prove every host had synchronized.
 2. Use a consistent backup from a stopped installation. Work on a private disposable copy. The legacy SDK can modify a database it opens. Keep the backup and exported files encrypted at rest and restrict access to the service account.
+   Include the SQLite database, the installation identity in `prism-identity.key` and the complete `secrets/` directory from the same installation. The legacy reader needs its table keys even when the SQLite integrity check succeeds. Keep the copy private and run the exporter offline. Never copy a live SQLite database file alone while WAL is enabled.
+
+   For an online rehearsal, use SQLite’s backup API with a read transaction. Verify that the identity and reader key files remain unchanged throughout the snapshot. Discard the copy if they change. The final cutover still requires stopping the old writers and taking a fresh backup.
+
 3. From the Prism checkout, run the following commands with absolute paths. The exporter builds the legacy reader from the pinned Git revision. The runtime and importer use the new workspace.
 
 ~~~sh
