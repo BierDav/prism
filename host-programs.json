@@ -25,9 +25,9 @@
   },
   "armv7l-linux": {
     "embedded": {
-      "hash": "sha256-SctmeVlfOqXIZnG9Y/Zyw6ojY/cyx2sr1SrbIAFb924=",
+      "hash": "sha256-s/LowQ3JaOMRWHiE6hZHG5PMFON/Zg6gVdK6sct+kKc=",
       "source": "sdg8pqsp7cg8gcgj9n4rp5spc4p8192z-source",
-      "url": "https://github.com/BierDav/prism/releases/download/host-programs/embedded-armv7l-linux-49cb6679595f3aa5.tar.gz"
+      "url": "https://github.com/BierDav/prism/releases/download/host-programs/embedded-armv7l-linux-b3f2e8c10dc968e3.tar.gz"
     }
   },
   "x86_64-linux": {
