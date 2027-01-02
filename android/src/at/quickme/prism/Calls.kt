@@ -48,26 +48,33 @@ object Calls {
     @JvmStatic
     fun handleDialRequests(c: Context) {
         val app = c.applicationContext
+        if (mac(app) == null || !PrismApi.enrolled(app) || Sample.on(app)) return
         dialScope.launch {
             dialing.lock()
             try {
                 val pending = PrismApi.call(app) { pendingCallRequests() }
+                val receipts = app.getSharedPreferences("dial-receipts", Context.MODE_PRIVATE)
                 for (req in pending) {
-                    var err: String? = null
-                    try {
+                    val err = dialOnce(req.requestId, receipts.all.keys, { key ->
+                        // Persist before Telecom. A crash may leave the outcome uncertain.
+                        receipts.edit().apply {
+                            for ((old, at) in receipts.all) {
+                                if (at is Long && at < req.requestedAt - 120) remove(old)
+                            }
+                            putLong(key, req.requestedAt)
+                        }.commit()
+                    }) {
                         val number = req.number.trim()
                         if (number.isEmpty()) {
-                            err = "empty number"
+                            "empty number"
                         } else if (app.checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
-                            err = "missing CALL_PHONE permission"
+                            "missing CALL_PHONE permission"
                         } else {
-                            Log.i(TAG, "dialing requested number from ${req.requestedBy}")
                             PhoneCalls.place(app, number)
+                            null
                         }
-                    } catch (e: Exception) {
-                        err = e.message ?: e.javaClass.simpleName
-                        Log.w(TAG, "dial request ${req.requestId} failed: $err")
                     }
+                    if (err != null) Log.w(TAG, "dial request failed: $err")
                     try {
                         PrismApi.call(app) { finishCallRequest(req.requestId, err) }
                     } catch (e: Exception) {

@@ -373,6 +373,16 @@ pub fn api_routes(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(crate::telemetry::MAX_BODY + 1)),
         )
         .route(
+            crate::device_api::CACHE_ROUTE,
+            Permission::HostSync,
+            get(crate::device_api::launch_context),
+        )
+        .route(
+            crate::device_api::STARTED_ROUTE,
+            Permission::HostSync,
+            post(crate::device_api::receive_start).layer(DefaultBodyLimit::max(256 << 10)),
+        )
+        .route(
             "/v1/threads/start",
             Permission::Mcp,
             post(crate::device_api::start_agent).layer(DefaultBodyLimit::max(64 << 10)),

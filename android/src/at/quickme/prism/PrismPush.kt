@@ -36,7 +36,7 @@ object PrismPush {
     /** Changes that should refresh the screens. */
     private val REFRESH_TABLES = listOf(
         "alerts", "alert_actions", "agents", "agent_activity", "questions", "machines", "projects",
-        "settings", "call_requests",
+        "settings",
         "subscriptions", "subscription_state", "subscription_events", "subscription_options", "subscription_actions", "running_threads",
         // Garden's Spaces and their threads.
         "spaces", "space_threads",
@@ -154,6 +154,7 @@ object PrismPush {
             relay.status.collect {
                 if (it.connected) {
                     changed()
+                    Calls.handleDialRequests(c)
                     launch(Dispatchers.IO) {
                         Ringer.ensureAccess(c)
                         PrismNotificationListener.ensureAccess(c)
@@ -169,7 +170,6 @@ object PrismPush {
                 val tables = synchronized(changedTables) { changedTables.toSet().also { changedTables.clear() } }
                 changed()
                 if ("questions" in tables) syncQuestions(c)
-                if ("call_requests" in tables) Calls.handleDialRequests(c)
                 if ("live_inbox" in tables) Waiter.onInbox(c)
                 if ("agents" in tables) {
                     Waiter.onAgents(c)
@@ -272,6 +272,10 @@ object PrismPush {
                 // fleet published a new version of this app, on this device's channel or the universal
                 // one (Updater.channel): fetch it now, quietly.
                 if (m.packageName.ifEmpty { c.packageName } in setOf(c.packageName, Updater.channel(c))) Updater.checkSoon(c)
+                return
+            }
+            "call.requested" -> {
+                Calls.handleDialRequests(c)
                 return
             }
             "app.settings" -> {

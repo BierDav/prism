@@ -1727,11 +1727,43 @@ impl PrismClient {
         n: &Notification,
         now: i64,
     ) -> Result<(), PrismError> {
+        self.store_agent_and_push(agent, n, now, false).await
+    }
+
+    /// A delayed launch receipt must never reset a thread that has progressed.
+    /// The first receipt and its wake-up commit together.
+    pub async fn register_started_agent(
+        &self,
+        agent: &crate::AgentRow,
+        n: &Notification,
+        now: i64,
+    ) -> Result<(), PrismError> {
+        self.store_agent_and_push(agent, n, now, true).await
+    }
+
+    async fn store_agent_and_push(
+        &self,
+        agent: &crate::AgentRow,
+        n: &Notification,
+        now: i64,
+        only_new: bool,
+    ) -> Result<(), PrismError> {
         let _guard = self.alerts_lock.lock().await;
         let pending = self.pending_push_row(n).await?;
         let agent = agent.clone();
         self.db
             .write(move |tx| {
+                if only_new
+                    && tx
+                        .query(
+                            "SELECT 1 FROM agents WHERE thread_id = ? LIMIT 1",
+                            params![agent.thread_id.clone()],
+                        )?
+                        .next()?
+                        .is_some()
+                {
+                    return Ok(());
+                }
                 crate::phase3::save_agent_tx(tx, &agent)?;
                 if let Some((key, value)) = pending {
                     set_setting_tx(tx, &key, &value, now)?;

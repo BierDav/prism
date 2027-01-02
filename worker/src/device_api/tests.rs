@@ -706,3 +706,196 @@ async fn real_t3_starts_messages_and_stops_a_thread_without_the_replica() {
     }
     panic!("it still runs");
 }
+
+#[tokio::test]
+async fn remote_launch_survives_owner_outage_and_replay_preserves_progress() {
+    let mut peer = rig().await;
+    let owner = rig().await;
+    let cfg = Config::parse(
+        &json!({
+            "dev_hosts": {"demo-server":"100.64.0.3"},
+            "machines": {"demo-server":{}, "demo-owner":{}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut primary = owner
+        .state
+        .clone()
+        .with_node("demo-owner")
+        .with_config(Arc::new(cfg));
+    primary.owner = crate::owner::Owner::from_config("demo-owner", &primary.cfg, |k| {
+        (k == "PRISM_REQUIRE_IMPORT").then(|| "1".into())
+    });
+    let router = crate::http::api_routes(primary);
+    let url = serve(router.clone()).await;
+    let configure = |state: &mut AppState| {
+        state.owner = crate::owner::Owner::from_config(&state.node, &state.cfg, |k| match k {
+            "PRISM_JOB_OWNER" => Some("demo-owner".into()),
+            "PRISM_OWNER_URL" => Some(url.clone()),
+            _ => None,
+        });
+    };
+    configure(&mut peer.state);
+    peer.router = crate::http::router(peer.state.clone());
+    let (status, result) = peer.post("/v1/threads/start", work("remote1")).await;
+    assert_eq!(status, 201, "{result}");
+    save_agents(&peer.state).await;
+    let file = file_of(&peer.state, &agent_request_key("demo-pixel", "remote1"));
+    let pending = read_entry(&file).unwrap().unwrap();
+    assert!(!pending.saved);
+    let agent = pending.agent.as_ref().unwrap();
+    assert!(
+        owner
+            .client
+            .get_agent(&agent.thread_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    owner.client.mark_import_complete().await.unwrap();
+    for token in [
+        crate::auth::machine_token(KEY, "demo-server").unwrap(),
+        device_upload_token(KEY, "demo-pixel").unwrap(),
+        crate::auth::host_sync_token(KEY, "unconfigured").unwrap(),
+    ] {
+        assert_eq!(
+            post_as(&router, &token, STARTED_ROUTE, json!(agent))
+                .await
+                .0,
+            401
+        );
+    }
+    peer.restart();
+    configure(&mut peer.state);
+    save_agents(&peer.state).await;
+    assert!(read_entry(&file).unwrap().unwrap().saved);
+    assert_eq!(
+        owner
+            .client
+            .get_agent(&agent.thread_id)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(agent)
+    );
+    let pushes = owner.client.pending_pushes().await.unwrap();
+    assert_eq!(pushes.len(), 1);
+    assert_eq!(pushes[0].kind, "agent.started");
+    owner.client.settle_push(&pushes[0].key, NOW).await.unwrap();
+    let mut finished = agent.clone();
+    finished.state = "done".into();
+    owner.client.save_agent(&finished).await.unwrap();
+    // A lost acknowledgement can leave the same journal entry on disk.
+    write_entry(&file, &pending).unwrap();
+    peer.restart();
+    configure(&mut peer.state);
+    save_agents(&peer.state).await;
+    assert!(read_entry(&file).unwrap().unwrap().saved);
+    assert_eq!(
+        owner.client.get_agent(&agent.thread_id).await.unwrap(),
+        Some(finished)
+    );
+    assert!(owner.client.pending_pushes().await.unwrap().is_empty());
+    assert!(peer.client.pending_pushes().await.unwrap().is_empty());
+    assert_eq!(peer.t3.launch_calls(), 1);
+}
+
+#[tokio::test]
+async fn peer_preserves_launch_context_across_owner_outages_and_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut peer = rig().await;
+    let owner = rig().await;
+    let cfg = Config::parse(
+        &json!({
+            "dev_hosts": {"demo-server":"100.64.0.3"},
+            "machines": {"demo-server":{}, "demo-owner":{}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let primary = owner
+        .state
+        .clone()
+        .with_node("demo-owner")
+        .with_config(Arc::new(cfg));
+    let router = crate::http::api_routes(primary);
+    let url = serve(router.clone()).await;
+    let configure = |state: &mut AppState, url: &str| {
+        state.owner = crate::owner::Owner::from_config(&state.node, &state.cfg, |key| match key {
+            "PRISM_JOB_OWNER" => Some("demo-owner".into()),
+            "PRISM_OWNER_URL" => Some(url.to_owned()),
+            _ => None,
+        });
+    };
+    let session = prism_state::T3SessionRow {
+        machine: "demo-mm".into(),
+        origin: "http://127.0.0.1:3773".into(),
+        token: "fixture-only".into(),
+        expires_at: NOW + 3600,
+        ..Default::default()
+    };
+    let project = ProjectRow {
+        project_id: "host:demo-mm/project".into(),
+        name: "Remote".into(),
+        ..Default::default()
+    };
+    let model = json!({"model":"demo-model"}).to_string();
+    owner.client.upsert_t3_session(&session).await.unwrap();
+    owner
+        .client
+        .replace_projects(std::slice::from_ref(&project))
+        .await
+        .unwrap();
+    owner
+        .client
+        .set_setting(agents::MODEL_SETTING, &model, NOW)
+        .await
+        .unwrap();
+    for token in [
+        crate::auth::machine_token(KEY, "demo-server").unwrap(),
+        device_upload_token(KEY, "demo-pixel").unwrap(),
+    ] {
+        let req = Request::get(CACHE_ROUTE)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    configure(&mut peer.state, &url);
+    refresh_launch_context(&peer.state).await.unwrap();
+    assert!(peer.client.list_t3_sessions().await.unwrap().is_empty());
+    assert!(peer.client.list_projects().await.unwrap().is_empty());
+    let files = [thread_reach::SESSIONS_FILE, PROJECTS_FILE, MODEL_FILE];
+    let snapshot = |state: &AppState| {
+        files.map(|name| {
+            let path = state.data_dir.join(name);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            std::fs::read(path).unwrap()
+        })
+    };
+    let initial = snapshot(&peer.state);
+    peer.restart();
+    configure(&mut peer.state, "http://127.0.0.1:1");
+    assert!(refresh_launch_context(&peer.state).await.is_err());
+    assert_eq!(
+        thread_reach::paired_sessions(&peer.state).await,
+        vec![session]
+    );
+    assert_eq!(choices(&peer.state).await, (Some(vec![project]), model));
+    assert_eq!(snapshot(&peer.state), initial);
+    owner
+        .client
+        .set_setting(agents::MODEL_SETTING, "updated", NOW + 1)
+        .await
+        .unwrap();
+    configure(&mut peer.state, &url);
+    refresh_launch_context(&peer.state).await.unwrap();
+    assert_eq!(choices(&peer.state).await.1, "updated");
+}

@@ -210,7 +210,7 @@ impl LeaderWork {
         self.maybe_mark_leader(now).await;
         // A down host's requests come back first (replica reads, and writes
         // only when one does), so this tick runs them.
-        crate::host::lead_hosts(&self.client, now).await;
+        crate::host::lead_hosts(&self.client, now, &self.worker).await;
         // The owner's requests next: one waits for nothing else the tick
         // does (the device config, pushes over HTTP).
         self.owner_requests().await?;
@@ -309,6 +309,28 @@ impl LeaderWork {
                 all = false;
             }
         }
+        // Legacy device settings can contain plaintext secrets. Signed
+        // settings use the separate android.bundle namespace.
+        match self.client.import_complete().await {
+            Ok(true) => match self.client.list_settings().await {
+                Ok(rows) => {
+                    for row in rows
+                        .into_iter()
+                        .filter(|r| r.key.starts_with("android.settings."))
+                    {
+                        if self.client.delete_setting(&row.key).await.is_err() {
+                            eprintln!(
+                                "prism-worker: failed to retire legacy Android settings, retrying"
+                            );
+                            all = false;
+                        }
+                    }
+                }
+                Err(_) => all = false,
+            },
+            Ok(false) => {}
+            Err(_) => all = false,
+        }
         match self.client.forget_assistant_conversations().await {
             Ok(0) => {}
             Ok(rows) => eprintln!("prism-worker: deleted {rows} row(s) of chats left in Rocky"),
@@ -396,26 +418,15 @@ impl LeaderWork {
             .map_err(|e| e.to_string())
     }
 
-    /// The T3 scans for every T3 no `prism host` scans itself. A host
-    /// scans its own when its last answer to this replica's probes says so
-    /// ([`prism_state::PrismClient::host_scans`], from its `/health`, never
-    /// from the replica) and it isn't down (its probes failed for
-    /// [`prism_state::HOST_STALE_SECS`] and Rocky heard nothing from it in
-    /// that time). A host rolled back to an older binary answers without
-    /// them, so the leader scans its T3 again from its next probe.
-    ///
-    /// Ownership is per T3, not per session: the leader still lists the
-    /// links of a host that scans itself, so a legacy T3 reached only
-    /// through that host's T3 link stays scanned, and an agent counts by the
-    /// T3 it runs on (`host`), not the one Prism called it through.
-    /// The machines (and aliases) whose own `prism host` scans its T3 now:
-    /// the leader leaves their T3 to them ([`Self::tick_scans`]).
+    /// Only the owner's local scanner writes to this database. Remote
+    /// hosts may scan independently, but their results stay on those hosts.
     pub(crate) async fn hosts_scanning_t3(&self, now: i64) -> BTreeSet<String> {
         let Ok(hosts) = self.client.hosts().await else {
             return BTreeSet::new();
         };
         hosts
             .iter()
+            .filter(|h| self.host && h.machine.eq_ignore_ascii_case(&self.worker))
             .filter(|h| self.client.host_state(&h.machine, now) != prism_state::HostState::Down)
             .filter(|h| self.client.host_scans(&h.machine, prism_state::SCAN_T3))
             .flat_map(|h| std::iter::once(h.machine.clone()).chain(h.aliases.clone()))
@@ -424,25 +435,7 @@ impl LeaderWork {
 
     pub async fn tick_scans(&self) {
         let now = (self.now)();
-        let hosts = match self.client.hosts().await {
-            Ok(hosts) => hosts,
-            Err(err) => {
-                eprintln!("prism-worker: reading T3 scan ownership failed: {err}");
-                return;
-            }
-        };
-        let available = |h: &&prism_state::HostEntry| {
-            self.client.host_state(&h.machine, now) != prism_state::HostState::Down
-        };
-        let names = |h: &prism_state::HostEntry| {
-            std::iter::once(h.machine.clone()).chain(h.aliases.clone())
-        };
-        let owned: BTreeSet<String> = hosts
-            .iter()
-            .filter(available)
-            .filter(|h| self.client.host_scans(&h.machine, prism_state::SCAN_T3))
-            .flat_map(names)
-            .collect();
+        let owned = self.hosts_scanning_t3(now).await;
         let t3 = &self.t3;
         if let Ok(sessions) = self.client.list_t3_sessions().await {
             t3.load_paired_sessions(&sessions);
@@ -1536,6 +1529,25 @@ mod tests {
         assert!(refused.done_at.is_some() && !refused.error.is_empty());
     }
 
+    #[tokio::test]
+    async fn only_verified_imports_retire_plaintext_android_settings() {
+        let rig = rig().await;
+        let old = "android.settings.demo-pixel";
+        let signed = "android.bundle.demo-pixel";
+        for key in [old, signed] {
+            rig.client.set_setting(key, "fixture", 1).await.unwrap();
+        }
+        rig.work("demo-server").forget_retired().await;
+        assert!(rig.client.get_setting(old).await.unwrap().is_some());
+        rig.client.mark_import_complete().await.unwrap();
+        rig.work("demo-server").forget_retired().await;
+        assert!(rig.client.get_setting(old).await.unwrap().is_none());
+        assert_eq!(
+            rig.client.get_setting(signed).await.unwrap().as_deref(),
+            Some("fixture")
+        );
+    }
+
     /// The retired integrations' settings (secrets nobody reads) leave the
     /// replica on the leader's first tick; other settings stay.
     #[tokio::test]
@@ -2019,7 +2031,8 @@ mod tests {
         use crate::host::{Reach, note_round};
         use prism_state::{HOST_STALE_SECS, HostState, Probe};
         let rig = rig().await;
-        let work = rig.work("prism-worker-0");
+        // The local host shares the owner database and can run its own claims.
+        let work = rig.work("demo-server");
         let _health = register_host(&rig).await;
         let _other = register_machine(&rig, "demo-mm").await;
         held_fix(&rig, "removed").await;
@@ -2188,7 +2201,8 @@ mod tests {
     #[tokio::test]
     async fn the_leader_takes_back_a_stopped_hosts_requests_and_alerts_while_they_wait() {
         let rig = rig().await;
-        let work = rig.work("prism-worker-0");
+        // The local host shares the owner database and can run its own claims.
+        let work = rig.work("demo-server");
         let at = |secs: i64| {
             rig.clock.store(NOW + secs, Ordering::SeqCst);
         };
@@ -2258,7 +2272,7 @@ mod tests {
         probe_hosts(&rig).await;
         work.tick().await.expect("tick");
         let w1 = rig.fix("w1").await;
-        assert_eq!(w1.claimed_by.as_deref(), Some("prism-worker-0"));
+        assert_eq!(w1.claimed_by.as_deref(), Some("demo-server"));
         assert!(w1.done_at.is_some());
         assert_eq!(rig.t3.launches.lock().expect("launches").len(), 1);
         work.tick().await.expect("tick");
@@ -2326,7 +2340,8 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_host_is_forgotten_after_thirty_days_if_another_answers() {
         let rig = rig().await;
-        let work = rig.work("prism-worker-0");
+        // The local host shares the owner database and can run its own claims.
+        let work = rig.work("demo-server");
         let at = |secs: i64| rig.clock.store(NOW + secs, Ordering::SeqCst);
         let _health = register_host(&rig).await;
         let other = register_machine(&rig, "demo-mm").await;

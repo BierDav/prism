@@ -97,6 +97,12 @@ The device records pending requests in `client.outbox` before dispatch. An upgra
 
 The accepting host records the launch arguments and outcome in `<data>/device-requests/`. An ambiguous response keeps the request pinned to that host. The host also retains local T3 session, project and model information in `t3-sessions.json`, `projects.json` and `default-model.json`. Preserve these files with their original host during [migration](prism-state-migration.md).
 
+Each peer refreshes these files in the background through GET /v1/host/launch-context. The owner requires a dedicated host credential and a completed import when the import guard is enabled. It marks the response as private with the no-store cache directive. The peer validates the response before replacing each file with private permissions. Direct requests use the last successful refresh during owner downtime. A fresh peer database cannot overwrite these files.
+
+After T3 starts a thread, the accepting host keeps its launch receipt until the job owner acknowledges it. A remote host uses `POST /v1/host/agents/started` with a dedicated host credential. The owner commits the agent and its `agent.started` notification together. A repeated receipt preserves the current thread state. The host retries pending receipts after restart and every 15 seconds while the owner is unavailable.
+
+Automation approvals, dismissals and access grants require a configured device token. The job owner verifies the original caller even when another host forwards the request.
+
 ### Live threads
 
 `GET /v1/threads/live` answers `{revision, threads, questions, ended, answered,
@@ -949,6 +955,7 @@ own notification from the JSON.
 | `agent.finished` | A turn ended | `agentId`, `alertId`, `state` (`finished`/`failed`), `host`, `environmentId`, `threadId` | Notify quietly. `body` is the start of `lastMessage`. Tap opens the thread. |
 | `thread.finished` | A T3 thread Prism did not start finished a turn while the owner was away from their Macs (see "Presence") | `state` (`finished`/`failed`), `host`, `environmentId`, `threadId` | The phone notifies (one notification per thread, the newest turn's); a Mac ignores it. `title` is "Finished: <thread title> · <host>", `body` the turn's final message. Tap opens the thread. |
 | `thread.cleared` | A turn the phone heard of in `thread.finished` no longer matters: the thread runs again, or in T3 the owner read it after the turn ended (`lastVisitedAt`, where T3 reports it), settled, snoozed or archived it | `host`, `environmentId`, `threadId` | Remove the thread's notification if it is still that turn's: the `key`s are `thread.finished:<turn>` and `thread.cleared:<turn>`, with the same `<turn>` (`<thread>:<run>`, and `:<time>` for one that failed). Don't notify. |
+| `call.requested` | A Mac requested a call | No number or raw request ID | The configured phone checks `GET /v1/calls/pending` on receipt and relay reconnect. The owner returns unfinished requests from the last 120 seconds. |
 | `app.settings` | A phone's settings changed | `device` | The phone with that name applies its settings. Don't notify. No values in the push. |
 | `notice` | Something the owner should do (e.g. a T3 session expires soon) | — | Notify quietly. |
 | `app.release` | A new version of an Android package is published | `package`, `versionCode` | The app with that package checks for its update. Don't notify. |

@@ -148,8 +148,19 @@ impl From<serde_json::Error> for ApiError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallerKind {
+    Device,
+    Machine,
+}
+
 /// Dispatches `request` against `state`'s local SQLite store for verified `caller`.
-pub async fn call(state: &AppState, caller: &str, request: DeviceApiRequest) -> DeviceApiResponse {
+pub(crate) async fn call(
+    state: &AppState,
+    caller: &str,
+    kind: CallerKind,
+    request: DeviceApiRequest,
+) -> DeviceApiResponse {
     let cluster_machine = if !request.cluster_machine.trim().is_empty() {
         request.cluster_machine.trim().to_string()
     } else if !state.cfg.cluster_machine.trim().is_empty() {
@@ -166,6 +177,7 @@ pub async fn call(state: &AppState, caller: &str, request: DeviceApiRequest) -> 
     let api = Api {
         state,
         caller: caller.to_string(),
+        kind,
         cluster_machine,
         wait: Duration::from_secs(u64::from(request.wait_seconds.min(30))),
     };
@@ -282,6 +294,7 @@ fn space_overview_json(space: &SpaceRow, threads: &[SpaceThreadView]) -> Value {
 struct Api<'a> {
     state: &'a AppState,
     caller: String,
+    kind: CallerKind,
     cluster_machine: String,
     wait: Duration,
 }
@@ -460,6 +473,17 @@ impl Api<'_> {
             }
             _ => Err(ApiError::not_found()),
         }
+    }
+
+    fn need_device(&self) -> Result<(), ApiError> {
+        if self.kind != CallerKind::Device {
+            return Err(ApiError {
+                status: 403,
+                code: "forbidden",
+                message: "Automation decisions require a configured device.".into(),
+            });
+        }
+        self.need_caller()
     }
 
     fn need_caller(&self) -> Result<(), ApiError> {
@@ -1123,7 +1147,7 @@ impl Api<'_> {
     }
 
     async fn decide_actions(&self, body: &Value) -> Result<Reply, ApiError> {
-        self.need_caller()?;
+        self.need_device()?;
         let list = |name: &str| {
             body.get(name)
                 .and_then(Value::as_array)
@@ -1148,7 +1172,7 @@ impl Api<'_> {
     }
 
     async fn allow_access(&self, id: &str, body: &Value) -> Result<Reply, ApiError> {
-        self.need_caller()?;
+        self.need_device()?;
         let Some(allowed) = body.get("allowed").and_then(Value::as_array) else {
             return Err(ApiError::invalid("Name the access to allow (allowed)."));
         };
@@ -1301,6 +1325,10 @@ mod tests {
     use prism_state::{NewSpace, PrismClient};
     use std::sync::Arc;
 
+    async fn call(state: &AppState, caller: &str, request: DeviceApiRequest) -> DeviceApiResponse {
+        super::call(state, caller, CallerKind::Device, request).await
+    }
+
     async fn test_state() -> (tempfile::TempDir, AppState) {
         let dir = tempfile::tempdir().expect("tempdir");
         let client = Arc::new(
@@ -1363,6 +1391,29 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
+        let pushes = state.client.pending_pushes().await.unwrap();
+        assert_eq!(pushes.len(), 1);
+        let wake = &pushes[0];
+        assert_eq!(wake.kind, "call.requested");
+        assert!(!wake.message().contains("+431234"));
+        assert!(!wake.message().contains(&req_id));
+        state
+            .client
+            .settle_push(&wake.key, wake.time)
+            .await
+            .unwrap();
+        state
+            .client
+            .request_call(&req_id, "+431234", "demo-mb", wake.time + 1)
+            .await
+            .unwrap();
+        assert!(state.client.pending_pushes().await.unwrap().is_empty());
+        let newer = state
+            .client
+            .pending_call_requests(wake.time + 1)
+            .await
+            .unwrap();
+        assert!(newer.is_empty());
         let pending = call(&state, "demo-pixel", req("GET", "/v1/calls/pending", None)).await;
         assert_eq!(pending.status, 200);
         assert_eq!(

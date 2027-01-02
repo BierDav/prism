@@ -1152,7 +1152,7 @@ impl HostWork {
 /// holding the Kubernetes Lease: while no pod leads, nothing is taken back
 /// from a down host (devices still take over), hosts' pending pushes wait,
 /// and the check isn't raised.
-pub async fn lead_hosts(client: &PrismClient, now: i64) {
+pub async fn lead_hosts(client: &PrismClient, now: i64, owner: &str) {
     let hosts = match client.hosts().await {
         Ok(h) => h,
         Err(err) => {
@@ -1233,6 +1233,13 @@ pub async fn lead_hosts(client: &PrismClient, now: i64) {
         // A down host keeps the launches it started: it looks for their
         // threads itself when it is back.
         let take_back = match host {
+            // Imported claims live only in the owner's database. Preserve the
+            // launch record so recovery looks up the original thread first.
+            _ if !wait.machine.eq_ignore_ascii_case(owner) => Some((
+                "the remote host has independent storage".to_string(),
+                HOST_TABLES.to_vec(),
+                true,
+            )),
             None => Some((
                 "it isn't registered".to_string(),
                 HOST_TABLES.to_vec(),
@@ -2988,7 +2995,7 @@ mod tests {
                     .collect::<Vec<_>>()
             }
         };
-        lead_hosts(&client, now).await;
+        lead_hosts(&client, now, "demo-tp").await;
         assert_eq!(holds(RequestTable::AlertActions).await, ["f2"]);
         // Upgraded again: what it holds stays.
         client
@@ -2996,17 +3003,35 @@ mod tests {
             .await
             .expect("hand off");
         client.note_host_scans("demo-tp", &all_capabilities());
-        lead_hosts(&client, now + 2).await;
+        lead_hosts(&client, now + 2, "demo-tp").await;
         assert_eq!(holds(RequestTable::AlertActions).await, ["f1", "f2"]);
+        // A healthy remote host cannot see these claims in its own store.
+        client
+            .handoff_unclaimed(RequestTable::AlertActions, "f3", "demo-tp")
+            .await
+            .unwrap();
+        assert!(
+            holds(RequestTable::AlertActions)
+                .await
+                .iter()
+                .any(|id| id == "f3")
+        );
+        lead_hosts(&client, now + 3, "demo-owner").await;
+        assert_eq!(holds(RequestTable::AlertActions).await, ["f2"]);
+        lead_hosts(&client, now + CLAIM_TIMEOUT_SECS + 4, "demo-owner").await;
+        assert!(holds(RequestTable::AlertActions).await.is_empty());
+        assert!(
+            client
+                .launch_record(RequestTable::AlertActions, "f3")
+                .await
+                .unwrap()
+                .is_some()
+        );
         close_arc(client).await;
     }
 
-    /// Review of PR #72, item 4: what a host scans is read from its
-    /// `/health`, never from the replica. Rolled back to a binary that
-    /// doesn't scan its own T3 (its answer says nothing about scans), the
-    /// leader scans that T3 again from its next probe, with nothing written.
     #[tokio::test]
-    async fn a_host_rolled_back_to_an_older_binary_is_scanned_by_the_leader_again() {
+    async fn owner_scans_remote_t3_even_when_the_peer_advertises_local_scanning() {
         use crate::leader::LeaderWork;
         use crate::testutil::{FakeHealth, FakeT3, serve};
         let health = FakeHealth::start("demo-tp").await;
@@ -3039,19 +3064,19 @@ mod tests {
         );
         let secrets: Secrets =
             Arc::new(|name: &str| (name == "T3_ACCESS_TOKEN").then(|| "t3-token".to_string()));
-        let mut leader = LeaderWork::new(Arc::clone(&client), cfg, "worker".into(), secrets);
+        let mut leader =
+            LeaderWork::for_host(Arc::clone(&client), cfg, "demo-owner".into(), secrets);
         leader.now = Arc::new(move || now);
         let http = reqwest::Client::new();
         probe_hosts(&client, &http, "", NetbirdRoute::Node, now).await;
+        assert!(client.host_scans("demo-tp", prism_state::SCAN_T3));
+        assert!(!leader.hosts_scanning_t3(now).await.contains("demo-tp"));
+        let peer_dir = tempfile::tempdir().unwrap();
+        let peer = replica_with_host(peer_dir.path(), &health.url, now).await;
         leader.tick_scans().await;
-        assert!(
-            client
-                .get_open_question("q-tp")
-                .await
-                .expect("read")
-                .is_none(),
-            "the host scans its own T3"
-        );
+        assert!(client.get_open_question("q-tp").await.unwrap().is_some());
+        assert!(peer.get_open_question("q-tp").await.unwrap().is_none());
+        close_arc(peer).await;
         let hosts = client.hosts().await.expect("hosts");
         // An older binary says nothing of what it scans or runs.
         health.set_scans(&[]);

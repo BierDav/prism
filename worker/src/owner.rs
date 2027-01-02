@@ -9,7 +9,7 @@
 
 use crate::admin::error;
 use crate::authorize::{DeviceIdentity, MachineIdentity};
-use crate::client_api::DeviceApiRequest;
+use crate::client_api::{CallerKind, DeviceApiRequest};
 use crate::config::Config;
 use crate::http::AppState;
 use axum::{
@@ -130,9 +130,9 @@ pub(crate) async fn device_api(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let caller = match (device, machine) {
-        (Some(Extension(DeviceIdentity(name))), _) => name,
-        (_, Some(Extension(MachineIdentity(name)))) => name,
+    let (caller, kind) = match (device, machine) {
+        (Some(Extension(DeviceIdentity(name))), _) => (name, CallerKind::Device),
+        (_, Some(Extension(MachineIdentity(name)))) => (name, CallerKind::Machine),
         (None, None) => {
             return error(
                 StatusCode::UNAUTHORIZED,
@@ -172,8 +172,26 @@ pub(crate) async fn device_api(
         }
     };
 
-    let answer = crate::client_api::call(&state, &caller, req).await;
+    let answer = crate::client_api::call(&state, &caller, kind, req).await;
     (StatusCode::OK, Json(answer)).into_response()
+}
+
+/// Internal synchronization goes only to the configured owner, without
+/// proxies or redirects. Callers supply a fixed route and a bounded timeout.
+pub(crate) fn host_request(
+    state: &AppState,
+    method: reqwest::Method,
+    path: &str,
+) -> Option<reqwest::RequestBuilder> {
+    let base = state.owner.remote_url()?;
+    let token = crate::auth::host_sync_token(state.event_key.as_deref()?, &state.node)?;
+    Some(
+        state
+            .owner
+            .http
+            .request(method, format!("{base}{path}"))
+            .bearer_auth(token),
+    )
 }
 
 /// Only explicitly shared routes use the owner. Direct T3 operations,
@@ -441,6 +459,32 @@ mod tests {
         let follower_app = api_routes(follower_state);
         let phone = device_upload_token(KEY, "demo-pixel").expect("token");
         let dev = machine_token(KEY, "demo-mb").expect("machine token");
+
+        // The owner derives approval authority from the verified token, even
+        // when a forwarded request claims a device identity in its payload.
+        for (method, path) in [
+            ("POST", "/v1/subscriptions/actions/decide"),
+            ("PUT", "/v1/subscriptions/example/access"),
+        ] {
+            for (token, expected) in [(&dev, 403), (&phone, 400)] {
+                let request = Request::post("/v1/device/api")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "method": method, "path": path, "device": "demo-pixel",
+                            "kind": "Device", "body": "{}"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap();
+                let res = follower_app.clone().oneshot(request).await.unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                let bytes = res.into_body().collect().await.unwrap().to_bytes();
+                let answer: DeviceApiResponse = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(answer.status, expected, "{path}");
+            }
+        }
 
         // Forwarded call executes on the owner and writes to the owner's DB.
         let body = json!({

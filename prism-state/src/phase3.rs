@@ -1062,13 +1062,32 @@ impl PrismClient {
         if self.request_exists("call_requests", request_id).await? {
             return Ok(());
         }
-        self.insert_one(
-            "call_requests",
-            "INSERT INTO call_requests (id, request_id, number, requested_by, requested_at, done_at, error)
-             VALUES (?, ?, ?, ?, ?, NULL, NULL)",
-            params![request_id, number, requested_by, now],
-        )
-        .await
+        // Commit the wake-up with the request. The relay never needs the
+        // phone number or the caller-supplied request ID.
+        let notification = crate::Notification {
+            kind: "call.requested".into(),
+            key: format!("call.requested:{}", crate::sha256_hex(request_id)),
+            time: now,
+            title: "Call requested".into(),
+            ..Default::default()
+        };
+        let pending = self.pending_push_row(&notification).await?;
+        let mut args = params![request_id, number, requested_by, now];
+        self.db
+            .write(move |tx| {
+                args.insert(0, tx.next_id("call_requests")?.into());
+                tx.execute(
+                    "INSERT INTO call_requests (id, request_id, number, requested_by, requested_at, done_at, error)
+                     VALUES (?, ?, ?, ?, ?, NULL, NULL)",
+                    args,
+                )?;
+                if let Some((key, value)) = pending {
+                    crate::alerts::set_setting_tx(tx, &key, &value, now)?;
+                }
+                Ok::<_, crate::sqlite::Error>(())
+            })
+            .await
+            .map_err(storage_err)
     }
 
     pub async fn pending_call_requests(

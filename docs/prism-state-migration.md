@@ -20,6 +20,10 @@ cargo run --locked -p prism-state --bin prism-state-import -- "$EXPORT_FILE" "$F
 
 4. Confirm the source and destination agree on all 56 table counts and values. The importer verifies the manifest, opaque IDs and copied values before committing the imported marker. It rejects an empty export and existing domain data. Restore a separate backup into another fresh directory and compare it before proceeding.
 
+## Prepare manually configured e-readers
+
+Fleet does not enroll the e-reader. Back up /var/local/prism/config.json before upgrading it. Keep the device name, configure a fresh local directory and supply hosts, tokenFile and caFile for the host API. Use an empty caFile for public certificate authorities. Remove obsolete replication fields because the reader rejects unknown keys. Preserve the old data directory for rollback.
+
 ## Cut over
 
 1. Pause clients and incoming work, stop legacy executors and hosts, and take final consistent backups. Repeat the export and import using the final source. Keep each host’s files separate. The Fleet state root is /var/lib/prism-host on Linux and ~/Library/Application Support/prism-host on macOS.

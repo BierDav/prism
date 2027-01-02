@@ -1,5 +1,4 @@
-//! The e-reader's config, `/var/local/prism/config.json`, which fleet's
-//! enrollment writes (hosts/demo-eb in fleet).
+//! The e-reader reads its local configuration from /var/local/prism/config.json.
 
 use serde::Deserialize;
 use std::net::SocketAddr;
@@ -65,7 +64,7 @@ mod tests {
     use super::Config;
 
     #[test]
-    fn reads_fleets_config() {
+    fn reads_host_config() {
         let config = Config::parse(
             r#"{"device": "demo-eb", "directory": "/var/local/prism/client",
                 "hosts": ["https://demo-mm.netbird.cloud:7414"],
