@@ -1,5 +1,3 @@
-// The JSON file commits the pair to the phone's queue. Leave both files alone
-// until the bucket has both and Prism's database says where they are.
 package at.quickme.prism.recordings
 
 import java.io.File
@@ -8,35 +6,49 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.longOrNull
+
+/** A local queue entry that needs attention. Never include the transcript in a log. */
+internal class IncompleteRecording : IOException("Incomplete recording")
 
 /**
- * Stores [description] and its audio as [device]'s in [bucket] with [put],
- * then its reference with [index]. Each step may be repeated. The bucket alone
- * is complete: its keys and descriptions are enough to write the references
- * again, so the audio goes first.
+ * The description is the queue entry on the phone and the completion marker
+ * in S3. Store it last, under the same key on every retry. A separate index
+ * can be rebuilt from the descriptions without blocking the phone.
  */
-internal suspend fun uploadRecording(
+internal fun uploadRecording(
     description: File,
     device: String,
-    bucket: String,
-    put: suspend (key: String, data: ByteArray, type: String) -> Unit,
-    index: suspend (id: String, reference: JsonObject) -> Unit,
+    put: (key: String, data: ByteArray, type: String) -> Unit,
 ) {
     val id = description.nameWithoutExtension
-    // Ogg Opus: recorded before Prism wrote FLAC, and still waiting.
+    val own = try {
+        Json.parseToJsonElement(description.readText()).jsonObject
+    } catch (_: IllegalArgumentException) {
+        throw IncompleteRecording()
+    }
+    // Older entries may have Ogg Opus and no explicit codec.
     val flac = File(description.parentFile, "$id.flac")
     val audio = if (flac.exists()) flac else File(description.parentFile, "$id.ogg")
-    val own = Json.parseToJsonElement(description.readText()).jsonObject
+    val expected = (own["bytes"] as? JsonPrimitive)?.longOrNull
+    if (!ID.matches(id) || !audio.isFile || audio.length() == 0L ||
+        (expected == null && (own.containsKey("bytes") || audio == flac)) ||
+        (expected != null && audio.length() != expected)
+    ) throw IncompleteRecording()
+
     val key = RecordingInfo.key(device, id)
     val audioKey = "$key.${audio.extension}"
-    put(audioKey, audio.readBytes(), "audio/${audio.extension}")
+    val data = audio.readBytes()
+    if (expected != null && data.size.toLong() != expected) throw IncompleteRecording()
+    put(audioKey, data, "audio/${audio.extension}")
     val named = mapOf("id" to id, "device" to device, "audio" to audioKey).mapValues { JsonPrimitive(it.value) }
-    put("$key.json", JsonObject(named + own).toString().encodeToByteArray(), "application/json")
-    index(id, JsonObject(own.filterKeys { it in REFERENCE } + ("object" to JsonPrimitive("s3://$bucket/$audioKey"))))
-    // A crash between these deletes leaves an orphan, never a broken queue entry.
+    val metadata = JsonObject(named + (own - named.keys))
+    put("$key.json", metadata.toString().encodeToByteArray(), "application/json")
+
+    // Commit completion before cleanup. After a crash only unqueued audio may
+    // remain, which the regular orphan sweep removes without sending it again.
     if (!description.delete()) throw IOException("Could not remove uploaded recording from the queue")
     audio.delete()
 }
 
-/** What the database keeps of a description. What was said is only in the bucket. */
-private val REFERENCE = setOf("kind", "conversation_id", "started_ms", "duration_ms", "bytes")
+private val ID = Regex("[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}")

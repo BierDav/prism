@@ -4,8 +4,8 @@
 
 use crate::config::{CLUSTER_TARGET, Config};
 use crate::t3::{Secrets, T3Hub};
-pub use rocky_prism::host_project;
-use rocky_prism::{HostState, PrismClient, ProjectRow};
+pub use prism_state::host_project;
+use prism_state::{HostState, PrismClient, ProjectRow};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;

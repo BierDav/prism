@@ -4,8 +4,8 @@
 //! until a later run succeeds.
 
 use crate::leader::LeaderWork;
+use prism_state::PrismClient;
 use reqwest::{Client, Url};
-use rocky_prism::PrismClient;
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -376,7 +376,7 @@ mod tests {
         assert_eq!(alerts.len(), 1);
         assert!(alerts[0].is_open());
         let alert = alerts[0].alert();
-        assert_eq!(alert.name(), rocky_prism::CI_ALERT_NAME);
+        assert_eq!(alert.name(), prism_state::CI_ALERT_NAME);
         let description = alert.annotation("description");
         assert!(description.contains("/actions/runs/2"), "{description}");
         assert!(description.contains("build (Test)"), "{description}");

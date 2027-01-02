@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::testutil::{FakeT3, serve};
 use axum::{body::Body, http::Request};
 use http_body_util::BodyExt;
-use rocky_prism::PrismClient;
+use prism_state::PrismClient;
 use tower::ServiceExt;
 
 const KEY: &[u8] = b"test-event-key-0123456789abcdef0123456789";

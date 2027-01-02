@@ -25,7 +25,7 @@ abstract class NativeLibraries : DefaultTask() {
 
     @TaskAction fun generate() {
         buildNatives(
-            root.get().asFile.absolutePath, "rocky-prism-ffi", "rocky_prism_ffi",
+            root.get().asFile.absolutePath, "prism-client", "prism_client",
             listOf("arm64-v8a", "armeabi-v7a"), listOf("arm64-v8a"),
             listOf("vendor/enriched-markdown prism_markdown", "android/live/echo prism_echo"),
             31, "29.0.14206865",
@@ -89,7 +89,7 @@ kotlin {
                 // The assistant's browser (assistant/Browser.kt): no X-Requested-With
                 // header, as Chrome sends none.
                 implementation(libs.androidx.webkit)
-                // shared/'s engine for Ktor here, and its replica's JNA, for Android.
+                // shared/'s engine for Ktor here, and the client's JNA, for Android.
                 implementation(libs.ktor.client.okhttp)
                 // Live's echo canceller, using the same JNA AAR as shared/.
                 implementation("net.java.dev.jna:jna:5.19.1@aar")

@@ -85,16 +85,16 @@ def main():
     os.environ["ORG_GRADLE_PROJECT_prism.target"] = target
     tools = ROOT / "build" / "prism-dev"
     if not args.mac:
-        # An update has only Kotlin. Gradle takes this empty library instead of building Rocky for Android.
+        # An update has only Kotlin. Gradle takes this empty library instead of building prism-client for Android.
         natives = tools / "natives"
         (natives / "arm64-v8a").mkdir(parents=True, exist_ok=True)
-        (natives / "arm64-v8a/librocky_prism_ffi.so").touch()
+        (natives / "arm64-v8a/libprism_client.so").touch()
         os.environ["PRISM_ANDROID_NATIVES_CACHE"] = str(natives)
     release = None if args.mac else installed_release()
     if release:
         print(f"The device runs {release}. Changes are compared with it.", flush=True)
         bindings = ROOT / "android/overdub" / release / "bindings"
-        if bindings.is_dir():  # Without them, Gradle builds Rocky for this computer.
+        if bindings.is_dir():  # Without them, Gradle builds prism-client for this computer.
             os.environ["PRISM_UNIFFI_BINDINGS"] = str(bindings)
     else:
         # Overdub needs a local reference build and a key per checkout, even when

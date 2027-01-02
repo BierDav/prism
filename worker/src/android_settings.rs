@@ -1,128 +1,92 @@
-//! A phone's server-provided settings (`PUT|GET /v1/android/settings`),
-//! ported from the Go server's `android.go`.
-//!
-//! The publisher (`android/publish.py`) uploads each device's settings, the
-//! keys the app's managed configuration had; the device reads its own from
-//! its replica (`GET /v1/android/settings`, rocky-prism-ffi). They live in
-//! the replicated `settings` table under `android.settings.<device>`; a
-//! change makes the leader push app.settings, which carries no values.
-//! Values are never logged.
+//! Fleet publishes one encrypted and signed bundle to several hosts. The phone
+//! selects the highest valid revision. No host needs the decryption key.
 
 use crate::admin::{error, unavailable};
-use crate::authorize::MachineIdentity;
+use crate::authorize::{DeviceIdentity, MachineIdentity};
 use crate::http::AppState;
 use axum::{
     Extension, Json,
     body::Bytes,
     extract::State,
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use rocky_prism::{Notification, SettingRow};
+use data_encoding::BASE64;
+use prism_state::{Notification, SettingRow};
+use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
 
-pub const SETTINGS_KEY: &str = "android.settings.";
-const MAX_SETTING_VALUE: usize = 4096;
+pub const SETTINGS_KEY: &str = "android.bundle.";
 const MAX_BODY: usize = 64 << 10;
+const SIGNER: &str = "PRISM_SETTINGS_SIGNER";
 
-/// The settings the server may hand a phone: every key of the app's
-/// res/xml/app_restrictions.xml except how the phone reaches this server and
-/// NetBird enrollment, and the device's remote button mapping.
-const SETTING_KEYS: &[&str] = &[
-    "relay_url",
-    "relay_token",
-    "t3_url",
-    "device_name",
-    "prism_hosts",
-    "prism_ca",
-    "wake_hosts",
-    "decision_url",
-    "sentry_dsn",
-    "dictation_model",
-    "dictation_language",
-    "watch_name",
-    "telemetry_url",
-    "telemetry_user",
-    "telemetry_password",
-    "upload_token",
-    "background_restricted",
-    "background_charging_only",
-    "activity_recognition_denied",
-    "background_exempt",
-    "hotspot_key",
-    // The assistant overlay's harness (android/src/at/quickme/prism/assistant).
-    "assistant_url",
-    "assistant_api_key",
-    "assistant_model",
-    // Exa's web search for the assistant (web_search, web_fetch); unset, Exa's free tier.
-    "exa_api_key",
-    "call_mac",
-    // The cluster's adb public keys for the shell server's NetBird adb
-    // endpoint (android/shizuku/README.md): public, and a rotation is a push.
-    "adb_keys",
-    // Click'n'Load into Ferry on 127.0.0.1:9666 (docs/click-n-load.md).
-    "ferry_url",
-    "ferry_token",
-    // The owner's private bucket: the phone's own key to it, and the voice
-    // filter it fetches from there (docs/recordings.md, docs/voice-filter.md).
-    "recordings_url",
-    "recordings_key_id",
-    "recordings_secret",
-    "voice_filter",
-];
+// Serialize compare-and-save on this host. Only its local process publishes.
+static WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// A device's settings as the phone reads them (Go's `AndroidSettings`).
-/// A null value clears the setting on the phone.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AndroidSettings {
-    pub device: String,
-    pub settings: BTreeMap<String, Option<String>>,
-    pub updated_at: i64,
-    pub updated_by: String,
-}
-
-#[derive(Default, Deserialize)]
-struct PutBody {
-    #[serde(default)]
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Bundle {
     device: String,
-    #[serde(default)]
-    settings: BTreeMap<String, Option<String>>,
+    revision: i64,
+    bundle: String,
+    signature: String,
 }
 
-fn check(body: &PutBody) -> Result<(), String> {
-    if !crate::auth::is_valid_machine_name(&body.device) {
-        return Err("device must be a device name.".into());
-    }
-    if body.settings.is_empty() {
-        return Err("settings must name at least one key.".into());
-    }
-    for (key, value) in &body.settings {
-        if !SETTING_KEYS.contains(&key.as_str()) {
-            return Err(format!("The server can't set {}.", json!(key)));
+impl Bundle {
+    fn valid(&self, signer: &str) -> bool {
+        if self.revision <= 0 || !crate::auth::is_valid_machine_name(&self.device) {
+            return false;
         }
-        if value.as_ref().is_some_and(|v| v.len() > MAX_SETTING_VALUE) {
-            return Err(format!(
-                "The value of {} is longer than {MAX_SETTING_VALUE} bytes.",
-                json!(key)
-            ));
-        }
+        let (Ok(key), Ok(sealed), Ok(signature)) = (
+            BASE64.decode(signer.as_bytes()),
+            BASE64.decode(self.bundle.as_bytes()),
+            BASE64.decode(self.signature.as_bytes()),
+        ) else {
+            return false;
+        };
+        let mut message =
+            format!("prism-settings-v1\n{}\n{}\n", self.device, self.revision).into_bytes();
+        message.extend_from_slice(&sealed);
+        sealed.len() > 12 + 16
+            && UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, key)
+                .verify(&message, &signature)
+                .is_ok()
     }
-    Ok(())
 }
 
-async fn stored(state: &AppState, device: &str) -> Result<Option<AndroidSettings>, String> {
-    Ok(state
+async fn stored(state: &AppState, device: &str) -> Result<Option<Bundle>, String> {
+    let value = state
         .client
         .get_setting(&format!("{SETTINGS_KEY}{device}"))
         .await
-        .map_err(|e| e.to_string())?
-        .and_then(|raw| serde_json::from_str(&raw).ok()))
+        .map_err(|e| e.to_string())?;
+    value
+        .map(|s| {
+            serde_json::from_str::<Bundle>(&s)
+                .ok()
+                .filter(|b| b.device == device)
+                .ok_or_else(|| "bad stored bundle".to_owned())
+        })
+        .transpose()
 }
 
-/// `PUT /v1/android/settings` (publisher only) → `{device, changed}`.
+/// The identity comes only from the authenticated device token.
+pub(crate) async fn get_settings(
+    State(state): State<AppState>,
+    Extension(DeviceIdentity(device)): Extension<DeviceIdentity>,
+) -> Response {
+    match stored(&state, &device).await {
+        Ok(Some(bundle)) => ([(header::CACHE_CONTROL, "no-store")], Json(bundle)).into_response(),
+        Ok(None) => error(
+            StatusCode::NOT_FOUND,
+            "No settings for this device.",
+            "not_found",
+        ),
+        Err(r) => unavailable("android settings", r),
+    }
+}
+
 pub(crate) async fn put_settings(
     State(state): State<AppState>,
     Extension(MachineIdentity(publisher)): Extension<MachineIdentity>,
@@ -130,75 +94,69 @@ pub(crate) async fn put_settings(
 ) -> Response {
     if body.len() > MAX_BODY {
         return error(
-            StatusCode::BAD_REQUEST,
-            "The request body is too large.",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Settings bundle too large.",
             "invalid",
         );
     }
-    let req: PutBody = if body.trim_ascii().is_empty() {
-        PutBody::default()
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(r) => r,
-            Err(_) => {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    "The request body is not valid JSON.",
-                    "invalid",
-                );
-            }
-        }
+    let Some(signer) = (state.secrets)(SIGNER) else {
+        return unavailable("android settings", "no trusted publisher key");
     };
-    if let Err(message) = check(&req) {
-        return error(StatusCode::BAD_REQUEST, message, "invalid");
-    }
-    let current = match stored(&state, &req.device).await {
+    let Some(bundle) = serde_json::from_slice::<Bundle>(&body)
+        .ok()
+        .filter(|b| b.valid(&signer))
+    else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Invalid signed settings bundle.",
+            "invalid",
+        );
+    };
+    let _guard = WRITER.lock().await;
+    let current = match stored(&state, &bundle.device).await {
         Ok(c) => c,
-        Err(err) => return unavailable("android settings", err),
+        Err(r) => return unavailable("android settings", r),
     };
-    let changed = current.is_none_or(|c| c.settings != req.settings);
+    if current
+        .as_ref()
+        .is_some_and(|c| c != &bundle && c.revision >= bundle.revision)
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "Settings revision is stale or already used.",
+            "conflict",
+        );
+    }
+    let changed = current.as_ref() != Some(&bundle);
     if changed {
-        let now = (state.now_fn)();
-        let row = AndroidSettings {
-            device: req.device.clone(),
-            settings: req.settings.clone(),
-            updated_at: now,
-            updated_by: publisher.clone(),
-        };
-        let raw = serde_json::to_string(&row).unwrap_or_default();
+        let key = format!("{SETTINGS_KEY}{}", bundle.device);
+        let value = serde_json::to_string(&bundle).expect("serializing a settings bundle");
         if let Err(err) = state
             .client
-            .set_setting(&format!("{SETTINGS_KEY}{}", req.device), &raw, now)
+            .set_setting(&key, &value, (state.now_fn)())
             .await
         {
             return unavailable("android settings", err);
         }
-        let keys: Vec<&str> = req.settings.keys().map(String::as_str).collect();
         eprintln!(
-            "prism-worker: android settings published for {} ({}) by {publisher}",
-            req.device,
-            keys.join(",")
+            "prism-worker: signed settings published for {} by {publisher}",
+            bundle.device
         );
     }
-    (
-        StatusCode::OK,
-        Json(json!({ "device": req.device, "changed": changed })),
-    )
-        .into_response()
+    Json(json!({ "device": bundle.device, "changed": changed })).into_response()
 }
 
-/// The app.settings pushes for settings changed in the last day: one per
-/// change, keyed by the change's time, so the pusher sends each once.
+/// The push carries no settings or credentials. All mirrors use the same event ID.
 pub fn settings_pushes(rows: &[SettingRow], now: i64) -> Vec<Notification> {
     rows.iter()
         .filter(|row| now - row.updated_at < 86_400)
         .filter_map(|row| {
             let device = row.key.strip_prefix(SETTINGS_KEY)?;
-            let s: AndroidSettings = serde_json::from_str(&row.value).ok()?;
+            let bundle: Bundle = serde_json::from_str(&row.value).ok()?;
             Some(Notification {
                 kind: "app.settings".into(),
-                key: format!("app.settings:{device}:{}", s.updated_at),
-                time: s.updated_at,
+                key: format!("app.settings:{device}:{}", bundle.revision),
+                time: row.updated_at,
                 title: "Prism settings".into(),
                 body: format!("New settings for {device}."),
                 device: device.to_string(),
@@ -211,39 +169,27 @@ pub fn settings_pushes(rows: &[SettingRow], now: i64) -> Vec<Notification> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Disposable key and bundle generated by android/publish.py. The app tests
+    // decrypt this same fixture.
+    const SIGNER: &str =
+        "BPnfwdJuAV8Oycdq8mkcJaSwvzrb6/PWIP/5pE0haQLOstxgSvrmSjr64r9sV7ZAdEDIa89FabPb5uLKHHYF2pw=";
+    const BUNDLE: &str = r#"{"device":"demo-pixel","revision":1798817882763379,"bundle":"V+HtooBMP2Cgo0bVf6Llk2NXlVued31KHxyOe/IzcUTWPfrcRhxsTeNPo4avCw4TOSZEMaLTgzc4cYgHshS8oDvXODw4e6+6IgS5J5fNaYxmJqc=","signature":"MEUCIQC//HwEyAd/hE3gElDvUayNgBepcHEEq8j4SidoqjtiDQIgZ/6YGVXNz6fYVdz6O2a4eVt/h5SE4Etagxe0DUF62dY="}"#;
 
     #[test]
-    fn the_assistant_settings_can_be_published() {
-        for key in [
-            "prism_hosts",
-            "prism_ca",
-            "wake_hosts",
-            "decision_url",
-            "sentry_dsn",
-            "dictation_model",
-            "dictation_language",
-            "watch_name",
-            "assistant_url",
-            "assistant_api_key",
-            "assistant_model",
-            "exa_api_key",
-            "ferry_url",
-            "ferry_token",
-            "recordings_url",
-            "recordings_key_id",
-            "recordings_secret",
-            "voice_filter",
-        ] {
-            let body = PutBody {
-                device: "demo-pixel".into(),
-                settings: BTreeMap::from([(key.to_string(), Some("x".to_string()))]),
-            };
-            assert_eq!(check(&body), Ok(()), "{key}");
-        }
-        let body = PutBody {
-            device: "demo-pixel".into(),
-            settings: BTreeMap::from([("rocky_peers".to_string(), Some("x".to_string()))]),
-        };
-        assert!(check(&body).is_err(), "enrollment-only keys stay refused");
+    fn signature_binds_ciphertext_recipient_and_revision() {
+        let mut b: Bundle = serde_json::from_str(BUNDLE).unwrap();
+        assert!(b.valid(SIGNER));
+        b.revision += 1;
+        assert!(!b.valid(SIGNER));
+        b.revision -= 1;
+        b.device = "other".into();
+        assert!(!b.valid(SIGNER));
+        b.device = "demo-pixel".into();
+        b.bundle.replace_range(0..1, "W");
+        assert!(!b.valid(SIGNER));
+        assert!(
+            serde_json::from_str::<Bundle>(r#"{"device":"demo-pixel","settings":{"key":"value"}}"#)
+                .is_err()
+        );
     }
 }

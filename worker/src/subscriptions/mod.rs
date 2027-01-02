@@ -24,7 +24,7 @@ use crate::config::Config;
 use crate::leader::LeaderWork;
 use crate::t3::Secrets;
 use futures_util::StreamExt;
-use rocky_prism::{
+use prism_state::{
     ACCESS_READ, Access, Notification, SubscriptionEventRow, SubscriptionRow, SubscriptionStateRow,
     next_run, notify_once, plan_actions,
 };
@@ -169,7 +169,7 @@ async fn lead_schedules(work: &LeaderWork) {
     }
 }
 
-async fn prune(work: &LeaderWork) -> Result<(), rocky_prism::PrismError> {
+async fn prune(work: &LeaderWork) -> Result<(), prism_state::PrismError> {
     let now = (work.now)();
     // Actions first: they go with their subscription's tombstone.
     let subs = work.client.list_subscriptions(true).await?;
@@ -426,7 +426,7 @@ async fn run_one(
     } else {
         s.state_json.clone()
     };
-    let text = |e: rocky_prism::PrismError| e.to_string();
+    let text = |e: prism_state::PrismError| e.to_string();
     let options = work
         .client
         .subscription_options()
@@ -486,7 +486,7 @@ async fn run_one(
             events.push(SubscriptionEventRow {
                 id: format!("{}-{}-{}", sub.id, s.runs, i),
                 subscription_id: sub.id.clone(),
-                title: rocky_prism::truncate(
+                title: prism_state::truncate(
                     if n.title.is_empty() {
                         &sub.title
                     } else {
@@ -494,7 +494,7 @@ async fn run_one(
                     },
                     200,
                 ),
-                body: rocky_prism::truncate(&n.body, 1_000),
+                body: prism_state::truncate(&n.body, 1_000),
                 url: n.url.clone(),
                 urgency,
                 source: String::new(),
@@ -512,7 +512,7 @@ async fn run_one(
         s.fired += events.len() as i64;
     } else {
         s.last_status = "error".into();
-        s.last_error = rocky_prism::truncate(&out.error, MAX_ERROR_CHARS);
+        s.last_error = prism_state::truncate(&out.error, MAX_ERROR_CHARS);
         s.failures += 1;
     }
     s.updated_at = (work.now)();
@@ -590,7 +590,7 @@ fn tail(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rocky_prism::PrismClient;
+    use prism_state::PrismClient;
 
     fn sub(enabled: bool) -> SubscriptionRow {
         SubscriptionRow {
@@ -867,7 +867,7 @@ mod tests {
         let alerts = open(&r).await;
         assert_eq!(alerts.len(), 1);
         let alert = alerts[0].alert();
-        assert_eq!(alert.name(), rocky_prism::SUBSCRIPTION_ALERT_NAME);
+        assert_eq!(alert.name(), prism_state::SUBSCRIPTION_ALERT_NAME);
         assert_eq!(alert.label("severity"), "warning");
         assert_eq!(alert.label("subscription"), "broken");
         assert_eq!(alert.annotation("summary"), "Subscription failing: Broken");

@@ -1,11 +1,9 @@
 //! What a device asks of T3, over HTTP: start a thread, send it a message,
 //! stop it, organize it, answer its question (docs/prism-api.md, "Direct requests").
 //!
-//! These calls need no Rocky. T3 does the work and says what came of it, and
-//! the device gets that answer; what the apps show of it later (the agent's
-//! row, the closed question) is written to the replica afterwards, as soon as
-//! it takes writes. A replica that is stuck delays that record, never the
-//! thread.
+//! T3 answers the direct request. The accepting host journals the result and
+//! retries registration with the job owner independently. An owner outage
+//! delays shared agent views and notifications while the thread continues.
 //!
 //! **Once only.** A device repeats a request it got no answer to, with the
 //! same `requestId`, to the same host. T3 takes a repeated message as the
@@ -33,7 +31,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use rocky_prism::{
+use prism_state::{
     AgentRequestRow, AgentRow, LaunchRecord, MessageAttachment, ProjectRow, agent_request_key,
     sha256_hex,
 };
@@ -49,12 +47,12 @@ use tokio::time::timeout;
 
 /// The requests' files, in the process's data directory.
 const DIR: &str = "device-requests";
-/// What a launch takes from the replica, as it was last read there.
+/// Last known project catalog and model for offline launches.
 const PROJECTS_FILE: &str = "projects.json";
 const MODEL_FILE: &str = "default-model.json";
 /// How long a request's file stays: as long as a device may repeat it.
 const KEEP_SECS: i64 = 7 * 24 * 60 * 60;
-/// How often agents the replica didn't take yet are written again.
+/// How often to retry unacknowledged launch receipts.
 const SAVE_EVERY: Duration = Duration::from_secs(15);
 const MAX_TEXT_CHARS: usize = 10_000;
 const MAX_ATTACHMENTS: usize = 10;
@@ -73,7 +71,7 @@ struct Entry {
     launch: Option<LaunchRecord>,
     /// The agent, once T3 answered with its thread.
     agent: Option<AgentRow>,
-    /// The replica has the agent.
+    /// The owner has committed the agent and its notification.
     saved: bool,
     /// Why T3 refused it.
     refused: String,
@@ -87,7 +85,9 @@ struct Entry {
 pub struct DeviceRequests {
     /// One run at a time per request.
     running: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Every agent T3 started is in the replica, as far as this process knows.
+    /// Serialize scans of the request journal, including retries after a failed write.
+    saving: tokio::sync::Mutex<()>,
+    /// Every completed launch has been acknowledged by the owner.
     saved: AtomicBool,
 }
 
@@ -277,8 +277,8 @@ fn check_request_id(id: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The outcome of `read` on the replica, or None when it doesn't answer.
-async fn stored<T>(read: impl Future<Output = Result<T, rocky_prism::PrismError>>) -> Option<T> {
+/// The local storage result, or None if unavailable.
+async fn stored<T>(read: impl Future<Output = Result<T, prism_state::PrismError>>) -> Option<T> {
     timeout(STORAGE_WAIT, read).await.ok()?.ok()
 }
 
@@ -337,7 +337,6 @@ async fn start(state: &AppState, by: String, body: StartBody) -> Answer {
                 project_id: body.project_id.unwrap_or_else(|| DEFAULT_PROJECT.into()),
                 requested_by: by,
                 requested_at: now,
-                ..AgentRequestRow::default()
             },
             ..Entry::default()
         },
@@ -405,8 +404,68 @@ async fn start(state: &AppState, by: String, body: StartBody) -> Answer {
     }
 }
 
-/// The projects and the setting of the default model, as the replica has
-/// them or last had them.
+pub(crate) const CACHE_ROUTE: &str = "/v1/host/launch-context";
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LaunchContext {
+    sessions: Vec<prism_state::T3SessionRow>,
+    projects: Vec<ProjectRow>,
+    model: Option<String>,
+}
+
+/// Only authenticated Prism hosts may read paired T3 sessions.
+pub(crate) async fn launch_context(State(state): State<AppState>) -> Response {
+    let client = &state.client;
+    let Ok((sessions, projects, model)) = tokio::try_join!(
+        client.list_t3_sessions(),
+        client.list_projects(),
+        client.get_setting(agents::MODEL_SETTING),
+    ) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(LaunchContext {
+            sessions,
+            projects,
+            model,
+        }),
+    )
+        .into_response()
+}
+
+/// Fetch in the background so a direct call never waits for the owner.
+/// Decode the entire response before replacing any of the private files.
+async fn refresh_launch_context(state: &AppState) -> Result<(), &'static str> {
+    let request = crate::owner::host_request(state, reqwest::Method::GET, CACHE_ROUTE)
+        .ok_or("owner or host credential unavailable")?;
+    let response = request
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|_| "owner unreachable")?;
+    if response.status() != StatusCode::OK {
+        return Err("owner did not provide launch information");
+    }
+    let context = response
+        .json::<LaunchContext>()
+        .await
+        .map_err(|_| "invalid launch information")?;
+    for (name, value) in [
+        (thread_reach::SESSIONS_FILE, json!(context.sessions)),
+        (PROJECTS_FILE, json!(context.projects)),
+        (MODEL_FILE, json!(context.model)),
+    ] {
+        let path = state.data_dir.join(name);
+        let text = value.to_string();
+        if std::fs::read_to_string(&path).ok().as_ref() != Some(&text) {
+            write_private(&path, &text).map_err(|_| "could not persist launch information")?;
+        }
+    }
+    Ok(())
+}
+
+/// The owner's current choices or the last successful refresh on this host.
 async fn choices(state: &AppState) -> (Option<Vec<ProjectRow>>, String) {
     let client = &state.client;
     let (projects, model) = tokio::join!(
@@ -479,7 +538,7 @@ fn refuse(file: &Path, mut entry: Entry, err: &T3Error) -> Failure {
     Failure::refused(message)
 }
 
-/// The thread runs: kept here, then in the replica ([`save_agents`]).
+/// The thread runs. Journal it here before sending it to the owner ([`save_agents`]).
 fn finish(
     state: &AppState,
     file: &Path,
@@ -506,37 +565,93 @@ fn finish(
     Ok(agent)
 }
 
-/// Writes the agents T3 started to the replica, those it hasn't taken yet,
-/// and forgets old requests.
+pub(crate) const STARTED_ROUTE: &str = "/v1/host/agents/started";
+
+async fn register_start(state: &AppState, agent: &AgentRow) -> Result<(), prism_state::PrismError> {
+    let now = (state.now_fn)();
+    state
+        .client
+        .register_started_agent(agent, &agents::started(agent, now), now)
+        .await
+}
+
+/// HostSync middleware checks the sending host and the owner's import marker.
+pub(crate) async fn receive_start(
+    State(state): State<AppState>,
+    Json(agent): Json<AgentRow>,
+) -> StatusCode {
+    if !crate::agent_status::valid_thread_id(&agent.thread_id)
+        || agent.state != "active"
+        || agent.alert_id != 0
+    {
+        return StatusCode::BAD_REQUEST;
+    }
+    match register_start(&state, &agent).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+async fn report_start(state: &AppState, agent: &AgentRow) -> bool {
+    if state.owner.is_local() {
+        return stored(register_start(state, agent)).await.is_some();
+    }
+    let Some(request) = crate::owner::host_request(state, reqwest::Method::POST, STARTED_ROUTE)
+    else {
+        return false;
+    };
+    request
+        .timeout(Duration::from_secs(5))
+        .json(agent)
+        .send()
+        .await
+        .is_ok_and(|response| response.status() == StatusCode::NO_CONTENT)
+}
+
+/// Keep retrying each journal entry until the owner confirms durable storage.
 async fn save_agents(state: &AppState) {
+    let _saving = state.device_requests.saving.lock().await;
     // Set first: a launch that ends meanwhile clears it again.
     if state.device_requests.saved.swap(true, Ordering::SeqCst) {
         return;
     }
     let now = (state.now_fn)();
-    let pusher = Pusher::deferred(Arc::clone(&state.secrets));
     let mut left = false;
-    let files = std::fs::read_dir(state.data_dir.join(DIR));
-    for file in files.into_iter().flatten().flatten().map(|f| f.path()) {
-        let Ok(Some(mut entry)) = read_entry(&file) else {
+    let files = match std::fs::read_dir(state.data_dir.join(DIR)) {
+        Ok(files) => files,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {
+            state.device_requests.saved.store(false, Ordering::SeqCst);
+            return;
+        }
+    };
+    for file in files {
+        let Ok(file) = file else {
+            left = true;
             continue;
         };
-        let waits = entry.agent.is_some() && !entry.saved;
-        if let Some(agent) = entry.agent.as_ref().filter(|_| waits) {
-            let saved = async {
-                if state.client.get_agent(&agent.thread_id).await?.is_none() {
-                    state.client.save_agent(agent).await?;
-                }
-                Ok(())
-            };
-            if stored(saved).await.is_none() {
+        let file = file.path();
+        if file.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let mut entry = match read_entry(&file) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => continue,
+            Err(_) => {
                 left = true;
                 continue;
             }
-            let started = agents::started(agent, now);
-            let _ = timeout(STORAGE_WAIT, pusher.deliver(&state.client, &[started], now)).await;
+        };
+        let waits = entry.agent.is_some() && !entry.saved;
+        if let Some(agent) = entry.agent.as_ref().filter(|_| waits) {
+            if !report_start(state, agent).await {
+                left = true;
+                continue;
+            }
             entry.saved = true;
-            let _ = write_entry(&file, &entry);
+            if write_entry(&file, &entry).is_err() {
+                left = true;
+            }
         } else if now - entry.at > KEEP_SECS {
             let _ = std::fs::remove_file(&file);
         }
@@ -546,11 +661,24 @@ async fn save_agents(state: &AppState) {
     }
 }
 
-/// Writes started agents to the replica until it takes them.
+/// Retry unacknowledged launches after restart or owner downtime.
 pub async fn keep_saving(state: AppState) {
-    // Kept from the start, for a replica that gets stuck before the first launch.
-    choices(&state).await;
+    if state.owner.is_local() {
+        choices(&state).await;
+    }
+    let mut refresh_failed = false;
     loop {
+        if !state.owner.is_local() {
+            match refresh_launch_context(&state).await {
+                Ok(()) => refresh_failed = false,
+                Err(reason) => {
+                    if !refresh_failed {
+                        eprintln!("prism-worker: keeping cached launch information: {reason}");
+                    }
+                    refresh_failed = true;
+                }
+            }
+        }
         save_agents(&state).await;
         tokio::time::sleep(SAVE_EVERY).await;
     }

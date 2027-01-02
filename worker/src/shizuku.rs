@@ -1184,28 +1184,18 @@ fn relay_token() -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
-async fn relay_url(work: &HostWork, devices: &[Device]) -> Option<String> {
-    for device in devices {
-        let url = work
-            .client
-            .get_setting(&format!("android.settings.{}", device.name))
-            .await
-            .ok()
-            .flatten()
-            .and_then(|row| serde_json::from_str::<serde_json::Value>(&row).ok())
-            .and_then(|v| {
-                v.get("settings")
-                    .and_then(|s| s.get("relay_url"))
-                    .and_then(|u| u.as_str())
-                    .map(str::to_string)
-            });
-        if let Some(url) = url.filter(|u| !u.trim().is_empty()) {
-            return Some(url);
-        }
-    }
+/// Use the host's configured notification relay after device settings move
+/// to encrypted bundles. An explicit relay override still takes precedence.
+fn relay_url() -> Option<String> {
     std::env::var("PRISM_HOST_SHIZUKU_RELAY_URL")
         .ok()
-        .filter(|u| !u.trim().is_empty())
+        .filter(|url| !url.trim().is_empty())
+        .or_else(|| {
+            crate::host_api::host_config(|key| std::env::var(key).ok())
+                .ok()
+                .map(|(cfg, _)| cfg.push.url)
+                .filter(|url| !url.trim().is_empty())
+        })
 }
 
 async fn watch_signals(work: Arc<HostWork>, adb: Adb, shared: Arc<Shared>) {
@@ -1215,7 +1205,7 @@ async fn watch_signals(work: Arc<HostWork>, adb: Adb, shared: Arc<Shared>) {
     };
     let http = reqwest::Client::new();
     loop {
-        let Some(base) = relay_url(&work, &shared.devices).await else {
+        let Some(base) = relay_url() else {
             tokio::time::sleep(RECONNECT_WAIT).await;
             continue;
         };

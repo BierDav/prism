@@ -1,7 +1,5 @@
 use crate::authorize::{HttpRoutes, MachineIdentity, SurfacePermission as Permission};
 use crate::config::Config;
-use crate::health::Eligibility;
-use crate::rocky_route::{RockyRoute, rocky_upgrade};
 use crate::t3_rpc::register_t3_client_session;
 use axum::{
     Extension, Json, Router,
@@ -12,14 +10,13 @@ use axum::{
     routing::{get, post, put},
 };
 use chrono::Utc;
-use rocky_prism::{
+use prism_state::{
     AlertWebhookError, HostEventError, HostEventReport, PrismClient, T3ClientSessionRow,
 };
 use serde::Deserialize;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::watch;
 
 const MAX_WEBHOOK_BYTES: usize = 2 << 20;
 const MAX_EVENT_BODY_BYTES: usize = 256 << 10;
@@ -34,7 +31,7 @@ pub struct AppState {
     /// ([`Self::node`]) without the event key, which only the workers hold.
     pub host_token: Option<Arc<str>>,
     pub now_fn: Arc<dyn Fn() -> i64 + Send + Sync>,
-    pub rocky: Option<RockyRoute>,
+    pub(crate) owner: crate::owner::Owner,
     /// When set, Alertmanager's webhook must carry it as a bearer token.
     pub alerts_token: Option<String>,
     pub cfg: Arc<Config>,
@@ -49,9 +46,6 @@ pub struct AppState {
     pub apk_store: crate::android::ApkStore,
     /// Reads the T3 credentials the config names (`prism machines`).
     pub secrets: crate::t3::Secrets,
-    /// Whether this worker's replica can serve (`/ready`); ready unless set.
-    pub eligible: watch::Receiver<Eligibility>,
-    pub mesh_health: crate::mesh::Health,
     /// Where `GET /v1/machines/metrics` reads host metrics from ClickHouse,
     /// when configured.
     pub metrics: Option<Arc<crate::metrics::HostMetricsSource>>,
@@ -73,7 +67,7 @@ impl AppState {
             event_key,
             host_token: None,
             now_fn: Arc::new(|| Utc::now().timestamp()),
-            rocky: None,
+            owner: Default::default(),
             alerts_token: None,
             cfg: Arc::new(Config::default()),
             data_dir: PathBuf::from("./local/prism"),
@@ -82,8 +76,6 @@ impl AppState {
             host_cluster_url: None,
             apk_store: crate::android::ApkStore::Local,
             secrets: Arc::new(crate::auth::secret),
-            eligible: watch::channel(Eligibility::Ready).1,
-            mesh_health: Default::default(),
             metrics: None,
             local_t3: None,
             attachment_limiter: crate::agent_attachments::AttachmentRateLimiter::default(),
@@ -98,7 +90,7 @@ impl AppState {
         &self,
         machine: &str,
         now: i64,
-    ) -> Result<Option<rocky_prism::T3ClientSessionRow>, rocky_prism::PrismError> {
+    ) -> Result<Option<prism_state::T3ClientSessionRow>, prism_state::PrismError> {
         if let Some((own, t3)) = &self.local_t3
             && own.eq_ignore_ascii_case(machine)
             && let Some(session) = t3.client_session(own)
@@ -111,11 +103,6 @@ impl AppState {
             .find(|s| s.machine.eq_ignore_ascii_case(machine)))
     }
 
-    pub fn with_eligibility(mut self, eligible: watch::Receiver<Eligibility>) -> Self {
-        self.eligible = eligible;
-        self
-    }
-
     #[cfg(test)]
     pub fn with_secrets(mut self, secrets: crate::t3::Secrets) -> Self {
         self.secrets = secrets;
@@ -124,11 +111,6 @@ impl AppState {
 
     pub fn with_alerts_token(mut self, token: Option<String>) -> Self {
         self.alerts_token = token.filter(|t| !t.is_empty());
-        self
-    }
-
-    pub fn with_rocky(mut self, route: RockyRoute) -> Self {
-        self.rocky = Some(route);
         self
     }
 
@@ -188,7 +170,6 @@ pub fn router(state: AppState) -> Router {
     HttpRoutes::new(state.clone())
         .route("/health", Permission::None, get(health))
         .route("/ready", Permission::None, get(ready))
-        .route("/rocky/{node}", Permission::None, get(rocky_upgrade))
         .route(
             "/v1/proxy/fetch",
             Permission::ProxyFetch,
@@ -371,6 +352,16 @@ pub fn api_routes(state: AppState) -> Router {
             get(crate::android::get_release_apk),
         )
         .route(
+            "/v1/device/api",
+            Permission::Mcp,
+            post(crate::owner::device_api).layer(DefaultBodyLimit::max(2 << 20)),
+        )
+        .route(
+            "/v1/android/settings",
+            Permission::SettingsReader,
+            get(crate::android_settings::get_settings),
+        )
+        .route(
             "/v1/android/settings",
             Permission::SettingsPublisher,
             put(crate::android_settings::put_settings),
@@ -380,6 +371,16 @@ pub fn api_routes(state: AppState) -> Router {
             Permission::TelemetryWrite,
             post(crate::telemetry::post_write)
                 .layer(DefaultBodyLimit::max(crate::telemetry::MAX_BODY + 1)),
+        )
+        .route(
+            crate::device_api::CACHE_ROUTE,
+            Permission::HostSync,
+            get(crate::device_api::launch_context),
+        )
+        .route(
+            crate::device_api::STARTED_ROUTE,
+            Permission::HostSync,
+            post(crate::device_api::receive_start).layer(DefaultBodyLimit::max(256 << 10)),
         )
         .route(
             "/v1/threads/start",
@@ -575,89 +576,24 @@ pub fn admin_routes(state: AppState) -> Router {
             Permission::Admin,
             get(crate::admin::get_machines),
         )
-        .route(
-            "/v1/rocky/contact",
-            Permission::Admin,
-            get(crate::admin::get_rocky_contact),
-        )
-        .route(
-            "/v1/rocky/invite",
-            Permission::Admin,
-            post(crate::admin::post_rocky_invite),
-        )
-        .route(
-            "/v1/rocky/peers",
-            Permission::Admin,
-            post(crate::admin::post_rocky_peers),
-        )
-        .route(
-            "/v1/rocky/members",
-            Permission::Admin,
-            get(crate::admin::get_rocky_members),
-        )
-        .route(
-            "/v1/rocky/sync",
-            Permission::Admin,
-            get(crate::admin::get_rocky_sync),
-        )
-        .route(
-            "/v1/rocky/status",
-            Permission::Admin,
-            get(crate::admin::get_rocky_status),
-        )
-        .route(
-            "/v1/rocky/unlink",
-            Permission::Admin,
-            post(crate::admin::post_rocky_unlink),
-        )
-        .route(
-            "/v1/rocky/link-requests",
-            Permission::Admin,
-            get(crate::admin::get_rocky_link_requests),
-        )
-        .route(
-            "/v1/rocky/mesh-leader",
-            Permission::Admin,
-            get(crate::admin::get_mesh_leader).put(crate::admin::put_mesh_leader),
-        )
-        .route(
-            "/v1/rocky/approve-link",
-            Permission::Admin,
-            post(crate::admin::post_rocky_approve_link),
-        )
         .into_router()
 }
 
-async fn health(State(state): State<AppState>) -> Json<crate::mesh::Answer> {
-    Json(state.mesh_health.answer(state.node))
+async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({"machine":state.node,"leading":state.owner.is_local()}))
 }
 
-/// The readiness probe: an incomplete replica takes no traffic (webhooks,
-/// the apps' API), so Alertmanager's retries reach a worker that can store
-/// them. A merely busy one stays ready, or a slow cluster would take none.
 async fn ready(State(state): State<AppState>) -> StatusCode {
-    if *state.eligible.borrow() == Eligibility::Incomplete {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else {
+    if state.client.ping().await.is_ok() {
         StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
     }
 }
 
-/// Whether this worker takes the devices' requests. A device that gets no
-/// `ok` within its 5 s runs its request itself (`docs/direct-fix.md`), so this
-/// answers at once from the replica's last verdict, as `/ready` does, and
-/// never waits for a read: a busy replica (Preempted, Timeout, a query that
-/// takes seconds) still runs the requests, only an incomplete one doesn't.
-async fn v1_health(State(state): State<AppState>) -> Response {
-    if *state.eligible.borrow() == Eligibility::Incomplete {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "ok": false })),
-        )
-            .into_response()
-    } else {
-        (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
-    }
+async fn v1_health(state: State<AppState>) -> Response {
+    let code = ready(state).await;
+    (code, Json(json!({ "ok": code.is_success() }))).into_response()
 }
 
 /// `GET /v1/machines/metrics`: live host metrics pulled directly from
@@ -707,7 +643,7 @@ async fn live_hosts(state: &AppState) -> std::collections::BTreeSet<String> {
         .await
         .unwrap_or_default()
         .into_iter()
-        .filter(|h| state.client.host_state(&h.machine, now) == rocky_prism::HostState::Live)
+        .filter(|h| state.client.host_state(&h.machine, now) == prism_state::HostState::Live)
         .map(|h| h.machine)
         .collect()
 }
@@ -831,14 +767,14 @@ pub(crate) async fn record_notification(
         return Err((StatusCode::BAD_REQUEST, "give a title or a body".into()));
     }
     let urgency = match req.urgency.trim().to_ascii_lowercase() {
-        u if u.is_empty() => rocky_prism::URGENCY_NORMAL.to_string(),
-        u if rocky_prism::URGENCIES.contains(&u.as_str()) => u,
+        u if u.is_empty() => prism_state::URGENCY_NORMAL.to_string(),
+        u if prism_state::URGENCIES.contains(&u.as_str()) => u,
         u => {
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!(
                     "urgency {u:?} is not one of {}",
-                    rocky_prism::URGENCIES.join(", ")
+                    prism_state::URGENCIES.join(", ")
                 ),
             ));
         }
@@ -858,16 +794,16 @@ pub(crate) async fn record_notification(
     let id = if id.is_empty() {
         format!(
             "{now}-{}",
-            rocky_prism::sha256_hex(id_seed).get(..12).unwrap_or("")
+            prism_state::sha256_hex(id_seed).get(..12).unwrap_or("")
         )
     } else {
         id.to_string()
     };
-    let event = rocky_prism::SubscriptionEventRow {
+    let event = prism_state::SubscriptionEventRow {
         id: format!("notify-{source}-{id}"),
         subscription_id: String::new(),
-        title: rocky_prism::truncate(if title.is_empty() { source } else { title }, 200),
-        body: rocky_prism::truncate(text, 1_000),
+        title: prism_state::truncate(if title.is_empty() { source } else { title }, 200),
+        body: prism_state::truncate(text, 1_000),
         url: url.to_string(),
         urgency: urgency.clone(),
         source: source.to_string(),
@@ -878,7 +814,7 @@ pub(crate) async fn record_notification(
             id: event.id,
             urgency,
         }),
-        Err(rocky_prism::PrismError::Conflict(msg)) => Err((StatusCode::TOO_MANY_REQUESTS, msg)),
+        Err(prism_state::PrismError::Conflict(msg)) => Err((StatusCode::TOO_MANY_REQUESTS, msg)),
         Err(err) => {
             eprintln!("prism-worker: a notification from {source} failed: {err}");
             Err((StatusCode::SERVICE_UNAVAILABLE, "try again".into()))
@@ -1142,90 +1078,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ready_follows_the_replica_and_health_does_not() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let client = Arc::new(
-            PrismClient::open_or_create(dir.path().display().to_string(), None)
-                .await
-                .expect("open_or_create"),
-        );
-        let (eligible, rx) = watch::channel(Eligibility::Unknown);
-        let app = router(AppState::new(Arc::clone(&client), None).with_eligibility(rx));
-        let status = |uri: &'static str| {
-            let app = app.clone();
-            async move {
-                app.oneshot(
-                    Request::builder()
-                        .uri(uri)
-                        .body(Body::empty())
-                        .expect("req"),
-                )
-                .await
-                .expect("response")
-                .status()
-            }
-        };
-        assert_eq!(
-            status("/ready").await,
-            StatusCode::OK,
-            "unknown still serves"
-        );
-        eligible.send_replace(Eligibility::Incomplete);
-        assert_eq!(status("/ready").await, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            status("/health").await,
-            StatusCode::OK,
-            "liveness is unaffected"
-        );
-        eligible.send_replace(Eligibility::Ready);
-        assert_eq!(status("/ready").await, StatusCode::OK);
-    }
-
-    /// The devices' reachability check (`GET /v1/health`, 5 s) follows the
-    /// replica's verdict like `/ready` and reads nothing. It used to run a
-    /// `SELECT 1`, which a busy replica took over 5 s to answer (measured on
-    /// all three workers on 2026-11-24), so the phone took workers that were
-    /// up and leading for unreachable and ran its request itself.
-    #[tokio::test]
-    async fn v1_health_answers_from_the_replica_verdict() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let client = Arc::new(
-            PrismClient::open_or_create(dir.path().display().to_string(), None)
-                .await
-                .expect("open_or_create"),
-        );
-        let (eligible, rx) = watch::channel(Eligibility::Unknown);
-        let app = router(AppState::new(Arc::clone(&client), None).with_eligibility(rx));
-        let health = || {
-            let app = app.clone();
-            async move {
-                let res = app
-                    .oneshot(
-                        Request::builder()
-                            .uri("/v1/health")
-                            .body(Body::empty())
-                            .expect("req"),
-                    )
-                    .await
-                    .expect("response");
-                let status = res.status();
-                let bytes = res.into_body().collect().await.expect("body").to_bytes();
-                let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
-                (status, v["ok"].clone())
-            }
-        };
-        assert_eq!(health().await, (StatusCode::OK, json!(true)), "busy so far");
-        eligible.send_replace(Eligibility::Incomplete);
-        assert_eq!(
-            health().await,
-            (StatusCode::SERVICE_UNAVAILABLE, json!(false)),
-            "an incomplete replica can't run the requests, though SELECT 1 works"
-        );
-        eligible.send_replace(Eligibility::Ready);
-        assert_eq!(health().await, (StatusCode::OK, json!(true)));
-    }
-
-    #[tokio::test]
     async fn health_and_sync_endpoints() {
         let dir = tempfile::tempdir().expect("tempdir");
         let client = Arc::new(
@@ -1341,7 +1193,7 @@ mod tests {
         assert_eq!(post_webhook(&app, &firing, None).await, StatusCode::OK);
         assert_eq!(post_webhook(&app, &firing, None).await, StatusCode::OK);
         let alerts = client
-            .list_alerts(rocky_prism::AlertFilter::Open)
+            .list_alerts(prism_state::AlertFilter::Open)
             .await
             .expect("list");
         assert_eq!(alerts.len(), 1);
@@ -1459,7 +1311,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         let open = client
-            .list_alerts(rocky_prism::AlertFilter::Open)
+            .list_alerts(prism_state::AlertFilter::Open)
             .await
             .unwrap();
         assert_eq!(open.len(), 1);
@@ -1532,7 +1384,7 @@ mod tests {
             );
         }
         // At most 30 an hour per machine.
-        for i in 1..rocky_prism::MACHINE_NOTIFY_PER_HOUR {
+        for i in 1..prism_state::MACHINE_NOTIFY_PER_HOUR {
             let res = notify(json!({"id": format!("n{i}"), "title": "x"}), Some(&token))
                 .await
                 .unwrap();
@@ -1625,15 +1477,14 @@ mod tests {
         );
         let now = 10_000;
         for machine in ["demo-tp", "demo-mb"] {
-            let entry = rocky_prism::HostEntry {
+            let entry = prism_state::HostEntry {
                 machine: machine.into(),
-                contact: format!("rocky://peer/{machine}"),
                 registered_at: now,
                 ..Default::default()
             };
             client
                 .set_setting(
-                    &format!("{}{machine}", rocky_prism::HOST_SETTING_PREFIX),
+                    &format!("{}{machine}", prism_state::HOST_SETTING_PREFIX),
                     &serde_json::to_string(&entry).expect("json"),
                     now,
                 )
@@ -1642,8 +1493,8 @@ mod tests {
         }
         // demo-tp answers its probes but its newest sample is an hour old (a
         // vmagent backlog); demo-mb's samples are fresh but its probe failed.
-        client.note_host_probe("demo-tp", rocky_prism::Probe::Answered, now);
-        client.note_host_probe("demo-mb", rocky_prism::Probe::Failed, now);
+        client.note_host_probe("demo-tp", prism_state::Probe::Answered, now);
+        client.note_host_probe("demo-mb", prism_state::Probe::Failed, now);
 
         let prom = Router::new()
             .route(

@@ -1,5 +1,5 @@
 //! Live's watches on T3 threads and the reports they bring back
-//! (docs/live-watches.md, rocky-prism/src/live.rs).
+//! (docs/live-watches.md, prism-state/src/live.rs).
 //!
 //! - **Watches.** The phone's Live session asks a thread to report on
 //!   something (`POST /v1/live/watches`, a configured device). Prism writes
@@ -47,9 +47,10 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use rocky_prism::{
-    INBOX_UNDELIVERABLE, LIVE_WATCH_DEFAULT_SECS, LiveReport, LiveWatchRow, MODE_OBSERVE, Notification, PrismClient, PrismError,
-    ReportOutcome, WATCH_PENDING, WATCH_UNDELIVERABLE, clean_text, valid_live_id,
+use prism_state::{
+    INBOX_UNDELIVERABLE, LIVE_WATCH_DEFAULT_SECS, LiveReport, LiveWatchRow, MODE_OBSERVE,
+    Notification, PrismClient, PrismError, ReportOutcome, WATCH_PENDING, WATCH_UNDELIVERABLE,
+    clean_text, valid_live_id,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -104,7 +105,10 @@ pub fn send_key(watch_id: &str) -> String {
 /// What a dispatch came to.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Dispatched {
-    Accepted { delivery: String, run_id: String },
+    Accepted {
+        delivery: String,
+        run_id: String,
+    },
     /// T3 refused it, or doesn't have the thread: it will never go.
     Refused(String),
     /// It may not have reached T3: try again.
@@ -113,7 +117,12 @@ pub enum Dispatched {
 
 /// Sends a pending watch's instruction to its thread, and records what T3
 /// said: active, undeliverable, or (unknown) another attempt.
-pub async fn dispatch(client: &PrismClient, hub: &T3Hub, w: &LiveWatchRow, now: i64) -> Result<Dispatched, PrismError> {
+pub async fn dispatch(
+    client: &PrismClient,
+    hub: &T3Hub,
+    w: &LiveWatchRow,
+    now: i64,
+) -> Result<Dispatched, PrismError> {
     if w.state != WATCH_PENDING {
         return Ok(Dispatched::Accepted {
             delivery: w.delivery.clone(),
@@ -144,11 +153,19 @@ pub async fn dispatch(client: &PrismClient, hub: &T3Hub, w: &LiveWatchRow, now: 
                 "restarted" => "T3 restarted the turn with the request.",
                 _ => "T3 started a turn with the request.",
             };
-            client.mark_live_watch_dispatched(&w.watch_id, delivery, run_id, detail, now).await?;
+            client
+                .mark_live_watch_dispatched(&w.watch_id, delivery, run_id, detail, now)
+                .await?;
         }
         Dispatched::Refused(why) => {
             client
-                .close_live_watch(&w.watch_id, WATCH_UNDELIVERABLE, INBOX_UNDELIVERABLE, why, now)
+                .close_live_watch(
+                    &w.watch_id,
+                    WATCH_UNDELIVERABLE,
+                    INBOX_UNDELIVERABLE,
+                    why,
+                    now,
+                )
                 .await?;
         }
         Dispatched::Unknown(why) => {
@@ -158,7 +175,9 @@ pub async fn dispatch(client: &PrismClient, hub: &T3Hub, w: &LiveWatchRow, now: 
                         &w.watch_id,
                         WATCH_UNDELIVERABLE,
                         INBOX_UNDELIVERABLE,
-                        &format!("T3 didn't confirm the request after {DISPATCH_ATTEMPTS} tries: {why}"),
+                        &format!(
+                            "T3 didn't confirm the request after {DISPATCH_ATTEMPTS} tries: {why}"
+                        ),
                         now,
                     )
                     .await?;
@@ -171,11 +190,24 @@ pub async fn dispatch(client: &PrismClient, hub: &T3Hub, w: &LiveWatchRow, now: 
 fn classify(sent: Result<Value, T3Error>) -> Dispatched {
     match sent {
         Ok(v) => Dispatched::Accepted {
-            delivery: v.get("delivery").and_then(Value::as_str).unwrap_or("started").to_string(),
-            run_id: v.get("runId").and_then(Value::as_str).unwrap_or("").to_string(),
+            delivery: v
+                .get("delivery")
+                .and_then(Value::as_str)
+                .unwrap_or("started")
+                .to_string(),
+            run_id: v
+                .get("runId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         },
-        Err(e) if e.code() == THREAD_NOT_FOUND => Dispatched::Refused("T3 doesn't have that thread any more.".into()),
-        Err(e) if e.is_refusal() => Dispatched::Refused(format!("T3 refused the request: {}", clean_text(&e.to_string(), 200))),
+        Err(e) if e.code() == THREAD_NOT_FOUND => {
+            Dispatched::Refused("T3 doesn't have that thread any more.".into())
+        }
+        Err(e) if e.is_refusal() => Dispatched::Refused(format!(
+            "T3 refused the request: {}",
+            clean_text(&e.to_string(), 200)
+        )),
         Err(e) => Dispatched::Unknown(clean_text(&e.to_string(), 200)),
     }
 }
@@ -189,7 +221,11 @@ fn storage(err: PrismError) -> Response {
         PrismError::NotFound => error(StatusCode::NOT_FOUND, "Not found.", "not_found"),
         other => {
             eprintln!("prism-worker: live watch storage failed: {other}");
-            error(StatusCode::SERVICE_UNAVAILABLE, "Prism's storage is unavailable; try again.", "unavailable")
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Prism's storage is unavailable; try again.",
+                "unavailable",
+            )
         }
     }
 }
@@ -198,7 +234,11 @@ fn storage(err: PrismError) -> Response {
 fn device_of(device: Option<Extension<DeviceIdentity>>) -> Result<String, Response> {
     match device {
         Some(Extension(DeviceIdentity(d))) => Ok(d),
-        None => Err(error(StatusCode::FORBIDDEN, "A configured Prism device is required.", "forbidden")),
+        None => Err(error(
+            StatusCode::FORBIDDEN,
+            "A configured Prism device is required.",
+            "forbidden",
+        )),
     }
 }
 
@@ -250,15 +290,29 @@ pub(crate) async fn create_watch(
         Err(r) => return r,
     };
     if !valid_live_id(&req.watch_id) || !valid_thread_id(&req.thread_id) {
-        return error(StatusCode::BAD_REQUEST, "A watch ID and a thread ID are required.", "invalid");
+        return error(
+            StatusCode::BAD_REQUEST,
+            "A watch ID and a thread ID are required.",
+            "invalid",
+        );
     }
     let now = (state.now_fn)();
-    let secs = req.minutes.map_or(LIVE_WATCH_DEFAULT_SECS, |m| m.saturating_mul(60));
+    let secs = req
+        .minutes
+        .map_or(LIVE_WATCH_DEFAULT_SECS, |m| m.saturating_mul(60));
     let existing = match state.client.get_live_watch(&req.watch_id).await {
         Ok(w) => w,
         Err(e) => return storage(e),
     };
-    let (ThreadRoute { host, client, via, title }, hub) = match &existing {
+    let (
+        ThreadRoute {
+            host,
+            client,
+            via,
+            title,
+        },
+        hub,
+    ) = match &existing {
         Some(w) => (
             ThreadRoute {
                 host: w.host.clone(),
@@ -293,10 +347,18 @@ pub(crate) async fn create_watch(
         host,
         client,
         via,
-        condition: if observe { "its turn ends or it asks something".into() } else { req.condition },
+        condition: if observe {
+            "its turn ends or it asks something".into()
+        } else {
+            req.condition
+        },
         announce: req.announce,
         run_id,
-        detail: if observe { "Prism follows the thread; nothing was sent to it.".into() } else { String::new() },
+        detail: if observe {
+            "Prism follows the thread; nothing was sent to it.".into()
+        } else {
+            String::new()
+        },
         mode: req.mode.unwrap_or_else(|| "auto".into()),
         created_at: now,
         expires_at: now + secs,
@@ -355,7 +417,9 @@ pub(crate) async fn list_watches(
         .list_live_watches(&device, q.closed.unwrap_or(false), (state.now_fn)())
         .await
     {
-        Ok(ws) => Json(json!({"watches": ws.iter().map(watch_json).collect::<Vec<_>>()})).into_response(),
+        Ok(ws) => {
+            Json(json!({"watches": ws.iter().map(watch_json).collect::<Vec<_>>()})).into_response()
+        }
         Err(e) => storage(e),
     }
 }
@@ -370,7 +434,11 @@ pub(crate) async fn cancel_watch(
         Ok(d) => d,
         Err(r) => return r,
     };
-    match state.client.cancel_live_watch(&id, &device, (state.now_fn)()).await {
+    match state
+        .client
+        .cancel_live_watch(&id, &device, (state.now_fn)())
+        .await
+    {
         Ok(was_open) => Json(json!({"cancelled": was_open})).into_response(),
         Err(e) => storage(e),
     }
@@ -384,7 +452,7 @@ pub(crate) struct InboxQuery {
     limit: Option<usize>,
 }
 
-pub fn inbox_json(page: &rocky_prism::LiveInboxPage) -> Value {
+pub fn inbox_json(page: &prism_state::LiveInboxPage) -> Value {
     json!({
         "items": page.items.iter().map(|i| json!({
             "key": i.key,
@@ -417,7 +485,11 @@ pub(crate) async fn get_inbox(
     };
     match state
         .client
-        .live_inbox(&device, q.cursor.as_deref().unwrap_or(""), q.limit.unwrap_or(20))
+        .live_inbox(
+            &device,
+            q.cursor.as_deref().unwrap_or(""),
+            q.limit.unwrap_or(20),
+        )
         .await
     {
         Ok(page) => Json(inbox_json(&page)).into_response(),
@@ -427,11 +499,20 @@ pub(crate) async fn get_inbox(
 
 /// The acks a request carries: `{acks: [{key, version}]}`.
 pub fn parse_acks(body: &Value) -> Result<Vec<(String, i64)>, String> {
-    let list = body.get("acks").and_then(Value::as_array).ok_or("Send {\"acks\": [{\"key\", \"version\"}]}.")?;
+    let list = body
+        .get("acks")
+        .and_then(Value::as_array)
+        .ok_or("Send {\"acks\": [{\"key\", \"version\"}]}.")?;
     list.iter()
         .map(|a| {
-            let key = a.get("key").and_then(Value::as_str).ok_or("Each ack needs a key.")?;
-            let version = a.get("version").and_then(Value::as_i64).ok_or("Each ack needs a version.")?;
+            let key = a
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or("Each ack needs a key.")?;
+            let version = a
+                .get("version")
+                .and_then(Value::as_i64)
+                .ok_or("Each ack needs a version.")?;
             Ok((key.to_string(), version))
         })
         .collect()
@@ -451,7 +532,11 @@ pub(crate) async fn ack_inbox(
         Ok(a) => a,
         Err(m) => return error(StatusCode::BAD_REQUEST, m, "invalid"),
     };
-    match state.client.ack_live_inbox(&device, &acks, (state.now_fn)()).await {
+    match state
+        .client
+        .ack_live_inbox(&device, &acks, (state.now_fn)())
+        .await
+    {
         Ok(n) => Json(json!({"acked": n})).into_response(),
         Err(e) => storage(e),
     }
@@ -494,7 +579,13 @@ pub(crate) async fn read_thread_page(
     let changes = match q.view.as_deref().unwrap_or("messages") {
         "messages" => false,
         "changes" => true,
-        _ => return error(StatusCode::BAD_REQUEST, "view is messages or changes.", "invalid"),
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "view is messages or changes.",
+                "invalid",
+            );
+        }
     };
     let limit = q.limit.unwrap_or(8).clamp(1, 20);
     let mut args = json!({
@@ -526,11 +617,18 @@ pub(crate) async fn read_thread_page(
         })
         .collect();
     // Newest first whatever order T3 sends, so a cut page keeps the latest.
-    let position = |i: &Value| i.get("position").and_then(Value::as_i64).unwrap_or(i64::MIN);
+    let position = |i: &Value| {
+        i.get("position")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MIN)
+    };
     matching.sort_by_key(|i| std::cmp::Reverse(position(i)));
     // Cut short: read on from the oldest item shown, not past the ones left out.
     let earlier = if matching.len() > limit as usize {
-        matching[limit as usize - 1].get("position").cloned().unwrap_or(Value::Null)
+        matching[limit as usize - 1]
+            .get("position")
+            .cloned()
+            .unwrap_or(Value::Null)
     } else {
         raw.get("earlierPosition").cloned().unwrap_or(Value::Null)
     };
@@ -576,15 +674,31 @@ pub struct ReportArgs {
 /// A report's answer: HTTP status and body, the MCP tool's too.
 pub async fn report(state: &AppState, machine: &str, args: ReportArgs) -> (StatusCode, Value) {
     if !valid_thread_id(&args.thread_id) {
-        return (StatusCode::BAD_REQUEST, json!({"error": "Invalid thread ID.", "code": "invalid"}));
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid thread ID.", "code": "invalid"}),
+        );
     }
     match check_owned_thread(state, &args.thread_id, machine).await {
         Ok(_) => {}
-        Err(OwnedThreadError::Forbidden(m)) => return (StatusCode::FORBIDDEN, json!({"error": m, "code": "forbidden"})),
-        Err(OwnedThreadError::NotFound(m)) => return (StatusCode::NOT_FOUND, json!({"error": m, "code": "not_found"})),
+        Err(OwnedThreadError::Forbidden(m)) => {
+            return (
+                StatusCode::FORBIDDEN,
+                json!({"error": m, "code": "forbidden"}),
+            );
+        }
+        Err(OwnedThreadError::NotFound(m)) => {
+            return (
+                StatusCode::NOT_FOUND,
+                json!({"error": m, "code": "not_found"}),
+            );
+        }
         Err(OwnedThreadError::Storage(e)) => {
             eprintln!("prism-worker: live report: {e}");
-            return (StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Prism's storage is unavailable; try again.", "code": "unavailable"}));
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "Prism's storage is unavailable; try again.", "code": "unavailable"}),
+            );
         }
     }
     let r = LiveReport {
@@ -601,11 +715,14 @@ pub async fn report(state: &AppState, machine: &str, args: ReportArgs) -> (Statu
             StatusCode::OK,
             json!({"recorded": true, "key": key, "watchEnded": ended}),
         ),
-        Ok(ReportOutcome::Duplicate { key }) => (StatusCode::OK, json!({"recorded": true, "duplicate": true, "key": key})),
+        Ok(ReportOutcome::Duplicate { key }) => (
+            StatusCode::OK,
+            json!({"recorded": true, "duplicate": true, "key": key}),
+        ),
         Ok(ReportOutcome::TooSoon(wait)) => (
             StatusCode::TOO_MANY_REQUESTS,
             json!({
-                "error": format!("A {} report replaces the last one at most every {} seconds; send the latest in {wait} s, or the final report now.", r.kind, rocky_prism::LIVE_PROGRESS_MIN_INTERVAL_SECS),
+                "error": format!("A {} report replaces the last one at most every {} seconds; send the latest in {wait} s, or the final report now.", r.kind, prism_state::LIVE_PROGRESS_MIN_INTERVAL_SECS),
                 "code": "rate_limited",
                 "retryAfter": wait,
             }),
@@ -620,10 +737,16 @@ pub async fn report(state: &AppState, machine: &str, args: ReportArgs) -> (Statu
             };
             (status, json!({"error": message, "code": code}))
         }
-        Err(PrismError::InvalidInput(m)) => (StatusCode::BAD_REQUEST, json!({"error": m, "code": "invalid"})),
+        Err(PrismError::InvalidInput(m)) => (
+            StatusCode::BAD_REQUEST,
+            json!({"error": m, "code": "invalid"}),
+        ),
         Err(e) => {
             eprintln!("prism-worker: live report: {e}");
-            (StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Prism's storage is unavailable; try again.", "code": "unavailable"}))
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "Prism's storage is unavailable; try again.", "code": "unavailable"}),
+            )
         }
     }
 }
@@ -636,7 +759,12 @@ pub(crate) async fn post_report(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let s = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let s = |k: &str| {
+        body.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
     let args = ReportArgs {
         watch_id: s("watchId"),
         thread_id: id,
@@ -685,7 +813,12 @@ pub struct Milestone {
 }
 
 /// Applies one milestone to the watches open on its thread.
-pub async fn apply_milestone(client: &PrismClient, watches: &[LiveWatchRow], m: &Milestone, now: i64) -> Result<(), PrismError> {
+pub async fn apply_milestone(
+    client: &PrismClient,
+    watches: &[LiveWatchRow],
+    m: &Milestone,
+    now: i64,
+) -> Result<(), PrismError> {
     let Some(thread) = m.thread_id.as_deref() else {
         return Ok(());
     };
@@ -693,20 +826,33 @@ pub async fn apply_milestone(client: &PrismClient, watches: &[LiveWatchRow], m: 
         match m.kind.as_str() {
             "thread.run_settled" => {
                 if let Some(run) = m.run_id.as_deref() {
-                    client.note_live_settled(&w.watch_id, run, false, now).await?;
+                    client
+                        .note_live_settled(&w.watch_id, run, false, now)
+                        .await?;
                 }
             }
             "thread.needs_input" => {
                 if let Some(req) = m.request_id.as_deref() {
                     client
-                        .note_live_input(w, req, m.input_kind.as_deref().unwrap_or("user_input"), false, now)
+                        .note_live_input(
+                            w,
+                            req,
+                            m.input_kind.as_deref().unwrap_or("user_input"),
+                            false,
+                            now,
+                        )
                         .await?;
                 }
             }
             "thread.input_resolved" => {
                 if let Some(req) = m.request_id.as_deref() {
                     client
-                        .note_live_input_resolved(&w.watch_id, req, m.resolution.as_deref().unwrap_or("resolved"), now)
+                        .note_live_input_resolved(
+                            &w.watch_id,
+                            req,
+                            m.resolution.as_deref().unwrap_or("resolved"),
+                            now,
+                        )
                         .await?;
                 }
             }
@@ -719,8 +865,19 @@ pub async fn apply_milestone(client: &PrismClient, watches: &[LiveWatchRow], m: 
 impl MilestoneFeed {
     /// One tick for `machine`'s own T3 and the watches on it: follows its
     /// milestones, or reads the threads' state after a gap or without them.
-    pub async fn tick(&mut self, client: &PrismClient, hub: &T3Hub, machine: &str, watches: &[LiveWatchRow], now: i64) {
-        let threads: BTreeSet<String> = watches.iter().filter(|w| w.state != WATCH_PENDING).map(|w| w.thread_id.clone()).collect();
+    pub async fn tick(
+        &mut self,
+        client: &PrismClient,
+        hub: &T3Hub,
+        machine: &str,
+        watches: &[LiveWatchRow],
+        now: i64,
+    ) {
+        let threads: BTreeSet<String> = watches
+            .iter()
+            .filter(|w| w.state != WATCH_PENDING)
+            .map(|w| w.thread_id.clone())
+            .collect();
         if threads.is_empty() {
             // Nothing watched: nothing polled. The next watch starts from now.
             self.cursors.clear();
@@ -733,15 +890,27 @@ impl MilestoneFeed {
             let mut events = Vec::new();
             let mut failed = false;
             for name in MILESTONES {
-                let mut cursor = if gap { None } else { self.cursors.get(name).cloned() };
+                let mut cursor = if gap {
+                    None
+                } else {
+                    self.cursors.get(name).cloned()
+                };
                 // A new or changed set of threads starts from now; the reconcile below covers before.
                 if cursor.is_none() {
-                    match hub.poll_events(machine, name, None, filter.clone(), 1).await {
+                    match hub
+                        .poll_events(machine, name, None, filter.clone(), 1)
+                        .await
+                    {
                         Ok(page) => {
-                            cursor = page.get("cursor").and_then(Value::as_str).map(str::to_string);
+                            cursor = page
+                                .get("cursor")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
                         }
                         Err(e) => {
-                            eprintln!("prism-worker: live: {machine}'s T3 serves no milestones ({e}); reading thread state instead");
+                            eprintln!(
+                                "prism-worker: live: {machine}'s T3 serves no milestones ({e}); reading thread state instead"
+                            );
                             failed = true;
                             break;
                         }
@@ -749,10 +918,15 @@ impl MilestoneFeed {
                     gap = true;
                 }
                 for _ in 0..POLL_PAGES {
-                    let page = match hub.poll_events(machine, name, cursor.as_deref(), filter.clone(), POLL_MAX).await {
+                    let page = match hub
+                        .poll_events(machine, name, cursor.as_deref(), filter.clone(), POLL_MAX)
+                        .await
+                    {
                         Ok(p) => p,
                         Err(e) => {
-                            eprintln!("prism-worker: live: polling {name} on {machine} failed: {e}");
+                            eprintln!(
+                                "prism-worker: live: polling {name} on {machine} failed: {e}"
+                            );
                             failed = true;
                             break;
                         }
@@ -762,14 +936,22 @@ impl MilestoneFeed {
                         // buffer, or it restarted): read the state instead.
                         gap = true;
                     }
-                    for e in page.get("events").and_then(Value::as_array).into_iter().flatten() {
+                    for e in page
+                        .get("events")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
                         if let Some(data) = e.get("data")
                             && let Ok(m) = serde_json::from_value::<Milestone>(data.clone())
                         {
                             events.push(m);
                         }
                     }
-                    cursor = page.get("cursor").and_then(Value::as_str).map(str::to_string);
+                    cursor = page
+                        .get("cursor")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
                     if page.get("hasMore").and_then(Value::as_bool) != Some(true) {
                         break;
                     }
@@ -791,7 +973,10 @@ impl MilestoneFeed {
                 // store's transitions are idempotent, and this drops repeats
                 // within a tick.
                 let mut seen = BTreeSet::new();
-                for m in events.iter().filter(|m| m.id.is_empty() || seen.insert(m.id.clone())) {
+                for m in events
+                    .iter()
+                    .filter(|m| m.id.is_empty() || seen.insert(m.id.clone()))
+                {
                     if let Err(e) = apply_milestone(client, watches, m, now).await {
                         eprintln!("prism-worker: live: applying {} failed: {e}", m.kind);
                     }
@@ -814,7 +999,12 @@ impl MilestoneFeed {
 /// Reads a watched thread's current state from T3 (its status and recent
 /// runs, no transcript) and applies what milestones would have said: its
 /// runs that ended and the questions it waits on, marked reconstructed.
-pub async fn reconcile(client: &PrismClient, hub: &T3Hub, w: &LiveWatchRow, now: i64) -> Result<(), String> {
+pub async fn reconcile(
+    client: &PrismClient,
+    hub: &T3Hub,
+    w: &LiveWatchRow,
+    now: i64,
+) -> Result<(), String> {
     let (source, environment) = hub.thread_route(&w.host, &w.client, &w.via);
     let raw = hub
         .call(
@@ -826,7 +1016,10 @@ pub async fn reconcile(client: &PrismClient, hub: &T3Hub, w: &LiveWatchRow, now:
         .await
         .map_err(|e| e.to_string())?;
     let thread = raw.get("thread").cloned().unwrap_or(Value::Null);
-    let active = thread.get("activeRunId").and_then(Value::as_str).unwrap_or("");
+    let active = thread
+        .get("activeRunId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let runs: Vec<(String, bool)> = raw
         .get("recentRuns")
         .and_then(Value::as_array)
@@ -840,15 +1033,24 @@ pub async fn reconcile(client: &PrismClient, hub: &T3Hub, w: &LiveWatchRow, now:
         .collect();
     // The watch's own run first; then the latest ended run after it.
     let own_done = runs.iter().any(|(id, done)| *done && *id == w.run_id);
-    let fresh = client.get_live_watch(&w.watch_id).await.map_err(|e| e.to_string())?;
+    let fresh = client
+        .get_live_watch(&w.watch_id)
+        .await
+        .map_err(|e| e.to_string())?;
     let first_settled = fresh.as_ref().is_some_and(|f| f.first_settled_at > 0);
     if own_done && !first_settled {
-        client.note_live_settled(&w.watch_id, &w.run_id, true, now).await.map_err(|e| e.to_string())?;
+        client
+            .note_live_settled(&w.watch_id, &w.run_id, true, now)
+            .await
+            .map_err(|e| e.to_string())?;
     } else if first_settled
         && let Some((latest, true)) = runs.first().cloned()
         && latest != w.run_id
     {
-        client.note_live_settled(&w.watch_id, &latest, true, now).await.map_err(|e| e.to_string())?;
+        client
+            .note_live_settled(&w.watch_id, &latest, true, now)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     let pending: BTreeSet<String> = thread
         .get("pendingQuestionRequestIds")
@@ -858,12 +1060,19 @@ pub async fn reconcile(client: &PrismClient, hub: &T3Hub, w: &LiveWatchRow, now:
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
     for req in &pending {
-        client.note_live_input(w, req, "user_input", true, now).await.map_err(|e| e.to_string())?;
+        client
+            .note_live_input(w, req, "user_input", true, now)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     // Questions told as waiting that no longer are were answered or lapsed
     // while Prism wasn't listening. (Approvals aren't listed by T3, so only
     // their milestones resolve them.)
-    for open in client.live_open_inputs(&w.watch_id).await.map_err(|e| e.to_string())? {
+    for open in client
+        .live_open_inputs(&w.watch_id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
         if !open.kind_is_approval && !pending.contains(&open.request_id) {
             client
                 .note_live_input_resolved(&w.watch_id, &open.request_id, "resolved or lapsed", now)
@@ -889,9 +1098,15 @@ pub async fn sweep(client: &PrismClient, hub: Option<&T3Hub>, now: i64) {
     };
     match client.open_live_watches().await {
         Ok(ws) => {
-            for w in ws.iter().filter(|w| w.state == WATCH_PENDING && now - w.updated_at >= 10) {
+            for w in ws
+                .iter()
+                .filter(|w| w.state == WATCH_PENDING && now - w.updated_at >= 10)
+            {
                 if let Err(e) = dispatch(client, hub, w, now).await {
-                    eprintln!("prism-worker: live: sending watch {} failed: {e}", w.watch_id);
+                    eprintln!(
+                        "prism-worker: live: sending watch {} failed: {e}",
+                        w.watch_id
+                    );
                 }
             }
         }
@@ -903,7 +1118,11 @@ pub async fn sweep(client: &PrismClient, hub: Option<&T3Hub>, now: i64) {
 pub fn watches_on(watches: &[LiveWatchRow], machine: &str) -> Vec<LiveWatchRow> {
     watches
         .iter()
-        .filter(|w| w.via.is_empty() && (w.client.eq_ignore_ascii_case(machine) || (w.client.is_empty() && w.host.eq_ignore_ascii_case(machine))))
+        .filter(|w| {
+            w.via.is_empty()
+                && (w.client.eq_ignore_ascii_case(machine)
+                    || (w.client.is_empty() && w.host.eq_ignore_ascii_case(machine)))
+        })
         .cloned()
         .collect()
 }
@@ -930,7 +1149,10 @@ pub(crate) async fn run_host(work: std::sync::Arc<crate::host::HostWork>) {
             continue;
         }
         match work.live_hub().await {
-            Ok(hub) => feed.tick(&work.client, &hub, &work.machine, &mine, now).await,
+            Ok(hub) => {
+                feed.tick(&work.client, &hub, &work.machine, &mine, now)
+                    .await
+            }
             Err(e) => eprintln!("prism-worker: live: host T3: {e}"),
         }
     }
@@ -939,7 +1161,11 @@ pub(crate) async fn run_host(work: std::sync::Arc<crate::host::HostWork>) {
 /// Pushes the news of the last [`NEWS_SECS`] that ends a watch or needs the
 /// owner (`live.update`), once per version. It only wakes the phone, which
 /// shows nothing for it: the chat that waits for it goes on.
-pub async fn push_news(client: &PrismClient, pusher: &crate::push::Pusher, now: i64) -> Result<usize, String> {
+pub async fn push_news(
+    client: &PrismClient,
+    pusher: &crate::push::Pusher,
+    now: i64,
+) -> Result<usize, String> {
     let news: Vec<Notification> = client
         .live_news(now - NEWS_SECS)
         .await
@@ -958,7 +1184,10 @@ pub async fn push_news(client: &PrismClient, pusher: &crate::push::Pusher, now: 
             ..Notification::default()
         })
         .collect();
-    pusher.deliver(client, &news, now).await.map_err(|e| e.to_string())
+    pusher
+        .deliver(client, &news, now)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// The leader's part: dispatch retries and the sweep for every watch, and
@@ -997,7 +1226,11 @@ pub(crate) async fn lead(work: &crate::leader::LeaderWork) {
         let mut machines: BTreeSet<String> = BTreeSet::new();
         for w in &watches {
             if w.via.is_empty() {
-                let m = if w.client.is_empty() { w.host.clone() } else { w.client.clone() };
+                let m = if w.client.is_empty() {
+                    w.host.clone()
+                } else {
+                    w.client.clone()
+                };
                 if !owned.contains(&m) && !owned.contains(&w.host) {
                     machines.insert(m);
                 }
@@ -1016,7 +1249,11 @@ pub(crate) async fn lead(work: &crate::leader::LeaderWork) {
         feeds.retain(|m, _| machines.contains(m));
         for m in machines {
             let mine = watches_on(&watches, &m);
-            feeds.entry(m.clone()).or_default().tick(&work.client, &work.t3, &m, &mine, now).await;
+            feeds
+                .entry(m.clone())
+                .or_default()
+                .tick(&work.client, &work.t3, &m, &mine, now)
+                .await;
         }
     }
 }

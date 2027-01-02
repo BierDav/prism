@@ -76,15 +76,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The key covers every crate the library links (rocky-prism, worker),
+      # The key covers every crate the library links (prism-state, worker),
       # the plugin that builds it, the toolchain and the NDK. When it hits,
       # nothing here runs cargo.
-      - name: Rocky's library
+      - name: Client library
         id: cache
         uses: actions/cache@v4
         with:
           path: ${{ env.PRISM_ANDROID_NATIVES_CACHE }}
-          key: android-natives-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'buildSrc/**') }}
+          key: android-natives-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'prism-state/**', 'prism-client/**', 'worker/**', 'buildSrc/**') }}
 
       - uses: actions/setup-java@v4
         if: steps.cache.outputs.cache-hit != 'true'
@@ -99,13 +99,6 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           rustup target add aarch64-linux-android
 
-      # Rocky's bundled SQLite generates its bindings with bindgen.
-      - name: libclang
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          if ! ls /usr/lib/llvm-*/lib/libclang.so* >/dev/null 2>&1; then
-            sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends libclang-dev
-          fi
 
       - uses: Swatinem/rust-cache@v2
         if: steps.cache.outputs.cache-hit != 'true'
@@ -119,7 +112,7 @@ jobs:
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${ANDROID_NDK_VERSION}"
 
-      - name: Build Rocky's library
+      - name: Build client library
         if: steps.cache.outputs.cache-hit != 'true'
         run: ./gradlew :android:natives
 
@@ -166,9 +159,9 @@ jobs:
           test -s "$release/android.libraries"
           test -s "$release/shared/android.manifest"
           .github/android-inputs.sh > "$release/native.sha256"
-          # Live previews compile against these instead of building Rocky.
+          # Live previews compile against these instead of building prism-client.
           mkdir "$release/bindings"
-          cp -R shared/bindings/build/generated/rocky/{common,jvm} "$release/bindings"
+          cp -R shared/bindings/build/generated/client/{common,jvm} "$release/bindings"
           tar -czf "apk/overdub-$VERSION_CODE.tar.gz" -C "$release" .
 
       - uses: actions/upload-artifact@v4
@@ -241,7 +234,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I android/variants.py apk/prism-release-unsigned.apk dist \
-            --lib arm64-v8a/librocky_prism_ffi.so=natives/arm64-v8a/librocky_prism_ffi.so
+            --lib arm64-v8a/libprism_client.so=natives/arm64-v8a/libprism_client.so
           # Each APK's SHA-256 next to it and, for publishers that fetch
           # several, all of them in version.json (uploaded after them).
           for apk in dist/*.apk; do
@@ -356,7 +349,7 @@ jobs:
         id: ffi
         run: |
           uniffi=$(grep -A1 -E '^name = "(uniffi|uniffi_[a-z_]+|gobley-[a-z-]+)"$' Cargo.lock | sha256sum | cut -c1-16)
-          echo "key=$uniffi-${{ hashFiles('rocky-prism-ffi/src/**', 'rocky-prism-ffi/uniffi.toml', 'rocky-prism-ffi/Cargo.toml', 'uniffi-bindgen/**', 'buildSrc/**') }}" >> "$GITHUB_OUTPUT"
+          echo "key=$uniffi-${{ hashFiles('prism-client/src/**', 'prism-client/uniffi.toml', 'prism-client/Cargo.toml', 'uniffi-bindgen/**', 'buildSrc/**') }}" >> "$GITHUB_OUTPUT"
 
       # The tests run the host library: only this commit's.
       - name: Host library
@@ -364,7 +357,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.PRISM_UNIFFI_CACHE }}
-          key: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'uniffi-bindgen/**', 'buildSrc/**') }}
+          key: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'prism-state/**', 'prism-client/**', 'worker/**', 'uniffi-bindgen/**', 'buildSrc/**') }}
 
       # Always: the Markdown engine's Android library and its host build
       # (android/test/MarkdownTest.kt) need it too.
@@ -372,23 +365,17 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
-      - name: libclang
-        if: steps.uniffi.outputs.cache-hit != 'true'
-        run: |
-          if ! ls /usr/lib/llvm-*/lib/libclang.so* >/dev/null 2>&1; then
-            sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends libclang-dev
-          fi
       - uses: Swatinem/rust-cache@v2
         if: steps.uniffi.outputs.cache-hit != 'true'
         with:
           key: android-host
 
       # The unit tests load no Android library: the stand-in will do.
-      - name: Stand-in for Rocky's library
+      - name: Stand-in for client library
         run: |
           mkdir -p "$PRISM_ANDROID_NATIVES_CACHE/arm64-v8a"
           cp "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
-            "$PRISM_ANDROID_NATIVES_CACHE/arm64-v8a/librocky_prism_ffi.so"
+            "$PRISM_ANDROID_NATIVES_CACHE/arm64-v8a/libprism_client.so"
 
       - uses: gradle/actions/setup-gradle@v5
       - name: Test

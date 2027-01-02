@@ -38,9 +38,10 @@ python3 android/enroll.py --settings-only \
 - Device names default to `phone` and `watch`. Set them explicitly before
   enrollment. App restriction and exemption lists default to empty.
 
-For an upgrade, deploy the worker first, publish these settings to the
-existing device name, then update the app. Preserve the device name in USB
-provisioning. Devices without a replica need a direct settings refresh.
+For an upgrade, deploy the host daemon first, publish signed settings bundles
+for the existing device name, then update the app. Preserve the device name in
+USB provisioning. Devices without `settings_key` / `settings_signer` need a
+direct USB settings refresh.
 
 ## Enrollment sources
 
@@ -49,30 +50,30 @@ Where things come from:
 | What | First time | Later |
 | --- | --- | --- |
 | The APK (the phone's own, `android/variants.py`) | `prism-phone-enroll` over USB (demo-mb) | [GitHub Releases](android-updates.md) with signed patches or full APKs on pushes to `main` and nightly APKs |
-| Settings and secrets | `prism-phone-enroll` writes them through adb's stdin | The phone's replica (`android.settings.demo-pixel`, which the workers keep from `PUT /v1/android/settings`), uploaded by fleet (`android-publish --settings-only`); `prism-phone-enroll --settings-only` still works |
-| Prism's data | `rocky_provisioning` and `rocky_peers`, written with the settings | The phone's own Rocky replica, synced with the workers |
-| NetBird setup key, `prism_url`, `rocky_provisioning`, `rocky_peers` | `prism-phone-enroll` only | — |
+| Settings and secrets | `prism-phone-enroll` writes them through adb's stdin | Signed and encrypted settings bundles (`PUT /v1/android/settings` uploaded by fleet's `android-publish --settings-only` to every host, fetched by the phone over private HTTPS `GET /v1/android/settings`); `prism-phone-enroll --settings-only` still works |
+| Prism's data | `prism_hosts`, `prism_ca` and `upload_token`, written with the settings | Authenticated HTTP (`POST /v1/device/api` and `/v1/threads/*`) against the Prism hosts |
+| NetBird setup key, `prism_url`, `settings_key`, `settings_signer`, `remote_buttons` | `prism-phone-enroll` only | — |
 
-Prism's alerts, agents, questions and approvals are the phone's own replica of
-Prism's Rocky database (docs/prism-api.md, "Identity and enrollment"):
-`rocky_provisioning` is the phone's provisioning (`prism-worker provision
-demo-pixel`, a secret in sops) and `rocky_peers` the hosts' and/or workers'
-contacts (one per line). The phone only dials; no worker or host needs a
-contact for it (an old `127.0.0.1:9` entry in `PEERS` is skipped).
+Prism's alerts, agents, questions and approvals are served by the Prism hosts
+over authenticated HTTP (`POST /v1/device/api`, `docs/prism-api.md`), with
+`prism_hosts`, `prism_ca` and per-device `upload_token` (`prism token --device
+demo-pixel`).
 
 Prism stores provisioned settings in private app preferences. Keep the
 configuration and secret files outside your public source tree.
 `docs/prism-api.md` ("The Android app") has the endpoints. For Prism MCP
-(`https://<host>.netbird.cloud:7414/mcp`, docs/prism-mcp.md) and staging assistant
-follow-up pictures on the workers, give the phone a per-device
-`upload_token` minted with `prism token --device demo-pixel` (never the
-telemetry password). It reaches the phone through the replicated
-`android.settings.demo-pixel` row, so anyone who can read Rocky's `settings`
-can read it, and the workers accept it only while `demo-pixel` is in their
-config's `devices`: removing the device revokes it once the workers and
-`prism host`s restart or roll out with the new config (they read it once at
-start). A worker or host with an empty `devices` refuses all device uploads. Screen capture exclusions for password managers and
-banking apps default on the phone and can be edited in Phone › Screen privacy.
+(`https://<host>.netbird.cloud:7414/mcp`, docs/prism-mcp.md), `POST /v1/device/api`,
+`GET /v1/android/settings`, and staging assistant follow-up pictures, give the
+phone a per-device `upload_token` minted with `prism token --device demo-pixel`
+(never the telemetry password). Settings updates travel in AES-256-GCM bundles
+signed with the publisher's P-256 key (`settings_signer`) and encrypted to the
+phone's `settings_key`, so hosts store only ciphertext and cannot read device
+secrets. Hosts accept `upload_token` only while `demo-pixel` is in their
+config's `devices`: removing the device revokes it once the `prism host`s
+restart with the new config (they read it once at start). A host with an empty
+`devices` refuses all device requests. Screen capture exclusions for password
+managers and banking apps default on the phone and can be edited in Phone ›
+Screen privacy.
 
 ## Enrolling a phone
 
@@ -121,8 +122,9 @@ Steps:
    - the NetBird IP replaces the old one in
      `manifests/cliproxy/admin-access.yaml` and in shizuku-bootstrap's
      config (the phone's address and its policies).
-7. Open Prism. Its replica opens and syncs (the Phone tab shows "replica
-   open"), and under Device it shows "Owner: Prism is the Device Owner".
+7. Open Prism. Its host client connects to `prism_hosts` (the Phone tab shows
+   the host client status), and under Device it shows "Owner: Prism is the
+   Device Owner".
 8. Shell access (`android/shizuku/README.md`), once; a reset phone no longer
    trusts the hosts' adb key, and until it is paired again
    `phone-adb status` says the phone has no transport:
@@ -159,26 +161,29 @@ Steps:
 
 ## Rotating a setting
 
-Change the secret in sops (or the value in `hosts/prism-phone.nix`) and push
-fleet. Its settings upload (`android-publish --settings-only`) puts them on the
-workers, which keep them in the replicated `settings` table; the phone reads
-them from its replica when the leader pushes `app.settings` or the replica
-syncs them. With the phone on USB, `prism-phone-enroll --settings-only` does
-the same without the workers, and is the only way to change
-`rocky_provisioning` or `rocky_peers` (which reopen the replica).
+Change the secret in sops (or the value in `hosts/david-pixel/default.nix`) and
+push fleet. Its settings publisher (`android-publish --settings-only`) signs
+and encrypts a new revision and uploads the exact same bundle to every host
+(`PUT /v1/android/settings`); the phone fetches `GET /v1/android/settings` from
+its configured hosts when `app.settings` wakes it or on refresh, verifies the
+P-256 signature against `settings_signer`, decrypts with `settings_key`, and
+applies the highest strictly newer revision. With the phone on USB,
+`prism-phone-enroll --settings-only` does the same directly, and is the only
+way to change enrollment-only keys (`settings_key`, `settings_signer`,
+`prism_url`, `netbird_setup_key`, `netbird_management_url`, `remote_buttons`).
 
-A TV (`--serial <ip>:5555`) gets no `rocky_provisioning`: every replica
-holds all of Prism's data, and a TV only updates Prism.
+A TV (`--serial <ip>:5555`) only updates Prism and receives its plain settings
+over adb.
 
 ## Enrolling the watch
 
 The owner's watch (`demo-watch`, a Pixel Watch on Wear OS) runs Prism's code
 (`android/src/at/quickme/prism/watch/`) in an APK of its own, about 6 MB:
-32-bit, without NetBird's and Rocky's libraries (`android/variants.py`). It can't have a Device Owner, because
-its setup adds accounts. The phone is its hub: the watch gets no Rocky
-replica, no relay connection of its own and no NetBird. It shows the
-phone's approvals and questions, its button opens Prism's assistant, and it
-sends its battery metrics to the phone.
+32-bit, without NetBird's and `prism-client`'s libraries (`android/variants.py`).
+It can't have a Device Owner, because its setup adds accounts. The phone is its
+hub: the watch gets no direct host client, no relay connection of its own and
+no NetBird. It shows the phone's approvals and questions, its button opens
+Prism's assistant, and it sends its battery metrics to the phone.
 
 1. On the watch, turn on Developer options and Wireless debugging (on Wi-Fi,
    with "Always allow on this network"), and pair this Mac's adb with it

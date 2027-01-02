@@ -1,7 +1,7 @@
 // The owner's dictations and Live conversations on their way to their own S3
 // bucket (docs/recordings.md). A recording waits here, in Prism's private
 // storage and out of Android's backups, until the bucket has it: the audio
-// first, then what it is, then Prism's database says where, and only then it is
+// first, then the description marking the pair complete. Only then is it
 // deleted here. The same job fetches the voice filter from that bucket.
 //
 // Nothing that was said is ever logged.
@@ -18,13 +18,11 @@ import android.net.ConnectivityManager
 import android.text.format.Formatter
 import at.quickme.prism.Log
 import androidx.core.content.edit
-import at.quickme.prism.PrismApi
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.HttpException
 import at.quickme.prism.assistant.LiveVoiceFilter
 import at.quickme.prism.core.MicInfo
 import at.quickme.prism.jobThread
-import at.quickme.prism.shared.PrismError
 import at.quickme.prism.ui.Health
 import at.quickme.prism.watch.Watch
 import java.io.File
@@ -33,7 +31,6 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 
 internal object Recordings {
@@ -151,7 +148,8 @@ internal object Recordings {
     fun waiting(c: Context) = files(c).filter { it.extension == "json" }.sortedBy { it.name }
 
     /** Sends what waits; true once nothing is left to try again. */
-    suspend fun upload(c: Context): Boolean {
+    @Synchronized
+    fun upload(c: Context): Boolean {
         // What a Prism host refused before the phone had its own way to the bucket.
         files(c).filter { it.extension == "refused" }.forEach { it.renameTo(File(it.parentFile, it.nameWithoutExtension)) }
         val old = System.currentTimeMillis() - STALE_MS
@@ -167,19 +165,18 @@ internal object Recordings {
             if (network.isActiveNetworkMetered) break
             try {
                 if (s3 == null) throw IOException("no bucket")
-                uploadRecording(described, Settings.deviceName(c), s3.bucket, s3::put) { id, reference ->
-                    PrismApi.call(c) { addRecording(id, reference) }
-                }
+                uploadRecording(described, Settings.deviceName(c), s3::put)
+            } catch (_: IncompleteRecording) {
+                problem = "An incomplete recording is still on this phone"
+                continue
             } catch (e: HttpException) {
                 Log.w(TAG, "a recording wasn't taken: HTTP ${e.status}")
                 problem = if (e.status == 403) "Your S3 archive refuses this phone's key" else "Your S3 archive couldn't store them, trying again"
+                break
             } catch (e: IOException) {
                 problem = if (s3 == null) "This phone has no key to your S3 archive yet" else "Your S3 archive can't be reached, trying again"
-            } catch (e: PrismError) {
-                Log.w(TAG, "a recording's reference wasn't written: ${e.message}")
-                problem = "Prism's database didn't take them, trying again"
+                break
             }
-            if (problem.isNotEmpty()) break
         }
         prefs(c).edit { putString("problem", problem) }
         changes.update { it + 1 }
@@ -212,7 +209,7 @@ class RecordingsJob : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
         worker = jobThread(params, "recordings", Recordings.TAG, after = { Recordings.schedule(this) }) {
             val fetched = LiveVoiceFilter.fetch(this)
-            runBlocking { Recordings.upload(this@RecordingsJob) } && fetched
+            Recordings.upload(this) && fetched
         }
         return true
     }

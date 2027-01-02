@@ -29,7 +29,6 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
-import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 
 class RecordingsTest {
@@ -164,7 +163,7 @@ class RecordingsTest {
         assertEquals("phone/2026/12/28/$id", RecordingInfo.key("phone", id))
     }
 
-    @Test fun onlyAStoredAndIndexedPairLeavesThePhone() = runBlocking {
+    @Test fun onlyAFullyStoredPairLeavesThePhone() {
         val dir = createTempDirectory().toFile()
         try {
             val id = "20261228T191500Z-0123456789ab"
@@ -172,15 +171,19 @@ class RecordingsTest {
             val meta = File(dir, "$id.json").apply { writeText("""{"kind":"dictation","started_ms":1,"duration_ms":2,"bytes":4,"said":[]}""") }
             val flac = File(dir, "$id.flac").apply { writeText("fLaC") }
             val sent = mutableListOf<String>()
-            suspend fun upload(fails: Int) {
+            fun upload(fails: Int) {
                 sent.clear()
                 fun step(what: String) {
                     if (sent.size == fails) throw IOException("lost")
                     sent += what
                 }
-                uploadRecording(meta, "phone", "voice", { to, data, type -> step("$to $type ${data.decodeToString()}") }) { at, row -> step("$at $row") }
+                uploadRecording(meta, "phone") { to, data, type -> step("$to $type ${data.decodeToString()}") }
             }
-            for (fails in 0..2) {
+            flac.writeText("bad")
+            assertFailsWith<IOException> { upload(-1) }
+            assertTrue(sent.isEmpty() && meta.exists() && flac.exists())
+            flac.writeText("fLaC")
+            for (fails in 0..1) {
                 assertFailsWith<IOException> { upload(fails) }
                 assertTrue(meta.exists() && flac.exists())
             }
@@ -189,7 +192,6 @@ class RecordingsTest {
                 listOf(
                     "$key.flac audio/flac fLaC",
                     """$key.json application/json {"id":"$id","device":"phone","audio":"$key.flac","kind":"dictation","started_ms":1,"duration_ms":2,"bytes":4,"said":[]}""",
-                    """$id {"kind":"dictation","started_ms":1,"duration_ms":2,"bytes":4,"object":"s3://voice/$key.flac"}""",
                 ),
                 sent,
             )
@@ -227,7 +229,6 @@ class RecordingsTest {
     /** As a signer that reproduces the examples in AWS's documentation signs it. */
     @Test fun aRequestIsSignedForS3() {
         val s3 = S3("https://s3.example.org/voice/", "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
-        assertEquals("voice", s3.bucket)
         val url = URI("https://s3.example.org/voice/phone/2026/12/28/a.flac")
         val signed = s3.signature("PUT", url, S3.sha256("fLaC".encodeToByteArray()), "20130524T000000Z")
         assertEquals(

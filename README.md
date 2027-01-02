@@ -4,7 +4,7 @@
 
 Prism connects Android and macOS clients to a mesh of development hosts.
 It shows alerts, starts T3 coding agents, and brings their questions back
-to your devices. Each enrolled client has a local Rocky replica.
+to your devices. Each host keeps its own SQLite database. Clients connect directly to trusted hosts.
 
 ## Getting started
 
@@ -15,8 +15,7 @@ Put the binaries on your PATH, then run `prism help`.
 For a deployment, read the [worker guide](docs/worker.md) and
 [Android enrollment guide](docs/android-enrollment.md). Start with your own
 NetBird network and machine names. Keep the event key, device provisioning,
-tokens and site configuration in private storage. Every enrolled replica
-can read and write the shared data, so enroll only trusted devices.
+tokens and site configuration in private storage. Use a separate token for each device and restrict access to trusted hosts.
 
 Fleet in these guides is an example of a private configuration repository.
 You can supply the same environment variables, JSON files and Android
@@ -25,14 +24,14 @@ addresses under `example.org` are examples.
 
 | Path | What |
 |---|---|
-| `cli/` | The `prism` CLI (Rust): `prism run`/`report`/`ping` on every fleet host, `prism host [check]` on the dev hosts (the host's replica of Prism's database, which runs the requests addressed to it through its own T3, with or without the cluster; `docs/worker.md`, "prism host"), `register-t3*` on every T3 host, `prism pair`/`machines` on a dev host or in a worker pod (`docs/worker.md`); `packages.<system>.prism` |
-| `worker/` | Rust implementation of `prism host`, the private API and mesh leader ([worker guide](docs/worker.md)) |
-| `rocky-prism/`, `rocky-prism-ffi/`, `uniffi-bindgen/` | Prism's Rocky schema and client API, shared by the worker and the apps, and the apps' bindings to it |
-| `deploy/` | Retired Kubernetes deployment and the worker image pin used by CI |
+| `cli/` | The Prism CLI for host startup, health checks, reports and T3 registration |
+| `worker/` | The host daemon, authenticated API and background jobs |
+| `prism-state/`, `prism-client/`, `uniffi-bindgen/` | Local SQLite storage, HTTP client and Kotlin bindings |
+| `deploy/clickhouse/` | ClickHouse schemas and user definitions |
 | `docs/prism-api.md` | The contract between the workers and the apps |
 | `docs/placement.md` | Placement profiles moved to T3: what Prism still passes through, and the tables left for the schema 15 cleanup |
 | `docs/gmessages-bridge.md` | The contract between the phone and the Google Messages bridge (the owner's fork of mautrix-gmessages): the SIMs, SMS/MMS metadata and Messages' health on the relay, and what Prism does when the bridge loses the phone |
-| `ereader/` | **Prism for the e-reader** (a jailbroken Kindle): `prism-ereader`, the device's Rocky replica serving the owner's inbox on loopback, and the KOReader plugin that shows it (Tools → Prism); `packages.<system>.prism-ereader`, which fleet's `prism-eb-enroll` copies over SSH; `docs/ereader.md` |
+| `ereader/` | **Prism for the e-reader** (a jailbroken Kindle): `prism-ereader`, the local daemon serving the owner's inbox on loopback, and the KOReader plugin that shows it (Tools → Prism); `packages.<system>.prism-ereader`, which fleet's `prism-eb-enroll` copies over SSH; `docs/ereader.md` |
 | `embedded/` | [Signed Kotlin updates](docs/client-updates.md) for the Samsung TV and Kindle through DotKt and NativeAOT |
 | `tizen/` | **Prism for the Samsung TV** (Tizen 9): a .NET app that runs NetBird's static client in userspace, so the TV is a fleet peer and its sdb answers the dev hosts over NetBird; `packages.<system>.prism-tizen` (the unsigned package) and `tizen/enroll.py`, which signs it with the owner's Samsung certificates and installs it over sdb; `docs/tizen-tv.md` |
 | `macos/` | **Prism for macOS**: a menu-bar popout with the server's alerts and agents, the hosts' performance and the subscriptions; Kotlin/Native and Compose, built with Gradle (`macos/build.gradle.kts`); `install.sh` puts `Prism.app` together |
@@ -46,17 +45,7 @@ addresses under `example.org` are examples.
 | `android/enroll.py` | Enrolls the phone over USB: installs Prism, makes it the Device Owner, writes its settings (fleet's `prism-phone-enroll` on demo-mb; `docs/android-enrollment.md`) |
 | `flake.nix` | `packages.<system>.prism` (the CLI, also `default`), `prism-worker`, `android-prebuilts` and `netbird-android` (the app's prebuilt native code), `prism-macos-app` (Apple Silicon); `lib.macosApp`; checks. The CLI and `prism-worker` are downloaded where CI has built these sources (`host-programs.json`), else compiled. The Mac app comes only from CI |
 
-When a device can't reach the workers, it sends its fixes, agents,
-follow-ups, stops and answers to T3 itself, over NetBird, with T3 sessions
-each fleet T3 host registers for it; nobody pairs by hand
-(`docs/direct-fix.md`).
-
-The dev hosts form a mesh (`prism host`; `docs/worker.md`, "prism host"), a
-decentralized version of xAI's Grok Bot: each dev host's T3 with its agents
-is one bot, on the owner's own machines rather than in one vendor's cloud,
-and the host you address from any device answers in place. Prism's
-replicated threads and requests carry the messages, so the hosts keep
-working while the cluster is down, with no central service in between.
+Clients send T3 requests to a reachable host over NetBird. The device saves each request before dispatch and retries an uncertain result on the same host. The configured owner handles shared state and scheduled jobs. Those operations pause if the owner is unreachable. See [request routing](docs/direct-fix.md) and the [migration guide](docs/prism-state-migration.md).
 
 ## Deployment settings
 
@@ -123,17 +112,7 @@ the same Click'n'Load on the phone (`ClickNLoad.kt`), with the settings
 `ferry_url` and `ferry_token`; the captchas and browser downloads stay on the
 Mac.
 
-The Mac's Prism data is its own replica of Prism's Rocky database
-(`~/Library/Application Support/Prism/rocky`), enrolled from the
-provisioning fleet writes for it (`rocky.provisioningFile` and `rocky.peers`
-in the app's config) and synced with the workers on its own; there is no
-token and no sign-in. Push is the relay's `prism-events` topic.
-
-The Mac uses its replica as the phone does, through `shared/`:
-`PrismReplica.client` answers every API call from the replica,
-`RelayStream` reads the push, and the views show shared/'s objects
-(`Api.kt`) as they come. `macos/` keeps only what is the
-Mac's own: the popout, the notifications and what needs the Mac's hardware.
+The Mac uses Fleet’s host addresses and token file. The shared Kotlin client reads the private API, follows live T3 updates and keeps pending requests in a local outbox. The Mac app handles the popout, notifications and hardware integration.
 
 **Trackpad media gestures** (`macos/src/macosMain/kotlin/trackpad/`): tap with four fingers to play or pause
 the current Now Playing session, or open Metrolist when there is no session.
@@ -308,7 +287,7 @@ settings access. If needed, choose **None**, then **Prism** under
 OS) runs the same code (`android/src/at/quickme/prism/watch/`, `Watch.kt`) in
 an APK of its own (about 6 MB, `android/variants.py`), and the phone is its hub over Play services' Data Layer, which only apps with
 one package and signature share. On a watch none of the phone's services
-run (no replica, no relay connection, no NetBird). Its own screens are Wear
+run (no host client, no relay connection, no NetBird). Its own screens are Wear
 Compose: the inbox and the agents, one question, one agent,
 the assistant.
 - **The phone first:** costly work (update checks, the shell server's signal)
@@ -365,23 +344,17 @@ on (`docs/app-actions.md`).
 
 **Google Home.** The assistant lists the owner's Google Home devices and switches their lights, plugs and switches (home_devices, home_control) through the CLIProxy MCP gateway's `googlehome` server, so Google Home is connected there, not on the phone (ADR 0004, `assistant/core/GatewayHome.kt`). A plain request ("Turn LED off and main light on", "alle Lichter an") runs on the phone without a model (`assistant/core/HomeRequest.kt`), and every answer says device by device what Google Home confirms, never "on" for a light that didn't change. A change runs without asking (ADR 0006) and leaves a compact card in the conversation: a quick-settings tile for each device it touched with its state (a tap switches it, a swipe across dims it, both at once without waiting for Google), and Undo, which puts everything back as it was before (`assistant/core/HomeCard.kt`).
 
-The calls, their objects and the push stream are `shared/`'s
-(`PrismReplica.client`, `PrismClient`, `Api.kt`, `RelayStream`), as on the
-Mac: every call is answered by the phone's own Rocky replica, enrolled from
-the settings `rocky_provisioning` and `rocky_peers`. The app keeps what is
-Android's: opening the replica (`PrismApi.kt`), the notifications
-(`PrismPush.kt`, run by `PushService.kt`, which also reloads the screens
-when the replica syncs) and the screens.
+Android and macOS share the HTTP client, API models and push stream. Android opens the native client in PrismApi.kt and refreshes its views when push or live updates arrive.
 
 The Android app uses Jetpack Compose and Material 3 Expressive. Gradle builds
 its Kotlin code and Overdub host in `:android` and packages the APK in `:apk`.
-The build compiles Rocky for arm64, Markdown and echo cancellation for both
+The build compiles the Prism client for arm64, Markdown and echo cancellation for both
 ABIs, and verifies the NetBird and shell starter archive by hash.
 A debug build uses the same package and sample data. Its debug signing key
 prevents it from replacing the enrolled phone's release.
 
 Use JDK 21, the Android SDK (platform 37.1, build tools 37, NDK 29.0.14206865),
-Rust with rustup, and libclang. The Gradle wrapper downloads Gradle.
+and Rust with rustup. The Gradle wrapper downloads Gradle.
 The native tasks add the Android targets and can install the NDK with sdkmanager.
 
 The `@Preview` composables in `android/previews/` show the screens with the
@@ -391,23 +364,20 @@ also serves as the server's JSON through a `PrismTransport`). The old Nix previe
 ### Tests
 
 ```sh
-./gradlew :shared:jvmTest   # shared/'s checks on a JVM, with a Rocky replica
+./gradlew :shared:jvmTest   # shared/'s checks on a JVM, with the native client
 ./gradlew :android:testAndroidHostTest           # the Android core tests (android/test/)
 ./gradlew :apk:assembleDebug          # the debug APK, with sample data
 python3 -I android/build.py        # the release APK (unsigned), with the commit's version
 nix flake check                    # the CLI and the worker
-prism self-test                    # the replica, the Wi-Fi and gesture logic, calls and downloads
+prism self-test                    # the client, the Wi-Fi and gesture logic, calls and downloads
 prism preview --dark --expand 40   # the Mac's popout with sample alerts, in a window for screencapture
 prism preview --machines --snapshot m.png   # the Machines tab with sample hosts, drawn into a PNG
 prism preview --subscriptions --snapshot s.png  # the Subscriptions tab with sample subscriptions and notifications
 ```
 
-## The host mesh
+## Independent hosts
 
-Fleet runs `prism host` on each dev host. The apps sync their Rocky replicas
-over NetBird and write requests for a host or the elected leader to run.
-The leader sends wake-ups through the `prism-events` topic on ntfy.
-Alertmanager delivers its webhook directly to demo-server over NetBird.
+Fleet runs a Prism host on each development machine. The configured owner receives alert webhooks and sends notification hints through ntfy. Each host serves direct T3 requests independently.
 
 See the [API contract](docs/prism-api.md) for private HTTP, phone uploads
 and what happens when a host is offline.
@@ -432,7 +402,7 @@ All from the apps:
 | Machine metrics | Shows each host's CPU, memory, disk, network, load and uptime, read from the cluster's metrics store. |
 
 Categories and descriptions for alerts come from the catalog in
-[`rocky-prism/src/alerts.rs`](rocky-prism/src/alerts.rs) (`CATALOG`): alert
+[`prism-state/src/alerts.rs`](prism-state/src/alerts.rs) (`CATALOG`): alert
 names for rules and CronJob reports, check names for machine checks. Add an
 entry there with every new alert. An alert it does not know is in "Other".
 
@@ -661,63 +631,15 @@ machine and shows on the Subscriptions tab's recent notifications.
 
 ### Push
 
-Set `push.url` to enable notifications. The leader uses `push.topic`
-(default `prism-events`) with ntfy's JSON publishing and
-the token `PRISM_PUSH_TOKEN(_FILE)` (the `prism-push` Sealed Secret; ntfy user
-`prism-server`, write-only on that topic). It is only a wake-up: the apps
-sync their replica and show what it holds. A push over an hour old, or
-without a token, is recorded unposted. The message format is in
-[`docs/prism-api.md`](docs/prism-api.md).
+Configure `push.url`, `push.topic` and `PRISM_PUSH_TOKEN_FILE` for ntfy. A notification tells clients to refresh the relevant view through the [private API](docs/prism-api.md).
 
 ### Running and state
 
-[`docs/worker.md`](docs/worker.md) has the data model, the environment, the
-leader, enrollment and the HTTP routes. In short:
-
-- `PRISM_CONFIG` is the config file (default `/config/config.json`, the
-  `prism-config` ConfigMap in selfhosted-platform's `manifests/alerting`).
-- Each worker keeps its replica on a volume (`PRISM_WORKER_DATA`) and enrolls
-  from its provisioning (the `prism-worker` Sealed Secret, minted in fleet
-  from the root in `sops/prism-rocky.yaml`).
-- Host metrics come from ClickHouse's PromQL API (`metrics_url`) as
-  `metrics_user` (default `telemetry_reader`) with the password
-  `PRISM_METRICS_PASSWORD(_FILE)`.
-- The phone's metrics (`POST /v1/telemetry/write`) go on to
-  `telemetry_url`, ClickHouse's remote write handler, as `telemetry_user`
-  (default `prism_phone`) with the password `PRISM_TELEMETRY_PASSWORD(_FILE)`
-  (the `prism-telemetry` Sealed Secret), which the phone sends as well.
-- Alertmanager's `POST /alerts/cluster` carries the bearer token
-  `PRISM_ALERTS_TOKEN(_FILE)` (the `prism-alerts` Sealed Secret), because
-  the path is public.
-- The owner's admin commands run in a worker pod over the admin routes:
-  `kubectl -n monitoring exec prism-worker-0 -- /prism machines`, `pair`.
-  There are no device tokens: the apps read from their own replica.
-- The phone and the Macs are `devices` in the config, by name.
-- Tokens are read from files on every use (`T3_ACCESS_TOKEN_FILE`,
-  `PRISM_EVENT_KEY_FILE`, `PRISM_PUSH_TOKEN_FILE`, ...), so a renewed Sealed
-  Secret takes effect without a restart.
+The [worker guide](docs/worker.md) describes host configuration. Each host stores its database and request journal under `PRISM_HOST_DATA`. Set `PRISM_JOB_OWNER` consistently across hosts. Follow the [migration procedure](docs/prism-state-migration.md) before switching an existing installation.
 
 ### Build and deploy
 
-[`.github/workflows/worker.yaml`](.github/workflows/worker.yaml) runs on every
-push to `main` that changes the cargo workspace (or the workflow):
-
-1. Natively on an x64 and an arm64 runner, it runs the workspace's tests
-   (cargo-nextest, split across runners) and, side by side, builds
-   `prism-worker` and `prism` and pushes them in a distroless image
-   (`worker/Dockerfile`, target `prebuilt`).
-2. Once the arm64 tests and both builds pass, the workflow merges the images
-   into one manifest list, `ghcr.io/bierdav/prism-worker:<sha>-<run>` (public).
-   The slower x64 tests don't hold this back; if they fail, the run fails
-   after the pin.
-3. It commits that name and digest into [`deploy/kustomization.yaml`](deploy/kustomization.yaml),
-   about two minutes after the push when the build cache is warm.
-   The pin commit is pushed with the workflow's own token, so it builds nothing.
-
-The Kubernetes files under `deploy/` describe a retired deployment.
-Keep any site-specific host aliases, webhook targets and secret resources
-in your own deployment repository. If you use the prebuilt host programs,
-wait for CI to update `host-programs.json` before pinning the new commit.
+The [worker workflow](.github/workflows/worker.yaml) tests the workspace and builds Linux binaries for x64 and arm64. It also publishes a multi-architecture image. Fleet installs the host programs from the pinned Prism source. Wait for CI to update `host-programs.json` before pinning prebuilt programs.
 
 ### Development
 

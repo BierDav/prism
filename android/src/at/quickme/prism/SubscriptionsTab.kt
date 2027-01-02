@@ -94,7 +94,7 @@ import at.quickme.prism.ui.listPadding
 import at.quickme.prism.ui.prism
 import kotlinx.coroutines.launch
 
-/** What Garden (and the Inbox's notifications) show: loaded from the API and the replica, kept across tab switches. */
+/** What Garden (and the Inbox's notifications) show: loaded from the hosts, kept across tab switches. */
 class SubscriptionsState {
     var list by mutableStateOf<SubscriptionList?>(null)
     var error by mutableStateOf<String?>(null)
@@ -120,8 +120,8 @@ class SubscriptionsState {
             loading = false
         }
         runCatching {
-            val replica = PrismApi.replica(c) ?: return@runCatching
-            spaces = replica.listSpaces()
+            val connection = PrismApi.connection(c) ?: return@runCatching
+            spaces = connection.listSpaces()
         }
     }
 
@@ -157,7 +157,7 @@ class SubscriptionsState {
 
     /**
      * Dismisses the notifications [ids]: they leave the Inbox here at once and on the other devices
-     * as the replica syncs, and the phone's own notification for each goes too. On a failure they
+     * after the host accepts the change, and the phone's own notification for each goes too. On a failure they
      * come back and [show] says why.
      */
     suspend fun dismiss(c: Context, ids: List<String>, show: (String) -> Unit) {

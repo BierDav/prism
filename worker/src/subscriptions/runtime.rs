@@ -11,7 +11,7 @@
 //! small.
 
 use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveDateTime, TimeDelta, TimeZone};
-use rocky_prism::{ACTION_RING, ACTION_TOOL, MAX_ACTIONS, ProposedAction};
+use prism_state::{ACTION_RING, ACTION_TOOL, MAX_ACTIONS, ProposedAction};
 use rquickjs::{Context, Ctx, Function, Runtime, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -378,7 +378,7 @@ pub fn run(input: &RunInput, host: Arc<dyn Host>) -> RunOutput {
         out.duration_ms = started.elapsed().as_millis() as u64;
         out
     };
-    let tz = match rocky_prism::parse_timezone(&input.timezone) {
+    let tz = match prism_state::parse_timezone(&input.timezone) {
         Ok(tz) => tz,
         Err(err) => {
             out.error = err.to_string();
@@ -447,12 +447,12 @@ pub fn run(input: &RunInput, host: Arc<dyn Host>) -> RunOutput {
                             return Err("notify: give a title or a body".into());
                         }
                         if !n.urgency.is_empty()
-                            && !rocky_prism::URGENCIES.contains(&n.urgency.as_str())
+                            && !prism_state::URGENCIES.contains(&n.urgency.as_str())
                         {
                             return Err(format!(
                                 "notify: urgency {:?} is not one of {}",
                                 n.urgency,
-                                rocky_prism::URGENCIES.join(", ")
+                                prism_state::URGENCIES.join(", ")
                             ));
                         }
                         if !n.url.is_empty()
@@ -635,11 +635,11 @@ pub fn run(input: &RunInput, host: Arc<dyn Host>) -> RunOutput {
     out.notifications = notices.borrow().clone();
     out.actions = proposed.borrow().clone();
     match result {
-        Ok(state) if state.len() > rocky_prism::MAX_STATE_BYTES => {
+        Ok(state) if state.len() > prism_state::MAX_STATE_BYTES => {
             out.error = format!(
                 "state is {} bytes as JSON; keep it under {} (remember ids, not whole responses)",
                 state.len(),
-                rocky_prism::MAX_STATE_BYTES
+                prism_state::MAX_STATE_BYTES
             );
         }
         Ok(state) => {

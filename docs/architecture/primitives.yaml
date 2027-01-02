@@ -13,7 +13,7 @@ groups:
   - id: runtime
     name: Host & worker runtimes
   - id: sync
-    name: Local-first sync & state
+    name: Local state & client links
   - id: infra
     name: Deployment & tooling
 
@@ -21,7 +21,7 @@ primitives:
   - id: android-app
     group: clients
     name: Android app
-    summary: Native Android client with a Rocky replica, live voice and dictation, questions, notifications, Click'n'Load for Ferry, and integrations through MCP.
+    summary: Native Android client using prism-client over NetBird HTTPS with local SQLite cache, signed settings bundles, direct S3 recordings, live voice and dictation, questions, notifications, Click'n'Load for Ferry, and integrations through MCP.
     code:
       - android/
       - android/src/at/quickme/prism/assistant/PrismHosts.kt
@@ -114,7 +114,7 @@ primitives:
   - id: ereader-app
     group: clients
     name: E-reader client
-    summary: Prism on a jailbroken Kindle (Rocky replica in a static armv7 daemon, the owner's inbox on loopback for a KOReader plugin; questions, alerts, agents).
+    summary: Prism on a jailbroken Kindle (prism-client in a static armv7 daemon, the owner's inbox on loopback for a KOReader plugin; questions, alerts, agents).
     code:
       - ereader/
     docs:
@@ -135,7 +135,7 @@ primitives:
   - id: macos-app
     group: clients
     name: macOS app
-    summary: Kotlin/Native and Compose client for macOS (Rocky replica, mesh reachability, notifications, Click'n'Load, captchas and browser downloads for Ferry).
+    summary: Kotlin/Native and Compose client for macOS (prism-client host links, host reachability, notifications, Click'n'Load, captchas and browser downloads for Ferry).
     code:
       - macos/
     docs:
@@ -195,11 +195,13 @@ primitives:
   - id: direct-t3-requests
     group: runtime
     name: Direct T3 requests and live threads
-    summary: Devices start, message, stop and answer T3 threads and follow what T3 runs over HTTP on a Prism host; requests wait on the device while no host answers, and the host writes the results to Rocky afterwards.
+    summary: Devices start, message, stop and answer T3 threads and follow what T3 runs over HTTP on a Prism host; requests wait on the device while no host answers, and shared state routes through POST /v1/device/api to the owner host.
     code:
       - worker/src/device_api.rs
       - worker/src/live_threads.rs
-      - rocky-prism-ffi/src/link.rs
+      - worker/src/owner.rs
+      - worker/src/client_api.rs
+      - prism-client/src/link.rs
     docs:
       - docs/prism-api.md
     adrs:
@@ -207,8 +209,8 @@ primitives:
 
   - id: prism-worker
     group: runtime
-    name: Prism worker (cluster)
-    summary: Cluster worker pods (Rocky replicas, leader loop, HTTP API, T3 scans, pushes) being phased out under P10.
+    name: Prism worker & host daemon
+    summary: Independent Prism host service with local SQLite state, single-owner background loops, authenticated HTTP device API, T3 scans, and pushes.
     code:
       - worker/
     docs:
@@ -223,8 +225,8 @@ primitives:
     code:
       - worker/src/mcp.rs
       - worker/src/agent_status.rs
-      - rocky-prism/src/agent_status.rs
-      - rocky-prism-ffi/src/api.rs
+      - prism-state/src/agent_status.rs
+      - prism-client/src/api.rs
       - android/src/at/quickme/prism/assistant/GatewayTools.kt
       - android/src/at/quickme/prism/assistant/core/McpGateway.kt
       - android/src/at/quickme/prism/assistant/core/GatewayMatrix.kt
@@ -240,10 +242,10 @@ primitives:
   - id: subscriptions
     group: runtime
     name: Subscriptions and automations
-    summary: Scheduled QuickJS scripts that notify, read with the owner's gateway tools and propose keyed actions (tool calls, planned rings), which the owner approves on the phone or allows by scope, and the leader applies once.
+    summary: Scheduled QuickJS scripts that notify, read with the owner's gateway tools and propose keyed actions (tool calls, planned rings), which the owner approves on the phone or allows by scope, and the owner host applies once.
     code:
-      - rocky-prism/src/subscriptions.rs
-      - rocky-prism/src/subscription_actions.rs
+      - prism-state/src/subscriptions.rs
+      - prism-state/src/subscription_actions.rs
       - worker/src/subscriptions/
       - android/src/at/quickme/prism/SubscriptionsTab.kt
       - android/src/at/quickme/prism/ActionsSection.kt
@@ -260,12 +262,12 @@ primitives:
   - id: live-watches
     group: runtime
     name: Live watches and inbox
-    summary: What the assistant watches for a chat, which then goes on by itself or in Live (T3 threads, Matrix messages, email, subscriptions), typed thread reports through Prism MCP, a milestone consumer with gap recovery, and the phone's deterministic attention gate over a replicated inbox.
+    summary: What the assistant watches for a chat, which then goes on by itself or in Live (T3 threads, Matrix messages, email, subscriptions), typed thread reports through Prism MCP, a milestone consumer with gap recovery, and the phone's deterministic attention gate over the owner host's inbox.
     code:
-      - rocky-prism/src/live.rs
+      - prism-state/src/live.rs
       - worker/src/live_watch.rs
       - worker/src/mcp.rs
-      - rocky-prism-ffi/src/api.rs
+      - prism-client/src/api.rs
       - android/src/at/quickme/prism/assistant/Waiter.kt
       - android/src/at/quickme/prism/assistant/WaitTools.kt
       - android/src/at/quickme/prism/assistant/WatchRows.kt
@@ -320,10 +322,10 @@ primitives:
   - id: recordings
     group: runtime
     name: Voice recordings
-    summary: The phone archives dictations and Live audio with transcripts in private S3 storage. Rocky holds a reference per file.
+    summary: The phone archives dictations and Live audio with JSON metadata completion markers directly in private S3 storage.
     code:
       - android/src/at/quickme/prism/recordings/
-      - rocky-prism/src/recordings.rs
+      - prism-state/src/recordings.rs
     docs:
       - docs/recordings.md
     adrs:
@@ -416,10 +418,10 @@ primitives:
   - id: spaces
     group: runtime
     name: Spaces (isolated workspaces)
-    summary: Replicated /work/<space> worktrees with pinned Nix devshells and P8 strict credential & filesystem denylist.
+    summary: Local /work/<space> worktrees with pinned Nix devshells and P8 strict credential & filesystem denylist.
     code:
-      - rocky-prism/src/spaces.rs
-      - rocky-prism/src/space_threads.rs
+      - prism-state/src/spaces.rs
+      - prism-state/src/space_threads.rs
       - worker/src/spaces.rs
     docs:
       - docs/spaces.md
@@ -429,9 +431,9 @@ primitives:
   - id: running-threads
     group: runtime
     name: Running threads
-    summary: Replicated top-level T3 threads with project metadata, plus search, conversation reads and follow-ups for any thread on the owner's T3s.
+    summary: Tracked top-level T3 threads with project metadata, plus search, conversation reads and follow-ups for any thread on the owner's T3s.
     code:
-      - rocky-prism/src/running_threads.rs
+      - prism-state/src/running_threads.rs
       - worker/src/threads.rs
       - worker/src/thread_reach.rs
       - android/src/at/quickme/prism/assistant/core/ThreadList.kt
@@ -442,18 +444,17 @@ primitives:
       - docs/proposals/lobby-and-scheduler.md
     adrs: []
 
-  - id: rocky-prism
+  - id: prism-state
     group: sync
-    name: Rocky Prism core
-    summary: Rocky CRDT schema, client wrapper, sync, sealing, and phase 3 claiming logic.
+    name: Prism local SQLite store
+    summary: Local SQLite schema, storage wrapper, table change events, and request claiming logic for independent hosts and clients.
     code:
-      - rocky-prism/
+      - prism-state/
     docs:
-      - docs/rocky-v72-migration.md
-      - docs/rocky-v73-migration.md
-      - docs/rocky-v74-migration.md
-      - docs/rocky-v78-migration.md
-    adrs: []
+      - docs/proposals/prism-without-rocky.md
+      - docs/prism-state-migration.md
+    adrs:
+      - docs/decisions/0020-independent-prism-hosts.md
 
   - id: phone-watch-link
     group: sync
@@ -471,23 +472,24 @@ primitives:
     adrs:
       - docs/decisions/0011-the-phone-does-the-watchs-costly-work.md
 
-  - id: rocky-prism-ffi
+  - id: prism-client
     group: sync
-    name: Rocky Prism FFI bindings
-    summary: UniFFI Rust-to-Kotlin bindings for the Android and macOS apps, including private host discovery for health and metrics.
+    name: Prism client FFI bindings
+    summary: UniFFI Rust-to-Kotlin bindings for the Android, macOS, and e-reader clients, handling private HTTPS host links, outbox queuing, and local SQLite caching.
     code:
-      - rocky-prism-ffi/
+      - prism-client/
       - uniffi-bindgen/
     docs: []
     adrs:
+      - docs/decisions/0020-independent-prism-hosts.md
       - docs/decisions/0002-inbox-and-garden.md
 
   - id: cluster-deploy
     group: infra
-    name: Cluster deployment manifests
-    summary: Kubernetes manifests and jobs for prism-worker (to be retired under P10).
+    name: ClickHouse deployment definitions
+    summary: ClickHouse schemas and user definitions for Prism health and chat storage.
     code:
-      - deploy/
+      - deploy/clickhouse/
     docs:
       - docs/worker.md
     adrs: []

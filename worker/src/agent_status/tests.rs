@@ -5,7 +5,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
-use rocky_prism::PrismClient;
+use prism_state::PrismClient;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use tower::ServiceExt;
@@ -243,7 +243,7 @@ async fn call(
 
 async fn agent_on(client: &PrismClient, thread: &str, host: &str) {
     client
-        .save_agent(&rocky_prism::AgentRow {
+        .save_agent(&prism_state::AgentRow {
             thread_id: thread.into(),
             kind: "do".into(),
             title: "Fix the flaky test".into(),
@@ -293,7 +293,7 @@ async fn only_the_host_that_runs_a_thread_writes_its_status() {
     // A thread T3's scan saw on demo-server is demo-server's.
     app.client
         .apply_running_threads(
-            &[rocky_prism::RunningThreadRow {
+            &[prism_state::RunningThreadRow {
                 thread_id: "thread:new".into(),
                 host: "demo-server".into(),
                 title: "Scanned".into(),
@@ -385,7 +385,7 @@ async fn only_the_host_that_runs_a_thread_writes_its_status() {
     assert_eq!(b["code"], "rate_limited");
     assert!(b["retryAfter"].as_i64().is_some_and(|w| w > 0));
     app.now.fetch_add(
-        rocky_prism::AGENT_STATUS_MIN_INTERVAL_SECS,
+        prism_state::AGENT_STATUS_MIN_INTERVAL_SECS,
         Ordering::SeqCst,
     );
     let (s, _) = call(&app, "PUT", path, Some("demo-mm"), Some(replaced)).await;
@@ -453,8 +453,7 @@ async fn mcp_prompt_note_is_conditional_and_gated_to_dev_hosts() {
         cluster_machine: "demo-server".into(),
         ..Default::default()
     };
-    cfg.dev_hosts
-        .insert("demo-mm".into(), "100.64.0.10".into());
+    cfg.dev_hosts.insert("demo-mm".into(), "100.64.0.10".into());
     cfg.dev_hosts
         .insert("demo-server".into(), "100.64.0.11".into());
     let hub = crate::t3::T3Hub::new(Arc::new(cfg), Arc::new(|_| None));

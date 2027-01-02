@@ -28,7 +28,7 @@ use axum::{
 };
 use futures_util::future::join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use rocky_prism::{PrismError, T3SessionRow};
+use prism_state::{PrismError, T3SessionRow};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -67,20 +67,17 @@ const EXCERPT_END: usize = 450;
 /// The secret name this host's own T3 token goes by in [`Reach`]'s hubs.
 const LOCAL_SECRET: &str = "PRISM_HOST_T3_MCP";
 
-/// This process's copy of the paired sessions, for when its replica refuses
-/// reads. Only its user reads it: it holds T3 tokens, as the replica does.
-const SESSIONS_FILE: &str = "t3-sessions.json";
+/// Private session cache used by direct T3 requests during owner outages.
+pub(crate) const SESSIONS_FILE: &str = "t3-sessions.json";
 
-/// The paired T3 sessions, as the replica has them, or as they were kept here
-/// when it doesn't answer.
 pub(crate) async fn paired_sessions(state: &AppState) -> Vec<T3SessionRow> {
     kept(state, SESSIONS_FILE, state.client.list_t3_sessions())
         .await
         .unwrap_or_default()
 }
 
-/// What `read` has from the replica, or its last answer, kept in `file` of
-/// the data directory, when the replica doesn't answer. None without both.
+/// Peers read the last successful background refresh. An empty local database
+/// must never replace the owner's sessions, project catalog or model.
 pub(crate) async fn kept<T: Serialize + DeserializeOwned + PartialEq>(
     state: &AppState,
     file: &str,
@@ -88,6 +85,9 @@ pub(crate) async fn kept<T: Serialize + DeserializeOwned + PartialEq>(
 ) -> Option<T> {
     let path = state.data_dir.join(file);
     let last = || -> Option<T> { serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok() };
+    if !state.owner.is_local() {
+        return last();
+    }
     let why = match timeout(STORAGE_WAIT, read).await {
         Ok(Ok(now)) => {
             if last().as_ref() != Some(&now)

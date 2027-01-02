@@ -2,9 +2,9 @@
 //! Fork Kit still owns the merge, its credentials and the PR lifecycle.
 
 use crate::leader::LeaderWork;
+use prism_state::{PrismClient, sha256_hex};
 use regex::Regex;
 use reqwest::{Client, Method, StatusCode, Url};
-use rocky_prism::{PrismClient, sha256_hex};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{cmp::Ordering, time::Duration};

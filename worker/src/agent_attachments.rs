@@ -4,7 +4,7 @@
 //! body is the file itself (`Content-Type` its MIME type, at most
 //! [`MAX_BYTES`], `?name=` its file name). A JPEG, PNG, WebP or GIF of at most
 //! 10 MB goes to T3 as an `image` (shown in the thread), anything else as a
-//! `file` with its original bytes ([`rocky_prism::attachment_type`]); a file
+//! `file` with its original bytes ([`prism_state::attachment_type`]); a file
 //! that says it is an image must have that image's magic bytes. The worker
 //! uploads it to the T3 the agent's thread runs on
 //! (`t3_attachment_prepare_upload`, then the bytes to its signed upload path)
@@ -15,7 +15,7 @@
 //!
 //! The file never goes into Rocky: the follow-up
 //! (`POST /v1/threads/{id}/messages`) carries only that signed reference
-//! (`rocky_prism::MessageAttachment`), and `send_attached`
+//! (`prism_state::MessageAttachment`), and `send_attached`
 //! (`device_api.rs`) verifies the HMAC against `agent_id` before unwrapping and
 //! forwarding the raw ID to `t3_thread_send_attachments`.
 //!
@@ -48,7 +48,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The largest file accepted: T3's limit for a `file` attachment (50 MB).
-pub(crate) const MAX_BYTES: usize = rocky_prism::MAX_FILE_ATTACHMENT_BYTES as usize;
+pub(crate) const MAX_BYTES: usize = prism_state::MAX_FILE_ATTACHMENT_BYTES as usize;
 /// Default per-caller upload limit: 20 staged files per 60 seconds.
 const DEFAULT_RATE_LIMIT_MAX: usize = 20;
 const DEFAULT_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
@@ -254,7 +254,7 @@ pub(crate) async fn upload(
     if matches_magic(&mime, &body) == Some(false) {
         return invalid("The attachment's bytes do not match its Content-Type.");
     }
-    let kind = rocky_prism::attachment_type(&mime, body.len() as u64);
+    let kind = prism_state::attachment_type(&mime, body.len() as u64);
     let name: String = q
         .name
         .chars()
@@ -266,7 +266,7 @@ pub(crate) async fn upload(
     }
     let name = if !name.trim().is_empty() {
         name
-    } else if kind == rocky_prism::ATTACHMENT_IMAGE {
+    } else if kind == prism_state::ATTACHMENT_IMAGE {
         "image".to_string()
     } else {
         "file".to_string()
@@ -289,7 +289,7 @@ pub(crate) async fn upload(
         // An agent the replica hasn't taken yet, or a replica that refuses
         // reads: T3 says where the thread is.
         (_, Caller::Device(_)) => match crate::thread_reach::route(&state, &id).await {
-            Ok((route, _)) => rocky_prism::AgentRow {
+            Ok((route, _)) => prism_state::AgentRow {
                 thread_id: id.clone(),
                 host: route.host,
                 client: route.client,
@@ -415,7 +415,7 @@ mod tests {
     use crate::testutil::{FakeT3, serve};
     use axum::{Router, body::Body, http::Request};
     use data_encoding::BASE64;
-    use rocky_prism::{AgentRow, PrismClient};
+    use prism_state::{AgentRow, PrismClient};
     use serde_json::Value;
     use tower::ServiceExt;
 
@@ -514,10 +514,7 @@ mod tests {
             AttachmentRateLimiter::with_limits(50, Duration::from_secs(60)),
         )
         .await;
-        let phone = format!(
-            "Bearer {}",
-            device_upload_token(KEY, "demo-pixel").unwrap()
-        );
+        let phone = format!("Bearer {}", device_upload_token(KEY, "demo-pixel").unwrap());
         let path = "/v1/agents/t-direct/attachments?name=Screenshot%201.jpg";
 
         let stage = || {
@@ -699,10 +696,7 @@ mod tests {
             AttachmentRateLimiter::with_limits(2, Duration::from_secs(60)),
         )
         .await;
-        let phone = format!(
-            "Bearer {}",
-            device_upload_token(KEY, "demo-pixel").unwrap()
-        );
+        let phone = format!("Bearer {}", device_upload_token(KEY, "demo-pixel").unwrap());
         let own = format!("Bearer {}", machine_token(KEY, "demo-server").unwrap());
         let path = "/v1/agents/t-direct/attachments?name=a.jpg";
 
@@ -769,10 +763,7 @@ mod tests {
                 },
             );
         let app = router(state);
-        let phone = format!(
-            "Bearer {}",
-            device_upload_token(KEY, "demo-pixel").unwrap()
-        );
+        let phone = format!("Bearer {}", device_upload_token(KEY, "demo-pixel").unwrap());
         let (status, body) = post(
             &app,
             "/v1/agents/t-local-linked/attachments?name=shot.png",
@@ -805,10 +796,7 @@ mod tests {
             AttachmentRateLimiter::with_limits(50, Duration::from_secs(60)),
         )
         .await;
-        let phone = format!(
-            "Bearer {}",
-            device_upload_token(KEY, "demo-pixel").unwrap()
-        );
+        let phone = format!("Bearer {}", device_upload_token(KEY, "demo-pixel").unwrap());
         let pdf = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
         let (status, body) = post(
             &app,
@@ -826,7 +814,7 @@ mod tests {
 
         // A full-resolution photo past T3's image limit, byte for byte.
         let mut photo = JPEG.to_vec();
-        photo.resize(rocky_prism::MAX_IMAGE_ATTACHMENT_BYTES as usize + 1, 7);
+        photo.resize(prism_state::MAX_IMAGE_ATTACHMENT_BYTES as usize + 1, 7);
         let (status, body) = post(
             &app,
             "/v1/agents/t-direct/attachments?name=PXL_1.jpg",

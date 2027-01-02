@@ -1,10 +1,9 @@
 //! prism-ereader: Prism on the owner's e-reader (a jailbroken Kindle).
 //!
-//! It holds the e-reader's own replica of Prism's Rocky database, enrolled
-//! like a Mac's from a provisioning fleet writes for it, and answers the
-//! part of the Prism API the KOReader plugin uses (`routes.rs`) on a
-//! loopback port, from that replica, as the apps' `Replica.call` does
-//! (rocky-prism-ffi). The plugin (ereader/koreader/) is the screen; this is
+//! It opens a local [`prism_client::Client`] configured with the owner's Prism
+//! hosts and answers the part of the Prism API the KOReader plugin uses
+//! (`routes.rs`) on a loopback port, as the apps' `Client.call` does
+//! (prism-client). The plugin (ereader/koreader/) is the screen; this is
 //! the data. docs/ereader.md has the whole picture.
 //!
 //! ```text
@@ -20,11 +19,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use config::Config;
-use rocky_prism_ffi::Replica;
+use prism_client::Client;
 use server::App;
 
-/// How long to wait before opening the replica again after a failure (no
-/// network yet at boot, the workers unreachable on the first join).
+/// How long to wait before opening the client again after a failure.
 const RETRY: Duration = Duration::from_secs(30);
 
 fn main() -> ExitCode {
@@ -78,26 +76,26 @@ async fn run(config: Config) -> Result<(), String> {
         .with_graceful_shutdown(shutdown())
         .await;
     opener.abort();
-    if let Some(replica) = app.replica()
-        && let Err(err) = replica.shutdown().await
+    if let Some(client) = app.client()
+        && let Err(err) = client.shutdown().await
     {
-        eprintln!("prism-ereader: closing the replica: {err}");
+        eprintln!("prism-ereader: closing the client: {err}");
     }
     served.map_err(|err| format!("serving: {err}"))
 }
 
-/// Opens the replica, again every [`RETRY`] until it opens: until then the
+/// Opens the client, again every [`RETRY`] until it opens: until then the
 /// API answers 503 and the plugin says Prism is starting.
 async fn open(config: Config, app: Arc<App>) {
     loop {
         match open_once(&config).await {
-            Ok(replica) => {
-                eprintln!("prism-ereader: the replica is open");
-                app.set_replica(replica);
+            Ok(client) => {
+                eprintln!("prism-ereader: the client is open");
+                app.set_client(client);
                 return;
             }
             Err(err) => {
-                eprintln!("prism-ereader: opening the replica: {err}; again in {RETRY:?}");
+                eprintln!("prism-ereader: opening the client: {err}; again in {RETRY:?}");
                 app.set_starting_error(err);
                 tokio::time::sleep(RETRY).await;
             }
@@ -105,30 +103,20 @@ async fn open(config: Config, app: Arc<App>) {
     }
 }
 
-async fn open_once(config: &Config) -> Result<Arc<Replica>, String> {
-    let provisioning = std::fs::read_to_string(&config.provisioning_file)
-        .map_err(|err| format!("{}: {err}", config.provisioning_file))?;
-    let provisioning = provisioning.trim();
-    if provisioning.is_empty() {
-        return Err(format!("{} is empty", config.provisioning_file));
-    }
+async fn open_once(config: &Config) -> Result<Arc<Client>, String> {
     let read = |file: &str| match file {
         "" => Ok(String::new()),
         file => std::fs::read_to_string(file).map_err(|err| format!("{file}: {err}")),
     };
     let (token, ca) = (read(&config.token_file)?, read(&config.ca_file)?);
-    let replica = rocky_prism_ffi::open_provisioned_replica(
-        config.directory.clone(),
-        provisioning.to_owned(),
-        config.peers.clone(),
-    )
-    .await
-    .map_err(|err| err.to_string())?;
-    replica
+    let client = prism_client::open_client(config.directory.clone())
+        .await
+        .map_err(|err| err.to_string())?;
+    client
         .use_hosts(config.hosts.clone(), token, ca)
         .await
         .map_err(|err| err.to_string())?;
-    Ok(replica)
+    Ok(client)
 }
 
 /// SIGTERM (Upstart's `stop`) or SIGINT.

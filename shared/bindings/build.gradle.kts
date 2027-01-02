@@ -8,17 +8,17 @@ plugins {
     id("com.android.kotlin.multiplatform.library")
 }
 
-val generated = layout.buildDirectory.dir("generated/rocky")
+val generated = layout.buildDirectory.dir("generated/client")
 val bindings = tasks.register("bindings") {
     val root = rootDir.absolutePath
     val out = generated.get().asFile.toPath()
     // Cargo checks the inputs. The generator only replaces changed files.
     doLast {
         generateBindings(
-            root, "rocky-prism-ffi", "rocky_prism_ffi", "prism-uniffi-bindgen",
-            rootProject.file("rocky-prism-ffi/uniffi.toml").toPath(), listOf("-liconv", "-framework", "CoreFoundation"),
+            root, "prism-client", "prism_client", "prism-uniffi-bindgen",
+            rootProject.file("prism-client/uniffi.toml").toPath(), listOf("-liconv", "-framework", "CoreFoundation"),
             out.resolve("common"), out.resolve("jvm"), out.resolve("native"), out.resolve("resources"),
-            out.resolve("interop/rocky.def"),
+            out.resolve("interop/client.def"),
         )
     }
 }
@@ -28,14 +28,14 @@ fun bindingsDir(name: String) = files(generated.map { it.dir(name) }).builtBy(bi
 kotlin {
     jvm { compilerOptions.jvmTarget = JvmTarget.JVM_17 }
     android {
-        namespace = "at.quickme.prism.rocky"
+        namespace = "at.quickme.prism.client"
         compileSdk { version = release(37) { minorApiLevel = 1 } }
         minSdk = 31
         compilerOptions.jvmTarget = JvmTarget.JVM_17
     }
     macosArm64 {
-        compilations.getByName("main").cinterops.create("rocky") {
-            definitionFile.set(generated.map { it.file("interop/rocky.def") })
+        compilations.getByName("main").cinterops.create("client") {
+            definitionFile.set(generated.map { it.file("interop/client.def") })
         }
     }
     compilerOptions {
@@ -63,4 +63,4 @@ kotlin {
     }
 }
 
-tasks.matching { it.name == "cinteropRockyMacosArm64" }.configureEach { dependsOn(bindings) }
+tasks.matching { it.name == "cinteropClientMacosArm64" }.configureEach { dependsOn(bindings) }

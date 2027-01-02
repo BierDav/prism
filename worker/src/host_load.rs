@@ -11,7 +11,7 @@
 //! reported. The scheduler (docs/proposals/lobby-and-scheduler.md) reads
 //! only these numbers; nothing here names a host or an OS for it.
 
-use rocky_prism::{HOST_LOAD_EVERY_SECS, HostLoad};
+use prism_state::{HOST_LOAD_EVERY_SECS, HostLoad};
 use std::collections::VecDeque;
 
 /// How long a host keeps its samples: longer than any build it records.

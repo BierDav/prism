@@ -1,16 +1,11 @@
-# Tests and builds the prism worker image (worker/, rocky-prism/, and the
+# Tests and builds the prism worker image (worker/, prism-state/, and the
 # prism CLI it ships, cli/) on every push to main that changes it, natively
-# on an x64 and an arm64 runner (Rust with Rocky's bundled SQLite doesn't
+# on an x64 and an arm64 runner (Rust with bundled SQLite doesn't
 # cross-compile easily). The jobs run side by side: the workspace's tests,
 # split across runners, and per architecture the release build, which pushes
 # the binaries in a distroless image (worker/Dockerfile, target prebuilt).
-# Once the arm64 tests and both builds pass, publish makes one
-# multi-architecture image and pins it by name and digest in
-# deploy/kustomization.yaml for Argo CD, about two minutes after the push.
-# The x64 runs of the same tests take a minute longer on their 2-core runners,
-# so they don't hold the pin back: a failure there fails the run after the
-# pin. Tags carry the run id, so a rerun never retags (and orphans) a pinned
-# digest.
+# Publish the multi-architecture image after the arm64 tests and both builds.
+# Fleet installs the host binaries independently of the container registry.
 #
 # The Linux hosts install the same binaries: once those jobs and the x64
 # tests pass, host publishes them for flake.nix (scripts/host-programs.py).
@@ -25,8 +20,8 @@ on:
       - cli/**
       - ereader/**
       - examples/**
-      - rocky-prism/**
-      - rocky-prism-ffi/**
+      - prism-state/**
+      - prism-client/**
       - uniffi-bindgen/**
       - worker/**
       - .config/nextest.toml
@@ -49,8 +44,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   LIBSQLITE3_SYS_USE_PKG_CONFIG: 0
 jobs:
-  # The tests are CPU-bound (each sync test runs several replicas). The arm64
-  # runners' 4 vCPUs are 4 cores, and their three shards gate the pin.
+  # The tests are split across arm64 runners' 4 vCPUs; their three shards gate publication.
   test:
     name: test (arm64, ${{ matrix.shard }}/${{ matrix.shards }})
     strategy:
@@ -68,12 +62,6 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
-      # Rocky's bundled SQLite generates its bindings with bindgen.
-      - name: libclang
-        run: |
-          if ! ls /usr/lib/llvm-*/lib/libclang.so* >/dev/null 2>&1; then
-            sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends libclang-dev
-          fi
       # The dependencies' build output, keyed by the lockfile and toolchain;
       # a change to the workspace's code compiles only the workspace.
       - uses: Swatinem/rust-cache@v2
@@ -124,11 +112,6 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
-      - name: libclang
-        run: |
-          if ! ls /usr/lib/llvm-*/lib/libclang.so* >/dev/null 2>&1; then
-            sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends libclang-dev
-          fi
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.arch }}
@@ -186,49 +169,6 @@ jobs:
             | python3 -c 'import json,sys; print(json.load(sys.stdin)["digest"])')"
           case "$digest" in sha256:*) ;; *) echo "No manifest digest for $IMAGE:$TAG"; exit 1 ;; esac
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-      - name: Pin the image for Argo CD
-        if: github.ref == 'refs/heads/main'
-        env:
-          SHA: ${{ github.sha }}
-          TAG: ${{ github.sha }}-${{ github.run_id }}
-          DIGEST: ${{ steps.merge.outputs.digest }}
-        run: |
-          set -eu
-          pin() {
-            python3 - <<'PY'
-          import os, re
-          path = 'deploy/kustomization.yaml'
-          text = open(path).read()
-          block = re.compile(r'(?ms)^  - name: prism-worker\n.*?(?=^  - |\Z)')
-          entry = ('  - name: prism-worker\n'
-                   f"    newName: {os.environ['IMAGE']}\n"
-                   f"    newTag: {os.environ['TAG']}\n"
-                   f"    digest: {os.environ['DIGEST']}\n")
-          text = block.sub(entry, text) if block.search(text) else text.rstrip('\n') + '\n' + entry
-          open(path, 'w').write(text)
-          PY
-          }
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # Only a newer commit that builds a worker image owns the pin.
-          for attempt in 1 2 3 4; do
-            git fetch origin main
-            if [ -n "$(git log --format=%H "${SHA}..origin/main" -- Cargo.toml Cargo.lock cli ereader examples rocky-prism rocky-prism-ffi uniffi-bindgen worker .config/nextest.toml .dockerignore .github/workflows/worker.yaml)" ]; then
-              echo "a newer worker build on main owns the pin"
-              exit 0
-            fi
-            git reset --hard origin/main
-            pin
-            git add deploy/kustomization.yaml
-            if git diff --cached --quiet; then exit 0; fi
-            # Pushes with GITHUB_TOKEN start no workflow; the marker is for
-            # readers (and fleet-prism skips deploy/-only commits).
-            git commit -m "Pin prism-worker image ${SHA} [skip ci]"
-            if git push origin HEAD:main; then exit 0; fi
-            echo "Push failed (attempt $attempt); retrying in 5 seconds."
-            sleep 5
-          done
-          exit 1
   host:
     needs: [test, test-amd64, build]
     if: github.ref == 'refs/heads/main'

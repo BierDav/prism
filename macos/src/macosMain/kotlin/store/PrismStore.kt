@@ -2,16 +2,14 @@
 // agents each one started, the hosts' metrics, the subscriptions and Spaces,
 // and the owner's actions on them. The popout only shows what this holds.
 //
-// The calls go to this Mac's own replica of Prism's Rocky database (shared/'s
-// PrismReplica), not to a server: reads come from the replica, and each action
-// is written there for the worker leading the cluster, which runs it and syncs
-// back the outcome (docs/prism-api.md).
+// Calls go through this Mac's native Prism client (shared/'s HostClient),
+// which talks to the configured Prism hosts over NetBird HTTPS and keeps a
+// local SQLite cache and request outbox (docs/prism-api.md).
 //
-// - Enrollment: fleet writes this Mac's Rocky provisioning to a file that only
-//   the owner can read, and the workers' contacts. No token, no sign-in.
+// - Configuration: fleet writes this Mac's Prism hosts and token to
+//   `/etc/prism/client.json` (ClientConfig).
 // - Push: ntfy's prism-events on the relay, read with this Mac's relay token. A
-//   push only triggers a refresh and a notification, as does a change that the
-//   replica syncs. The replica is the source of truth.
+//   push only triggers a refresh and a notification.
 
 package at.quickme.prism.mac.store
 
@@ -32,9 +30,9 @@ import at.quickme.prism.mac.text
 import at.quickme.prism.shared.Agent
 import at.quickme.prism.shared.Alert
 import at.quickme.prism.shared.AlertGroup
+import at.quickme.prism.shared.HostClient
 import at.quickme.prism.shared.HostMetricsList
 import at.quickme.prism.shared.PrismClient
-import at.quickme.prism.shared.PrismReplica
 import at.quickme.prism.shared.Severity
 import at.quickme.prism.shared.SpaceOverview
 import at.quickme.prism.shared.Subscription
@@ -102,7 +100,7 @@ class PrismStore(private val config: Config) {
 
     val ringer = Ringer()
 
-    private var replica: PrismReplica? = null
+    private var hostClient: HostClient? = null
     private var client: PrismClient? = null
     private var push: Push? = null
     private var isStarted = false
@@ -122,14 +120,14 @@ class PrismStore(private val config: Config) {
 
     /** @param isApp false for a preview, which reads no push, leaves its catch-up point alone and reports nothing */
     fun start(isApp: Boolean = true) {
-        val rocky = config.rocky
-        if (isStarted || rocky == null) return
+        val hosts = ClientConfig.load()
+        if (isStarted || hosts.urls.isEmpty()) return
         isStarted = true
         Notifications.askPermission()
         if (isApp) {
             push = Push(config, this).also { it.start() }
         }
-        // A backstop for lost pushes and syncs; the list is local.
+        // A backstop for lost pushes; refreshes from the configured Prism hosts.
         mainScope.launch {
             while (true) {
                 delay(300_000)
@@ -139,33 +137,31 @@ class PrismStore(private val config: Config) {
         connection = Connection.Connecting
         mainScope.launch {
             try {
-                open(rocky.provisioningFile, rocky.peers, rocky.clusterMachine.orEmpty(), isApp)
+                open(hosts, config.clusterMachine.orEmpty(), isApp)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                log("replica: ${e.text}")
+                log("client: ${e.text}")
                 connection = Connection.Failed(e.text)
             }
         }
     }
 
     /**
-     * Opens the replica (enrolling it from the provisioning on the first open), then refreshes
-     * whenever a sync or a write changes it.
+     * Opens the native client and links it to the configured Prism hosts, then
+     * refreshes whenever local state or live host state changes.
      */
-    private suspend fun open(provisioningFile: String, peers: List<String>, clusterMachine: String, isApp: Boolean) {
-        val provisioning = Files.text(provisioningFile)?.trim().orEmpty()
-        if (provisioning.isEmpty()) throw Problem("No Rocky provisioning in $provisioningFile.")
-        Files.makePrivateDirectory(Files.replica)
-        val replica = PrismReplica.openProvisioned(Files.replica, provisioning, peers, clusterMachine)
-        attempt {
-            val hosts = ClientConfig.load()
-            replica.useHosts(hosts.urls, Files.text(hosts.tokenFile)?.trim().orEmpty())
-        }?.let { log("no direct line to the hosts: $it") }
-        this.replica = replica
-        val client = replica.client(config.host, waitSeconds = 20)
+    private suspend fun open(hosts: ClientConfig, clusterMachine: String, isApp: Boolean) {
+        val token = Files.text(hosts.tokenFile)?.trim().orEmpty()
+        if (token.isEmpty()) throw Problem("No Prism token in ${hosts.tokenFile}.")
+        val ca = if (hosts.caFile.isNotEmpty()) Files.text(hosts.caFile).orEmpty() else ""
+        Files.makePrivateDirectory(Files.client)
+        val hostClient = HostClient.open(Files.client, clusterMachine)
+        hostClient.useHosts(hosts.urls, token, ca)
+        this.hostClient = hostClient
+        val client = hostClient.client(config.host, waitSeconds = 20)
         this.client = client
-        log("replica open, syncing with ${peers.size} peer(s)")
+        log("client open, linked to ${hosts.urls.size} host(s)")
         if (isApp) mainScope.launch {
             while (true) {
                 checkServerHealth()
@@ -174,12 +170,12 @@ class PrismStore(private val config: Config) {
         }
         if (isApp && config.host.isNotEmpty()) PresenceMonitor(client::reportPresence).start()
         refresh()
-        replica.changes(SHOWN_TABLES).collect { refresh() }
+        hostClient.changes(SHOWN_TABLES).collect { refresh() }
     }
 
     /** Asks the phone to call [number]. */
     fun dial(number: String) {
-        val client = client ?: return log("dial: replica not open yet")
+        val client = client ?: return log("dial: client not open yet")
         mainScope.launch {
             try {
                 client.dialCall(number)
@@ -249,9 +245,9 @@ class PrismStore(private val config: Config) {
         } catch (e: Exception) {
             connection = Connection.Failed(e.text)
         }
-        // Apart: a replica without them yet keeps the alerts.
+        // Apart: keep alerts visible if subscriptions or spaces fail.
         loadSubscriptions(client)
-        attempt { replica?.let { spaces = it.listSpaces() } }
+        attempt { hostClient?.let { spaces = it.listSpaces() } }
     }
 
     private suspend fun loadSubscriptions(client: PrismClient) {
@@ -348,7 +344,7 @@ class PrismStore(private val config: Config) {
     private companion object {
         const val OUTAGE = "prism-server-unreachable"
 
-        /** The replica's tables that the popout shows (rocky-prism's schema). */
+        /** The tables that the popout watches (prism-state's schema). */
         val SHOWN_TABLES = listOf(
             "alerts", "alert_actions", "agents", "machines", "settings", "hosts",
             "subscriptions", "subscription_state", "subscription_events", "spaces", "space_threads",

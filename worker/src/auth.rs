@@ -97,6 +97,21 @@ pub fn verify_machine_token(key: &[u8], token: &str) -> Option<String> {
     Some(machine.to_string())
 }
 
+/// Fleet gives the host process the event key. A machine token issued to
+/// a local agent cannot authenticate a host synchronization request.
+pub(crate) fn host_sync_token(key: &[u8], node: &str) -> Option<String> {
+    if key.len() < 32 || !is_valid_machine_name(node) {
+        return None;
+    }
+    let mut mac = HmacSha256::new_from_slice(key).ok()?;
+    mac.update(b"prism-host-sync-v1:");
+    mac.update(node.as_bytes());
+    Some(format!(
+        "host-sync:{node}.{}",
+        hex::encode(mac.finalize().into_bytes())
+    ))
+}
+
 /// The admin token's prefix. It has no dot, so it is never a machine token.
 const ADMIN_PREFIX: &str = "admin:";
 
@@ -147,7 +162,7 @@ pub fn device_upload_token(key: &[u8], device: &str) -> Result<String, String> {
     if key.len() < 32 {
         return Err("the event key must be at least 32 bytes".into());
     }
-    if !rocky_prism::is_valid_device_name(device) {
+    if !prism_state::is_valid_device_name(device) {
         return Err(format!("invalid device name {device:?}"));
     }
     let mut mac =
@@ -163,7 +178,7 @@ pub fn device_upload_token(key: &[u8], device: &str) -> Result<String, String> {
 pub fn verify_device_upload_token(key: &[u8], token: &str) -> Option<String> {
     let rest = token.strip_prefix(DEVICE_UPLOAD_TOKEN_PREFIX)?;
     let (device, sig_hex) = rest.split_once('.')?;
-    if !rocky_prism::is_valid_device_name(device) || key.len() < 32 {
+    if !prism_state::is_valid_device_name(device) || key.len() < 32 {
         return None;
     }
     let sig_bytes = hex::decode(sig_hex).ok()?;

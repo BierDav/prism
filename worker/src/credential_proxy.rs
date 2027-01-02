@@ -330,7 +330,7 @@ async fn fetch(state: &AppState, req: FetchRequest) -> Result<FetchResponse, Pro
         .ok_or(ProxyError::CredentialUnavailable)?;
     let secret = secret.trim_matches([' ', '\t']);
     let mut credential =
-        HeaderValue::from_str(&secret).map_err(|_| ProxyError::CredentialUnavailable)?;
+        HeaderValue::from_str(secret).map_err(|_| ProxyError::CredentialUnavailable)?;
     credential.set_sensitive(true);
     request.headers_mut().insert(name, credential);
 
@@ -388,7 +388,7 @@ mod tests {
     use crate::config::Config;
     use crate::testutil::serve;
     use axum::{Router, body, http::Request, routing::get};
-    use rocky_prism::PrismClient;
+    use prism_state::PrismClient;
     use serde_json::json;
     use std::sync::{
         Arc,

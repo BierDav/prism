@@ -24,12 +24,9 @@ the watch its relay settings itself (src/at/quickme/prism/watch/).
                [--secret NAME=FILE#KEY]...
                [--serial SERIAL] [--package ID] [--settings-only | --no-owner]
 
-The settings include the phone's Rocky replica: rocky_provisioning (a
-secret, `prism-worker provision demo-pixel`, e.g. --secret
-rocky_provisioning=FILE#KEY) and rocky_peers (the workers' contacts from
-`prism-worker peer`, one per line, e.g. --setting-file rocky_peers=FILE).
-Never give a TV a rocky_provisioning: every replica holds all of Prism's
-data, and a TV only updates Prism.
+Fleet supplies the phone's private HTTPS hosts (prism_hosts), CA (prism_ca)
+and device token (upload_token). A TV only needs updates and NetBird.
+Never give a TV the phone's credentials.
 
 Run it as the owner on the Mac the phone is plugged into, with USB debugging
 on and no accounts on the phone (Android allows a Device Owner only then).

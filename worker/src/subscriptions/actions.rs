@@ -1,5 +1,5 @@
 //! What the leader does with the actions subscriptions propose
-//! (docs/automations.md, rocky-prism/src/subscription_actions.rs): it calls
+//! (docs/automations.md, prism-state/src/subscription_actions.rs): it calls
 //! the tool, or rings, once the owner approved an action or allowed its
 //! scope, never twice and never late; and the dry run's preview and fixtures.
 
@@ -7,7 +7,7 @@ use super::gateway::{self, CallError};
 use super::runtime::{FetchRequest, FetchResponse, Host, RunOutput};
 use crate::leader::LeaderWork;
 use crate::run_records::{RunLog, RunTracker};
-use rocky_prism::{
+use prism_state::{
     ACTION_APPLIED, ACTION_APPLYING, ACTION_APPROVED, ACTION_EXPIRED, ACTION_FAILED, ACTION_NOTIFY,
     ACTION_PENDING, ACTION_RING, ACTION_UNKNOWN, ACTION_WITHDRAWN, Access, ActionWrite,
     NOTIFY_KEY_PREFIX, SubscriptionActionRow, SubscriptionEventRow, SubscriptionRow,
@@ -45,7 +45,7 @@ async fn due(
     work: &LeaderWork,
     now: i64,
 ) -> Result<Vec<(SubscriptionRow, SubscriptionActionRow, Next)>, String> {
-    let text = |e: rocky_prism::PrismError| e.to_string();
+    let text = |e: prism_state::PrismError| e.to_string();
     let open = work
         .client
         .open_subscription_actions()
@@ -184,7 +184,7 @@ async fn move_actions(
 /// Whether the owner's opt-in still covers an action it approved.
 fn still_allowed(
     sub: &SubscriptionRow,
-    options: Option<&rocky_prism::SubscriptionOptions>,
+    options: Option<&prism_state::SubscriptionOptions>,
     action: &SubscriptionActionRow,
 ) -> bool {
     let allowed = options
@@ -227,8 +227,8 @@ fn trouble_event(
     SubscriptionEventRow {
         id: format!("action-{}-{state}-{now}", action.id),
         subscription_id: sub.id.clone(),
-        title: rocky_prism::truncate(&format!("{what}: {}", action.action.title), 200),
-        body: rocky_prism::truncate(why, 1_000),
+        title: prism_state::truncate(&format!("{what}: {}", action.action.title), 200),
+        body: prism_state::truncate(why, 1_000),
         urgency: if missed_ring {
             URGENCY_URGENT
         } else {
@@ -315,7 +315,7 @@ fn kept(result: Value) -> Value {
     if text.len() <= MAX_RESULT_BYTES {
         return result;
     }
-    json!({"truncated": rocky_prism::truncate(&text, MAX_RESULT_BYTES / 4)})
+    json!({"truncated": prism_state::truncate(&text, MAX_RESULT_BYTES / 4)})
 }
 
 /// What `action(key)` knows: every action by key, apart from withdrawn ones
@@ -378,8 +378,8 @@ fn asks(
     Some(SubscriptionEventRow {
         id,
         subscription_id: sub.id.clone(),
-        title: rocky_prism::truncate(&format!("{}: {things} to approve", sub.title), 200),
-        body: rocky_prism::truncate(&lines.join("\n"), 1_000),
+        title: prism_state::truncate(&format!("{}: {things} to approve", sub.title), 200),
+        body: prism_state::truncate(&lines.join("\n"), 1_000),
         // Nothing happens until the owner looks.
         urgency: quiet(sub).into(),
         at: now,

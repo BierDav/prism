@@ -22,7 +22,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use rocky_prism::is_valid_conversation_id;
+use prism_state::is_valid_conversation_id;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

@@ -78,7 +78,7 @@ in
     runtimeInputs = [ jdk ];
     text = ''
       PATH=${tools}:$PATH
-      exec ${pkgs.python3}/bin/python3 -I ${scripts}/publish.py --release ${release} "$@"
+      exec ${pkgs.python3.withPackages (p: [ p.cryptography ])}/bin/python3 -I ${scripts}/publish.py --release ${release} "$@"
     '';
   };
 

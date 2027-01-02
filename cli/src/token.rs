@@ -15,7 +15,7 @@ pub fn valid_machine_name(name: &str) -> bool {
             .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
-/// A device name as the workers take it (`rocky_prism::is_valid_device_name`,
+/// A device name as the workers take it (`prism_state::is_valid_device_name`,
 /// which this mirrors): a DNS label, so no leading or trailing `-`.
 pub fn valid_device_name(name: &str) -> bool {
     (1..=63).contains(&name.len())

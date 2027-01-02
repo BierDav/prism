@@ -416,15 +416,6 @@ data class ProfileChoice(val id: String, val label: String = "") {
 }
 
 /** GET /v1/settings/model: the model and reasoning level future agents get. */
-/** A phone's published settings (`GET /v1/android/settings`); a null value clears the key. */
-@Serializable
-data class AndroidSettings(
-    val device: String = "",
-    val settings: Map<String, String?> = emptyMap(),
-    val updatedAt: Long = 0,
-    val updatedBy: String = "",
-)
-
 @Serializable
 data class ModelSettings(
     val model: ModelChoice,

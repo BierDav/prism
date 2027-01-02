@@ -8,6 +8,8 @@ itself and its settings from (docs/prism-api.md, "The Android app").
                   --keystore KS.p12 --keystore-password-file F
                   [--device NAME [--setting KEY=VALUE]... [--setting-file KEY=FILE]...]
   android-publish --settings-only --url http://127.0.0.1:7412 --token-file F
+                  [--mirror URL]... --settings-state DIR
+                  --settings-key-file FILE --settings-signing-key-file FILE
                   --device NAME [--setting KEY=VALUE]... [--setting-file KEY=FILE]...
 
 The APKs come from --apk, from a GitHub release CI published them to
@@ -27,10 +29,9 @@ Idempotent, so it can run any number of times:
     installs only APKs signed with the key it was installed with.
  3. Uploads it with its SHA-256 (PUT /v1/android/release). The server pushes
     app.release, and the phone fetches it.
- 4. With --device, uploads that phone's settings (PUT /v1/android/settings),
-    the keys of res/xml/app_restrictions.xml. The server pushes
-    app.settings only when they changed. Rotating a secret in sops and
-    deploying is all a rotation takes.
+ 4. With --device, encrypts and signs a versioned settings bundle, then
+    sends it to every host (PUT /v1/android/settings). Reuses the same
+    bundle on retries. Keep --settings-state across deployments.
 
 --settings-only does step 4 alone: no APK, no release key (a --release,
 as the android-publish package passes, is ignored).
@@ -39,9 +40,13 @@ Secrets are read from files and never printed or put on a command line.
 """
 
 import argparse
+import base64
+import fcntl
 import hashlib
 import json
 import os
+from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -62,11 +67,16 @@ def read(path):
         return f.read().strip()
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # never forward the publisher credential
+
+
 def call(url, token, method="GET", data=None, headers=None, timeout=60):
     req = urllib.request.Request(url, data=data, method=method,
                                  headers=dict(headers or {}, Authorization="Bearer " + token, Accept="application/json"))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=timeout) as r:
             return r.status, json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
         try:
@@ -143,7 +153,13 @@ def main():
     p.add_argument("--device", help="the phone whose settings to publish")
     p.add_argument("--setting", action="append", default=[], metavar="KEY=VALUE")
     p.add_argument("--setting-file", action="append", default=[], metavar="KEY=FILE")
+    p.add_argument("--mirror", action="append", default=[], help="another settings host URL")
+    p.add_argument("--settings-state", help="private directory for the last signed bundle per device")
+    p.add_argument("--settings-key-file", help="device AES-256 key, Base64")
+    p.add_argument("--settings-signing-key-file", help="publisher P-256 private key, Base64 PKCS#8 DER")
     args = p.parse_args()
+    if args.device and not (args.settings_state and args.settings_key_file and args.settings_signing_key_file):
+        p.error("--device needs --settings-state, --settings-key-file and --settings-signing-key-file")
     if (args.setting or args.setting_file) and not args.device:
         p.error("--setting needs --device")
     if args.settings_only:
@@ -168,6 +184,71 @@ def main():
     return status
 
 
+def bundle_for(device, values, state, key, signing_key):
+    """Sign once per change, including the nonce and the recipient in the signature.
+
+    The cache only contains ciphertext. Publish the exact same bytes to all
+    hosts even after an interrupted run. One publisher owns this directory.
+    """
+    from cryptography.exceptions import InvalidSignature, InvalidTag
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", device):
+        raise ValueError("invalid device name")
+    if len(key) != 32:
+        raise ValueError("expected an AES-256 device key")
+    if not values or any(v is not None and len(v.encode()) > 4096 for v in values.values()):
+        raise ValueError("empty settings or value larger than 4096 bytes")
+    if values.keys() & {"settings_key", "settings_signer", "prism_url", "netbird_setup_key",
+                        "netbird_management_url", "remote_buttons"}:
+        raise ValueError("cannot publish enrollment-only settings")
+    signer = serialization.load_der_private_key(signing_key, password=None)
+    if not isinstance(signer, ec.EllipticCurvePrivateKey) or not isinstance(signer.curve, ec.SECP256R1):
+        raise ValueError("expected a P-256 signing key")
+    algorithm = ec.ECDSA(hashes.SHA256())
+    cipher = AESGCM(key)
+    plaintext = json.dumps(values, sort_keys=True, separators=(",", ":")).encode()
+
+    def header(revision):
+        return f"prism-settings-v1\n{device}\n{revision}\n".encode()
+
+    state = Path(state)
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = state / (device + ".json")
+    with (state / (device + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = 0
+        if path.exists():
+            old = json.loads(path.read_bytes())
+            previous = old["revision"]
+            sealed = base64.b64decode(old["bundle"], validate=True)
+            try:
+                signer.public_key().verify(base64.b64decode(old["signature"], validate=True),
+                                           header(previous) + sealed, algorithm)
+                if old["device"] == device and cipher.decrypt(sealed[:12], sealed[12:], header(previous)) == plaintext:
+                    return old
+            except (InvalidSignature, InvalidTag):
+                pass  # key rotation
+
+        revision = max(time.time_ns() // 1000, previous + 1)
+        nonce = os.urandom(12)
+        sealed = nonce + cipher.encrypt(nonce, plaintext, header(revision))
+        signature = signer.sign(header(revision) + sealed, algorithm)
+        bundle = {"device": device, "revision": revision, "bundle": base64.b64encode(sealed).decode(),
+                  "signature": base64.b64encode(signature).decode()}
+        data = json.dumps(bundle).encode()
+        if len(data) > 65536:
+            raise ValueError("settings bundle too large")
+        with tempfile.NamedTemporaryFile(dir=state, delete=False) as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(out.name, path)
+        return bundle
+
+
 def settings(args):
     values = {}
     for item in args.setting:
@@ -176,13 +257,26 @@ def settings(args):
     for item in args.setting_file:
         key, _, path = item.partition("=")
         values[key] = read(path)
-    base = args.url.rstrip("/")
-    body = json.dumps({"device": args.device, "settings": values}).encode()
-    status, answer = call(base + "/v1/android/settings", read(args.token_file), method="PUT", data=body,
-                          headers={"Content-Type": "application/json"})
-    if status != 200:
-        raise SystemExit("android-publish: settings: HTTP %d %s" % (status, answer.get("error", "")))
-    log("settings of", args.device, "(%s):" % ", ".join(sorted(values)), "changed" if answer.get("changed") else "unchanged")
+    envelope = bundle_for(args.device, values, args.settings_state,
+                          base64.b64decode(read(args.settings_key_file), validate=True),
+                          base64.b64decode(read(args.settings_signing_key_file), validate=True))
+    body = json.dumps(envelope).encode()
+    token = read(args.token_file)
+    delivered = 0
+    for url in dict.fromkeys([args.url] + args.mirror):
+        try:
+            status, answer = call(url.rstrip("/") + "/v1/android/settings", token, method="PUT",
+                                  data=body, headers={"Content-Type": "application/json"}, timeout=10)
+        except (OSError, ValueError):
+            log("settings host unavailable", url)
+            continue
+        if status != 200 or answer.get("device") != args.device:
+            log("settings refused", url, "HTTP", status)
+            continue
+        delivered += 1
+        log("settings of", args.device, "on", url, "changed" if answer.get("changed") else "unchanged")
+    if not delivered:
+        raise SystemExit("android-publish: no host accepted the settings bundle")
 
 
 def release(args, package, apk):

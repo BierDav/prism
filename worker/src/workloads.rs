@@ -40,8 +40,8 @@ use crate::host_load::{LoadHistory, LoadSummary};
 use crate::t3::{Secrets, T3Hub};
 use crate::threads::ListedThread;
 use chrono::DateTime;
+use prism_state::HostLoad;
 use regex::Regex;
-use rocky_prism::HostLoad;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1261,7 +1261,7 @@ impl Harvester {
         &mut self,
         t3: &T3Hub,
         machine: &str,
-        spaces: &[rocky_prism::SpaceRow],
+        spaces: &[prism_state::SpaceRow],
         history: &LoadHistory,
         now: i64,
     ) -> Round {
@@ -1326,7 +1326,7 @@ impl Harvester {
         t3: &T3Hub,
         machine: &str,
         t: &ListedThread,
-        spaces: &[rocky_prism::SpaceRow],
+        spaces: &[prism_state::SpaceRow],
         history: &LoadHistory,
         now: i64,
     ) -> Vec<WorkloadRecord> {
@@ -1478,8 +1478,8 @@ mod tests {
             "cargo test -p prism-worker"
         );
         assert_eq!(
-            k("timeout 600 cargo test -p rocky-prism > /tmp/out.log 2>&1"),
-            "cargo test -p rocky-prism"
+            k("timeout 600 cargo test -p prism-state > /tmp/out.log 2>&1"),
+            "cargo test -p prism-state"
         );
         assert_eq!(
             k("nix develop .#ci -c cargo build --locked"),

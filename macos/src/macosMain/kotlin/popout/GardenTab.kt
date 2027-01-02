@@ -76,7 +76,7 @@ fun GardenTab(store: PrismStore, popout: PopoutState) {
     val list = store.subscriptions
     val error = store.subscriptionsError
     when {
-        list == null && ReplicaState(store.connection) -> Unit
+        list == null && ClientState(store.connection) -> Unit
         list == null && error != null && store.spaces.isEmpty() -> EmptyState("No subscriptions", error, "exclamationmark.icloud", colors.orange)
         list == null && store.spaces.isEmpty() -> EmptyState("Loading…")
         else -> ScrollColumn {

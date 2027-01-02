@@ -1,0 +1,222 @@
+//! The FFI surface from Rust: what the Kotlin bindings call, with the same
+//! JSON bodies. shared/'s JVM check runs the same through JNA.
+
+use prism_client::{ApiRequest, ApiResponse, Client, ClientError, open_client};
+
+async fn call(client: &Client, method: &str, path: &str, body: Option<&str>) -> ApiResponse {
+    client
+        .call(ApiRequest {
+            method: method.into(),
+            path: path.into(),
+            body: body.map(str::to_owned),
+            device: "demo-pixel".into(),
+            cluster_machine: String::new(),
+            wait_seconds: 0,
+            prism_url: String::new(),
+        })
+        .await
+}
+
+#[tokio::test]
+async fn writes_read_back_and_survive_reopening() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("prism").to_string_lossy().into_owned();
+
+    let client = open_client(path.clone()).await.expect("open");
+    let changes = client
+        .changes(Some(vec!["settings".into()]))
+        .await
+        .expect("changes");
+    let put = call(
+        &client,
+        "PUT",
+        "/v1/settings/model",
+        Some(r#"{"instanceId":"claudeAgent","model":"claude-1/claude-opus-5-5"}"#),
+    )
+    .await;
+    assert_eq!(put.status, 200, "{}", put.body);
+    let touched = tokio::time::timeout(std::time::Duration::from_secs(10), changes.next())
+        .await
+        .expect("a change within 10 s")
+        .expect("next change");
+    assert!(touched.iter().any(|t| t == "settings"), "{touched:?}");
+
+    let model = call(&client, "GET", "/v1/settings/model", None).await;
+    let view: serde_json::Value = serde_json::from_str(&model.body).expect("JSON");
+    assert_eq!(view["model"]["model"], "claude-1/claude-opus-5-5");
+
+    drop(changes);
+    client.shutdown().await.expect("shutdown");
+    assert!(matches!(
+        client.list_spaces().await,
+        Err(ClientError::Closed)
+    ));
+
+    let reopened = open_client(path).await.expect("reopen");
+    let model = call(&reopened, "GET", "/v1/settings/model", None).await;
+    assert!(
+        model.body.contains("claude-1/claude-opus-5-5"),
+        "{}",
+        model.body
+    );
+    reopened.shutdown().await.expect("shutdown");
+}
+
+async fn running_space(client: &prism_state::PrismClient, id: &str, name: &str, host: &str) {
+    client
+        .create_space(
+            prism_state::spaces::NewSpace {
+                id: id.into(),
+                name: name.into(),
+                repo_url: "https://gitea.example.org/demo/prism.git".into(),
+                branch: "main".into(),
+                host: host.into(),
+                work_path: String::new(),
+                flake_ref: String::new(),
+            },
+            1000,
+        )
+        .await
+        .expect("create space");
+    client
+        .update_space_status(id, prism_state::spaces::SPACE_RUNNING, 1010)
+        .await
+        .expect("running space");
+}
+
+/// Garden's Spaces: threads by the explicit `space_threads` association
+/// (written the way `POST /v1/spaces/{id}/threads` writes it).
+#[tokio::test]
+async fn spaces_list_with_threads() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("prism").to_string_lossy().into_owned();
+
+    {
+        let client = prism_state::PrismClient::open_or_create(path.clone(), None)
+            .await
+            .expect("open prism-state");
+        running_space(&client, "sp-preview", "preview", "dev-a").await;
+        running_space(&client, "sp-preview-api", "preview-api", "dev-a").await;
+        running_space(&client, "sp-gone", "gone", "dev-a").await;
+        running_space(&client, "sp-other", "other", "dev-a").await;
+        client.delete_space("sp-gone", 1015).await.expect("delete");
+
+        // Prism launched this one: the launcher's agent row names the
+        // machine in `target` (worker/src/agents.rs) and the thread is
+        // attached to `preview-api` explicitly.
+        client
+            .save_agent(&prism_state::phase3::AgentRow {
+                thread_id: "thr-42".into(),
+                kind: "task".into(),
+                title: "Fix preview-api tests".into(),
+                target: "dev-a".into(),
+                host: "dev-a".into(),
+                environment_id: "env-a".into(),
+                link: "t3-thread://v2/env-a/thr-42".into(),
+                state: "active".into(),
+                run_status: "running".into(),
+                updated_at: 1020,
+                ..prism_state::phase3::AgentRow::default()
+            })
+            .await
+            .expect("upsert agent");
+        // A thread on the same host mentioning `preview` but never attached.
+        client
+            .save_agent(&prism_state::phase3::AgentRow {
+                thread_id: "thr-stray".into(),
+                kind: "task".into(),
+                title: "preview cleanup".into(),
+                target: "dev-a".into(),
+                host: "dev-a".into(),
+                request_text: "cd /work/preview".into(),
+                state: "active".into(),
+                updated_at: 1021,
+                ..prism_state::phase3::AgentRow::default()
+            })
+            .await
+            .expect("upsert stray agent");
+        client
+            .attach_thread_to_space(
+                prism_state::AttachSpaceThread {
+                    space_id: "sp-preview-api".into(),
+                    thread_id: "thr-42".into(),
+                    attached_by: "dev-a".into(),
+                    ..Default::default()
+                },
+                1022,
+            )
+            .await
+            .expect("attach launched thread");
+        // A thread started directly in T3 (no agent row), attached to `preview`.
+        client
+            .save_thread_finish(&prism_state::ThreadFinishRow {
+                thread_id: "t3-direct".into(),
+                environment_id: "env-a".into(),
+                host: "dev-a".into(),
+                title: "Polish the preview banner".into(),
+                state: "sent".into(),
+                status: "completed".into(),
+                finished_at: 1030,
+                updated_at: 1031,
+                ..Default::default()
+            })
+            .await
+            .expect("thread finish");
+        client
+            .attach_thread_to_space(
+                prism_state::AttachSpaceThread {
+                    space_id: "sp-preview".into(),
+                    thread_id: "t3-direct".into(),
+                    attached_by: "dev-a".into(),
+                    ..Default::default()
+                },
+                1032,
+            )
+            .await
+            .expect("attach direct thread");
+        client.close().await.expect("close prism-state");
+    }
+
+    let client = open_client(path).await.expect("open ffi client");
+    let spaces: serde_json::Value =
+        serde_json::from_str(&client.list_spaces().await.expect("list spaces"))
+            .expect("spaces json");
+    let list = spaces.as_array().expect("spaces array");
+    assert_eq!(list.len(), 3, "the deleted Space is gone: {list:?}");
+    let by_name = |name: &str| {
+        list.iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("{name} in {list:?}"))
+    };
+
+    let preview = by_name("preview");
+    assert_eq!(preview["id"], "sp-preview");
+    assert_eq!(preview["host"], "dev-a");
+    assert_eq!(preview["status"], "running");
+    assert_eq!(preview["workPath"], "/work/preview");
+    assert_eq!(preview["branch"], "main");
+    assert!(
+        preview.get("microAppUrl").is_none(),
+        "no micro-apps: {preview}"
+    );
+    let threads = preview["threads"].as_array().expect("threads array");
+    assert_eq!(threads.len(), 1, "{threads:?}");
+    assert_eq!(threads[0]["threadId"], "t3-direct");
+    assert_eq!(threads[0]["title"], "Polish the preview banner");
+    assert_eq!(threads[0]["status"], "completed");
+    assert_eq!(threads[0]["host"], "dev-a");
+    assert_eq!(threads[0]["environmentId"], "env-a");
+
+    let api = by_name("preview-api");
+    let threads = api["threads"].as_array().expect("threads array");
+    assert_eq!(threads.len(), 1, "{threads:?}");
+    assert_eq!(threads[0]["threadId"], "thr-42");
+    assert_eq!(threads[0]["title"], "Fix preview-api tests");
+    assert_eq!(threads[0]["status"], "running");
+    assert_eq!(threads[0]["environmentId"], "env-a");
+
+    let other = by_name("other");
+    assert!(other["threads"].as_array().expect("threads").is_empty());
+
+    client.shutdown().await.expect("shutdown");
+}

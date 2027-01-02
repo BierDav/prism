@@ -8,7 +8,7 @@
 use crate::auth::is_valid_machine_name;
 use crate::config::{CLUSTER_TARGET, Config};
 use crate::t3::{EnvironmentLink, Secrets, T3Hub};
-use rocky_prism::{AlertRow, PrismClient, T3SessionRow};
+use prism_state::{AlertRow, PrismClient, T3SessionRow};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

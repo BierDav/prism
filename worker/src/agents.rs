@@ -6,7 +6,7 @@ use crate::config::{CLUSTER_TARGET, Config};
 use crate::magic::{AUTO_CHOICE, Placed, pick_machine, pick_project};
 use crate::push::Pusher;
 use crate::t3::{Launch, LaunchError, Secrets, T3Hub};
-use rocky_prism::{
+use prism_state::{
     AgentActivityRow, AgentRow, LaunchRecord, MachineRow, Notification, PrismClient, ProjectRow,
     truncate,
 };
@@ -135,7 +135,7 @@ const MAX_REQUEST_CHARS: usize = 10_000;
 
 /// A request says what the agent should do, in at most 10,000 characters.
 /// Its `task` is what the apps send ("do"); it no longer chooses anything.
-fn check_agent_request(req: &rocky_prism::AgentRequestRow) -> Result<(), String> {
+fn check_agent_request(req: &prism_state::AgentRequestRow) -> Result<(), String> {
     let request = req.request_text.trim();
     if request.is_empty() {
         return Err("Say what the agent should do.".into());
@@ -158,7 +158,7 @@ fn agent_title(request: &str, target: &str) -> String {
 /// The agent row of a launch, as its runner records it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn launched_agent(
-    req: &rocky_prism::AgentRequestRow,
+    req: &prism_state::AgentRequestRow,
     launch: &Launch,
     title: &str,
     target: &str,
@@ -229,7 +229,7 @@ pub fn agent_view(a: &AgentRow, cluster_machine: &str) -> Value {
     };
     let environment = match crate::threads::environment_from_link(&a.link) {
         env if env.is_empty() => a.environment_id.clone(),
-        env => rocky_prism::percent_decode(&env),
+        env => prism_state::percent_decode(&env),
     };
     let host = if !a.host.is_empty() {
         a.host.as_str()
@@ -268,7 +268,7 @@ pub(crate) async fn plan(
     t3: &T3Hub,
     worker: &str,
     now: i64,
-    req: &rocky_prism::AgentRequestRow,
+    req: &prism_state::AgentRequestRow,
     placed: &Placed,
     model: Option<&Value>,
 ) -> Result<LaunchRecord, LaunchError> {
@@ -319,7 +319,7 @@ pub(crate) async fn place(
     t3: &T3Hub,
     secrets: &Secrets,
     now: i64,
-    req: &rocky_prism::AgentRequestRow,
+    req: &prism_state::AgentRequestRow,
     mut catalog: Vec<ProjectRow>,
     model: Option<&Value>,
 ) -> Result<(Placed, String), String> {
@@ -339,7 +339,7 @@ pub(crate) async fn place(
                     .map_or_else(|| name.to_string(), |(machine, _)| machine),
             };
             catalog.retain(|p| {
-                rocky_prism::host_project(&p.project_id).is_none_or(|(host, _)| host == machine)
+                prism_state::host_project(&p.project_id).is_none_or(|(host, _)| host == machine)
             });
         }
         project_id = pick_project(cfg, secrets, &catalog, &req.request_text).await?;
@@ -408,7 +408,7 @@ async fn follow(
 pub(crate) fn verified_attachments(
     key: &[u8],
     thread_id: &str,
-    attachments: &[rocky_prism::MessageAttachment],
+    attachments: &[prism_state::MessageAttachment],
 ) -> Option<Vec<Value>> {
     attachments
         .iter()
@@ -510,7 +510,7 @@ impl AgentWatchState {
         &self,
         client: &PrismClient,
         t3: &T3Hub,
-        sessions: &[rocky_prism::T3ClientSessionRow],
+        sessions: &[prism_state::T3ClientSessionRow],
         now: i64,
         keep: impl Fn(&AgentRow) -> bool,
     ) -> Result<(), String> {
@@ -706,7 +706,7 @@ fn agent_visible_changed(before: &AgentRow, after: &AgentRow) -> bool {
 async fn check_agent(
     client: &PrismClient,
     t3: &T3Hub,
-    session: Option<&rocky_prism::T3ClientSessionRow>,
+    session: Option<&prism_state::T3ClientSessionRow>,
     agent: &mut AgentRow,
     entry: &mut WatchEntry,
     now: i64,
@@ -1000,7 +1000,7 @@ pub(crate) async fn refresh_machine(
     cfg: &Config,
     name: &str,
     now: i64,
-) -> Result<(), rocky_prism::PrismError> {
+) -> Result<(), prism_state::PrismError> {
     let Some(m) = cfg.machines.get(name) else {
         return Ok(());
     };
@@ -1074,8 +1074,8 @@ pub(crate) async fn refresh_machine_projects(
 mod tests {
     use super::*;
 
-    fn req(task: &str, text: &str) -> rocky_prism::AgentRequestRow {
-        rocky_prism::AgentRequestRow {
+    fn req(task: &str, text: &str) -> prism_state::AgentRequestRow {
+        prism_state::AgentRequestRow {
             task: task.into(),
             request_text: text.into(),
             ..Default::default()
@@ -1086,7 +1086,7 @@ mod tests {
     async fn assistant_starts_agents_in_the_requested_project_or_scratch() {
         use crate::magic::DEFAULT_PROJECT;
         use crate::testutil::{FakeT3, serve};
-        use rocky_prism::T3SessionRow;
+        use prism_state::T3SessionRow;
         use std::sync::Arc;
 
         const PLATFORM: &str = "repo:gitea.example.org/x/selfhosted-platform";
@@ -1111,7 +1111,7 @@ mod tests {
             ..Default::default()
         }]);
         let start = async |target: &str, project: &str| -> Result<LaunchRecord, String> {
-            let request = rocky_prism::AgentRequestRow {
+            let request = prism_state::AgentRequestRow {
                 request_id: format!("{target}/{project}"),
                 target: target.into(),
                 model_json: r#"{"instanceId":"placement","model":"coding"}"#.into(),

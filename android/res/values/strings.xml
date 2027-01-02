@@ -8,10 +8,6 @@
     <string name="t3_url_about">T3 Code\'s web app, for Open in T3</string>
     <string name="prism_url">Prism API URL</string>
     <string name="prism_url_about">Optional API override. Health data always uses private Prism hosts.</string>
-    <string name="rocky_provisioning">Rocky provisioning</string>
-    <string name="rocky_provisioning_about">This phone\'s provisioning for its replica of Prism\'s database (prism-device-v1:…)</string>
-    <string name="rocky_peers">Rocky peers</string>
-    <string name="rocky_peers_about">The Prism workers\' Rocky contacts, one per line</string>
     <string name="device_name">Device name</string>
     <string name="device_name_about">This phone\'s name for Prism and the metrics (default phone)</string>
     <string name="watch_name">Watch name</string>
@@ -80,4 +76,8 @@
     <string name="recordings_secret_about">The secret of that S3 access key</string>
     <string name="voice_filter">Voice filter</string>
     <string name="voice_filter_about">The SHA-256 of the network that lets Live hear only the owner, which Prism fetches from the bucket (docs/voice-filter.md); unset, there is none</string>
+    <string name="settings_key">Settings decryption key</string>
+    <string name="settings_key_about">Per-device Base64 AES-256 key used to decrypt signed Fleet settings bundles</string>
+    <string name="settings_signer">Settings signing key</string>
+    <string name="settings_signer_about">Pinned Base64 uncompressed P-256 public key used to verify signed Fleet settings bundles</string>
 </resources>

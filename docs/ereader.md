@@ -1,15 +1,16 @@
 # Prism on the e-reader
 
 The owner's e-reader, a jailbroken Kindle (`demo-eb`), is a Prism device
-like the phone and the Macs: it holds its own replica of Prism's Rocky
-database and shows the owner's inbox on its e-ink screen, inside KOReader.
+like the phone and the Macs: it connects to the Prism hosts over authenticated
+HTTP (`prism-client`) and shows the owner's inbox on its e-ink screen, inside
+KOReader.
 
 | Piece | Where | What |
 | --- | --- | --- |
-| `prism-ereader` | `ereader/src/` | The daemon: the replica, and the part of the Prism API the plugin uses, on `127.0.0.1:7413` |
+| `prism-ereader` | `ereader/src/` | The daemon: `prism-client`, and the part of the Prism API the plugin uses, on `127.0.0.1:7413` |
 | KOReader plugin | `ereader/koreader/prism.koplugin/` | The screen: Tools → Prism |
 | Build | `ereader/default.nix`, `packages.<system>.prism-ereader` | The daemon cross-built for the Kindle (`armv7-unknown-linux-musleabihf`, static) and the plugin, in one directory |
-| Enrollment | fleet, `hosts/demo-eb` (`prism-eb-enroll` on demo-mb) | Copies both over SSH, writes the invitation, installs the Upstart jobs |
+| Enrollment | fleet, `hosts/demo-eb` (`prism-eb-enroll` on demo-mb) | Copies both over SSH, writes the token and host config, installs the Upstart jobs |
 
 ## The daemon
 
@@ -20,22 +21,20 @@ prism-ereader --config /var/local/prism/config.json
 ```json
 {
   "device": "demo-eb",
-  "directory": "/var/local/prism/rocky",
-  "provisioningFile": "/var/local/prism/provisioning",
-  "peers": ["rocky://peer/…"]
+  "directory": "/var/local/prism/client",
+  "hosts": ["https://demo-server.netbird.cloud:7414"],
+  "tokenFile": "/var/local/prism/token",
+  "caFile": "/var/local/prism/ca.crt"
 }
 ```
 
-With `hosts` (origins, the preferred one first), `tokenFile` and, for a private
-certificate, `caFile`, its T3 requests go straight to a Prism host
-([prism-api.md](prism-api.md#direct-requests)). Without them they are refused.
+`hosts` (origins, the preferred one first), `tokenFile` and, for a private
+certificate, `caFile` configure the Prism hosts it calls for both T3 requests
+and `POST /v1/device/api` ([prism-api.md](prism-api.md#direct-requests)).
 
-It opens the replica as the Mac does (`open_provisioned_replica` with the
-invitation fleet minted, `traits/prism-host/invite.py --device demo-eb`,
-and the hosts' contacts), dialling only, and answers each request with
-`Replica.call` (rocky-prism-ffi), as device `demo-eb`. Until the replica
-opens (no network at boot, the first join) it answers `503` "Prism is
-starting" and tries again every 30 s. `listen` (default `127.0.0.1:7413`)
+It opens `prism_client::open_client` on `directory`, attaches the configured
+hosts via `Client::use_hosts`, and answers each request with `Client::call`
+(`prism-client`), as device `demo-eb`. `listen` (default `127.0.0.1:7413`)
 must be a loopback address: whoever reaches the port acts as the owner.
 
 Loopback alone would let the Kindle's own web browser in: a page could post
@@ -65,10 +64,8 @@ Left out on purpose:
   the assistant's conversations, calls and presence: the phone's own.
 - **Writes** to subscriptions and the model settings.
 
-The replica itself still holds the whole database, as every device's does
-(docs/worker.md, "Enrollment from fleet"), unencrypted on the Kindle's
-`/var/local`. Losing the Kindle means unlinking `demo-eb`
-(`POST /v1/rocky/unlink`) and removing its NetBird peer.
+Losing the Kindle means removing `demo-eb` from `devices` in Prism's config
+(revoking its device token) and removing its NetBird peer.
 
 ## The plugin
 
@@ -99,13 +96,12 @@ is the first entry of each list: an e-reader has no push.
 
 The daemon is a static musl binary, so it needs nothing from the Kindle's
 own glibc. Rust's prebuilt toolchain with the target's standard library
-(`rocky-prism-ffi/default.nix`, `rustToolchainWith`) builds it; zig, through
-cargo-zigbuild, compiles the C the crates carry (Rocky's bundled SQLite,
-ring) and links. It is built where that toolchain runs: x86_64 Linux and the
-Macs.
+(`prism-client/default.nix`, `rustToolchainWith`) builds it; zig, through
+cargo-zigbuild, compiles the C the crates carry (bundled SQLite, ring) and
+links. It is built where that toolchain runs: x86_64 Linux and the Macs.
 
 On the Kindle (fleet's enrollment): `/var/local/prism/` holds the daemon,
-its config, the invitation (`provisioning`, mode 600), the replica and its
+its config, the device token (`token`, mode 600), local state and its
 log; an Upstart job (`/etc/upstart/prism-ereader.conf`) starts it on
-`framework_ready` and restarts it. While the Kindle sleeps its Wi-Fi is off:
-the replica syncs when it wakes.
+`framework_ready` and restarts it. While the Kindle sleeps its Wi-Fi is off;
+the daemon reaches the hosts again when it wakes.

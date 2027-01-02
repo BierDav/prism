@@ -1,6 +1,6 @@
 use super::*;
 use crate::auth::{admin_token, machine_token};
-use crate::host::{HealthAnswer, health_router};
+use crate::host::HealthAnswer;
 use crate::testutil::{FakeNtfy, FakeT3, serve};
 use axum::body::Body;
 use axum::http::Request as HttpRequest;
@@ -95,20 +95,7 @@ async fn the_host_serves_the_api_to_everyone_and_admin_to_loopback_only() {
 
     // Admin routes: refused to a NetBird peer even with the admin token, and
     // to a request that carries no peer; answered on loopback.
-    for (method, uri) in [
-        ("GET", "/v1/machines"),
-        ("GET", "/v1/rocky/contact"),
-        ("POST", "/v1/rocky/peers"),
-        ("GET", "/v1/rocky/members"),
-        ("POST", "/v1/rocky/unlink"),
-        ("GET", "/v1/rocky/link-requests"),
-        ("POST", "/v1/rocky/approve-link"),
-        ("GET", "/v1/rocky/admins"),
-        ("POST", "/v1/rocky/admins"),
-        ("POST", "/v1/rocky/invite"),
-        ("POST", "/v1/t3/pair"),
-        ("POST", "/v1/t3/unpair"),
-    ] {
+    for (method, uri) in [("GET", "/v1/machines"), ("POST", "/v1/t3/pair")] {
         let (status, body) = call(&app, method, uri, Some(&admin), netbird).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
         assert_eq!(body["code"], "loopback_only", "{method} {uri}");
@@ -132,11 +119,7 @@ async fn the_host_serves_the_api_to_everyone_and_admin_to_loopback_only() {
         "loopback still needs the admin token"
     );
     // The worker-only routes aren't there.
-    for (method, uri) in [
-        ("GET", "/rocky/prism-worker-0"),
-        ("POST", "/alerts/cluster"),
-        ("GET", "/ready"),
-    ] {
+    for (method, uri) in [("POST", "/alerts/cluster"), ("GET", "/ready")] {
         assert_eq!(
             call(&app, method, uri, None, local).await.0,
             StatusCode::NOT_FOUND,
@@ -196,7 +179,7 @@ async fn host_alertmanager_webhook_requires_its_configured_token() {
         assert_eq!(response.status(), expected);
     }
     let alerts = client
-        .list_alerts(rocky_prism::AlertFilter::Open)
+        .list_alerts(prism_state::AlertFilter::Open)
         .await
         .expect("list alerts");
     assert_eq!(alerts.len(), 1);
@@ -488,45 +471,11 @@ where
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_takes_the_machines_checks_and_the_leader_pushes_them() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (a, b) = (
-        rocky_tcp::Options::new(([127, 0, 0, 1], 0).into())
-            .start()
-            .await
-            .expect("loopback"),
-        rocky_tcp::Options::new(([127, 0, 0, 1], 0).into())
-            .start()
-            .await
-            .expect("loopback"),
-    );
-    let pod0 = Arc::new(
-        PrismClient::open_or_create(
-            dir.path().join("pod0").display().to_string(),
-            rocky_sdk::Network::Borrowed(a.transport()).into(),
-        )
-        .await
-        .expect("create"),
-    );
-    let invitation = pod0
-        .invite(Some("prism-host-demo-mb"))
-        .await
-        .expect("invite");
-    let peers = pod0.contact().await.expect("contact");
-    let vars = [
-        ("PRISM_HOST_INVITATION", invitation),
-        ("PRISM_HOST_PEERS", peers),
-    ];
     let host = Arc::new(
-        crate::host::open_replica(
-            &dir.path().join("demo-mb").display().to_string(),
-            rocky_sdk::Network::Borrowed(b.transport()),
-            env(&vars),
-        )
-        .await
-        .expect("join"),
+        PrismClient::open_or_create(dir.path().join("demo-mb").display().to_string(), None)
+            .await
+            .expect("open"),
     );
-    pod0.add_peers(vec![host.contact().await.expect("contact")])
-        .await
-        .expect("peers");
 
     // The host's API.
     let key = String::from_utf8(KEY.to_vec()).expect("utf8");
@@ -588,7 +537,7 @@ async fn a_host_takes_the_machines_checks_and_the_leader_pushes_them() {
         _ => None,
     });
     let leader =
-        crate::leader::LeaderWork::new(Arc::clone(&pod0), cfg, "prism-worker-0".into(), secrets);
+        crate::leader::LeaderWork::new(Arc::clone(&host), cfg, "prism-worker-0".into(), secrets);
 
     let http = reqwest::Client::builder()
         .no_proxy()
@@ -644,8 +593,8 @@ async fn a_host_takes_the_machines_checks_and_the_leader_pushes_them() {
         }
     })
     .await;
-    let open = pod0
-        .list_alerts(rocky_prism::AlertFilter::Open)
+    let open = host
+        .list_alerts(prism_state::AlertFilter::Open)
         .await
         .expect("alerts");
     assert_eq!(open.len(), 1);
@@ -671,7 +620,7 @@ async fn a_host_takes_the_machines_checks_and_the_leader_pushes_them() {
     })
     .await;
     assert!(
-        pod0.list_alerts(rocky_prism::AlertFilter::Open)
+        host.list_alerts(prism_state::AlertFilter::Open)
             .await
             .expect("alerts")
             .is_empty()
@@ -685,7 +634,7 @@ async fn a_host_takes_the_machines_checks_and_the_leader_pushes_them() {
     if netbird.is_ok() {
         for (method, path) in [
             (reqwest::Method::GET, "/v1/machines"),
-            (reqwest::Method::POST, "/v1/rocky/invite"),
+            (reqwest::Method::POST, "/v1/t3/pair"),
         ] {
             let res = http
                 .request(method.clone(), format!("{remote}{path}"))
@@ -733,7 +682,8 @@ async fn a_host_takes_the_machines_checks_and_the_leader_pushes_them() {
         Arc::strong_count(&host) == 1
     })
     .await;
-    for client in [host, pod0] {
+    {
+        let client = host;
         Arc::try_unwrap(client)
             .ok()
             .expect("one holder")
@@ -741,6 +691,4 @@ async fn a_host_takes_the_machines_checks_and_the_leader_pushes_them() {
             .await
             .expect("close");
     }
-    a.close().await;
-    b.close().await;
 }

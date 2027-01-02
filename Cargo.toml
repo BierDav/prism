@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["cli", "ereader", "rocky-prism", "rocky-prism-ffi", "uniffi-bindgen", "worker"]
+members = ["cli", "ereader", "prism-state", "prism-client", "uniffi-bindgen", "worker"]
 
 [workspace.package]
 version = "0.1.0"
@@ -8,11 +8,8 @@ edition = "2024"
 rust-version = "1.99"
 publish = false
 license = "AGPL-3.0-or-later"
-repository = "https://github.com/BierDav/prism"
 
 [workspace.dependencies]
-rocky-sdk = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.44" }
-rocky-tcp = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.44", features = ["websocket"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 chrono-tz = "0.10"
 serde = { version = "1", features = ["derive"] }

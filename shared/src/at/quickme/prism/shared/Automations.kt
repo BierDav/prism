@@ -3,7 +3,7 @@ package at.quickme.prism.shared
 import kotlinx.serialization.Serializable
 
 /**
- * A T3 thread attached to a Space (rocky-prism's `space_threads`). [host]
+ * A T3 thread attached to a Space (prism-state's `space_threads`). [host]
  * and [environmentId] open it in T3 (`T3Links.app`, a `t3-thread://` link).
  */
 @Serializable

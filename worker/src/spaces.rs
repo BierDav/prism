@@ -23,7 +23,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use rocky_prism::{
+use prism_state::{
     AttachSpaceThread, NewSpace, PrismError, SPACE_CREATING, SPACE_DELETED, SPACE_RUNNING,
     SPACE_SUSPENDED, SpaceRow, SpaceThreadRow, default_space_work_path, is_valid_space_id,
     is_valid_space_name, retry_unavailable,
@@ -261,11 +261,13 @@ fn is_standard_home_credential_path(canonical: &Path) -> bool {
         _ => None,
     };
 
-    match rest {
-        Some([".ssh", ..]) | Some([".gnupg", ..]) | Some([".aws", ..]) => true,
-        Some([".config", "sops", ..]) => true,
-        _ => false,
-    }
+    matches!(
+        rest,
+        Some([".ssh", ..])
+            | Some([".gnupg", ..])
+            | Some([".aws", ..])
+            | Some([".config", "sops", ..])
+    )
 }
 
 /// Builds a pinned Nix devshell command (`nix develop <flake_ref> --command ...`)
@@ -283,17 +285,9 @@ pub fn nix_develop_command(flake_ref: &str, work_path: &Path, args: &[&str]) -> 
 
 /// Manages Space worktree lifecycle operations (`create`, `suspend`, `wake`,
 /// `delete`) under `work_root` while enforcing [`SpacePolicy`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SpaceLifecycle {
     pub policy: SpacePolicy,
-}
-
-impl Default for SpaceLifecycle {
-    fn default() -> Self {
-        Self {
-            policy: SpacePolicy::default(),
-        }
-    }
 }
 
 impl SpaceLifecycle {
@@ -634,7 +628,7 @@ struct AttachThreadRequest {
 /// `POST /v1/spaces/{id}/threads`: attaches a T3 thread to the Space (and
 /// moves it from any other), the explicit association Garden shows threads
 /// by. What starts or delegates a thread into a Space calls this, or
-/// [`rocky_prism::PrismClient::attach_thread_to_space`] directly.
+/// [`prism_state::PrismClient::attach_thread_to_space`] directly.
 pub(crate) async fn attach_thread(
     State(state): State<AppState>,
     Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
@@ -684,7 +678,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
-    use rocky_prism::PrismClient;
+    use prism_state::PrismClient;
     use std::os::unix::fs::symlink;
     use std::sync::Arc;
     use tower::ServiceExt;

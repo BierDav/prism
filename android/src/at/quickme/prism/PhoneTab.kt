@@ -120,10 +120,10 @@ fun PhoneTab(padding: PaddingValues, onOverdub: () -> Unit, onOwner: () -> Unit)
                 Netbird.exitNode(context),
                 Netbird.enabledResources(context).let { on -> Netbird.resources().let { all -> all.count { it.id in on } to all.size } },
                 if (!PrismApi.enrolled(context)) {
-                    Health.Off to "Not connected to Prism (no rocky_provisioning)"
+                    Health.Off to "Prism hosts or device token missing"
                 } else {
                     (if (PrismPush.connected()) Health.Good else Health.Busy) to
-                        "${PrismPush.statusText().replaceFirstChar { it.uppercase() }} · replica ${PrismApi.status(context)}"
+                        "${PrismPush.statusText().replaceFirstChar { it.uppercase() }} · ${PrismApi.status(context)}"
                 },
                 (if (Metrics.statusText().startsWith("pushed")) Health.Good else Health.Busy) to
                     Metrics.statusText().replaceFirstChar { it.uppercase() },

@@ -10,10 +10,6 @@
         android:title="@string/t3_url" android:description="@string/t3_url_about" />
     <restriction android:key="prism_url" android:restrictionType="string"
         android:title="@string/prism_url" android:description="@string/prism_url_about" />
-    <restriction android:key="rocky_provisioning" android:restrictionType="string"
-        android:title="@string/rocky_provisioning" android:description="@string/rocky_provisioning_about" />
-    <restriction android:key="rocky_peers" android:restrictionType="string"
-        android:title="@string/rocky_peers" android:description="@string/rocky_peers_about" />
     <restriction android:key="device_name" android:restrictionType="string"
         android:title="@string/device_name" android:description="@string/device_name_about" />
     <restriction android:key="watch_name" android:restrictionType="string"
@@ -82,4 +78,8 @@
         android:title="@string/recordings_secret" android:description="@string/recordings_secret_about" />
     <restriction android:key="voice_filter" android:restrictionType="string"
         android:title="@string/voice_filter" android:description="@string/voice_filter_about" />
+    <restriction android:key="settings_key" android:restrictionType="string"
+        android:title="@string/settings_key" android:description="@string/settings_key_about" />
+    <restriction android:key="settings_signer" android:restrictionType="string"
+        android:title="@string/settings_signer" android:description="@string/settings_signer_about" />
 </restrictions>

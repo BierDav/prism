@@ -13,7 +13,7 @@ runs:
         java-version: "21"
     - uses: gradle/actions/setup-gradle@v5
 
-    # The bindings depend only on the FFI: rocky-prism-ffi (the only crate
+    # The bindings depend only on the FFI: prism-client (the only crate
     # with uniffi), its bindgen and the uniffi versions. A host library
     # with the same FFI generates the same bindings, so any earlier one
     # with that prefix does; the test job, which runs the library, takes
@@ -23,14 +23,14 @@ runs:
       shell: bash
       run: |
         uniffi=$(grep -A1 -E '^name = "(uniffi|uniffi_[a-z_]+|gobley-[a-z-]+)"$' Cargo.lock | sha256sum | cut -c1-16)
-        echo "key=$uniffi-${{ hashFiles('rocky-prism-ffi/src/**', 'rocky-prism-ffi/uniffi.toml', 'rocky-prism-ffi/Cargo.toml', 'uniffi-bindgen/**', 'buildSrc/**') }}" >> "$GITHUB_OUTPUT"
+        echo "key=$uniffi-${{ hashFiles('prism-client/src/**', 'prism-client/uniffi.toml', 'prism-client/Cargo.toml', 'uniffi-bindgen/**', 'buildSrc/**') }}" >> "$GITHUB_OUTPUT"
 
     - name: Host library
       id: uniffi
       uses: actions/cache/restore@v4
       with:
         path: ${{ env.PRISM_UNIFFI_CACHE }}
-        key: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'uniffi-bindgen/**', 'buildSrc/**') }}
+        key: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'prism-state/**', 'prism-client/**', 'worker/**', 'uniffi-bindgen/**', 'buildSrc/**') }}
         restore-keys: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-
 
     # The Markdown engine's library (vendor/enriched-markdown: C and C++
@@ -53,12 +53,12 @@ runs:
       with:
         key: android-host
 
-    # The stand-in for Rocky's library (an arm64 library from the NDK):
+    # The stand-in for prism-client's library (an arm64 library from the NDK):
     # the natives job builds the real one, and publish puts it into the
     # APKs.
-    - name: Stand-in for Rocky's library
+    - name: Stand-in for client library
       shell: bash
       run: |
         mkdir -p "$PRISM_ANDROID_NATIVES_CACHE/arm64-v8a"
         cp "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
-          "$PRISM_ANDROID_NATIVES_CACHE/arm64-v8a/librocky_prism_ffi.so"
+          "$PRISM_ANDROID_NATIVES_CACHE/arm64-v8a/libprism_client.so"

@@ -5,7 +5,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
-use rocky_prism::{PrismClient, RunningThreadRow};
+use prism_state::{PrismClient, RunningThreadRow};
 use std::sync::atomic::Ordering;
 use tower::ServiceExt;
 
@@ -208,7 +208,7 @@ async fn an_agent_t3_moved_is_read_and_written_to_where_it_is_now() {
     let r = rig().await;
     holds(&r.own, "thread-first", "stopped here");
     holds(&r.mini, "thread-mini", "from demo-mm");
-    let row = |thread: &str, host: &str| rocky_prism::AgentRow {
+    let row = |thread: &str, host: &str| prism_state::AgentRow {
         thread_id: thread.into(),
         host: host.into(),
         client: host.into(),

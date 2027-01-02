@@ -22,9 +22,9 @@
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
-      # The cargo workspace's sources: the CLI, the worker, the schema crate
-      # and the apps' bindings (rocky-prism-ffi, uniffi-bindgen), which
-      # shared/ builds.
+      # The cargo workspace's sources: the CLI, the worker, the local SQLite
+      # store (prism-state) and the apps' bindings (prism-client,
+      # uniffi-bindgen), which shared/ builds.
       workspaceSrc = nixpkgs.lib.fileset.toSource {
         root = ./.;
         fileset = nixpkgs.lib.fileset.unions [
@@ -34,19 +34,14 @@
           ./ereader
           # The worker's tests run the example automations.
           ./examples
-          ./rocky-prism
-          ./rocky-prism-ffi
+          ./prism-state
+          ./prism-client
           ./uniffi-bindgen
           ./worker
         ];
       };
       cargoLock = {
         lockFile = ./Cargo.lock;
-        # Rocky (one git checkout for all its crates), hashed so evaluation
-        # needs no git: the NixOS hosts' deploy service evaluates fleet, and
-        # this CLI with it, without git on its PATH. A new Rocky rev in
-        # Cargo.toml needs a new hash here and in rocky-prism-ffi/default.nix.
-        outputHashes."rocky-core-0.1.0" = "sha256-1a6QvSRZokeWI5c+7cUumDIf4BeieKCvvAEqpa35uG4=";
       };
 
       # What CI built of these sources for the hosts, so that they download
@@ -149,7 +144,7 @@
 
       # The `prism` CLI (cli/): machines report check results with it
       # (`prism run`, `prism report`), the owner pairs and lists machines.
-      # It needs no Rocky, so no SQLite or bindgen.
+      # It needs no SQLite or bindgen.
       prism = pkgs: programFromCI pkgs "prism" (prismSource pkgs);
       prismSource =
         pkgs:
@@ -180,9 +175,8 @@
           config.android_sdk.accept_license = true;
           config.allowUnfree = true;
         };
-      # The Prism worker (worker/) and shared schema crate (rocky-prism/):
-      # Prism's server, its state replicated with Rocky (github:BierDav/rocky,
-      # pinned by rev in Cargo.toml and Cargo.lock) over rocky-tcp.
+      # The Prism worker (worker/) and local SQLite store (prism-state/):
+      # Prism's independent host daemon and server.
       worker = pkgs: programFromCI pkgs "prism-worker" (workerSource pkgs);
       workerSource =
         pkgs:
@@ -194,7 +188,7 @@
           # below.
           doCheck = false;
           # The workspace also holds the CLI and the apps' bindings
-          # (rocky-prism-ffi, uniffi-bindgen); the worker needs none of them.
+          # (prism-client, uniffi-bindgen); the worker needs none of them.
           cargoBuildFlags = [
             "-p"
             "prism-worker"
@@ -203,21 +197,11 @@
             "-p"
             "prism-worker"
             "-p"
-            "rocky-prism"
-          ];
-          # The coordinated sealing test hangs or fails now and then (see
-          # .config/nextest.toml, which CI leaves it out of too).
-          checkFlags = [
-            "--skip"
-            "trusted_workers_seal_and_every_replica_compacts_behind_the_coordinator"
+            "prism-state"
           ];
           inherit cargoLock;
-          # Rocky's SQLite (libsqlite3-sys) generates its bindings with bindgen.
-          nativeBuildInputs = [
-            pkgs.rustPlatform.bindgenHook
-          ];
-          # Rocky needs its bundled SQLite (built with the preupdate hook);
-          # nixpkgs' cargo hook would link the system one instead.
+          # Use bundled SQLite so every host gets the same SQLite version and
+          # compile flags; nixpkgs' cargo hook would link the system one instead.
           preBuild = ''
             export LIBSQLITE3_SYS_USE_PKG_CONFIG=0
           '';
@@ -227,8 +211,8 @@
       # The Android app's prebuilt native code (android/default.nix); the app
       # itself builds with Gradle (android/build.gradle.kts).
       android = system: import ./android { pkgs = androidPkgs system; };
-      # rocky-prism for the apps (rocky-prism-ffi/).
-      ffi = system: import ./rocky-prism-ffi { pkgs = nixpkgs.legacyPackages.${system}; };
+      # prism-client for the apps (prism-client/).
+      ffi = system: import ./prism-client { pkgs = nixpkgs.legacyPackages.${system}; };
     in
     {
       lib = {
@@ -267,17 +251,17 @@
           # (android/default.nix).
           android-publish = (android system).android-publish;
           phone-enroll = (android system).phone-enroll;
-          # rocky-prism for the apps (rocky-prism-ffi): the host's library
+          # prism-client for the apps (prism-client/): the host's library
           # and bindgen, the Kotlin bindings, and the Android libraries
           # (arm64-v8a, x86_64).
-          rocky-prism-ffi = (ffi system).host;
-          rocky-prism-bindings = (ffi system).bindings;
-          rocky-prism-ffi-android = (import ./rocky-prism-ffi { pkgs = androidPkgs system; }).android;
+          prism-client = (ffi system).host;
+          prism-client-bindings = (ffi system).bindings;
+          prism-client-android = (import ./prism-client { pkgs = androidPkgs system; }).android;
         }
         # Prism for a jailbroken Kindle (ereader/, docs/ereader.md): the
         # daemon cross-built for armv7 musl and the KOReader plugin, which
         # fleet's enrollment copies over SSH. Built where Rust's prebuilt
-        # toolchain runs (rocky-prism-ffi/default.nix).
+        # toolchain runs (prism-client/default.nix).
         // nixpkgs.lib.optionalAttrs (system != "aarch64-linux") {
           prism-ereader = import ./ereader {
             pkgs = nixpkgs.legacyPackages.${system};

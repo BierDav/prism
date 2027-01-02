@@ -21,8 +21,10 @@ pub(crate) enum SurfacePermission {
     None,
     Machine,
     DevHost,
+    HostSync,
     ReleasePublisher,
     SettingsPublisher,
+    SettingsReader,
     Admin,
     ProxyFetch,
     MemoryRead,
@@ -84,6 +86,21 @@ pub(crate) fn authorize(
         .map(str::trim);
     match permission {
         Permission::None => Ok(Grant::Allowed),
+        Permission::HostSync => {
+            let verified = key.zip(bearer).and_then(|(key, token)| {
+                let (node, _) = token.strip_prefix("host-sync:")?.split_once('.')?;
+                let expected = crate::auth::host_sync_token(key, node)?;
+                (same_secret(token, &expected) && state.cfg.dev_hosts.contains_key(node))
+                    .then(|| MachineIdentity(node.to_owned()))
+            });
+            verified.map(Grant::Machine).ok_or_else(|| {
+                error(
+                    StatusCode::UNAUTHORIZED,
+                    "A configured Prism host is required.",
+                    "unauthorized",
+                )
+            })
+        }
         Permission::Machine | Permission::DevHost => {
             let name = machine_bearer(state, key, bearer)?;
             if permission == Permission::DevHost && !state.cfg.dev_hosts.contains_key(&name) {
@@ -193,6 +210,26 @@ pub(crate) fn authorize(
                 "The telemetry credential is wrong.",
                 "unauthorized",
             ))
+        }
+        Permission::SettingsReader => {
+            let device = key
+                .zip(bearer)
+                .and_then(|(key, token)| verify_device_upload_token(key, token))
+                .ok_or_else(|| {
+                    error(
+                        StatusCode::UNAUTHORIZED,
+                        "A device token is required.",
+                        "unauthorized",
+                    )
+                })?;
+            if !state.cfg.devices.contains_key(&device) {
+                return Err(error(
+                    StatusCode::FORBIDDEN,
+                    "This device has no access.",
+                    "forbidden",
+                ));
+            }
+            Ok(Grant::Device(DeviceIdentity(device)))
         }
         Permission::DeviceUpload => {
             let key = key.ok_or_else(|| {
@@ -400,7 +437,11 @@ impl HttpRoutes {
         permission: SurfacePermission,
         methods: MethodRouter<AppState>,
     ) -> Self {
-        let state = (Arc::clone(&self.state), permission);
+        let state = (
+            Arc::clone(&self.state),
+            permission,
+            crate::owner::shared_route(path),
+        );
         let methods = match &self.replays {
             Some(replays) => methods.route_layer(middleware::from_fn_with_state(
                 replays.clone(),
@@ -421,7 +462,7 @@ impl HttpRoutes {
 }
 
 async fn enforce(
-    State((state, permission)): State<(Arc<AppState>, SurfacePermission)>,
+    State((state, permission, shared)): State<(Arc<AppState>, SurfacePermission, bool)>,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -442,6 +483,19 @@ async fn enforce(
         }
         Err(response) => return response,
     }
+    if permission == SurfacePermission::HostSync
+        && (!state.owner.is_local()
+            || !matches!(state.owner.ready_for_jobs(&state.client).await, Ok(true)))
+    {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The job owner is unavailable.",
+            "unavailable",
+        );
+    }
+    if shared && !state.owner.is_local() {
+        return crate::owner::forward_shared(&state, request).await;
+    }
     next.run(request).await
 }
 
@@ -449,7 +503,7 @@ async fn enforce(
 mod tests {
     use super::*;
     use crate::auth::{admin_token, machine_token};
-    use rocky_prism::PrismClient;
+    use prism_state::PrismClient;
 
     #[tokio::test]
     async fn permissions_require_their_own_credentials() {

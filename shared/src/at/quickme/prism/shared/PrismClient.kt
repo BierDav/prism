@@ -49,9 +49,9 @@ data class PrismRequest(val method: String, val url: String, val path: String, v
 data class PrismResponse(val status: Int, val body: String)
 
 /**
- * Prism's API (docs/prism-api.md). The apps get theirs from their replica
- * ([PrismReplica.client]), whose [transport] answers every call on the
- * device; with the default transport it calls a server at [base] (e.g.
+ * Prism's API (docs/prism-api.md). The apps use [HostClient.client] so
+ * requests can reach any configured host and keep a local outbox.
+ * With the default transport it calls a server at [base] (e.g.
  * http://127.0.0.1:7412, a trailing /v1 is dropped) with [token] as the
  * bearer token. Every call throws [PrismError].
  */
@@ -62,7 +62,7 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
 
     suspend fun healthy(): Boolean = checkHealth("/v1/health")
 
-    /** Ask the local replica whether any registered Prism host is ready. */
+    /** Ask the client whether any configured Prism host is ready. */
     suspend fun meshReachable(): Boolean = checkHealth("/v1/mesh/health")
 
     private suspend fun checkHealth(path: String): Boolean = try {
@@ -237,22 +237,6 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
     @Throws(Exception::class)
     suspend fun setReasoning(level: String): ModelSettings =
         decode(send("PUT", "/v1/settings/reasoning", buildJsonObject { put("level", level) }), ModelSettings.serializer())
-
-    // --- The phone's settings ---
-
-    /** GET /v1/android/settings: the calling device's published settings, or null when none are. */
-    @Throws(Exception::class)
-    suspend fun androidSettings(): AndroidSettings? = try {
-        decode(send("GET", "/v1/android/settings"), AndroidSettings.serializer())
-    } catch (e: PrismError) {
-        if (e.status == 404) null else throw e
-    }
-
-    /** PUT /v1/recordings/{id}: where a recording of this device is in the owner's bucket (docs/recordings.md). Once: repeats change nothing. */
-    @Throws(Exception::class)
-    suspend fun addRecording(id: String, reference: JsonObject) {
-        send("PUT", "/v1/recordings/${T3Links.encode(id)}", reference)
-    }
 
     // --- Live's watches and inbox (docs/live-watches.md) ---
 

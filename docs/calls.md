@@ -6,6 +6,15 @@ the middle of a call. The Mac shows a call panel with the caller, and
 buttons to answer, decline, hang up, mute, and move the call to the Mac or
 back to the phone.
 
+## Outgoing calls from the Mac
+
+The owner saves the dial request and its silent wake-up together. The phone
+configured with `call_mac` checks for pending requests when the wake-up arrives
+and whenever the relay reconnects. The owner expires requests after two minutes.
+Before asking Telecom to dial, the phone saves a receipt for the request ID.
+If the app stops between saving the receipt and confirming the outcome, it
+reports an uncertain result and leaves any new attempt to the user.
+
 ## How it works
 
 Android 13 added call audio interception for exactly this, the API behind

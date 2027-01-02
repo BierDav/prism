@@ -9,7 +9,7 @@
 //! still holds. Pending pushes wait in the replica while nobody leads.
 
 use crate::t3::Secrets;
-use rocky_prism::{
+use prism_state::{
     Notification, PENDING_PUSH_MAX_AGE_SECS, PUSH_STALE_SECS, PrismClient, PrismError,
 };
 use serde_json::json;
@@ -114,7 +114,7 @@ impl Pusher {
         let body = json!({
             "topic": self.topic,
             "message": n.message(),
-            "title": rocky_prism::truncate(rocky_prism::first_line(&n.title), 200),
+            "title": prism_state::truncate(prism_state::first_line(&n.title), 200),
             "priority": n.priority(),
             "tags": ["prism", n.kind.replace('.', "-")],
         });
@@ -332,7 +332,7 @@ pub async fn still_current(
         "thread.finished" => {
             now - n.time <= PENDING_EVENT_MAX_AGE_SECS
                 && client
-                    .list_thread_finishes(&[rocky_prism::THREAD_SENT])
+                    .list_thread_finishes(&[prism_state::THREAD_SENT])
                     .await?
                     .iter()
                     .any(|r| id == crate::threads::turn(r))
@@ -608,7 +608,7 @@ mod tests {
     /// the question is answered.
     #[tokio::test]
     async fn an_open_questions_push_outlasts_any_outage_and_settles_when_it_ends() {
-        use rocky_prism::{Advance, LaunchRecord, LaunchState, PENDING_PUSH_MAX_AGE_SECS};
+        use prism_state::{Advance, LaunchRecord, LaunchState, PENDING_PUSH_MAX_AGE_SECS};
         let dir = tempfile::tempdir().expect("tempdir");
         let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
             .await
@@ -675,7 +675,7 @@ mod tests {
     /// Other pushes settle unposted, as before.
     #[tokio::test]
     async fn an_open_questions_push_waits_for_the_push_token() {
-        use rocky_prism::{Advance, LaunchRecord, LaunchState};
+        use prism_state::{Advance, LaunchRecord, LaunchState};
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         let dir = tempfile::tempdir().expect("tempdir");
         let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
@@ -749,7 +749,7 @@ mod tests {
         let start = 1_800_000_000;
         // A running agent's push stays current: only the hour drops it.
         client
-            .save_agent(&rocky_prism::AgentRow {
+            .save_agent(&prism_state::AgentRow {
                 thread_id: "t1".into(),
                 state: "active".into(),
                 ..Default::default()

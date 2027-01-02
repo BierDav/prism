@@ -1,24 +1,7 @@
-// The phone's side of Prism's API (docs/prism-api.md): the calls, their JSON
-// and their errors are shared/'s PrismClient, answered by this phone's own
-// replica of Prism's Rocky database (PrismReplica, rocky-prism-ffi) instead
-// of a server. Reads come from the replica; T3 requests go straight to a
-// Prism host (prism_hosts, upload_token), and other actions are written to
-// the replica for a live host or the mesh leader to run.
-//
-// Fleet enrolls the phone with rocky_provisioning and rocky_peers. It dials
-// hosts over NetBird while open. A push from ntfy wakes the app.
-//
-// It is open only while something wants it, for battery life: while the
-// screen is on, while the phone charges, and for a while after a push or a
-// call (hold). A minute after nothing wants it any more it closes, and with
-// it Rocky's connections to the workers; the next call opens it again and it
-// catches up. Always open, its sync kept the CPU from sleeping (on mobile
-// data it reconnected every half minute) and took most of the battery.
-//
-// The replica's provisioning is this phone's identity in Rocky, its
-// upload_token the one at the hosts.
-//
-// In sample mode (Sample.on) the same client answers from Sample instead.
+// Shared Prism client for the phone's screens and services. A request to T3
+// keeps its ID and target in the device outbox until a host acknowledges it.
+// Close the active connection while idle to avoid background network traffic.
+// Sample mode uses an isolated transport.
 
 package at.quickme.prism
 
@@ -29,10 +12,9 @@ import android.os.BatteryManager
 import android.os.PowerManager
 import android.os.SystemClock
 import at.quickme.prism.assistant.PrismHosts
-import at.quickme.prism.rocky.ReplicaException
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
-import at.quickme.prism.shared.PrismReplica
+import at.quickme.prism.shared.HostClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -54,18 +36,20 @@ object PrismApi {
     private const val TAG = "PrismApi"
     private val lock = Mutex()
 
-    /** How long a call keeps the replica open after it (and a push: see [hold]). */
+    /** How long a call keeps the client open after it (and a push: see [hold]). */
     const val CALL_HOLD_MS = 60_000L
 
-    /** How often an open replica checks whether anything still wants it. */
+    /** How often an open client checks whether anything still wants it. */
     private const val CHECK_MS = 30_000L
 
-    /** The replica open now, and the settings it was opened with. */
+    /** The client open now, and the settings it was opened with. */
     @Volatile
-    private var opened: Pair<String, PrismReplica>? = null
+    private var opened: Opened? = null
 
-    /** The open replica, for [changes]: null while closed. */
-    private val current = MutableStateFlow<PrismReplica?>(null)
+    private class Opened(val hosts: PrismHosts, val token: String, val client: HostClient)
+
+    /** The open client, for [changes]: null while closed. */
+    private val current = MutableStateFlow<HostClient?>(null)
 
     /** Until when (SystemClock.elapsedRealtime) a hold keeps it open. */
     @Volatile
@@ -80,17 +64,17 @@ object PrismApi {
     @Volatile var closes = 0L
         private set
 
-    /** Whether the replica is open now (the metrics). */
+    /** Whether the client is open now (the metrics). */
     fun isOpen(): Boolean = opened != null
 
-    /** Keeps the replica open (and syncing) for at least `ms` from now. */
+    /** Keeps the client open for at least `ms` from now. */
     @JvmStatic
     fun hold(ms: Long) {
         val until = SystemClock.elapsedRealtime() + ms
         if (until > heldUntil) heldUntil = until
     }
 
-    /** Opens the replica now and holds it `ms` (a push arrived, the screen came on). */
+    /** Opens the client now and holds it `ms` (a push arrived, the screen came on). */
     @JvmStatic
     fun warm(c: Context, ms: Long = CALL_HOLD_MS) {
         if (!enrolled(c) || Sample.on(c)) return
@@ -98,14 +82,14 @@ object PrismApi {
         val app = c.applicationContext
         scope.launch {
             try {
-                replica(app)
+                connection(app)
             } catch (e: Exception) {
-                Log.w(TAG, "opening the replica: " + e.message)
+                Log.w(TAG, "opening the client: " + e.message)
             }
         }
     }
 
-    /** Whether something wants the replica open: the screen is on, it charges, or a hold. */
+    /** Whether something wants the client open: the screen is on, it charges, or a hold. */
     @JvmStatic
     fun wanted(c: Context): Boolean {
         if (SystemClock.elapsedRealtime() < heldUntil) return true
@@ -128,113 +112,99 @@ object PrismApi {
         }
     }
 
-    /** Closes the replica and its connections; the next call opens it again. */
+    /** Closes the client and its connections; the next call opens it again. */
     private suspend fun close(why: String) {
         lock.withLock {
-            val (_, r) = opened ?: return
+            val r = opened?.client ?: return
             opened = null
-            // The change streams end first, so nothing holds the replica.
+            // The change streams end first, so nothing holds the client.
             current.value = null
             delay(200)
             try {
                 withContext(Dispatchers.IO) { r.close() }
             } catch (e: Exception) {
-                Log.w(TAG, "closing the replica: " + e.message)
+                Log.w(TAG, "closing the client: " + e.message)
             }
             closes++
-            Log.i(TAG, "replica closed: $why")
+            Log.i(TAG, "client closed: $why")
         }
     }
 
     @Volatile
     private var failure: String? = null
 
-    /** The Prism API on this phone's replica, opened (again) when its settings changed. */
+    /** A configuration error must never silently select the local test transport. */
     private suspend fun client(app: Context, waitSeconds: Int, device: String = Settings.deviceName(app)): PrismClient {
         if (Sample.on(app)) return Sample.client
-        val replica = replica(app) ?: throw PrismError(
-            401, "unauthorized",
-            failure ?: "This phone has no Rocky provisioning yet (rocky_provisioning). Enroll it with prism-phone-enroll.",
+        val connection = connection(app) ?: throw PrismError(
+            if (enrolled(app)) 503 else 401,
+            if (enrolled(app)) "unavailable" else "unauthorized",
+            failure ?: "Configure this phone’s Prism hosts and device token with Fleet.",
         )
-        return replica.client(device, waitSeconds = waitSeconds)
+        return connection.client(device, waitSeconds = waitSeconds)
     }
 
-    /**
-     * This phone's replica, or null while it is not provisioned or does not
-     * open (the reason is in [status]). Shared by the screens, PushService and
-     * the jobs; open while something wants it ([wanted]), opened again on use.
-     */
-    suspend fun replica(c: Context): PrismReplica? {
+    /** Reopen if the host list, CA or credential changed. */
+    suspend fun connection(c: Context): HostClient? = lock.withLock {
         val app = c.applicationContext
-        val provisioning = Settings.rockyProvisioning(app)
-        if (provisioning.isEmpty()) return null
-        val peers = PrismReplica.peers(Settings.rockyPeers(app))
         val hosts = PrismHosts.current
         val token = Settings.uploadToken(app)
-        val key = listOf(provisioning, peers.joinToString("\n"), System.identityHashCode(hosts), token).joinToString("\n")
-        opened?.takeIf { it.first == key }?.let { return it.second }
-        return lock.withLock {
-            opened?.takeIf { it.first == key }?.let { return@withLock it.second }
-            opened?.let { (_, old) ->
-                opened = null
-                current.value = null
-                try {
-                    old.close()
-                } catch (e: Exception) {
-                    Log.w(TAG, "closing the replica: " + e.message)
-                }
-            }
+        opened?.let { old ->
+            if (old.hosts === hosts && old.token == token) return@withLock old.client
+            opened = null
+            current.value = null
             try {
-                withContext(Dispatchers.IO) {
-                    PrismReplica.openProvisioned(directory(app).path, provisioning, peers).also {
-                        try {
-                            hosts.linkTo(it, token)
-                        } catch (e: ReplicaException) {
-                            Log.w(TAG, "no direct line to the hosts: " + e.message)
-                        }
-                    }
-                }.also {
-                    opened = key to it
-                    current.value = it
-                    opens++
-                    failure = null
-                    Log.i(TAG, "replica opened")
-                    watch(app)
-                }
+                old.client.close()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                failure = "The replica did not open: ${e.message}"
-                Log.w(TAG, failure!!)
-                null
+                Log.w(TAG, "closing the old client: " + e.message)
             }
+        }
+        if (hosts.peers.isEmpty() || token.isEmpty()) return@withLock null
+        try {
+            withContext(Dispatchers.IO) {
+                val client = HostClient.open(File(app.noBackupFilesDir, "client").path)
+                try {
+                    hosts.linkTo(client, token)
+                } catch (e: Exception) {
+                    client.close()
+                    throw e
+                }
+                client
+            }.also {
+                opened = Opened(hosts, token, it)
+                current.value = it
+                opens++
+                failure = null
+                watch(app)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failure = "The Prism client did not open: ${e.message}"
+            Log.w(TAG, failure!!)
+            null
         }
     }
 
-    /** Where the replica's database lives: no backup, no device transfer. */
-    private fun directory(c: Context): File = File(c.noBackupFilesDir, "rocky")
-
-    /**
-     * The tables each change of the replica touched (a sync or a write here),
-     * while it is open; it doesn't open the replica, and follows it when it
-     * closes and opens again.
-     */
+    /** Follow the active client's changes across closes and opens without waking it. */
     @OptIn(ExperimentalCoroutinesApi::class)
     fun changes(tables: List<String>? = null): Flow<List<String>> =
         current.flatMapLatest { it?.changes(tables) ?: emptyFlow() }
 
-    /** For the Phone tab: whether the replica is open, or why not. */
+    /** For the Phone tab: whether the client is open, or why not. */
     @JvmStatic
     fun status(c: Context): String = when {
         Sample.on(c) -> "sample mode"
-        Settings.rockyProvisioning(c).isEmpty() -> "not provisioned (rocky_provisioning)"
-        opened != null -> "open, syncing with ${PrismReplica.peers(Settings.rockyPeers(c)).size} peer(s)"
+        !enrolled(c) -> "missing hosts or device token"
+        opened != null -> "${PrismHosts.current.peers.size} hosts configured"
         failure == null -> "closed while nothing needs it (screen off, not charging); opens again on use"
         else -> failure ?: "not open yet"
     }
 
     /**
-     * Runs [block] against the replica, off the main thread. It throws
+     * Runs [block] against the client, off the main thread. It throws
      * [PrismError], whose message is for the owner.
      */
     suspend fun <T> call(c: Context, block: suspend PrismClient.() -> T): T = call(c, 20, block)
@@ -247,32 +217,28 @@ object PrismApi {
     }
 
     /**
-     * As [call], but only while the replica is open, and without holding it
+     * As [call], but only while the client is open, and without holding it
      * open longer: null while it is closed. For work its changes start
      * (PrismPush), which would otherwise keep it open while they come.
      */
     suspend fun <T> ifOpen(c: Context, block: suspend PrismClient.() -> T): T? {
         if (Sample.on(c)) return withContext(Dispatchers.IO) { Sample.client.block() }
-        // The replica open now, not one opened again for this.
-        val replica = opened?.second ?: return null
+        // The client open now, not one opened again for this.
+        val connection = opened?.client ?: return null
         val app = c.applicationContext
         return withContext(Dispatchers.IO) {
-            replica.client(Settings.deviceName(app), waitSeconds = 20).block()
+            connection.client(Settings.deviceName(app), waitSeconds = 20).block()
         }
     }
 
-    /**
-     * As [call], but what it asks for is asked as [device]: the paired watch's
-     * answers (watch/PhoneHub.kt), which the workers check against the
-     * watch's key. The replica has no permissions inside it, so the phone may.
-     */
+    /** The paired watch answers through the phone's authenticated connection. */
     suspend fun <T> callAs(c: Context, device: String, block: suspend PrismClient.() -> T): T {
         val app = c.applicationContext
         hold(CALL_HOLD_MS)
         return withContext(Dispatchers.IO) { client(app, 20, device).block() }
     }
 
-    /** Whether the API can answer: sample mode, or a provisioned replica. */
+    /** Whether the API can answer: sample mode, or a provisioned connection. */
     @JvmStatic
-    fun enrolled(c: Context): Boolean = Sample.on(c) || Settings.rockyProvisioning(c).isNotEmpty()
+    fun enrolled(c: Context): Boolean = Sample.on(c) || (PrismHosts.current.peers.isNotEmpty() && Settings.uploadToken(c).isNotEmpty())
 }

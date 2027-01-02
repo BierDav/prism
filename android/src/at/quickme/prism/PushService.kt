@@ -167,7 +167,7 @@ class PushService : Service() {
                 IntentFilter(Intent.ACTION_POWER_CONNECTED).apply { addAction(Intent.ACTION_POWER_DISCONNECTED) },
                 Context.RECEIVER_NOT_EXPORTED,
             )
-            // The screen came on: the replica opens and catches up, so Prism is
+            // The screen came on: the client opens and refreshes, so Prism is
             // current when opened (PrismApi closes it again once the screen is off).
             val screenReceiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context, intent: Intent) = PrismApi.warm(context)

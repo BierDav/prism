@@ -84,7 +84,7 @@ val Throwable.text: String get() = visible(message ?: toString())
 
 object Files {
     val support = NSHomeDirectory() + "/Library/Application Support/Prism"
-    val replica = "$support/rocky"
+    val client = "$support/client"
 
     /** Makes a directory that only the owner can enter. */
     fun makePrivateDirectory(path: String) {

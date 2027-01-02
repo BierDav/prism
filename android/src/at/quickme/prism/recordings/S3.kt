@@ -24,7 +24,6 @@ import javax.crypto.spec.SecretKeySpec
 /** [url] is the bucket's: `https://s3.example.org/voice`. */
 internal class S3(url: String, private val keyId: String, private val secret: String) {
     private val base = url.trimEnd('/')
-    val bucket: String = base.substringAfterLast('/')
 
     fun put(key: String, data: ByteArray, type: String) {
         val http = open("PUT", key, sha256(data))

@@ -44,7 +44,6 @@ import java.security.MessageDigest
 class ProvisionProvider : ContentProvider() {
     companion object {
         private const val TAG = "PrismProvision"
-        // A Rocky provisioning (rocky_provisioning) alone is about 64 KB.
         private const val MAX_BODY = 512 shl 10
 
         private fun receive(c: Context, fd: ParcelFileDescriptor, t3: Boolean = false) {
@@ -120,7 +119,7 @@ class ProvisionProvider : ContentProvider() {
                         .put("ip", Netbird.ip()).put("vpnConsent", Netbird.needsConsent(c) == null),
                 )
                 s.put("update", Updater.statusText(c))
-                s.put("replica", PrismApi.status(c))
+                s.put("client", PrismApi.status(c))
                 val server = c.getSharedPreferences("server-settings", Context.MODE_PRIVATE)
                 s.put(
                     "serverSettings",
